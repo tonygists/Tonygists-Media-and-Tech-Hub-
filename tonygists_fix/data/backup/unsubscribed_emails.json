@@ -1,0 +1,18 @@
+{
+  "xbb.ybatf@outlook.com": {
+    "unsubscribedAt": "2026-10-24T07:51:28.309Z",
+    "reason": "existing_unsubscribed_record"
+  },
+  "dbeffef4@coronaschools.org": {
+    "unsubscribedAt": "2026-10-24T07:51:28.309Z",
+    "reason": "existing_unsubscribed_record"
+  },
+  "thedigitalqueen1@gmail.com": {
+    "unsubscribedAt": "2026-10-24T07:51:28.309Z",
+    "reason": "existing_unsubscribed_record"
+  },
+  "test_subscriber_lock@example.com": {
+    "unsubscribedAt": "2026-10-24T08:06:09.184Z",
+    "reason": "saveSubscriberToStore"
+  }
+}

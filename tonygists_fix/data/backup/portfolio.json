@@ -1,0 +1,50 @@
+[
+  {
+    "id": "port-1",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/portfolio/port-1",
+    "slug": "lagos-island-mega-cbt-recruitment-center",
+    "title": "Lagos Island Mega CBT Recruitment Center",
+    "shortDescription": "A fully integrated multi-room computer exam platform custom configured with randomized questions.",
+    "description": "A fully integrated multi-room computer exam platform custom configured with randomized questions and proctored screen captures for 1,200 active candidates.",
+    "category": "CBT Software",
+    "imageUrl": "https://images.unsplash.com/photo-1516321318423-f06f85e504b3?w=800&auto=format&fit=crop&q=60",
+    "featuredImageUrl": "https://images.unsplash.com/photo-1516321318423-f06f85e504b3?w=800&auto=format&fit=crop&q=60",
+    "clientName": "Lagos Island Civil Service Bureau",
+    "completionDate": "November 2025",
+    "testimonial": "TonyGists designed a robust CBT suite that handled over 5,000 applicant tests beautifully in three days, with zero system downtime or database errors.",
+    "caseStudy": "The client required a solution to recruit staff securely. Read more at our hub about the randomization algorithms and kiosk shields deployed.",
+    "published": true
+  },
+  {
+    "id": "port-3",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/portfolio/port-3",
+    "slug": "nairapay-telecommunications-vtu-hub",
+    "title": "NairaPay Telecommunications VTU Hub",
+    "shortDescription": "Fully automated VTU web app processing airtime, data and electric bills utility refills.",
+    "description": "Fully automated VTU web app processing over ₦500,000 in monthly airtime, data and electric bills utility refills for thousands of registered users.",
+    "category": "Web/App Development",
+    "imageUrl": "https://images.unsplash.com/photo-1563013544-824ae1d704d3?w=800&auto=format&fit=crop&q=60",
+    "featuredImageUrl": "https://images.unsplash.com/photo-1563013544-824ae1d704d3?w=800&auto=format&fit=crop&q=60",
+    "clientName": "NairaPay Telecoms Ltd",
+    "completionDate": "February 2026",
+    "testimonial": "Beautifully responsive theme paired with incredible API execution speed. Our airtime transactions delivery rate surpassed 99.8%!",
+    "caseStudy": "An analysis of automated balance aggregates routing to secure maximum reseller profit margins.",
+    "published": true
+  },
+  {
+    "id": "port-2",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/portfolio/port-2",
+    "slug": "graceville-international-school-portal",
+    "title": "Graceville International School Multi-Campus Academy Portal",
+    "shortDescription": "Consolidated report card gradebook portal, fee trackers, and online scratch cards pin entry systems.",
+    "description": "Consolidated report card gradebook portal, fee trackers, and online scratch cards pin entry systems matching both Lagos and Abuja school branches.",
+    "category": "School Portal",
+    "imageUrl": "https://images.unsplash.com/photo-1546410531-bb4caa6b424d?w=800&auto=format&fit=crop&q=60",
+    "featuredImageUrl": "https://images.unsplash.com/photo-1546410531-bb4caa6b424d?w=800&auto=format&fit=crop&q=60",
+    "clientName": "Graceville Board of Governors",
+    "completionDate": "April 2026",
+    "testimonial": "EduScore saved our administrative staff hundreds of duplicate work hours. Teachers enter test weights directly, and students check their reports on tablets seamlessly.",
+    "caseStudy": "A major case study illustrating how migrating from Paper-Based Gradebooks saved over 2.5 million Naira in paper printing and courier expenditures.",
+    "published": true
+  }
+]

@@ -1,0 +1,1515 @@
+/**
+ * TypeScript Type Definitions for TonyGists Media & Tech Hub
+ */
+
+export interface BlogPost {
+  id: string; // Document ID / path key
+  title: string;
+  content: string; // Supports rich HTML / Blogspot content
+  summary: string;
+  category: string;
+  tags: string[];
+  authorName: string;
+  authorEmail: string;
+  imageUrl: string;
+  publishedAt: any; // Firestore Timestamp or Date
+  createdAt?: any;
+  updatedAt: any;
+  views: number;
+  viewCount?: number; // Public persistent view count integer
+  viewsToday?: number; // Daily view count tracking
+  lastViewedAt?: any; // Timestamp of latest view
+  commentCount?: number; // Public persistent dynamic comment count integer
+  legacyCommentCount?: number; // Optional admin configured public/starter comment count
+  approvedCommentsCount?: number;
+  lastCommentedAt?: any; // Timestamp of latest comment
+  slug: string; // SEO friendly URL string
+  bloggerId?: string; // Original blogger entry ID if imported
+  originalUrl?: string; // Original URL link to Blogger article
+  originalSourceUrl?: string;
+  published?: boolean; // Whether post is publicly visible on Tonygists
+  isBloggerImport?: boolean; // Whether post was imported from Blogger
+  lastSyncedAt?: string; // Last timestamp when post was synced from Blogger
+  seoTitle?: string;
+  seoDescription?: string;
+  status?: 'draft' | 'published' | 'scheduled' | 'deleted' | 'unpublished';
+  readingTime?: string;
+  parentPostId?: string; // ID of parent post if this is a sub-article
+  childPostIds?: string[]; // IDs of child sub-articles if this is a series container
+  isFeatured?: boolean;
+  isPopular?: boolean;
+  isTrending?: boolean;
+  socialSync?: {
+    fb_tonygists?: { success: boolean; url?: string; timestamp?: string; error?: string };
+    fb_tonygists1?: { success: boolean; url?: string; timestamp?: string; error?: string };
+    fb_tonygists2?: { success: boolean; url?: string; timestamp?: string; error?: string };
+    ig_tonygists?: { success: boolean; url?: string; timestamp?: string; error?: string };
+    tw_tonygists1?: { success: boolean; url?: string; timestamp?: string; error?: string };
+  };
+}
+
+export interface SiteUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+  role: 'admin' | 'user';
+  createdAt: any;
+  updatedAt: any;
+  status: 'active' | 'suspended' | 'blocked';
+  phone?: string;
+  location?: string;
+}
+
+export interface Comment {
+  id: string;
+  postId: string;
+  postSlug: string;
+  userId?: string;
+  authorName: string;
+  authorEmail: string;
+  authorPhotoUrl?: string;
+  content: string;
+  publishedAt: any;
+  updatedAt?: any;
+  isApproved: boolean;
+  status?: 'published' | 'approved' | 'pending' | 'rejected' | 'deleted' | 'moderated' | 'hidden';
+  parentCommentId?: string;
+  isSample?: boolean;
+  isDemo?: boolean;
+  seedVersion?: string;
+}
+
+export interface TechService {
+  id: string;
+  title: string;
+  description: string;
+  features: string[];
+  price: string; // Formatted price text, e.g. "₦50,000" or "Get a Quote"
+  imageKey: string; // Lucide icon key or descriptive standard vector name
+  slug: string;
+  screenshots?: string[]; // Preview screenshots / image URLs
+  videoUrls?: string[];  // Preview demonstration video URLs
+}
+
+export interface TechProduct {
+  id: string;
+  title: string;
+  description: string;
+  features: string[];
+  screenshots: string[]; // List of visual mockup URLs
+  price: string; // Formatted price, e.g. "₦200,000"
+  numericPrice: number; // For calculations if required
+  demoUrl: string; // External or in-site live demo Link
+  downloadUrl: string; // Secure file URL for purchasers
+  imageKey: string;
+  slug: string;
+  videoUrls?: string[];  // Preview demonstration video URLs
+}
+
+export interface PortfolioItem {
+  id: string;
+  title: string;
+  slug: string;
+  category: string;
+  clientName: string;
+  completionDate: string; // Proper ISO or YYYY-MM-DD date string
+  featuredImageUrl: string;
+  shortDescription: string;
+  additionalImages?: string[]; // Multiple showcase images for the case study
+  testimonialQuote?: string;
+  caseStudyContent?: string; // Deep Markdown or formatted plain text case study
+  published: boolean;
+  featured?: boolean;
+  displayOrder?: number;
+  createdAt?: any;
+  updatedAt?: any;
+
+  // Backward compatibility fields:
+  description?: string;
+  imageUrl?: string;
+  testimonial?: string;
+  caseStudy?: string;
+  images?: string[];
+}
+
+export interface Order {
+  id: string;
+  userId: string; // Client Google uid
+  userEmail: string;
+  productId: string;
+  productTitle: string;
+  price: string;
+  paymentStatus: 'pending' | 'completed' | 'failed';
+  purchasedAt: any;
+  downloadUrl?: string; // Assigned resource link after activation
+}
+
+export interface Inquiry {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  serviceRequested?: string;
+  subject: string;
+  message: string;
+  submittedAt: any;
+  status: 'pending' | 'contacted' | 'resolved';
+}
+
+export interface AdPlacement {
+  id: string;
+  slot: 'header' | 'sidebar' | 'footer' | 'inline';
+  title: string;
+  imageUrl: string;
+  targetUrl: string;
+  isActive: boolean;
+}
+
+export interface SubscriberCategoryPreferences {
+  allUpdates: boolean;
+  blogPosts: boolean;
+  newPages: boolean;
+  newContent: boolean;
+  portfolio: boolean;
+  announcements: boolean;
+  specialUpdates: boolean;
+}
+
+export interface Subscriber {
+  id: string;
+  email: string;
+  name?: string;
+  subscribedAt: any;
+  createdAt?: any;
+  subscribed?: boolean;
+  status?: 'active' | 'unsubscribed';
+  preferences?: SubscriberCategoryPreferences;
+  unsubscribeToken?: string;
+  lastEmailSentAt?: any;
+  unsubscribedAt?: any;
+  resubscribedAt?: any;
+  updatedAt?: any;
+}
+
+export interface NewsletterEvent {
+  id: string;
+  contentId: string;
+  contentType: 'blog' | 'page' | 'portfolio' | 'content' | 'announcement' | 'custom';
+  subscriberId: string;
+  email: string;
+  sentAt: any;
+  status: 'sent' | 'delivered' | 'failed';
+  subject?: string;
+  error?: string;
+}
+
+export interface AboutMember {
+  id: string;
+  name: string;
+  role: string;
+  bio: string;
+  avatar: string; // Dynamic post image url
+  skills?: string[];
+  socialLinks?: {
+    linkedin?: string;
+    twitter?: string;
+    email?: string;
+    github?: string;
+    website?: string;
+  };
+  displayOrder?: number;
+  published?: boolean;
+}
+
+export interface SiteSettings {
+  id: string;
+  heroTitle: string;
+  heroSubtitle: string;
+  contactPhone: string;
+  contactEmail: string;
+  whatsappNumber: string;
+  
+  // Custom Post Template for Blog Posts
+  postTemplate?: string;
+  
+  // Custom About Us texts
+  aboutMission?: string;
+  aboutVision?: string;
+  aboutEstablishedYear?: string;
+  aboutEstablishedDesc?: string;
+  aboutLicensesCount?: string;
+  aboutLicensesDesc?: string;
+  aboutHeroTitle?: string;
+  aboutHeroSubtitle?: string;
+  aboutWhoWeAreTitle?: string;
+  aboutWhoWeAreText?: string;
+  aboutSystemsCardTitle?: string;
+  aboutSystemsCardText?: string;
+  
+  // Custom Applications Directory header texts
+  applicationsDirectoryTitle?: string;
+  applicationsDirectorySubtitle?: string;
+  
+  // Custom contact addresses (Contact Us Section)
+  contactAddress?: string;
+  contactBranches?: string;
+  aboutPhoto?: string;
+  aboutImage?: string;
+  contactPhoto?: string;
+  contactImage?: string;
+
+  // Google Analytics Synchronization
+  googleAnalyticsId?: string;
+  googleAnalyticsActive?: boolean;
+
+  // Smart Test Hub Page Status (Online / Offline control)
+  smartTestHubOnline?: boolean;
+
+  // Social Auto-Syndication Configurations
+  socialFbPageId1?: string;
+  socialFbPageToken1?: string;
+  socialFbPageId2?: string;
+  socialFbPageToken2?: string;
+  socialFbPageId3?: string;
+  socialFbPageToken3?: string;
+  socialIgUserId?: string;
+  socialIgToken?: string;
+  socialTwitterToken?: string;
+  socialLiveModeActive?: boolean;
+
+  // Public Social Profile Handles & Connect Links
+  socialFacebookUrl?: string;
+  socialTwitterUrl?: string;
+  socialLinkedinUrl?: string;
+  socialYoutubeUrl?: string;
+  socialWhatsappUrl?: string;
+  socialInstagramUrl?: string;
+  socialTikTokUrl?: string;
+  socialTelegramUrl?: string;
+  socialThreadsUrl?: string;
+  socialGithubUrl?: string;
+  socialDiscordUrl?: string;
+  socialWebsiteUrl?: string;
+  customSocialLinks?: Array<{
+    id: string;
+    platform: string;
+    label: string;
+    url: string;
+    icon?: string;
+    active?: boolean;
+  }>;
+
+  // Donations / Payment Settings
+  donationPageEnabled?: boolean;
+  donationPageTitle?: string;
+  donationHeroTitle?: string;
+  donationHeroSubtitle?: string;
+  donationIntroText?: string;
+  donationSupportText?: string;
+  donationInstructions?: string;
+  donationSectionHeading?: string;
+  donationThankYouMessage?: string;
+  donationPaypalEmail?: string;
+  donationPaypalUrl?: string;
+  donationPaystackUrl?: string;
+  donationPaypalButtonLabel?: string;
+  donationPaystackButtonLabel?: string;
+  
+  // Homepage CTA Controls
+  donationShowHomepageCta?: boolean;
+  donationHomepageCtaText?: string;
+  donationHomepageCtaSubtitle?: string;
+  donationHomepageCtaButtonText?: string;
+  donationHomepageCtaDestination?: string;
+  donationHomepageCtaOpenInNewTab?: boolean;
+  donationHomepageCtaPosition?: 'top' | 'middle' | 'bottom';
+
+  // Navigation & Placement Controls
+  donationShowInNav?: boolean;
+  donationShowInFooter?: boolean;
+  donationShowInMobileNav?: boolean;
+  donationNavLabel?: string;
+  donationNavOrder?: number;
+  donationOpenInNewTab?: boolean;
+
+  // SEO & Social Meta
+  donationSeoTitle?: string;
+  donationSeoDescription?: string;
+  donationCanonicalUrl?: string;
+  donationSocialImage?: string;
+}
+
+export interface PaymentOption {
+  id: string;
+  name: string;
+  shortDescription: string;
+  fullDescription: string;
+  email?: string;
+  paymentUrl?: string;
+  url?: string;
+  buttonText?: string;
+  buttonLabel?: string;
+  badgeText?: string;
+  icon: string; // 'credit-card' | 'paypal' | 'globe' | 'bank' | 'wallet' | 'shield' | 'heart' | 'qr-code' | 'building' | 'dollar-sign'
+  countryOrRegion?: string;
+  displayOrder?: number;
+  order?: number;
+  isActive: boolean;
+  showOnHomepage: boolean;
+  showOnHomepageCta?: boolean;
+  showOnDonationsPage: boolean;
+  showInNav: boolean;
+  showInFooter: boolean;
+  openInNewTab: boolean;
+  instructions?: string;
+  features?: string[];
+  isDeleted?: boolean;
+  deletedAt?: string | null;
+  deletedBy?: string | null;
+  createdAt?: any;
+  createdBy?: string;
+  updatedAt?: any;
+  updatedBy?: string;
+}
+
+export interface PaymentAuditLog {
+  id: string;
+  action: string;
+  performedBy?: string;
+  performedByName?: string;
+  adminEmail?: string;
+  timestamp: string;
+  itemAffected?: string;
+  targetName?: string;
+  targetId?: string;
+  details?: string;
+}
+
+export interface CustomHtmlSnippet {
+  id: string;
+  title: string;
+  code: string;
+  placement: 'head' | 'body_start' | 'body_end' | 'sidebar' | 'footer';
+  isActive: boolean;
+  enabled?: boolean;
+  createdAt?: any;
+  updatedAt?: any;
+}
+
+export interface Certification {
+  id: string;
+  title: string;
+  issuer: string;
+  date: string;
+  credentialId: string;
+  description: string;
+  skills: string[];
+  verificationUrl: string;
+  featured: boolean;
+  securityHash: string;
+}
+
+export interface ContactHub {
+  id: string;
+  initials: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  phone: string;
+  email: string;
+  facebookUrl?: string;
+  twitterUrl?: string;
+  linkedinUrl?: string;
+  youtubeUrl?: string;
+  instagramUrl?: string;
+  whatsappUrl?: string;
+  tiktokUrl?: string;
+  telegramUrl?: string;
+  threadsUrl?: string;
+  githubUrl?: string;
+  discordUrl?: string;
+  websiteUrl?: string;
+  customSocialLinks?: Array<{
+    id: string;
+    platform: string;
+    label: string;
+    url: string;
+    active?: boolean;
+  }>;
+  socialLinks?: {
+    facebook?: string;
+    twitter?: string;
+    linkedin?: string;
+    youtube?: string;
+    instagram?: string;
+    whatsapp?: string;
+    tiktok?: string;
+    telegram?: string;
+    threads?: string;
+    github?: string;
+    discord?: string;
+    website?: string;
+  };
+}
+
+export interface Testimonial {
+  id: string;
+  quote: string;
+  authorName: string;
+  role: string;
+  company: string;
+  rating: number;
+  avatarUrl?: string; // Client profile photo url
+  featured: boolean;
+  createdAt: any;
+  name?: string;
+  content?: string;
+}
+
+export interface DownloadItem {
+  id: string;
+  title: string;
+  description: string;
+  downloadUrl: string;
+  category: string;
+  fileSize: string;
+  downloadsCount: number;
+  featured: boolean;
+  createdAt: any;
+  appId?: string;
+  packageName?: string;
+}
+
+export interface UploadedDocFile {
+  name: string;
+  size: number;
+  type: string;
+  url: string;
+  verified?: boolean;
+  verificationNote?: string;
+}
+
+export type AdvertCategory = 
+  | 'Business'
+  | 'Education'
+  | 'Real Estate'
+  | 'Fashion'
+  | 'Technology'
+  | 'Event'
+  | 'Job Vacancy'
+  | 'Product Promotion'
+  | 'Other';
+
+export type AdvertPlacement = 
+  | 'Homepage Banner'
+  | 'Blog Sidebar'
+  | 'Blog Post Inline Advert'
+  | 'Header Advert'
+  | 'Footer Advert'
+  | 'Pop-up Advert'
+  | 'Video Advert'
+  | 'Sponsored Post'
+  | 'Social Media Promotion'
+  | 'Email Newsletter Advert';
+
+export type AdvertPackage = 
+  | 'Basic Package'
+  | 'Standard Package'
+  | 'Premium Package'
+  | 'Sponsored Post Package'
+  | 'Custom Package';
+
+export type AdvertApprovalStatus = 
+  | 'Pending'
+  | 'Under Review'
+  | 'Changes Requested'
+  | 'Approved'
+  | 'Rejected'
+  | 'Scheduled'
+  | 'Running'
+  | 'Completed'
+  | 'Cancelled';
+
+export type AdvertPaymentStatus = 
+  | 'Unpaid'
+  | 'Awaiting Confirmation'
+  | 'Paid'
+  | 'Failed'
+  | 'Refunded';
+
+export interface AdvertStatusHistory {
+  status: AdvertApprovalStatus | string;
+  timestamp: string;
+  note: string;
+}
+
+export interface AdvertisementBooking {
+  id: string;
+  bookingId: string; // e.g. TGT-ADV-2026-000001
+  userId?: string;
+  // Advertiser Information
+  advertiserName: string;
+  email: string;
+  phone: string;
+  whatsapp?: string;
+  businessName?: string;
+  website?: string;
+  // Advertisement Details
+  advertTitle: string;
+  advertCategory: AdvertCategory | string;
+  advertDescription: string;
+  targetAudience?: string;
+  startDate: string;
+  endDate: string;
+  // Placements & Package
+  placements: AdvertPlacement[] | string[];
+  package: AdvertPackage | string;
+  price: number;
+  // Media Upload
+  uploadedMedia?: UploadedDocFile[];
+  // Payment Section
+  paymentMethod?: 'Paystack' | 'Bank Transfer' | string;
+  paymentReference?: string;
+  paymentStatus: AdvertPaymentStatus;
+  // Special Instructions & Statuses
+  specialInstructions?: string;
+  preferredSize?: string;
+  preferredTime?: string;
+  approvalStatus: AdvertApprovalStatus;
+  statusHistory: AdvertStatusHistory[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BankAccount {
+  id: string;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  sortCode?: string;
+  swiftCode?: string;
+  bankCode?: string;
+  instructions?: string;
+  isActive: boolean;
+  displayOrder?: number;
+  createdAt?: string;
+}
+
+export interface InfoPage {
+  id: string;
+  title: string;
+  content: string;
+  lastUpdated: string;
+  iconName?: string;
+  category?: string;
+  slug?: string;
+  published?: boolean;
+  createdAt?: any;
+  updatedAt?: any;
+}
+
+// ------------------------------------------------------------------
+// Tonygists Forms Enterprise Types Definition
+// ------------------------------------------------------------------
+
+export type FormQuestionType = 
+  | 'short_text'
+  | 'paragraph'
+  | 'email'
+  | 'phone'
+  | 'number'
+  | 'address'
+  | 'website'
+  | 'date'
+  | 'time'
+  | 'datetime'
+  | 'multiple_choice'
+  | 'checkboxes'
+  | 'dropdown'
+  | 'rating'
+  | 'linear_scale'
+  | 'file_upload'
+  | 'passport_photo'
+  | 'camera_capture'
+  | 'gallery_upload'
+  | 'signature'
+  | 'image_upload'
+  | 'video_upload'
+  | 'audio_upload'
+  | 'pdf_upload'
+  | 'rich_text'
+  | 'section'
+  | 'page_break'
+  | 'terms_checkbox';
+
+export interface FormQuestionOption {
+  id: string;
+  label: string;
+  value?: string;
+}
+
+export interface ConditionalRule {
+  targetQuestionId: string;
+  condition: 'equals' | 'not_equals' | 'contains' | 'is_not_empty';
+  expectedValue: string;
+  action: 'show' | 'hide' | 'skip_to';
+  skipToQuestionId?: string;
+}
+
+export interface QuestionValidation {
+  min?: number;
+  max?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  customErrorMsg?: string;
+}
+
+export interface FormQuestion {
+  id: string;
+  type: FormQuestionType;
+  title: string;
+  description?: string;
+  required: boolean;
+  options?: FormQuestionOption[];
+  scaleMin?: number;
+  scaleMax?: number;
+  scaleMinLabel?: string;
+  scaleMaxLabel?: string;
+  placeholder?: string;
+  maxFileSizeMb?: number;
+  allowedFileExtensions?: string[];
+  termsText?: string;
+  richTextContent?: string;
+  sectionTitle?: string;
+  sectionDescription?: string;
+  conditionalRules?: ConditionalRule[];
+  validation?: QuestionValidation;
+}
+
+export interface FormTheme {
+  headerColor: string;
+  backgroundColor: string;
+  headerBannerUrl?: string;
+  fontFamily?: string;
+  accentColor?: string;
+  isDarkMode?: boolean;
+}
+
+export type FormCategory = 
+  | 'Education'
+  | 'Employment'
+  | 'Business'
+  | 'Healthcare'
+  | 'Church'
+  | 'Events'
+  | 'Finance'
+  | 'Government'
+  | 'Real Estate'
+  | 'Travel'
+  | 'Technology'
+  | 'Research'
+  | 'Marketing'
+  | 'Customer Feedback'
+  | 'Legal'
+  | 'Personal';
+
+export interface TonygistsForm {
+  id: string;
+  title: string;
+  description: string;
+  category?: FormCategory | string;
+  questions: FormQuestion[];
+  theme: FormTheme;
+  isAcceptingResponses: boolean;
+  collectEmail: boolean;
+  sendRespondentCopy?: boolean;
+  limitOneResponsePerUser?: boolean;
+  confirmationMessage: string;
+  createdAt: string | number;
+  updatedAt: string | number;
+  responseCount: number;
+  viewsCount?: number;
+  ownerUid?: string;
+  ownerEmail?: string;
+  isPublished: boolean;
+  status?: 'draft' | 'published' | 'archived' | 'deleted';
+  isFavorite?: boolean;
+  tags?: string[];
+  emailNotificationsEnabled?: boolean;
+  notificationEmails?: string[];
+  isTemplate?: boolean;
+  templateCategory?: FormCategory | string;
+}
+
+export interface FormResponseEntry {
+  id: string;
+  submissionId: string;
+  formId: string;
+  submittedAt: string | number;
+  answers: Record<string, any>;
+  responderEmail?: string;
+  browser?: string;
+  device?: string;
+  operatingSystem?: string;
+  ipAddress?: string;
+  country?: string;
+  isRead?: boolean;
+  isStarred?: boolean;
+  isArchived?: boolean;
+  isDeleted?: boolean;
+}
+
+export interface UserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+  role: 'super_admin' | 'user';
+  createdAt: string;
+  lastLoginAt: string;
+  twoFactorEnabled?: boolean;
+  emailVerified?: boolean;
+}
+
+export interface EmailDeliveryLog {
+  id: string;
+  submissionId: string;
+  formId: string;
+  recipientEmail: string;
+  type: 'admin_notification' | 'respondent_copy';
+  status: 'delivered' | 'failed' | 'queued';
+  sentAt: string;
+  errorMessage?: string;
+  retryCount?: number;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  userEmail: string;
+  action: string;
+  details: string;
+  timestamp: string;
+  ipAddress?: string;
+}
+
+export type FormTemplate = TonygistsForm;
+
+export interface EmailNotificationLog {
+  id: string;
+  recipientEmail: string;
+  subject?: string;
+  sentAt: string;
+  status: 'sent' | 'delivered' | 'failed' | 'queued';
+  errorMessage?: string;
+}
+
+export interface AdminSystemStats {
+  totalRegisteredUsers?: number;
+  totalUsers?: number;
+  totalForms: number;
+  totalResponses: number;
+  activeUsersCount?: number;
+  activeFormCount?: number;
+  systemStatus?: string;
+  onlineUsersCount?: number;
+  newUsersToday?: number;
+  formsCreatedToday?: number;
+  responsesToday?: number;
+  weeklyResponses?: number;
+  monthlyResponses?: number;
+  deletedFormsCount?: number;
+  deletedUsersCount?: number;
+  storageUsageMb?: number;
+  failedEmailCount: number;
+  systemHealthStatus?: 'Optimal' | 'Degraded' | 'Maintenance';
+  databaseHealthStatus?: 'Connected' | 'Slow' | 'Error';
+}
+
+export interface AppStoreItem {
+  id: string;
+  name: string;
+  packageName: string;
+  developer: string;
+  category: string;
+  shortDescription: string;
+  fullDescription: string;
+  version: string;
+  apkSize: string;
+  minAndroidVersion: string;
+  downloadUrl: string;
+  iconUrl: string;
+  screenshots: string[];
+  isPublished: boolean;
+  isDeleted: boolean; // soft delete
+  isFeatured: boolean;
+  isTrending: boolean;
+  downloadsCount: number;
+  starRating?: number;
+  changelog?: string;
+  versionHistory?: { version: string; publishedAt: string; changelog: string }[];
+  createdAt: any;
+  updatedAt: any;
+}
+
+export interface SitePage {
+  pageId: string;
+  pageName: string;
+  title?: string;
+  slug: string;
+  description: string;
+  pageType?: 'external' | 'linked' | 'standard' | 'custom' | 'system' | 'service' | string;
+  externalUrl?: string;
+  buttonText?: string;
+  featuredImage?: string;
+  bannerImageUrl?: string;
+  openInNewTab?: boolean;
+  showOnHomepage?: boolean;
+  showInNav?: boolean;
+  showInFooter?: boolean;
+  iframeEnabled?: boolean;
+  enableIframe?: boolean;
+  published: boolean;
+  content?: string;
+  features?: string[];
+  subtitle?: string;
+  ctaText?: string;
+  downloadUrl?: string;
+  downloadVersion?: string;
+  downloadSize?: string;
+  downloadPlatform?: string;
+  downloadStatus?: 'active' | 'inactive' | 'coming_soon' | 'request_only' | string;
+  downloadLastUpdated?: string;
+  displayOrder?: number;
+  customSections?: PageCustomSection[];
+  updatedAt?: any;
+  updatedBy?: string;
+  createdAt?: any;
+}
+
+export interface PageCustomSection {
+  id: string;
+  title: string;
+  subtitle?: string;
+  content: string; // rich text or markdown write-up
+  iconName?: string;
+  badge?: string;
+  displayOrder?: number;
+  isHighlighted?: boolean;
+}
+
+export interface CommunityGuidelineSection {
+  id: string;
+  num: string | number;
+  title: string;
+  iconName?: string;
+  summary?: string;
+  content: string; // detailed write-up
+  bullets?: string[];
+  displayOrder?: number;
+  isHighlighted?: boolean;
+  updatedAt?: any;
+}
+
+export interface PageAuditLog {
+  id: string;
+  pageId: string;
+  pageName: string;
+  action: 'Published' | 'Unpublished' | 'Created' | 'Updated' | 'Deleted' | string;
+  adminEmail: string;
+  timestamp: any;
+}
+
+export interface GallerySection {
+  id: string;
+  title: string;
+  slug: string;
+  description?: string;
+  category?: string;
+  coverImage?: string;
+  displayStyle: 'grid' | 'carousel' | '4-picture-grid' | 'masonry' | 'single-image' | 'slideshow';
+  displayOrder: number;
+  status: 'published' | 'draft';
+  createdBy?: string;
+  createdAt: any;
+  updatedAt: any;
+}
+
+export interface GalleryImage {
+  id: string;
+  sectionId: string;
+  imageUrl: string;
+  thumbnailUrl?: string;
+  originalFilename?: string;
+  caption?: string;
+  description?: string;
+  altText?: string;
+  displayOrder: number;
+  featured?: boolean;
+  status: 'pending' | 'approved' | 'rejected';
+  uploadedBy?: string;
+  uploadedByEmail?: string;
+  createdAt: any;
+  updatedAt: any;
+}
+
+export interface GalleryUploadSettings {
+  id: string;
+  userUploadsEnabled: boolean;
+  moderationRequired: boolean;
+  updatedAt: any;
+}
+
+export interface GenerationJobItem {
+  index: number;
+  topic: string;
+  status: 'pending' | 'generating' | 'retrying' | 'completed' | 'failed' | 'skipped' | 'cancelled';
+  attempts: number;
+  postId?: string;
+  postTitle?: string;
+  postSlug?: string;
+  error?: string;
+  savedAt?: string;
+  lastAttemptAt?: string;
+}
+
+export interface GenerationJobLog {
+  id: string;
+  timestamp: string;
+  message: string;
+  type: 'info' | 'success' | 'warn' | 'error';
+  itemIndex?: number;
+}
+
+export interface GenerationJob {
+  jobId: string;
+  status: 'idle' | 'running' | 'paused' | 'cancelled' | 'completed' | 'failed';
+  total: number;
+  completed: number;
+  failed: number;
+  retrying: number;
+  skipped: number;
+  current: number;
+  currentTitle: string;
+  currentAttempt: number;
+  currentStatus?: 'generating' | 'retrying' | 'saving' | 'completed' | 'idle';
+  startTime: string;
+  updatedTime: string;
+  endTime?: string;
+  errorMessage?: string;
+  items: GenerationJobItem[];
+  logs: GenerationJobLog[];
+}
+
+// ------------------------------------------------------------------
+// Global Reader Activity & Live Visitor Monitoring Types
+// ------------------------------------------------------------------
+
+export interface VisitorSession {
+  id: string; // Unique session ID (e.g. tg_sess_...)
+  ipAddress: string; // Client IP (e.g. 102.89.45.12)
+  country: string; // e.g. Nigeria, Australia, United States, Japan
+  countryCode: string; // e.g. NG, AU, US, JP, GB
+  countryFlag: string; // e.g. 🇳🇬, 🇦🇺, 🇺🇸, 🇯🇵, 🇬🇧
+  city: string; // e.g. Lagos, Sydney, Tokyo, London
+  region: string; // e.g. Lagos State, New South Wales, England
+  timezone?: string; // e.g. Africa/Lagos, Australia/Sydney, America/New_York
+  device: string; // 'Android' | 'iPhone' | 'iPad' | 'Windows PC' | 'Mac' | 'Linux' | 'Mobile' | 'Tablet' | 'Desktop'
+  deviceCategory?: 'mobile' | 'tablet' | 'desktop';
+  operatingSystem: string; // e.g. Android 14, iOS 17, Windows 11, macOS, Linux
+  browser: string; // e.g. Chrome, Safari, Firefox, Edge, Opera, Samsung Internet
+  userAgent: string;
+  currentPage: string; // e.g. '/', '/blog', '/donations-payment'
+  pageTitle?: string;
+  referrer: string; // e.g. 'Direct', 'Google', 'Facebook', 'Twitter', 'https://...'
+  firstVisitAt: string; // ISO string
+  lastActiveAt: string; // ISO string
+  isOnline: boolean; // Computed or stored flag (active in last 3 minutes)
+  sessionDurationSeconds?: number;
+  pageViews?: number;
+  latitude?: number;
+  longitude?: number;
+  isp?: string;
+}
+
+export interface VisitorCountrySummary {
+  country: string;
+  countryCode: string;
+  countryFlag: string;
+  totalVisitors: number;
+  onlineVisitors: number;
+  percentage: number;
+}
+
+export interface VisitorPageSummary {
+  path: string;
+  title: string;
+  views: number;
+  activeNow: number;
+}
+
+export interface VisitorActivitySummary {
+  totalVisitorsToday: number;
+  visitorsOnlineNow: number;
+  visitorsThisWeek: number;
+  visitorsThisMonth: number;
+  totalSessionsRecorded: number;
+  countriesVisiting: VisitorCountrySummary[];
+  mostVisitedPages: VisitorPageSummary[];
+  deviceBreakdown: {
+    mobile: number;
+    desktop: number;
+    tablet: number;
+  };
+}
+
+// ------------------------------------------------------------------
+// Tonygists Copyright Registration & Certificate Management Types
+// ------------------------------------------------------------------
+
+export type CopyrightWorkType = 
+  | 'Music' 
+  | 'Video' 
+  | 'Film' 
+  | 'Photograph' 
+  | 'Artwork' 
+  | 'Software' 
+  | 'Website' 
+  | 'Book' 
+  | 'Article' 
+  | 'Logo' 
+  | 'Graphic Design' 
+  | 'Sound Recording' 
+  | 'Other';
+
+export type CopyrightDocumentStatus = 
+  | 'Active' 
+  | 'Pending Verification' 
+  | 'Official Registration Supplied' 
+  | 'Superseded' 
+  | 'Revoked' 
+  | 'Archived';
+
+export interface CopyrightIntendedFor {
+  fullName: string;
+  email: string;
+  phone?: string;
+  country?: string;
+  address?: string;
+  roleRelationship?: string; // e.g. Copyright Owner, Licensee, Legal Representative, Publisher, Content Creator, Author, Production Studio
+}
+
+export interface CopyrightOfficialRegistration {
+  hasOfficialRegistration: boolean;
+  competentAuthority?: string; // e.g. Nigerian Copyright Commission (NCC), U.S. Copyright Office (USCO), UK Intellectual Property Office (UKIPO), WIPO
+  officialRegistrationNumber?: string;
+  registrationDate?: string;
+  officialCertificateReference?: string;
+  officialVerificationUrl?: string;
+  jurisdiction?: string;
+  officialCertificateFileUrl?: string;
+  officialCertificateFileName?: string;
+}
+
+export interface CopyrightEvidenceItem {
+  id: string;
+  title: string;
+  type: 'contract' | 'source_file' | 'screenshot' | 'official_certificate' | 'receipt' | 'publication_record' | 'licensing' | 'url' | 'other';
+  fileUrl?: string;
+  fileName?: string;
+  fileSize?: number;
+  externalUrl?: string;
+  description?: string;
+  uploadedAt: string;
+}
+
+export interface CopyrightVersionHistory {
+  version: number;
+  createdAt: string;
+  createdByEmail: string;
+  changeSummary: string;
+  documentHash: string; // SHA-256 integrity checksum
+  snapshotData: Partial<CopyrightRecord>;
+}
+
+export interface CopyrightAuditLog {
+  id: string;
+  documentNumber: string;
+  action: 'created' | 'updated' | 'version_incremented' | 'status_changed' | 'revoked' | 'archived' | 'pdf_downloaded' | 'printed' | 'email_sent' | 'verified_scanned' | 'link_clicked' | 'qr_scanned';
+  timestamp: string;
+  performedByEmail: string;
+  ipAddress?: string;
+  device?: string;
+  browser?: string;
+  os?: string;
+  location?: string;
+  userAgent?: string;
+  referrer?: string;
+  details?: string;
+  recipientEmail?: string;
+}
+
+export interface CopyrightRecord {
+  id: string; // Firestore document ID
+  documentNumber: string; // Sequential unique doc number, e.g. TG-CR-2026-000001
+  version: number; // 1, 2, 3...
+  documentHash: string; // SHA-256 integrity checksum
+
+  // Status & Metadata
+  status: CopyrightDocumentStatus;
+  statusReason?: string; // Reason if revoked, superseded or archived
+  createdAt: string; // ISO string
+  updatedAt: string; // ISO string
+  createdByEmail: string; // Strictly tonygists@gmail.com
+  revokedAt?: string;
+  revokedByEmail?: string;
+
+  // 1. Copyright Intended For
+  intendedFor: CopyrightIntendedFor;
+
+  // 2. Copyrighted Work Information
+  workTitle: string;
+  workType: CopyrightWorkType;
+  workDescription: string;
+  copyrightOwner: string;
+  authorCreator: string;
+  dateCreated: string;
+  dateFirstPublished?: string;
+  publicationPlatform?: string;
+  originalUrl?: string;
+  youtubeUrl?: string;
+  infringingUrl?: string;
+  additionalUrls?: string[];
+  countryJurisdiction: string;
+
+  // 3. Official Registration Details (Only genuine data, never fabricated)
+  officialRegistration: CopyrightOfficialRegistration;
+
+  // 4. Copyright Evidence & Supporting Files
+  evidenceFiles: CopyrightEvidenceItem[];
+
+  // 5. Issuance & Verification Information
+  issuingAuthority: string; // "Tonygists Media & Tech Hub"
+  issuerWebsite: string; // "tonygists.name.ng"
+  authorizedRepresentative: string; // "Tonygists Executive Certification Desk"
+  verificationUrl: string; // "https://tonygists.name.ng/copyright/verify/TG-CR-2026-XXXXXX"
+  qrCodeDataUrl?: string;
+
+  // Certificate Attachment Details (linked to the unique certificate ID/registration record)
+  certificate_file_url?: string;
+  certificate_file_name?: string;
+  certificate_generated_at?: string;
+  certificate_version?: number;
+  certificate_status?: 'NOT GENERATED' | 'GENERATED' | 'UPDATED' | 'REVOKED';
+
+  // 6. Audit & History
+  versionHistory: CopyrightVersionHistory[];
+  auditLogs: CopyrightAuditLog[];
+}
+
+// ==========================================
+// BLOGGER-STYLE SIDEBAR WIDGET SYSTEM TYPES
+// ==========================================
+
+export type SidebarWidgetType = 
+  | 'html'
+  | 'text'
+  | 'image'
+  | 'youtube'
+  | 'advertisement'
+  | 'recent_posts'
+  | 'popular_posts'
+  | 'featured_post'
+  | 'social_media'
+  | 'newsletter'
+  | 'search'
+  | 'categories'
+  | 'tags'
+  | 'custom_banner'
+  | 'custom_link'
+  | 'related_posts';
+
+export type SidebarWidgetPosition = 'right_sidebar' | 'left_sidebar' | 'footer_column';
+
+export type SidebarDisplayRule = 
+  | 'all'                 // Show Everywhere (default)
+  | 'home_only'           // Homepage Only
+  | 'blog_posts_only'     // Blog Posts Only (single article pages)
+  | 'blog_listings_only'  // Blog Listing Only (all blog list views)
+  | 'category_only'       // Category Pages Only
+  | 'tag_only'            // Tag Pages Only
+  | 'specific_pages';     // Specific Pages (custom selections)
+
+export interface SidebarWidgetContent {
+  // HTML / Custom Code
+  htmlCode?: string;
+
+  // Text
+  textBody?: string;
+  textSubtitle?: string;
+
+  // Image / Certificate (e.g. Cisco CCNA Founder)
+  imageUrl?: string;
+  imageAlt?: string;
+  imageCaption?: string;
+  imageLink?: string;
+  imageTargetNewTab?: boolean;
+  imageFit?: 'contain' | 'cover' | 'fill';
+
+  // YouTube
+  youtubeUrl?: string;
+  youtubeVideoId?: string;
+
+  // Advertisement
+  adSlot?: string;
+  adImageUrl?: string;
+  adTargetUrl?: string;
+  adCode?: string;
+  adBadgeText?: string;
+
+  // Recent / Popular / Related Posts
+  postCount?: number;
+  showPostThumbnail?: boolean;
+  showPostDate?: boolean;
+  showPostViews?: boolean;
+  postCategoryFilter?: string;
+  openInNewTab?: boolean;
+
+  // Featured Post
+  featuredPostId?: string;
+  featuredPostCustomBadge?: string;
+
+  // Social Media
+  socialLinks?: {
+    youtube?: string;
+    twitter?: string;
+    facebook?: string;
+    linkedin?: string;
+    instagram?: string;
+    whatsapp?: string;
+    github?: string;
+    telegram?: string;
+    [key: string]: string | undefined;
+  };
+  socialItems?: Array<{
+    id: string;
+    platform: string;
+    label: string;
+    url: string;
+    color?: string;
+  }>;
+  socialStyle?: 'icons' | 'buttons' | 'badges';
+
+  // Newsletter
+  newsletterHeading?: string;
+  newsletterSubtext?: string;
+  newsletterButtonText?: string;
+
+  // Search
+  searchPlaceholder?: string;
+
+  // Categories / Tags
+  showItemCount?: boolean;
+  maxItems?: number;
+
+  // Custom Banner
+  bannerTitle?: string;
+  bannerSubtitle?: string;
+  bannerButtonText?: string;
+  bannerButtonLink?: string;
+  bannerColorTheme?: 'rose' | 'blue' | 'purple' | 'emerald' | 'amber' | 'slate';
+
+  // Custom Link
+  customLinks?: Array<{
+    id: string;
+    title: string;
+    url: string;
+    description?: string;
+    iconName?: string;
+    newTab?: boolean;
+  }>;
+}
+
+export interface SidebarWidget {
+  id: string;
+  title: string;
+  type: SidebarWidgetType;
+  position: SidebarWidgetPosition;
+  order: number;
+  isActive: boolean;
+  displayRule: SidebarDisplayRule;
+  targetCategories?: string[];
+  targetTags?: string[];
+  targetPages?: string[];
+  excludePages?: string[];
+  content: SidebarWidgetContent;
+  createdAt?: any;
+  updatedAt?: any;
+  createdBy?: string;
+}
+
+export interface SidebarSettings {
+  stickySidebar: boolean;
+  sidebarWidthPx: number;
+  showOnMobile: boolean;
+  mobilePlacement: 'bottom' | 'top' | 'hidden';
+  defaultContainerStyle: 'card' | 'flat' | 'minimal';
+}
+
+export interface SentNewsletter {
+  id: string;
+  subject: string;
+  heading?: string;
+  body: string;
+  sender: string;
+  fromEmail?: string;
+  sentAt: string | any;
+  recipientCount: number;
+  sentCount: number;
+  failedCount?: number;
+  status: 'Sent' | 'Partially Sent' | 'Failed' | 'Completed' | 'Delivered';
+  category?: string;
+  sendToMode?: 'entireAudience' | 'specificEmail';
+  specificRecipientEmail?: string;
+  recipients?: string[];
+  bannerUrl?: string | null;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+  emailImages?: Array<{ id: string; filename: string; size?: string; url?: string; publicUrl?: string }>;
+  imageDeliveryMethod?: 'embed' | 'attach' | 'both';
+  imagePosition?: 'top' | 'middle' | 'bottom';
+  imagesCount?: number;
+  provider?: string;
+  resendMessageId?: string | null;
+  errorMessage?: string | null;
+  createdAt?: string;
+}
+
+export interface NewsletterDraft {
+  id: string;
+  title?: string;
+  subject: string;
+  heading?: string;
+  body: string;
+  sender?: string;
+  fromEmail?: string;
+  category?: string;
+  sendToMode?: 'entireAudience' | 'specificEmail' | 'batch';
+  specificRecipientEmail?: string;
+  bannerUrl?: string | null;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+  emailImages?: Array<{ id: string; filename: string; size?: string; url?: string; publicUrl?: string }>;
+  imageDeliveryMethod?: 'embed' | 'attach' | 'both';
+  imagePosition?: 'top' | 'middle' | 'bottom';
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface NewsletterBatchRecipient {
+  email: string;
+  serialNumber: number;
+  status: 'pending' | 'processing' | 'sent' | 'delivered' | 'failed' | 'retrying' | 'skipped';
+  sentAt?: string;
+  error?: string;
+  messageId?: string;
+  resendMessageId?: string;
+  name?: string;
+  attempts?: number;
+  lastAttemptAt?: string;
+  deliveryEvent?: string;
+}
+
+export interface NewsletterBatch {
+  id: string;
+  campaignId: string;
+  batchNumber: number;
+  startPosition: number;
+  endPosition: number;
+  requestedCount: number;
+  actualRecipientCount: number;
+  status: 'prepared' | 'sending' | 'paused' | 'retrying' | 'completed' | 'completed_with_errors' | 'failed' | 'cancelled' | 'partially_completed';
+  createdAt: string;
+  startedAt?: string;
+  lastActivityAt?: string;
+  completedAt?: string;
+  successfulCount: number;
+  deliveredCount?: number;
+  failedCount: number;
+  retryingCount?: number;
+  pendingCount?: number;
+  skippedCount: number;
+  retryCount?: number;
+  currentEmail?: string;
+  currentSerial?: number;
+  recipients: NewsletterBatchRecipient[];
+  errorSummary?: string;
+
+  // Backward compatibility fields for legacy records
+  startSerial?: number;
+  endSerial?: number;
+  totalRequested?: number;
+  sentCount?: number;
+  failedRecipients?: any[];
+  date?: string;
+  serialRange?: string;
+  requested?: number;
+  sent?: number;
+  failed?: number;
+  category?: string;
+  payload?: any;
+  heading?: string;
+  subject?: string;
+  body?: string;
+  bannerUrl?: string | null;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+}
+
+export interface NewsletterBatchJobProgress {
+  id: string;
+  batchId?: string;
+  campaignId?: string;
+  batchNumber?: number;
+  startPosition: number;
+  endPosition: number;
+  sentCount: number;
+  deliveredCount?: number;
+  failedCount: number;
+  retryingCount?: number;
+  pendingCount?: number;
+  totalRequested: number;
+  remaining: number;
+  isCompleted: boolean;
+  status?: 'prepared' | 'sending' | 'paused' | 'retrying' | 'completed' | 'completed_with_errors' | 'failed' | 'cancelled' | 'partially_completed';
+  currentEmail?: string;
+  currentSerial?: number;
+  startedAt?: string;
+  lastActivityAt?: string;
+  completedAt?: string;
+  errorSummary?: string;
+}
+
+export interface NewsletterBatchState {
+  campaignId: string;
+  category: string;
+  totalSubscribers: number;
+  lastSuccessfullyProcessedSerial: number;
+  highestCompletedPosition: number;
+  nextStartingSerial: number;
+  remainingSubscribers: number;
+  isCompleted: boolean;
+  activeBatch?: NewsletterBatch | null;
+}
+
+
+
+
+
+
+
+
+
+
+

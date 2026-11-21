@@ -1,0 +1,760 @@
+import React, { useState, useMemo } from 'react';
+import {
+  Send,
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  Clock,
+  Pause,
+  Play,
+  Square,
+  RotateCcw,
+  Search,
+  Copy,
+  Check,
+  RefreshCw,
+  Mail,
+  ShieldCheck,
+  AlertCircle
+} from 'lucide-react';
+
+export type BroadcastRecipientStatus =
+  | 'Queued'
+  | 'Sending'
+  | 'Accepted by Resend'
+  | 'Delivered'
+  | 'Delivery delayed'
+  | 'Bounced'
+  | 'Failed'
+  | 'Suppressed';
+
+export type BroadcastJobStatus =
+  | 'Preparing'
+  | 'Queued'
+  | 'Sending'
+  | 'Paused'
+  | 'Completed'
+  | 'Completed with Errors'
+  | 'Failed';
+
+export interface BroadcastRecipient {
+  id: string;
+  email: string;
+  status: BroadcastRecipientStatus;
+  resendMessageId?: string;
+  attempts: number;
+  lastError?: string;
+  sentAt?: string;
+  deliveredAt?: string;
+  updatedAt: string;
+}
+
+export interface BroadcastJob {
+  id: string;
+  campaignId: string;
+  subject: string;
+  heading?: string;
+  body: string;
+  bannerUrl?: string;
+  buttonLabel?: string;
+  buttonUrl?: string;
+  category: string;
+  sendToMode: 'entireAudience' | 'specificEmail';
+  status: BroadcastJobStatus;
+  totalRecipients: number;
+  processedCount: number;
+  acceptedCount: number;
+  deliveredCount: number;
+  delayedCount: number;
+  bouncedCount: number;
+  failedCount: number;
+  suppressedCount: number;
+  pendingCount: number;
+  currentEmail?: string;
+  currentPosition?: number;
+  startTime: string;
+  completionTime?: string;
+  lastUpdatedAt: string;
+  errorMessage?: string;
+  recipients?: BroadcastRecipient[];
+}
+
+interface BroadcastProgressPanelProps {
+  broadcast: BroadcastJob | null;
+  onRefresh: () => void;
+  onPause: (broadcastId: string) => Promise<void>;
+  onResume: (broadcastId: string) => Promise<void>;
+  onCancel: (broadcastId: string) => Promise<void>;
+  onRetryFailed: (broadcastId: string) => Promise<void>;
+  isActionLoading?: boolean;
+}
+
+export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
+  broadcast,
+  onRefresh,
+  onPause,
+  onResume,
+  onCancel,
+  onRetryFailed,
+  isActionLoading = false
+}) => {
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [recipientSearch, setRecipientSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'accepted' | 'delivered' | 'failed' | 'pending'>('all');
+  const [page, setPage] = useState(1);
+  const [showCancelConfirm, setShowCancelConfirm] = useState(false);
+  const pageSize = 25;
+
+  if (!broadcast) return null;
+
+  const total = broadcast.totalRecipients || 0;
+  const processed = Math.min(broadcast.processedCount || 0, total);
+  const progressPercent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
+
+  const handleCopyMessageId = async (id: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(id);
+      } else {
+        const input = document.createElement('input');
+        input.value = id;
+        document.body.appendChild(input);
+        input.select();
+        document.execCommand('copy');
+        document.body.removeChild(input);
+      }
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 2000);
+    } catch {
+      // Fallback
+    }
+  };
+
+  const recipients = useMemo(() => {
+    return broadcast.recipients || [];
+  }, [broadcast.recipients]);
+
+  const filteredRecipients = useMemo(() => {
+    let list = recipients;
+    if (recipientSearch.trim()) {
+      const q = recipientSearch.trim().toLowerCase();
+      list = list.filter(r => r.email.toLowerCase().includes(q) || (r.resendMessageId && r.resendMessageId.toLowerCase().includes(q)));
+    }
+    if (statusFilter === 'accepted') {
+      list = list.filter(r => r.status === 'Accepted by Resend' || r.status === 'Delivered');
+    } else if (statusFilter === 'delivered') {
+      list = list.filter(r => r.status === 'Delivered');
+    } else if (statusFilter === 'failed') {
+      list = list.filter(r => r.status === 'Failed' || r.status === 'Bounced');
+    } else if (statusFilter === 'pending') {
+      list = list.filter(r => r.status === 'Queued' || r.status === 'Sending');
+    }
+    return list;
+  }, [recipients, recipientSearch, statusFilter]);
+
+  const paginatedRecipients = useMemo(() => {
+    const start = (page - 1) * pageSize;
+    return filteredRecipients.slice(start, start + pageSize);
+  }, [filteredRecipients, page, pageSize]);
+
+  const totalPages = Math.ceil(filteredRecipients.length / pageSize) || 1;
+
+  // Format timestamps cleanly
+  const formatTime = (iso?: string) => {
+    if (!iso) return '—';
+    try {
+      const d = new Date(iso);
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' ' + d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    } catch {
+      return iso;
+    }
+  };
+
+  // Status Badge Rendering
+  const renderStatusBadge = (status: BroadcastJobStatus) => {
+    switch (status) {
+      case 'Preparing':
+        return (
+          <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-slate-800 text-slate-300 border border-slate-700">
+            <RefreshCw className="w-3.5 h-3.5 animate-spin text-slate-400" />
+            <span>Preparing Recipients</span>
+          </span>
+        );
+      case 'Queued':
+        return (
+          <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
+            <Clock className="w-3.5 h-3.5 text-indigo-400" />
+            <span>Queued in Durable Buffer</span>
+          </span>
+        );
+      case 'Sending':
+        return (
+          <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-rose-500/15 text-rose-300 border border-rose-500/40 shadow-sm shadow-rose-950/50">
+            <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
+            <span>Sending In Progress (Live)</span>
+          </span>
+        );
+      case 'Paused':
+        return (
+          <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+            <Pause className="w-3.5 h-3.5 text-amber-400" />
+            <span>Broadcast Paused</span>
+          </span>
+        );
+      case 'Completed':
+        return (
+          <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Broadcast Completed</span>
+          </span>
+        );
+      case 'Completed with Errors':
+        return (
+          <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-500/15 text-amber-400 border border-amber-500/30">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+            <span>Completed with Errors</span>
+          </span>
+        );
+      case 'Failed':
+        return (
+          <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-rose-500/15 text-rose-400 border border-rose-500/30">
+            <XCircle className="w-3.5 h-3.5 text-rose-400" />
+            <span>Broadcast Failed</span>
+          </span>
+        );
+      default:
+        return (
+          <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold bg-slate-800 text-slate-300">
+            <span>{status}</span>
+          </span>
+        );
+    }
+  };
+
+  const renderRecipientStatusPill = (status: BroadcastRecipientStatus) => {
+    switch (status) {
+      case 'Delivered':
+        return (
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center space-x-1 w-max">
+            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+            <span>Delivered</span>
+          </span>
+        );
+      case 'Accepted by Resend':
+        return (
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 flex items-center space-x-1 w-max">
+            <Send className="w-3 h-3 text-cyan-400" />
+            <span>Accepted by Resend</span>
+          </span>
+        );
+      case 'Sending':
+        return (
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30 flex items-center space-x-1 w-max">
+            <RefreshCw className="w-3 h-3 text-rose-400 animate-spin" />
+            <span>Sending</span>
+          </span>
+        );
+      case 'Delivery delayed':
+        return (
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30 flex items-center space-x-1 w-max">
+            <Clock className="w-3 h-3 text-amber-400" />
+            <span>Delivery delayed</span>
+          </span>
+        );
+      case 'Bounced':
+        return (
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-orange-500/15 text-orange-400 border border-orange-500/30 flex items-center space-x-1 w-max">
+            <AlertTriangle className="w-3 h-3 text-orange-400" />
+            <span>Bounced</span>
+          </span>
+        );
+      case 'Failed':
+        return (
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-400 border border-rose-500/30 flex items-center space-x-1 w-max">
+            <XCircle className="w-3 h-3 text-rose-400" />
+            <span>Failed</span>
+          </span>
+        );
+      case 'Suppressed':
+        return (
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700 flex items-center space-x-1 w-max">
+            <AlertCircle className="w-3 h-3 text-slate-400" />
+            <span>Suppressed</span>
+          </span>
+        );
+      case 'Queued':
+      default:
+        return (
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800/80 text-slate-400 border border-slate-700 flex items-center space-x-1 w-max">
+            <Clock className="w-3 h-3 text-slate-400" />
+            <span>Queued</span>
+          </span>
+        );
+    }
+  };
+
+  return (
+    <div className="p-6 bg-slate-950 border-2 border-rose-500/40 rounded-2xl space-y-6 shadow-2xl relative overflow-hidden text-left">
+      {/* Background ambient gradient glow */}
+      <div className="absolute top-0 right-0 w-96 h-96 bg-rose-500/5 rounded-full blur-3xl pointer-events-none" />
+
+      {/* Top Header Strip */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4 relative z-10">
+        <div>
+          <div className="flex flex-wrap items-center gap-2 mb-1">
+            <span className="px-2.5 py-0.5 bg-rose-500/10 border border-rose-500/30 text-rose-300 rounded font-mono text-[10px] font-bold uppercase tracking-wider">
+              Resend Durable Dispatch Engine
+            </span>
+            <span className="px-2 py-0.5 bg-slate-900 border border-slate-800 text-slate-400 rounded font-mono text-[10px]">
+              ID: {broadcast.id}
+            </span>
+            <span className="px-2 py-0.5 bg-slate-900 border border-slate-800 text-slate-300 rounded font-mono text-[10px]">
+              Category: {broadcast.category}
+            </span>
+          </div>
+          <h3 className="text-white text-lg font-bold font-display flex items-center space-x-2">
+            <Mail className="w-5 h-5 text-rose-500" />
+            <span>Broadcast: {broadcast.subject || 'Untitled Broadcast'}</span>
+          </h3>
+          {broadcast.heading && (
+            <p className="text-xs text-slate-400 mt-0.5">Heading: {broadcast.heading}</p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+          {renderStatusBadge(broadcast.status)}
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={isActionLoading}
+            className="p-2 bg-slate-900 hover:bg-slate-800 border border-slate-800 rounded-xl text-slate-400 hover:text-white transition-colors cursor-pointer"
+            title="Refresh broadcast status"
+          >
+            <RefreshCw className={`w-4 h-4 ${isActionLoading ? 'animate-spin text-rose-400' : ''}`} />
+          </button>
+        </div>
+      </div>
+
+      {/* Primary Live Progress Counter & Bar */}
+      <div className="bg-slate-900/90 border border-slate-800 p-5 rounded-2xl space-y-4 relative z-10 shadow-inner">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center space-x-2">
+              <span className="text-xs font-mono uppercase text-slate-400 font-bold tracking-wide">
+                Emails Processed:
+              </span>
+              <span className="text-xl sm:text-2xl font-mono font-extrabold text-white">
+                <span className="text-rose-400">{processed}</span> of <span className="text-slate-300">{total}</span>
+              </span>
+            </div>
+            {broadcast.status === 'Sending' && broadcast.currentEmail && (
+              <p className="text-[11px] font-mono text-slate-400 mt-1 flex items-center space-x-1.5">
+                <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping inline-block" />
+                <span>Currently dispatching to: </span>
+                <span className="text-rose-300 font-bold underline">{broadcast.currentEmail}</span>
+              </p>
+            )}
+          </div>
+
+          <div className="text-right sm:self-center">
+            <span className="text-2xl sm:text-3xl font-mono font-black text-rose-400">
+              {progressPercent}%
+            </span>
+            <span className="block text-[10px] font-mono uppercase text-slate-500">
+              {broadcast.status === 'Completed' ? '100% Finalized' : 'Progress Rate'}
+            </span>
+          </div>
+        </div>
+
+        {/* Animated Progress Bar */}
+        <div className="w-full bg-slate-950 rounded-full h-3.5 p-0.5 border border-slate-800 overflow-hidden shadow-inner">
+          <div
+            className={`h-full rounded-full transition-all duration-500 ease-out ${
+              broadcast.status === 'Completed'
+                ? 'bg-gradient-to-r from-emerald-500 to-teal-400'
+                : broadcast.status === 'Paused'
+                ? 'bg-gradient-to-r from-amber-500 to-orange-400'
+                : 'bg-gradient-to-r from-rose-600 via-rose-500 to-pink-500'
+            }`}
+            style={{ width: `${Math.max(1, progressPercent)}%` }}
+          />
+        </div>
+      </div>
+
+      {/* 6 Key Delivery Metric Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 relative z-10">
+        <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
+          <span className="block text-[10px] font-mono uppercase text-slate-400 font-bold">
+            Total Recipients
+          </span>
+          <span className="text-lg font-mono font-extrabold text-white mt-1 block">
+            {broadcast.totalRecipients.toLocaleString()}
+          </span>
+          <span className="text-[10px] text-slate-500 font-mono">Loaded from DB</span>
+        </div>
+
+        <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
+          <span className="block text-[10px] font-mono uppercase text-cyan-400 font-bold">
+            Accepted by Resend
+          </span>
+          <span className="text-lg font-mono font-extrabold text-cyan-300 mt-1 block">
+            {broadcast.acceptedCount.toLocaleString()}
+          </span>
+          <span className="text-[10px] text-slate-500 font-mono">Dispatched by API</span>
+        </div>
+
+        <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
+          <span className="block text-[10px] font-mono uppercase text-emerald-400 font-bold">
+            Confirmed Delivered
+          </span>
+          <span className="text-lg font-mono font-extrabold text-emerald-300 mt-1 block">
+            {broadcast.deliveredCount.toLocaleString()}
+          </span>
+          <span className="text-[10px] text-slate-500 font-mono">Via Resend Webhooks</span>
+        </div>
+
+        <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
+          <span className="block text-[10px] font-mono uppercase text-indigo-400 font-bold">
+            Pending / In Queue
+          </span>
+          <span className="text-lg font-mono font-extrabold text-indigo-300 mt-1 block">
+            {broadcast.pendingCount.toLocaleString()}
+          </span>
+          <span className="text-[10px] text-slate-500 font-mono">Awaiting Send</span>
+        </div>
+
+        <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
+          <span className="block text-[10px] font-mono uppercase text-rose-400 font-bold">
+            Failed / Bounced
+          </span>
+          <span className="text-lg font-mono font-extrabold text-rose-300 mt-1 block">
+            {(broadcast.failedCount + broadcast.bouncedCount).toLocaleString()}
+          </span>
+          <span className="text-[10px] text-slate-500 font-mono">
+            {broadcast.failedCount} fail, {broadcast.bouncedCount} bounce
+          </span>
+        </div>
+
+        <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
+          <span className="block text-[10px] font-mono uppercase text-amber-400 font-bold">
+            Delivery Delayed
+          </span>
+          <span className="text-lg font-mono font-extrabold text-amber-300 mt-1 block">
+            {broadcast.delayedCount.toLocaleString()}
+          </span>
+          <span className="text-[10px] text-slate-500 font-mono">Temporary Hold</span>
+        </div>
+      </div>
+
+      {/* Timestamp Audit Strip & Controls */}
+      <div className="p-4 bg-slate-900/60 border border-slate-800 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-4 relative z-10">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono">
+          <div>
+            <span className="text-slate-500 block text-[10px] uppercase font-bold">Start Time</span>
+            <span className="text-slate-300">{formatTime(broadcast.startTime)}</span>
+          </div>
+          <div>
+            <span className="text-slate-500 block text-[10px] uppercase font-bold">Completion Time</span>
+            <span className="text-slate-300">
+              {broadcast.completionTime ? formatTime(broadcast.completionTime) : '— In Progress —'}
+            </span>
+          </div>
+          <div>
+            <span className="text-slate-500 block text-[10px] uppercase font-bold">Last Database Sync</span>
+            <span className="text-rose-400 font-bold">{formatTime(broadcast.lastUpdatedAt)}</span>
+          </div>
+        </div>
+
+        {/* Action Controls: Pause, Resume, Cancel, Retry */}
+        <div className="flex flex-wrap items-center gap-2">
+          {broadcast.status === 'Sending' && (
+            <button
+              type="button"
+              onClick={() => onPause(broadcast.id)}
+              disabled={isActionLoading}
+              className="px-3.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 rounded-xl text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              <span>Pause Broadcast</span>
+            </button>
+          )}
+
+          {broadcast.status === 'Paused' && (
+            <button
+              type="button"
+              onClick={() => onResume(broadcast.id)}
+              disabled={isActionLoading}
+              className="px-3.5 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 rounded-xl text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Resume Broadcast</span>
+            </button>
+          )}
+
+          {(broadcast.status === 'Sending' || broadcast.status === 'Paused' || broadcast.status === 'Queued') && (
+            <button
+              type="button"
+              onClick={() => setShowCancelConfirm(true)}
+              disabled={isActionLoading}
+              className="px-3.5 py-1.5 bg-slate-900 hover:bg-rose-950/40 text-slate-400 hover:text-rose-400 border border-slate-800 hover:border-rose-500/40 rounded-xl text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>Cancel Broadcast</span>
+            </button>
+          )}
+
+          {(broadcast.failedCount > 0 || broadcast.bouncedCount > 0) &&
+            broadcast.status !== 'Sending' && (
+              <button
+                type="button"
+                onClick={() => onRetryFailed(broadcast.id)}
+                disabled={isActionLoading}
+                className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer shadow-md shadow-rose-950/40 disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Retry Failed Recipients ({broadcast.failedCount + broadcast.bouncedCount})</span>
+              </button>
+            )}
+        </div>
+      </div>
+
+      {/* Recipient-Level Audit Trail Table */}
+      <div className="space-y-3 relative z-10">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-850 pb-2">
+          <div className="flex items-center space-x-2">
+            <ShieldCheck className="w-4 h-4 text-rose-500" />
+            <h4 className="text-white text-xs font-bold uppercase tracking-wider font-mono">
+              Recipient-Level Audit Table ({filteredRecipients.length})
+            </h4>
+          </div>
+
+          {/* Search & Filter Controls */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2.5" />
+              <input
+                type="text"
+                placeholder="Search recipient email..."
+                value={recipientSearch}
+                onChange={e => {
+                  setRecipientSearch(e.target.value);
+                  setPage(1);
+                }}
+                className="bg-slate-900 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500 font-mono w-48 sm:w-60"
+              />
+            </div>
+
+            <div className="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-[10px] font-mono">
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('all');
+                  setPage(1);
+                }}
+                className={`px-2 py-1 rounded cursor-pointer ${
+                  statusFilter === 'all' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                All ({recipients.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('accepted');
+                  setPage(1);
+                }}
+                className={`px-2 py-1 rounded cursor-pointer ${
+                  statusFilter === 'accepted' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Accepted ({broadcast.acceptedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('delivered');
+                  setPage(1);
+                }}
+                className={`px-2 py-1 rounded cursor-pointer ${
+                  statusFilter === 'delivered' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Delivered ({broadcast.deliveredCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('failed');
+                  setPage(1);
+                }}
+                className={`px-2 py-1 rounded cursor-pointer ${
+                  statusFilter === 'failed' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Failed ({broadcast.failedCount + broadcast.bouncedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('pending');
+                  setPage(1);
+                }}
+                className={`px-2 py-1 rounded cursor-pointer ${
+                  statusFilter === 'pending' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Pending ({broadcast.pendingCount})
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* The Audit Table */}
+        <div className="overflow-x-auto border border-slate-800 rounded-xl bg-slate-900/40">
+          <table className="w-full text-left text-xs font-mono">
+            <thead>
+              <tr className="bg-slate-900/80 text-slate-400 border-b border-slate-800 text-[10px] uppercase font-bold">
+                <th className="py-2.5 px-3">#</th>
+                <th className="py-2.5 px-3">Recipient Email</th>
+                <th className="py-2.5 px-3">Sending Status</th>
+                <th className="py-2.5 px-3">Resend Email ID</th>
+                <th className="py-2.5 px-3">Attempts</th>
+                <th className="py-2.5 px-3">Diagnostics / Error</th>
+                <th className="py-2.5 px-3">Timestamp</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-850">
+              {paginatedRecipients.length > 0 ? (
+                paginatedRecipients.map((rec, idx) => {
+                  const serial = (page - 1) * pageSize + idx + 1;
+                  return (
+                    <tr key={rec.id || rec.email} className="hover:bg-slate-900/70 transition-colors">
+                      <td className="py-2.5 px-3 text-slate-500 font-bold">{serial}</td>
+                      <td className="py-2.5 px-3 text-white font-medium">
+                        <span className="select-all">{rec.email}</span>
+                      </td>
+                      <td className="py-2.5 px-3">{renderRecipientStatusPill(rec.status)}</td>
+                      <td className="py-2.5 px-3">
+                        {rec.resendMessageId ? (
+                          <div className="flex items-center space-x-1.5">
+                            <span className="text-[11px] text-slate-300 font-mono select-all">
+                              {rec.resendMessageId.length > 18
+                                ? rec.resendMessageId.substring(0, 18) + '...'
+                                : rec.resendMessageId}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyMessageId(rec.resendMessageId!)}
+                              className="p-1 text-slate-500 hover:text-white transition-colors cursor-pointer"
+                              title="Copy Resend Message ID"
+                            >
+                              {copiedId === rec.resendMessageId ? (
+                                <Check className="w-3 h-3 text-emerald-400" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-slate-600 italic text-[11px]">Pending submission</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-400">{rec.attempts || 0}</td>
+                      <td className="py-2.5 px-3">
+                        {rec.lastError ? (
+                          <span className="text-rose-400 text-[11px] block max-w-xs truncate" title={rec.lastError}>
+                            {rec.lastError}
+                          </span>
+                        ) : (
+                          <span className="text-slate-600">—</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-400 text-[11px]">
+                        {formatTime(rec.deliveredAt || rec.sentAt || rec.updatedAt)}
+                      </td>
+                    </tr>
+                  );
+                })
+              ) : (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-slate-500 italic">
+                    No recipients match the current search or filter query.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Pagination bar */}
+        {totalPages > 1 && (
+          <div className="flex items-center justify-between pt-2 text-xs font-mono text-slate-400">
+            <span>
+              Showing {Math.min(filteredRecipients.length, (page - 1) * pageSize + 1)}–
+              {Math.min(filteredRecipients.length, page * pageSize)} of {filteredRecipients.length} recipients
+            </span>
+            <div className="flex items-center space-x-2">
+              <button
+                type="button"
+                onClick={() => setPage(p => Math.max(1, p - 1))}
+                disabled={page === 1}
+                className="px-3 py-1 bg-slate-900 border border-slate-800 rounded-lg disabled:opacity-40 hover:text-white transition-colors cursor-pointer"
+              >
+                Previous
+              </button>
+              <span className="text-slate-300 font-bold">
+                {page} / {totalPages}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                disabled={page === totalPages}
+                className="px-3 py-1 bg-slate-900 border border-slate-800 rounded-lg disabled:opacity-40 hover:text-white transition-colors cursor-pointer"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Cancel Confirmation Modal */}
+      {showCancelConfirm && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-rose-500/30 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center space-x-3 text-rose-500 border-b border-slate-800 pb-3">
+              <AlertTriangle className="w-6 h-6 text-rose-500 shrink-0" />
+              <h3 className="text-white font-bold text-base">Cancel Broadcast Dispatch?</h3>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Cancelling will permanently stop remaining unsent queued recipients ({broadcast.pendingCount} recipients).
+              Emails already accepted or sent via Resend ({broadcast.acceptedCount} recipients) cannot be recalled.
+            </p>
+
+            <div className="flex items-center justify-end space-x-3 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowCancelConfirm(false)}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition-all cursor-pointer"
+              >
+                Keep Sending
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  setShowCancelConfirm(false);
+                  await onCancel(broadcast.id);
+                }}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs transition-all shadow-lg shadow-rose-950/50 flex items-center space-x-1.5 cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5" />
+                <span>Confirm Cancel</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

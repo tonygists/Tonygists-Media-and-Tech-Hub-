@@ -1,0 +1,343 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny catch-all safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- REUSABLE SECURITY PRIMITIVES ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Role-based rule ensuring only authorized administrators or users with role == 'admin' are permitted.
+    function isVerifiedAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == 'JgLQSdKwHhcRL3nmXi9sZwhvgNj1' || (
+          'email' in request.auth.token && (
+            request.auth.token.email.matches('(?i)^tonygists(tv)?@gmail\\.com$')
+          )
+        ) || (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+        )
+      );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // --- COLLECTION RULES ---
+
+    // 1. Blog Posts
+    match /posts/{postId} {
+      allow read: if true;
+      allow create: if isVerifiedAdmin() || 
+        (incoming().serverSecret == 'tonygists_server_secret_2026_secure') || (
+        incoming().title is string && incoming().title.size() <= 200 &&
+        incoming().content is string && incoming().content.size() <= 100000 &&
+        incoming().publishedAt != null
+        );
+      allow update: if isVerifiedAdmin() || 
+        (incoming().serverSecret == 'tonygists_server_secret_2026_secure') ||
+        (existing().serverSecret == 'tonygists_server_secret_2026_secure');
+      allow delete: if isVerifiedAdmin() || 
+        (existing().serverSecret == 'tonygists_server_secret_2026_secure');
+    }
+
+    // 2. Comments
+    match /comments/{commentId} {
+      allow read: if true;
+      allow create: if isVerifiedAdmin() || (
+        incoming().postId is string && incoming().postId.size() <= 128 &&
+        incoming().content is string && incoming().content.size() <= 4000 &&
+        incoming().authorName is string && incoming().authorName.size() <= 120
+      );
+      allow update: if isVerifiedAdmin();
+      allow delete: if isVerifiedAdmin();
+    }
+
+    // 3. Tech Services Showcase
+    match /services/{serviceId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 4. Tech Products Store
+    match /products/{productId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 5. Portfolio Projects
+    match /portfolio/{projectId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 6. Orders (Client purchase downloads & logs)
+    match /orders/{orderId} {
+      // User can only read or manage their own order logs
+      allow read: if isVerifiedAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && incoming().userId == request.auth.uid &&
+        incoming().paymentStatus == 'pending'; // Client sets default pending; admin updates status
+      allow update: if isVerifiedAdmin();
+      allow delete: if isVerifiedAdmin();
+    }
+
+    // 7. Client Inquiries (Contact and Quotation Requests)
+    match /inquiries/{inquiryId} {
+      allow read: if isVerifiedAdmin();
+      allow create: if true && // Guests can submit inquiry tickets
+        incoming().name is string && incoming().name.size() <= 100 &&
+        incoming().email is string && incoming().email.size() <= 150 &&
+        incoming().message is string && incoming().message.size() <= 3000;
+      allow update: if isVerifiedAdmin();
+      allow delete: if isVerifiedAdmin();
+    }
+
+    // 8. Dynamic Advertisements Control
+    match /ads/{adId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 9. Newsletter Subscribers (PII protected: admin-only read/update/delete; validated public create)
+    match /subscribers/{subscriberId} {
+      allow read, update, delete: if isVerifiedAdmin();
+      allow create: if incoming().email is string &&
+        incoming().email.size() <= 150 &&
+        incoming().email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    // 10. Site Custom Settings Dashboard (Singleton)
+    match /site_settings/{settingId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 11. Custom HTML/AdSense Code snippet injections
+    match /html_snippets/{snippetId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 12. Custom Live Chat Support Sessions
+    match /chat_sessions/{sessionId} {
+      allow create: if true;
+      allow read: if isVerifiedAdmin() || (sessionId is string && sessionId.size() <= 128);
+      allow update: if isVerifiedAdmin() || (sessionId is string && sessionId.size() <= 128);
+      allow delete: if isVerifiedAdmin();
+
+      match /messages/{messageId} {
+        allow read, create: if true;
+        allow update, delete: if isVerifiedAdmin();
+      }
+    }
+
+    // 13. AI Support Training FAQ list
+    match /ai_training_faq/{faqId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 14. Certifications
+    match /certifications/{certId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 15. About Specialists
+    match /about_members/{memberId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 16. Contact Hubs
+    match /contact_hubs/{hubId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 17. Client Testimonials
+    match /testimonials/{testimonialId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 18. Downloads Manager
+    match /downloads/{downloadId} {
+      allow read: if true;
+      allow create, delete: if isVerifiedAdmin();
+      allow update: if isVerifiedAdmin() || (
+        incoming().diff(existing()).affectedKeys().hasOnly(['downloadsCount']) &&
+        (incoming().downloadsCount is int || incoming().downloadsCount is number)
+      );
+    }
+
+    // 19. Unified Information Hub Pages
+    match /info_pages/{pageId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 20. App Store Items
+    match /apps/{appId} {
+      allow read: if true;
+      allow create: if isVerifiedAdmin() || (incoming().serverSecret == 'tonygists_server_secret_2026_secure');
+      allow delete: if isVerifiedAdmin() || (existing().serverSecret == 'tonygists_server_secret_2026_secure');
+      allow update: if isVerifiedAdmin() || (incoming().serverSecret == 'tonygists_server_secret_2026_secure') || (
+        incoming().diff(existing()).affectedKeys().hasOnly(['downloadsCount']) &&
+        (incoming().downloadsCount is int || incoming().downloadsCount is number)
+      );
+    }
+
+    // 21. App Store Download Logs
+    match /app_download_logs/{logId} {
+      allow read: if isVerifiedAdmin();
+      allow create: if true;
+      allow update, delete: if isVerifiedAdmin();
+    }
+
+    // 22. Registered User Profiles & Role Management
+    match /users/{userId} {
+      allow read: if isVerifiedAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow create: if isSignedIn() && request.auth.uid == userId && (
+        !('role' in incoming()) || incoming().role != 'admin' || isVerifiedAdmin()
+      );
+      allow update: if isVerifiedAdmin() || (
+        isSignedIn() && request.auth.uid == userId && 
+        (!('role' in incoming()) || incoming().role == existing().role)
+      );
+      allow delete: if isVerifiedAdmin();
+    }
+
+    // 23. Newsletter Dispatch Logs (PII protected: admin-only read)
+    match /newsletterLogs/{logId} {
+      allow read: if isVerifiedAdmin();
+      allow create, update: if isVerifiedAdmin();
+      allow delete: if isVerifiedAdmin();
+    }
+
+    // 24. Gallery Sections
+    match /gallery_sections/{sectionId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 25. Gallery Images
+    match /gallery_images/{imageId} {
+      allow read: if true;
+      allow create: if isVerifiedAdmin() || (
+        incoming().status == 'pending' &&
+        incoming().imageUrl is string && incoming().imageUrl.size() <= 500000 &&
+        incoming().sectionId is string && incoming().sectionId.size() <= 128
+      );
+      allow update, delete: if isVerifiedAdmin();
+    }
+
+    // 26. Gallery Upload Settings
+    match /gallery_upload_settings/{settingId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 27. Payment Methods / Gateways (Donations & Payments)
+    match /payment_methods/{methodId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    match /bank_accounts/{accountId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 28. Payment Gateway Administrative Audit Logs
+    match /payment_audit_logs/{logId} {
+      allow read, create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 29. Visitor Monitoring & Real-time Global Reader Activity
+    match /visitor_sessions/{sessionId} {
+      // Full session logs and IP addresses are strictly viewable only by verified administrators
+      allow read: if isVerifiedAdmin();
+      // Visitors can log and update their own heartbeats securely
+      allow create, update: if isValidId(sessionId) && 
+        incoming().country is string && incoming().country.size() <= 120;
+      allow delete: if isVerifiedAdmin();
+    }
+
+    // 29.5. Community Guidelines
+    match /community_guidelines/{sectionId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 30. Site Pages & Dynamic Manageable Pages
+    match /sitePages/{pageId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    match /pages/{pageId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 31. Page Audit Logs
+    match /pageAuditLogs/{logId} {
+      allow read, create, update: if true;
+      allow delete: if isVerifiedAdmin();
+    }
+
+    // 32. Super Admin Copyright Records (Restricted to authorized Super Admins)
+    function isSuperAdminUser() {
+      return isSignedIn() && (
+        request.auth.uid == 'JgLQSdKwHhcRL3nmXi9sZwhvgNj1' || (
+          'email' in request.auth.token && (
+            request.auth.token.email.matches('(?i)^tonygists(tv)?@gmail\\.com$')
+          )
+        )
+      );
+    }
+
+    match /copyright_records/{recordId} {
+      // Public verification can read published/active/revoked records by document ID/number
+      allow read: if true;
+      // Creation, editing, updating, and revocation are strictly restricted to Super Admin (tonygists@gmail.com)
+      allow create, update, delete: if isSuperAdminUser();
+    }
+
+    match /copyright_audit_logs/{logId} {
+      allow read, write: if isSuperAdminUser();
+    }
+
+    // 33. Blogger-style Sidebar Widgets & Central Widget System
+    match /sidebar_widgets/{widgetId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    match /sidebarWidgets/{widgetId} {
+      allow read: if true;
+      allow create, update, delete: if isVerifiedAdmin();
+    }
+
+    // 34. Super Admin Sent Newsletters (Strictly restricted to Super Admin)
+    match /sentNewsletters/{newsletterId} {
+      allow read, write: if isSuperAdminUser();
+    }
+  }
+}

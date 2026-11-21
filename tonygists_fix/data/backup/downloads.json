@@ -1,0 +1,88 @@
+[
+  {
+    "id": "dl_98ivoo78",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/downloads/dl_98ivoo78",
+    "title": "Tonygists Browser",
+    "description": "TonyGists Browser is a fast, secure, and user-friendly web browser designed to provide seamless internet access for users on mobile devices and desktops. Built with simplicity and performance in mind, TonyGists Browser offers quick webpage loading, smooth navigation, and easy access to websites, online services, and digital content.\n\nKey Features\n🚀 Fast and lightweight browsing experience\n🔍 Integrated search functionality\n🌐 Direct URL navigation\n⭐ Bookmark favorite websites\n📜 Browsing history management\n🔒 Secure and private browsing\n📱 Mobile-friendly interface\n🌙 Dark and Light mode support\n📥 Download management\n🔄 Auto-refresh and page reload options\n🏠 Customizable homepage\n🌍 Multi-tab browsing support\n🔔 Notifications for important updates\n\n\nTonyGists Browser is developed by the TonyGists Platform to provide users with a reliable and efficient way to access the internet. Whether you are browsing news, conducting research, streaming content, managing business activities, or accessing educational resources, TonyGists Browser delivers a smooth and secure online experience.",
+    "downloadUrl": "https://appstore.tonygists.name.ng/app/tonygists-browser",
+    "category": "Android Browser",
+    "fileSize": "1.2 MB",
+    "downloadsCount": 5346,
+    "featured": true,
+    "createdAt": "2026-06-18T13:32:08.623Z"
+  },
+  {
+    "id": "dl_cbt_simulator",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/downloads/dl_cbt_simulator",
+    "title": "TonyGists WAEC CBT Exam Simulator Setup (Pro)",
+    "description": "Full standalone testing suite configured with offline WAEC/NECO program banks. Ideal for proprietorship nodes, practice centers, and academic tutors.",
+    "downloadUrl": "https://www.tonygists.name.ng/downloads/cbt-simulator-setup.exe",
+    "category": "CBT Programs",
+    "fileSize": "48.2 MB",
+    "downloadsCount": 1420,
+    "featured": true,
+    "createdAt": "2026-06-01T08:00:00.000Z"
+  },
+  {
+    "id": "dl_location_tracker",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/downloads/dl_location_tracker",
+    "title": "TonyGists Location Tracker",
+    "description": "ETA (Estimated Time of Arrival)\n\nSpeed Monitor",
+    "downloadUrl": "https://apkpure.com/p/com.tonygistsname.tonygiststracker",
+    "category": "Standalone Apps",
+    "fileSize": "20 MB",
+    "downloadsCount": 120,
+    "featured": true,
+    "createdAt": "2026-07-01T09:00:00.000Z",
+    "appId": "app_tracker",
+    "packageName": "com.tonygists.tracker"
+  },
+  {
+    "id": "dl_fintech_api",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/downloads/dl_fintech_api",
+    "title": "Naira Airtime & Pin Top-up Integration Handbook",
+    "description": "Developer API integration guide explaining JSON webhook models, security hashes, and instant callback setup parameters for automated top-up scripts.",
+    "downloadUrl": "https://www.tonygists.name.ng/downloads/tonygists-api-handbook.pdf",
+    "category": "Fintech Guides",
+    "fileSize": "2.4 MB",
+    "downloadsCount": 841,
+    "featured": true,
+    "createdAt": "2026-06-05T10:30:00.000Z"
+  },
+  {
+    "id": "dl_waec_syllabus",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/downloads/dl_waec_syllabus",
+    "title": "2026 Practical Programming Structure Syllabus",
+    "description": "Official WAEC Computer Studies syllabus mapped meticulously with step-by-step algorithms, database schemas, and pseudo-code structures.",
+    "downloadUrl": "https://www.tonygists.name.ng/downloads/waec-programming-syllabus.pdf",
+    "category": "Academic Syllabi",
+    "fileSize": "1.8 MB",
+    "downloadsCount": 955,
+    "featured": false,
+    "createdAt": "2026-06-10T14:15:00.000Z"
+  },
+  {
+    "id": "dl_96jz1lik",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/downloads/dl_96jz1lik",
+    "title": "Tonygists multicurrency converter",
+    "description": "Tonygists Multi-Currency Converter is a fast, reliable, and easy-to-use currency conversion app designed to help travelers, students, business owners, online shoppers, and finance professionals convert currencies accurately.\n\nQuickly convert between major world currencies using up-to-date exchange rates with a clean and user-friendly interface.\n\nFeatures\nReal-time currency conversion\nSupports multiple world currencies\nSimple and modern interface\nFast conversion results\nSearch currencies easily\nFavorite frequently used currencies\nAccurate exchange rate calculations\nLightweight and fast\nSuitable for travel, business, education, and shopping\n\nWhether you're planning a trip abroad, shopping internationally, or managing foreign transactions, Tonygists Multi-Currency Converter provides the tools you need for quick and accurate currency conversions. ",
+    "downloadUrl": "https://appstore.tonygists.name.ng/app/tonygists-multi-currency-converter",
+    "category": "Standalone Apps",
+    "fileSize": "270.5 KB",
+    "downloadsCount": 10342,
+    "featured": true,
+    "createdAt": "2026-07-15T14:42:20.874Z"
+  },
+  {
+    "id": "dl_cn6q0o3o",
+    "_rawFirestoreName": "projects/lateral-simplicity-zms1d/databases/ai-studio-5fec6db3-1d72-47d5-9960-f389213b5fcd/documents/downloads/dl_cn6q0o3o",
+    "title": "TonyGists Location Tracker",
+    "description": "TonyGists Location Tracker helps users monitor and view location information in real time. The app uses GPS and network-based location services to provide accurate location tracking and updates. It is designed for personal device tracking, location monitoring, and location-sharing purposes.\n\nFeatures\n\nReal-time location tracking\n\nGPS location detection\n\nLocation history and updates\n\nGoogle services integration\n\nNotifications and alerts\n\nUser-friendly interface\n\nSecure location management\n\nIP Address Lookup\n\nBrowser & Device Details\n\nTime Zone Detection\n\nFor traveling clients we added\n\nDistance Calculator\n\nRoute Planner\n\nETA (Estimated Time of Arrival)\n\nSpeed Monitor",
+    "downloadUrl": "https://appstore.tonygists.name.ng/app/tonygists-location-tracker",
+    "category": "Standalone Apps",
+    "fileSize": "51.9 KB",
+    "downloadsCount": 5024,
+    "featured": true,
+    "createdAt": "2026-07-10T23:08:17.358Z"
+  }
+]

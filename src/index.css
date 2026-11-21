@@ -1,0 +1,264 @@
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Space Grotesk", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Custom scrollbars and transition layers */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #475569 #0f172a;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #10b981;
+}
+
+html {
+  scroll-behavior: smooth;
+  font-family: var(--font-sans);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+/* Custom styling for .prose to handle rich HTML content beautifully without official typography plugin */
+.prose {
+  color: #1e293b; /* slate-800 */
+}
+
+/* Light mode styles */
+.prose p {
+  margin-top: 1.25rem;
+  margin-bottom: 1.25rem;
+  line-height: 1.75;
+  color: #334155; /* slate-700 */
+}
+
+.prose h1, .prose h2, .prose h3, .prose h4 {
+  font-family: var(--font-display);
+  font-weight: 700;
+  color: #0f172a; /* slate-900 */
+  line-height: 1.35;
+  margin-top: 2rem;
+  margin-bottom: 1rem;
+}
+
+.prose h1 { font-size: 1.875rem; }
+.prose h2 { font-size: 1.5rem; }
+.prose h3 { font-size: 1.25rem; }
+.prose h4 { font-size: 1.125rem; }
+
+.prose strong, .prose b {
+  font-weight: 700;
+  color: #0f172a; /* slate-900 */
+}
+
+.prose a {
+  color: #e11d48; /* rose-600 */
+  text-decoration: underline;
+  font-weight: 600;
+}
+
+.prose a:hover {
+  color: #be123c; /* rose-700 */
+}
+
+.prose ul {
+  list-style-type: disc !important;
+  padding-left: 1.5rem !important;
+  margin-top: 1rem;
+  margin-bottom: 1rem;
+  display: block;
+}
+
+.prose ol {
+  list-style-type: decimal !important;
+  padding-left: 1.5rem !important;
+  margin-top: 1rem;
+  margin-bottom: 1rem;
+  display: block;
+}
+
+.prose li {
+  margin-top: 0.5rem;
+  margin-bottom: 0.5rem;
+  display: list-item;
+}
+
+.prose blockquote {
+  border-left: 4px solid #e11d48;
+  padding-left: 1rem;
+  font-style: italic;
+  color: #475569; /* slate-600 */
+  margin: 1.5rem 0;
+}
+
+.prose img {
+  border-radius: 0.75rem;
+  margin: 2rem auto;
+  max-width: 100%;
+  height: auto;
+}
+
+/* Dark mode overrides (by media query or .dark class state) */
+@media (prefers-color-scheme: dark) {
+  .prose {
+    color: #e2e8f0; /* slate-200 */
+  }
+  .prose p {
+    color: #cbd5e1; /* slate-300 */
+  }
+  .prose h1, .prose h2, .prose h3, .prose h4 {
+    color: #f1f5f9; /* slate-100 */
+  }
+  .prose strong, .prose b {
+    color: #ffffff;
+  }
+  .prose a {
+    color: #fb7185; /* rose-400 */
+  }
+  .prose a:hover {
+    color: #f43f5e; /* rose-500 */
+  }
+  .prose blockquote {
+    color: #94a3b8; /* slate-400 */
+    border-left-color: #f43f5e;
+  }
+}
+
+/* Specific class-based dark mode rules if system toggles via HTML class */
+html.dark .prose, .dark .prose {
+  color: #e2e8f0; /* slate-200 */
+}
+html.dark .prose p, .dark .prose p {
+  color: #cbd5e1; /* slate-300 */
+}
+html.dark .prose h1, html.dark .prose h2, html.dark .prose h3, html.dark .prose h4,
+.dark .prose h1, .dark .prose h2, .dark .prose h3, .dark .prose h4 {
+  color: #f1f5f9; /* slate-100 */
+}
+html.dark .prose strong, html.dark .prose b,
+.dark .prose strong, .dark .prose b {
+  color: #ffffff;
+}
+html.dark .prose a, .dark .prose a {
+  color: #fb7185; /* rose-400 */
+}
+html.dark .prose a:hover, .dark .prose a:hover {
+  color: #f43f5e; /* rose-500 */
+}
+html.dark .prose blockquote, .dark .prose blockquote {
+  color: #94a3b8; /* slate-400 */
+  border-left-color: #f43f5e;
+}
+
+/* Smooth transitions when switching themes (screen only) */
+@media screen {
+  html, body, header, footer, nav, aside, section, div, p, span, button, a {
+    transition: background-color 0.25s ease-in-out, border-color 0.25s ease-in-out, color 0.25s ease-in-out, fill 0.25s ease-in-out, stroke 0.25s ease-in-out;
+  }
+}
+
+/* Global Print Styles */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 8mm;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    color-adjust: exact !important;
+  }
+
+  html, body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    min-height: auto !important;
+    overflow: visible !important;
+  }
+
+  /* When printing certificate modal or certificate target, hide UI chrome & background */
+  header, footer, nav, aside,
+  [data-visitor-monitor],
+  .print\:hidden {
+    display: none !important;
+  }
+
+  #tonygists-printable-certificate {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 auto !important;
+    padding: 24px !important;
+    box-shadow: none !important;
+    border: 3.5px solid #d97706 !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    page-break-inside: avoid !important;
+  }
+}
+
+/* Live Traffic Feed & Embed Styling */
+.tg-ltf-styled-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  padding: 8px 16px !important;
+  background: rgba(15, 23, 42, 0.85) !important;
+  border: 1px solid rgba(59, 130, 246, 0.4) !important;
+  border-radius: 9999px !important;
+  color: #38bdf8 !important;
+  font-family: var(--font-mono) !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  text-decoration: none !important;
+  transition: all 0.2s ease !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15) !important;
+}
+
+.tg-ltf-styled-badge:hover {
+  background: rgba(15, 23, 42, 1) !important;
+  border-color: #38bdf8 !important;
+  color: #ffffff !important;
+  transform: translateY(-1px) !important;
+}
+
+.tg-ltf-styled-badge::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  background-color: #10b981;
+  border-radius: 50%;
+  box-shadow: 0 0 8px #10b981;
+  animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+
+

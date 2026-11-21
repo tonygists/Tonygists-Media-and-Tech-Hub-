@@ -1,0 +1,1384 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Sparkles,
+  X,
+  Loader2,
+  CheckCircle2,
+  AlertTriangle,
+  Play,
+  StopCircle,
+  RotateCcw,
+  FileEdit,
+  Send,
+  FolderKanban,
+  Plus,
+  Trash2,
+  Wand2,
+  Search,
+  Tags,
+  Check,
+  ShieldCheck,
+  Eye,
+  Clock,
+  Terminal,
+} from 'lucide-react';
+import { BlogCategory, BlogPost, GenerationJob, GenerationJobSettings } from '../../../types';
+import { MASTER_BLOG_CATEGORIES } from '../../../lib/blogAutomation';
+
+interface AiBlogGeneratorModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  posts: BlogPost[];
+  onPostsChanged: () => void | Promise<void>;
+  initialTab?: 'generator' | 'drafts' | 'categories';
+}
+
+const DEFAULT_CATEGORY_OPTIONS = MASTER_BLOG_CATEGORIES.map((c) => c.name);
+
+export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
+  isOpen,
+  onClose,
+  posts,
+  onPostsChanged,
+  initialTab = 'generator',
+}) => {
+  const [activeTab, setActiveTab] = useState<'generator' | 'drafts' | 'categories'>(initialTab);
+  const [categories, setCategories] = useState<BlogCategory[]>([]);
+  const [loadingCategories, setLoadingCategories] = useState(false);
+
+  // Generator Configuration State
+  const [postCount, setPostCount] = useState<number>(1);
+  const [customCountInput, setCustomCountInput] = useState<string>('5');
+  const [isCustomCount, setIsCustomCount] = useState<boolean>(false);
+  const [autoDetectCategory, setAutoDetectCategory] = useState<boolean>(true);
+  const [selectedCategory, setSelectedCategory] = useState<string>('Technology');
+  const [language, setLanguage] = useState<string>('English');
+  const [lengthMode, setLengthMode] = useState<'short' | 'medium' | 'long'>('medium');
+  const [customWordCount, setCustomWordCount] = useState<string>('');
+  const [writingStyle, setWritingStyle] = useState<'journalistic' | 'tutorial' | 'analytical' | 'conversational' | 'newsroom'>('journalistic');
+  const [targetAudience, setTargetAudience] = useState<string>('General readers, tech professionals, and business owners');
+  const [seoLevel, setSeoLevel] = useState<'standard' | 'advanced' | 'maximum'>('advanced');
+  const [topicsText, setTopicsText] = useState<string>('');
+  const [customInstruction, setCustomInstruction] = useState<string>('');
+  const [saveAsDraft, setSaveAsDraft] = useState<boolean>(true);
+
+  // Generation Runtime State
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [activeJob, setActiveJob] = useState<GenerationJob | null>(null);
+  const [showTerminalLogs, setShowTerminalLogs] = useState<boolean>(false);
+  const [statusNotice, setStatusNotice] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+
+  // Draft Review & Edit State
+  const [draftSearch, setDraftSearch] = useState<string>('');
+  const [draftCategoryFilter, setDraftCategoryFilter] = useState<string>('all');
+  const [selectedDraftIds, setSelectedDraftIds] = useState<Set<string>>(new Set());
+  const [editingDraft, setEditingDraft] = useState<BlogPost | null>(null);
+  const [isPublishingId, setIsPublishingId] = useState<string | null>(null);
+  const [isBulkPublishing, setIsBulkPublishing] = useState<boolean>(false);
+  const [isDetectingCat, setIsDetectingCat] = useState<boolean>(false);
+
+  // Category CRUD & Reassignment State
+  const [newCatName, setNewCatName] = useState<string>('');
+  const [newCatDesc, setNewCatDesc] = useState<string>('');
+  const [newCatKeywords, setNewCatKeywords] = useState<string>('');
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
+  const [editCatName, setEditCatName] = useState<string>('');
+  const [editCatDesc, setEditCatDesc] = useState<string>('');
+  const [editCatKeywords, setEditCatKeywords] = useState<string>('');
+  const [reassignFromCat, setReassignFromCat] = useState<string>('');
+  const [reassignToCat, setReassignToCat] = useState<string>('Technology');
+  const [isCategorySaving, setIsCategorySaving] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(initialTab);
+      loadCategories();
+      loadActiveJob();
+    }
+  }, [isOpen, initialTab]);
+
+  // Poll running generation job
+  useEffect(() => {
+    if (!isOpen || !activeJob || (activeJob.status !== 'running' && (activeJob.status as string) !== 'generating')) {
+      return;
+    }
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch(`/api/admin/blog/jobs/${encodeURIComponent(activeJob.jobId)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data?.success && data.job) {
+          setActiveJob(data.job);
+          if (data.job.status === 'completed') {
+            await onPostsChanged();
+            setStatusNotice({
+              type: 'success',
+              message: `Completed generating ${data.job.completed} article(s). Switch to "Review & Publish Drafts" to inspect and publish.`,
+            });
+          } else if (data.job.completed > 0) {
+            await onPostsChanged();
+          }
+        }
+      } catch {
+        // Ignore transient polling error
+      }
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [isOpen, activeJob?.jobId, activeJob?.status]);
+
+  const loadCategories = async () => {
+    setLoadingCategories(true);
+    try {
+      const res = await fetch('/api/blog/categories');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.categories)) {
+          setCategories(data.categories);
+        }
+      }
+    } catch {
+      // fallback silently to master categories
+    } finally {
+      setLoadingCategories(false);
+    }
+  };
+
+  const loadActiveJob = async () => {
+    try {
+      const res = await fetch('/api/admin/blog/jobs/active');
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success && data.job) {
+          setActiveJob(data.job);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const allCategoryNames = useMemo(() => {
+    const names = new Set<string>(DEFAULT_CATEGORY_OPTIONS);
+    categories.forEach((c) => {
+      if (c?.name) names.add(c.name);
+    });
+    posts.forEach((p) => {
+      if (p?.category) names.add(p.category);
+    });
+    return Array.from(names);
+  }, [categories, posts]);
+
+  const draftPosts = useMemo(() => {
+    return posts.filter((p) => {
+      if (!p || p.status === 'deleted') return false;
+      const isDraft = p.status === 'draft' || p.published === false;
+      if (!isDraft) return false;
+      if (draftCategoryFilter !== 'all' && String(p.category || '').toLowerCase() !== draftCategoryFilter.toLowerCase()) {
+        return false;
+      }
+      if (draftSearch.trim()) {
+        const q = draftSearch.toLowerCase();
+        return (
+          (p.title || '').toLowerCase().includes(q) ||
+          (p.category || '').toLowerCase().includes(q) ||
+          (p.slug || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [posts, draftSearch, draftCategoryFilter]);
+
+  const effectiveCount = isCustomCount
+    ? Math.max(1, Math.min(100, parseInt(customCountInput || '1', 10) || 1))
+    : postCount;
+
+  const handleStartGeneration = async () => {
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    setStatusNotice(null);
+
+    const parsedTopics = topicsText
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    const payload: Partial<GenerationJobSettings> & { count: number } = {
+      count: effectiveCount,
+      category: autoDetectCategory ? 'auto' : selectedCategory,
+      autoDetectCategory,
+      language,
+      length: lengthMode,
+      wordCountTarget: customWordCount ? parseInt(customWordCount, 10) || undefined : undefined,
+      style: writingStyle,
+      targetAudience,
+      seoLevel,
+      topics: parsedTopics.length > 0 ? parsedTopics : undefined,
+      customInstruction: customInstruction.trim() || undefined,
+      saveAsDraft,
+    };
+
+    try {
+      if (effectiveCount === 1) {
+        setStatusNotice({ type: 'info', message: 'Generating fact-checked article with AI...' });
+        const res = await fetch('/api/admin/blog/generate-single', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...payload,
+            topic: parsedTopics[0],
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success || !data.post) {
+          throw new Error(data.error || 'Failed to generate post');
+        }
+        await onPostsChanged();
+        setEditingDraft(data.post);
+        setActiveTab('drafts');
+        setStatusNotice({
+          type: 'success',
+          message: `Generated draft "${data.post.title}" (${data.post.category}). Review and edit below before publishing.`,
+        });
+      } else {
+        const res = await fetch('/api/admin/blog/jobs/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success || !data.job) {
+          throw new Error(data.error || 'Failed to start AI generation job');
+        }
+        setActiveJob(data.job);
+        setShowTerminalLogs(true);
+        setStatusNotice({
+          type: 'info',
+          message: `Background AI generation started for ${data.job.total} articles (${saveAsDraft ? 'Saved as Drafts for Review' : 'Auto-Publish'}).`,
+        });
+        if (data.job.status === 'completed') {
+          await onPostsChanged();
+        }
+      }
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'AI generation failed' });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleJobAction = async (action: 'cancel' | 'resume' | 'retry-failed') => {
+    if (!activeJob) return;
+    try {
+      const res = await fetch(`/api/admin/blog/jobs/${encodeURIComponent(activeJob.jobId)}/${action}`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (data?.success && data.job) {
+        setActiveJob(data.job);
+      }
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || `Failed to ${action} job` });
+    }
+  };
+
+  const handlePublishDraft = async (post: BlogPost) => {
+    setIsPublishingId(post.id);
+    try {
+      const res = await fetch(`/api/admin/blog/posts/${encodeURIComponent(post.id)}/publish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: post.title,
+          slug: post.slug,
+          category: post.category,
+          summary: post.summary,
+          content: post.content,
+          metaTitle: post.metaTitle,
+          metaDescription: post.metaDescription,
+          seoKeywords: post.seoKeywords,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Publish failed');
+      }
+      if (editingDraft?.id === post.id) {
+        setEditingDraft(null);
+      }
+      setStatusNotice({ type: 'success', message: `Published "${post.title}" to the live website!` });
+      await onPostsChanged();
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Failed to publish draft' });
+    } finally {
+      setIsPublishingId(null);
+    }
+  };
+
+  const handleSaveDraftEdits = async (post: BlogPost, publishAfterSave: boolean = false) => {
+    setIsPublishingId(post.id);
+    try {
+      if (publishAfterSave) {
+        await handlePublishDraft(post);
+        return;
+      }
+      const res = await fetch('/api/blog/save-post', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...post,
+          status: 'draft',
+          published: false,
+          updatedAt: new Date().toISOString(),
+        }),
+      });
+      if (!res.ok) {
+        throw new Error('Failed to save draft changes');
+      }
+      setEditingDraft(null);
+      setStatusNotice({ type: 'success', message: `Saved draft changes for "${post.title}".` });
+      await onPostsChanged();
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Failed to save draft' });
+    } finally {
+      setIsPublishingId(null);
+    }
+  };
+
+  const handleBulkPublishDrafts = async () => {
+    if (selectedDraftIds.size === 0) return;
+    setIsBulkPublishing(true);
+    let published = 0;
+    try {
+      for (const id of Array.from(selectedDraftIds)) {
+        const res = await fetch(`/api/admin/blog/posts/${encodeURIComponent(String(id))}/publish`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        if (res.ok) published++;
+      }
+      setSelectedDraftIds(new Set());
+      setStatusNotice({ type: 'success', message: `Approved & published ${published} draft article(s).` });
+      await onPostsChanged();
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Bulk publish error' });
+    } finally {
+      setIsBulkPublishing(false);
+    }
+  };
+
+  const handleAutoDetectDraftCategory = async () => {
+    if (!editingDraft) return;
+    setIsDetectingCat(true);
+    try {
+      const res = await fetch('/api/admin/blog/classify-category', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: editingDraft.title,
+          content: editingDraft.content,
+        }),
+      });
+      const data = await res.json();
+      if (data?.success && data.category) {
+        setEditingDraft({ ...editingDraft, category: data.category });
+        setStatusNotice({
+          type: 'info',
+          message: `AI detected category: ${data.category} (${Math.round((data.confidence || 0.7) * 100)}% confidence — ${data.reason || ''}).`,
+        });
+      }
+    } catch {
+      // ignore
+    } finally {
+      setIsDetectingCat(false);
+    }
+  };
+
+  const handleCreateCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCatName.trim()) return;
+    setIsCategorySaving(true);
+    try {
+      const res = await fetch('/api/admin/blog/categories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: newCatName.trim(),
+          description: newCatDesc.trim(),
+          keywords: newCatKeywords.split(',').map((k) => k.trim()).filter(Boolean),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to add category');
+      setCategories(data.categories || []);
+      setNewCatName('');
+      setNewCatDesc('');
+      setNewCatKeywords('');
+      setStatusNotice({ type: 'success', message: `Category "${newCatName.trim()}" saved.` });
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Could not create category' });
+    } finally {
+      setIsCategorySaving(false);
+    }
+  };
+
+  const handleSaveCategoryEdit = async (id: string) => {
+    if (!editCatName.trim()) return;
+    setIsCategorySaving(true);
+    try {
+      const res = await fetch(`/api/admin/blog/categories/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: editCatName.trim(),
+          description: editCatDesc.trim(),
+          keywords: editCatKeywords.split(',').map((k) => k.trim()).filter(Boolean),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update category');
+      setCategories(data.categories || []);
+      setEditingCatId(null);
+      await onPostsChanged();
+      setStatusNotice({ type: 'success', message: `Category updated cleanly.` });
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Update failed' });
+    } finally {
+      setIsCategorySaving(false);
+    }
+  };
+
+  const handleDeleteCategory = async (cat: BlogCategory) => {
+    if (!confirm(`Delete category "${cat.name}"? Existing articles will be safely reassigned to "General News".`)) return;
+    try {
+      const res = await fetch(`/api/admin/blog/categories/${encodeURIComponent(cat.id)}?reassignTo=General%20News`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (data?.success) {
+        setCategories(data.categories || []);
+        await onPostsChanged();
+        setStatusNotice({ type: 'success', message: `Deleted category "${cat.name}". Affected articles reassigned.` });
+      }
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Failed to delete category' });
+    }
+  };
+
+  const handleBulkReassignCategory = async () => {
+    if (!reassignFromCat || !reassignToCat || reassignFromCat === reassignToCat) return;
+    const matchingIds = posts
+      .filter((p) => String(p.category || '').toLowerCase() === reassignFromCat.toLowerCase())
+      .map((p) => p.id);
+    if (matchingIds.length === 0) {
+      setStatusNotice({ type: 'info', message: `No articles currently assigned to "${reassignFromCat}".` });
+      return;
+    }
+    setIsCategorySaving(true);
+    try {
+      const res = await fetch('/api/admin/blog/posts/reassign-category', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ postIds: matchingIds, category: reassignToCat }),
+      });
+      const data = await res.json();
+      if (data?.success) {
+        await onPostsChanged();
+        await loadCategories();
+        setStatusNotice({
+          type: 'success',
+          message: `Reassigned ${data.updatedCount || matchingIds.length} article(s) from "${reassignFromCat}" to "${reassignToCat}".`,
+        });
+      }
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Reassignment failed' });
+    } finally {
+      setIsCategorySaving(false);
+    }
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-5">
+      <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl text-slate-100">
+        {/* Top Modal Header */}
+        <div className="flex items-center justify-between px-5 py-4 bg-slate-950/90 border-b border-slate-800 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-rose-600 to-indigo-600 flex items-center justify-center shadow-lg shrink-0">
+              <Sparkles className="w-5 h-5 text-white" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-display font-bold text-white truncate">
+                AI Blog Automation Studio
+              </h2>
+              <p className="text-[11px] text-slate-400 truncate">
+                AdSense-compliant, fact-checked AI generation • Draft review workflow • Category manager
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Navigation Tabs */}
+        <div className="flex flex-wrap items-center gap-2 px-5 py-3 bg-slate-950/50 border-b border-slate-800 shrink-0 text-xs font-bold">
+          <button
+            type="button"
+            onClick={() => setActiveTab('generator')}
+            className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition cursor-pointer ${
+              activeTab === 'generator'
+                ? 'bg-rose-600 text-white shadow'
+                : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+            }`}
+          >
+            <Wand2 className="w-3.5 h-3.5" />
+            <span>AI Generator &amp; Settings</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('drafts')}
+            className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition cursor-pointer ${
+              activeTab === 'drafts'
+                ? 'bg-rose-600 text-white shadow'
+                : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+            }`}
+          >
+            <FileEdit className="w-3.5 h-3.5" />
+            <span>Review &amp; Publish Drafts</span>
+            <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-mono text-[10px]">
+              {posts.filter((p) => p.status !== 'deleted' && (p.status === 'draft' || p.published === false)).length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('categories')}
+            className={`px-3.5 py-2 rounded-xl flex items-center gap-2 transition cursor-pointer ${
+              activeTab === 'categories'
+                ? 'bg-rose-600 text-white shadow'
+                : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+            }`}
+          >
+            <FolderKanban className="w-3.5 h-3.5" />
+            <span>Categories Manager</span>
+            <span className="px-1.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 font-mono text-[10px]">
+              {allCategoryNames.length}
+            </span>
+          </button>
+        </div>
+
+        {/* Status Toast */}
+        {statusNotice && (
+          <div
+            className={`mx-5 mt-3 px-4 py-2.5 rounded-xl text-xs font-medium flex items-center justify-between gap-3 border shrink-0 ${
+              statusNotice.type === 'success'
+                ? 'bg-emerald-950/60 border-emerald-500/30 text-emerald-300'
+                : statusNotice.type === 'error'
+                ? 'bg-rose-950/60 border-rose-500/30 text-rose-300'
+                : 'bg-indigo-950/60 border-indigo-500/30 text-indigo-200'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {statusNotice.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              ) : statusNotice.type === 'error' ? (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              ) : (
+                <Sparkles className="w-4 h-4 shrink-0" />
+              )}
+              <span>{statusNotice.message}</span>
+            </div>
+            <button type="button" onClick={() => setStatusNotice(null)} className="opacity-70 hover:opacity-100 cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Scrollable Workspace Body */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {/* ============================================================== */}
+          {/* TAB 1: AI GENERATOR & SETTINGS */}
+          {/* ============================================================== */}
+          {activeTab === 'generator' && (
+            <div className="space-y-5">
+              {/* Post Count Presets */}
+              <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-300">
+                  1. Number of Articles to Generate
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  {[1, 10, 20, 30].map((num) => (
+                    <button
+                      key={num}
+                      type="button"
+                      onClick={() => {
+                        setIsCustomCount(false);
+                        setPostCount(num);
+                      }}
+                      className={`px-4 py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                        !isCustomCount && postCount === num
+                          ? 'bg-rose-600 border-rose-500 text-white shadow-md'
+                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      Generate {num} {num === 1 ? 'Post' : 'Posts'}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setIsCustomCount(true)}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                      isCustomCount
+                        ? 'bg-indigo-600 border-indigo-500 text-white shadow-md'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    Custom Number
+                  </button>
+
+                  {isCustomCount && (
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={customCountInput}
+                        onChange={(e) => setCustomCountInput(e.target.value)}
+                        className="w-24 px-3 py-2 rounded-xl bg-slate-900 border border-indigo-500 text-xs font-mono text-white focus:outline-none"
+                        placeholder="1-100"
+                      />
+                      <span className="text-[11px] text-slate-400">posts (max 100)</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* AI Settings Grid */}
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 p-4 rounded-2xl bg-slate-950 border border-slate-800 text-xs">
+                {/* Category Detection */}
+                <div className="space-y-1.5">
+                  <label className="font-bold text-slate-300 flex items-center justify-between">
+                    <span>Category Assignment</span>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-indigo-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoDetectCategory}
+                        onChange={(e) => setAutoDetectCategory(e.target.checked)}
+                        className="rounded text-rose-600"
+                      />
+                      <span>Auto-Detect by AI</span>
+                    </label>
+                  </label>
+                  <select
+                    disabled={autoDetectCategory}
+                    value={selectedCategory}
+                    onChange={(e) => setSelectedCategory(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white disabled:opacity-50"
+                  >
+                    {allCategoryNames.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Language */}
+                <div className="space-y-1.5">
+                  <label className="font-bold text-slate-300 block">Language</label>
+                  <select
+                    value={language}
+                    onChange={(e) => setLanguage(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                  >
+                    <option value="English">English (International)</option>
+                    <option value="English (Nigerian Editorial)">English (Nigerian Editorial)</option>
+                    <option value="French">French</option>
+                    <option value="Spanish">Spanish</option>
+                    <option value="Portuguese">Portuguese</option>
+                    <option value="Arabic">Arabic</option>
+                  </select>
+                </div>
+
+                {/* Length & Custom Words */}
+                <div className="space-y-1.5">
+                  <label className="font-bold text-slate-300 block">Article Length</label>
+                  <div className="flex gap-2">
+                    <select
+                      value={lengthMode}
+                      onChange={(e) => setLengthMode(e.target.value as any)}
+                      className="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                    >
+                      <option value="short">Short (450–650 words)</option>
+                      <option value="medium">Medium (800–1,150 words)</option>
+                      <option value="long">Long-Form (1,300–1,700 words)</option>
+                    </select>
+                    <input
+                      type="number"
+                      min={250}
+                      max={4000}
+                      value={customWordCount}
+                      onChange={(e) => setCustomWordCount(e.target.value)}
+                      placeholder="Words"
+                      className="w-20 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white font-mono"
+                      title="Optional exact target word count"
+                    />
+                  </div>
+                </div>
+
+                {/* Writing Style */}
+                <div className="space-y-1.5">
+                  <label className="font-bold text-slate-300 block">Writing Style / Tone</label>
+                  <select
+                    value={writingStyle}
+                    onChange={(e) => setWritingStyle(e.target.value as any)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                  >
+                    <option value="journalistic">Journalistic &amp; Editorial</option>
+                    <option value="tutorial">Step-by-Step Practical Guide</option>
+                    <option value="analytical">Deep-Dive Analytical</option>
+                    <option value="newsroom">Newsroom Dispatch</option>
+                    <option value="conversational">Reader-Friendly Conversational</option>
+                  </select>
+                </div>
+
+                {/* Target Audience */}
+                <div className="space-y-1.5">
+                  <label className="font-bold text-slate-300 block">Target Audience</label>
+                  <input
+                    type="text"
+                    value={targetAudience}
+                    onChange={(e) => setTargetAudience(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                    placeholder="e.g. Developers, students, Nigerian SMEs"
+                  />
+                </div>
+
+                {/* SEO Level */}
+                <div className="space-y-1.5">
+                  <label className="font-bold text-slate-300 block">SEO Optimization Level</label>
+                  <select
+                    value={seoLevel}
+                    onChange={(e) => setSeoLevel(e.target.value as any)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                  >
+                    <option value="standard">Standard SEO</option>
+                    <option value="advanced">Advanced (Meta + Slugs + Keywords)</option>
+                    <option value="maximum">Maximum Search Intent Coverage</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Topics & Editorial Prompt */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div className="space-y-1.5">
+                  <label className="font-bold text-slate-300 block">
+                    Optional Topic Queue (one topic per line; AI auto-curates remaining)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={topicsText}
+                    onChange={(e) => setTopicsText(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                    placeholder="Leave blank for automatic diverse category topics, or list topics line-by-line..."
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="font-bold text-slate-300 block">
+                    Additional Editorial Guidelines (Optional)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={customInstruction}
+                    onChange={(e) => setCustomInstruction(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                    placeholder="E.g. Include practical steps for Nigerian small businesses, keep headings concise..."
+                  />
+                </div>
+              </div>
+
+              {/* Draft & AdSense Compliance Box + Action Button */}
+              <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1 text-xs">
+                  <label className="flex items-center gap-2 font-bold text-emerald-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={saveAsDraft}
+                      onChange={(e) => setSaveAsDraft(e.target.checked)}
+                      className="rounded text-rose-600"
+                    />
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Save generated articles as Drafts for admin review (Recommended)</span>
+                  </label>
+                  <p className="text-[11px] text-slate-400 pl-6">
+                    Fact-checked editorial mode: avoids duplicate slugs/titles, never fabricates quotes or stats, and initializes genuine views at 0.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={handleStartGeneration}
+                  className="px-6 py-3 rounded-xl bg-gradient-to-r from-rose-600 to-indigo-600 hover:from-rose-500 hover:to-indigo-500 text-white font-bold text-xs shadow-lg flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                  <span>
+                    {isSubmitting
+                      ? 'Starting AI Generator...'
+                      : `Generate ${effectiveCount} ${effectiveCount === 1 ? 'Article' : 'Articles'}`}
+                  </span>
+                </button>
+              </div>
+
+              {/* Active Background Generation Progress */}
+              {activeJob && (
+                <div className="p-4 rounded-2xl bg-slate-950 border border-indigo-500/30 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      {activeJob.status === 'running' ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+                      ) : activeJob.status === 'completed' ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                      ) : (
+                        <Clock className="w-4 h-4 text-amber-400" />
+                      )}
+                      <div>
+                        <p className="font-bold text-white">
+                          Background Queue ({activeJob.completed}/{activeJob.total} completed • {activeJob.failed} failed)
+                        </p>
+                        <p className="text-[11px] text-slate-400 font-mono">
+                          Status: {activeJob.status.toUpperCase()} • {activeJob.currentTitle}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {activeJob.status === 'running' ? (
+                        <button
+                          type="button"
+                          onClick={() => handleJobAction('cancel')}
+                          className="px-3 py-1.5 rounded-lg bg-rose-600/20 border border-rose-500/40 text-rose-300 font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <StopCircle className="w-3.5 h-3.5" />
+                          <span>Pause/Cancel</span>
+                        </button>
+                      ) : activeJob.status !== 'completed' ? (
+                        <button
+                          type="button"
+                          onClick={() => handleJobAction('resume')}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          <span>Resume</span>
+                        </button>
+                      ) : null}
+
+                      {activeJob.failed > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleJobAction('retry-failed')}
+                          className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Retry Failed</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => setShowTerminalLogs((prev) => !prev)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                        <span>Logs ({activeJob.logs?.length || 0})</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Progress Bar */}
+                  <div className="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-rose-500 via-indigo-500 to-emerald-500 transition-all duration-300"
+                      style={{
+                        width: `${Math.min(100, Math.round((activeJob.completed / Math.max(1, activeJob.total)) * 100))}%`,
+                      }}
+                    />
+                  </div>
+
+                  {showTerminalLogs && activeJob.logs && activeJob.logs.length > 0 && (
+                    <div className="max-h-40 overflow-y-auto p-3 rounded-xl bg-slate-900 border border-slate-800 font-mono text-[11px] space-y-1">
+                      {activeJob.logs.slice(-40).map((log) => (
+                        <div
+                          key={log.id}
+                          className={
+                            log.type === 'success'
+                              ? 'text-emerald-400'
+                              : log.type === 'error'
+                              ? 'text-rose-400'
+                              : log.type === 'warn'
+                              ? 'text-amber-400'
+                              : 'text-slate-300'
+                          }
+                        >
+                          [{new Date(log.timestamp).toLocaleTimeString()}] {log.message}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* TAB 2: REVIEW & PUBLISH DRAFTS */}
+          {/* ============================================================== */}
+          {activeTab === 'drafts' && (
+            <div className="space-y-4 text-xs">
+              {editingDraft ? (
+                <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                    <h3 className="font-bold text-white text-sm flex items-center gap-2">
+                      <FileEdit className="w-4 h-4 text-amber-400" />
+                      <span>Review &amp; Edit Draft Before Publication</span>
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setEditingDraft(null)}
+                      className="px-3 py-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      Back to Drafts
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="font-bold text-slate-300">Title</label>
+                      <input
+                        type="text"
+                        value={editingDraft.title}
+                        onChange={(e) => setEditingDraft({ ...editingDraft, title: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="font-bold text-slate-300">URL Slug</label>
+                      <input
+                        type="text"
+                        value={editingDraft.slug}
+                        onChange={(e) => setEditingDraft({ ...editingDraft, slug: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-rose-300 font-mono"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="font-bold text-slate-300 flex items-center justify-between">
+                        <span>Category</span>
+                        <button
+                          type="button"
+                          onClick={handleAutoDetectDraftCategory}
+                          disabled={isDetectingCat}
+                          className="text-[11px] text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          <Wand2 className="w-3 h-3" />
+                          <span>{isDetectingCat ? 'Detecting...' : 'AI Detect Category'}</span>
+                        </button>
+                      </label>
+                      <select
+                        value={editingDraft.category || 'Technology'}
+                        onChange={(e) => setEditingDraft({ ...editingDraft, category: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                      >
+                        {allCategoryNames.map((cat) => (
+                          <option key={cat} value={cat}>
+                            {cat}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="font-bold text-slate-300">SEO Keywords</label>
+                      <input
+                        type="text"
+                        value={editingDraft.seoKeywords || (editingDraft.tags || []).join(', ')}
+                        onChange={(e) => setEditingDraft({ ...editingDraft, seoKeywords: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="font-bold text-slate-300">SEO Meta Title</label>
+                      <input
+                        type="text"
+                        value={editingDraft.metaTitle || editingDraft.title}
+                        onChange={(e) => setEditingDraft({ ...editingDraft, metaTitle: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="font-bold text-slate-300">SEO Meta Description</label>
+                      <input
+                        type="text"
+                        value={editingDraft.metaDescription || editingDraft.summary || ''}
+                        onChange={(e) => setEditingDraft({ ...editingDraft, metaDescription: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="font-bold text-slate-300">Excerpt / Summary</label>
+                    <textarea
+                      rows={2}
+                      value={editingDraft.summary || ''}
+                      onChange={(e) => setEditingDraft({ ...editingDraft, summary: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="font-bold text-slate-300">Article Body (HTML)</label>
+                    <textarea
+                      rows={10}
+                      value={editingDraft.content || ''}
+                      onChange={(e) => setEditingDraft({ ...editingDraft, content: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-indigo-200 font-mono"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                    <button
+                      type="button"
+                      disabled={isPublishingId === editingDraft.id}
+                      onClick={() => handleSaveDraftEdits(editingDraft, false)}
+                      className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold cursor-pointer"
+                    >
+                      Save Draft Changes
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isPublishingId === editingDraft.id}
+                      onClick={() => handleSaveDraftEdits(editingDraft, true)}
+                      className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Approve &amp; Publish Live</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* Draft Filter & Bulk Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-2xl bg-slate-950 border border-slate-800">
+                    <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
+                      <div className="relative flex-1 min-w-[180px]">
+                        <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+                        <input
+                          type="text"
+                          value={draftSearch}
+                          onChange={(e) => setDraftSearch(e.target.value)}
+                          placeholder="Search drafts..."
+                          className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                        />
+                      </div>
+                      <select
+                        value={draftCategoryFilter}
+                        onChange={(e) => setDraftCategoryFilter(e.target.value)}
+                        className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                      >
+                        <option value="all">All Categories</option>
+                        {allCategoryNames.map((cat) => (
+                          <option key={cat} value={cat}>
+                            {cat}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {selectedDraftIds.size > 0 && (
+                      <button
+                        type="button"
+                        disabled={isBulkPublishing}
+                        onClick={handleBulkPublishDrafts}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>
+                          {isBulkPublishing ? 'Publishing...' : `Approve & Publish Selected (${selectedDraftIds.size})`}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {draftPosts.length === 0 ? (
+                    <div className="p-10 text-center rounded-2xl bg-slate-950 border border-slate-800 text-slate-400">
+                      No draft articles found. Generate articles in the AI Generator tab to review them here.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {draftPosts.map((post) => {
+                        const checked = selectedDraftIds.has(post.id);
+                        return (
+                          <div
+                            key={post.id}
+                            className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <div className="flex items-start gap-3 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  setSelectedDraftIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(post.id)) next.delete(post.id);
+                                    else next.add(post.id);
+                                    return next;
+                                  });
+                                }}
+                                className="mt-1 rounded text-rose-600 cursor-pointer"
+                              />
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-mono text-[10px] font-bold uppercase">
+                                    DRAFT
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono text-[10px] font-bold">
+                                    {post.category || 'Technology'}
+                                  </span>
+                                  {post.aiGenerated && (
+                                    <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 font-mono text-[10px]">
+                                      AI ({post.aiProvider || 'ai'})
+                                    </span>
+                                  )}
+                                  <span className="text-[10px] text-slate-500 font-mono">
+                                    {post.readingTime || '4 min read'}
+                                  </span>
+                                </div>
+                                <p className="font-bold text-white text-sm line-clamp-1">{post.title}</p>
+                                <p className="text-[11px] text-slate-400 line-clamp-1">{post.summary}</p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                              <button
+                                type="button"
+                                onClick={() => setEditingDraft(post)}
+                                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Review &amp; Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isPublishingId === post.id}
+                                onClick={() => handlePublishDraft(post)}
+                                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 cursor-pointer"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>{isPublishingId === post.id ? 'Publishing...' : 'Publish'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* TAB 3: CATEGORIES MANAGER */}
+          {/* ============================================================== */}
+          {activeTab === 'categories' && (
+            <div className="space-y-5 text-xs">
+              {/* Create New Category */}
+              <form onSubmit={handleCreateCategory} className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
+                <h3 className="font-bold text-white flex items-center gap-2">
+                  <Plus className="w-4 h-4 text-rose-500" />
+                  <span>Create Blog Category</span>
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <input
+                    type="text"
+                    required
+                    value={newCatName}
+                    onChange={(e) => setNewCatName(e.target.value)}
+                    placeholder="Category name (e.g. Cybersecurity)"
+                    className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                  />
+                  <input
+                    type="text"
+                    value={newCatKeywords}
+                    onChange={(e) => setNewCatKeywords(e.target.value)}
+                    placeholder="AI detection keywords (comma-separated)"
+                    className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                  />
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newCatDesc}
+                      onChange={(e) => setNewCatDesc(e.target.value)}
+                      placeholder="Short description"
+                      className="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isCategorySaving}
+                      className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer shrink-0"
+                    >
+                      Add
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {/* Bulk Reassign Categories Tool */}
+              <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 flex flex-wrap items-center gap-3">
+                <Tags className="w-4 h-4 text-indigo-400 shrink-0" />
+                <span className="font-bold text-slate-200">Bulk Reassign Posts:</span>
+                <select
+                  value={reassignFromCat}
+                  onChange={(e) => setReassignFromCat(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                >
+                  <option value="">Select source category...</option>
+                  {allCategoryNames.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-slate-500">→</span>
+                <select
+                  value={reassignToCat}
+                  onChange={(e) => setReassignToCat(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-white"
+                >
+                  {allCategoryNames.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={isCategorySaving || !reassignFromCat || reassignFromCat === reassignToCat}
+                  onClick={handleBulkReassignCategory}
+                  className="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-bold cursor-pointer"
+                >
+                  Reassign Articles
+                </button>
+              </div>
+
+              {/* Categories Directory */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {loadingCategories ? (
+                  <div className="col-span-2 py-8 text-center text-slate-400">Loading categories...</div>
+                ) : (
+                  categories.map((cat) => (
+                    <div key={cat.id} className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
+                      {editingCatId === cat.id ? (
+                        <div className="space-y-2">
+                          <input
+                            type="text"
+                            value={editCatName}
+                            onChange={(e) => setEditCatName(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-bold"
+                          />
+                          <input
+                            type="text"
+                            value={editCatDesc}
+                            onChange={(e) => setEditCatDesc(e.target.value)}
+                            placeholder="Description"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-300"
+                          />
+                          <input
+                            type="text"
+                            value={editCatKeywords}
+                            onChange={(e) => setEditCatKeywords(e.target.value)}
+                            placeholder="Comma-separated keywords"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-300"
+                          />
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditingCatId(null)}
+                              className="px-3 py-1 rounded-lg bg-slate-800 text-slate-300 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSaveCategoryEdit(cat.id)}
+                              className="px-3 py-1 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <span className="font-bold text-white text-sm">{cat.name}</span>
+                                <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-800 font-mono text-[10px] text-slate-400">
+                                  {cat.postCount ?? posts.filter((p) => p.category === cat.name).length} posts
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-400 mt-0.5">{cat.description}</p>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingCatId(cat.id);
+                                  setEditCatName(cat.name);
+                                  setEditCatDesc(cat.description || '');
+                                  setEditCatKeywords((cat.keywords || []).join(', '));
+                                }}
+                                className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 cursor-pointer"
+                                title="Edit Category"
+                              >
+                                <FileEdit className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCategory(cat)}
+                                className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-600 text-slate-400 hover:text-white cursor-pointer"
+                                title="Delete Category"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          {Array.isArray(cat.keywords) && cat.keywords.length > 0 && (
+                            <p className="text-[10px] font-mono text-indigo-300/80 truncate">
+                              Keywords: {cat.keywords.join(', ')}
+                            </p>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,6582 @@
+/**
+ * CLOUDFLARE WORKERS PRODUCTION ENTRY POINT
+ * Tonygists Media and Tech Hub (https://tonygists.name.ng)
+ * 
+ * Native Cloudflare Worker running on the edge:
+ * - DB: Cloudflare D1 Database binding (c5266635-b0e9-47bf-b422-e3b1326e0eb9)
+ * - R2_BUCKET: Cloudflare R2 Object Storage binding
+ * - ASSETS: Cloudflare Static Assets binding
+ */
+
+import { AUTHORITATIVE_COPYRIGHT_RECORDS } from './src/data/authoritativeCopyright';
+import { AUTHORITATIVE_HTML_SNIPPETS } from './src/data/authoritativeHtmlSnippets';
+import { BACKUP_SUBSCRIBERS_SNAPSHOT, BACKUP_UNSUBSCRIBED_EMAILS } from './src/data/backupSubscribersSnapshot';
+import { validateAndBuildHtmlSnippetSave } from './src/lib/htmlSnippetStore';
+import {
+  parseSpecificEmailList,
+  recomputeBroadcastCounters,
+  recomputeBatchCounters,
+  mapResendWebhookEvent,
+  verifyResendWebhookSignatureWeb
+} from './src/lib/newsletterHelpers';
+
+const WORKER_ADMIN_EMAILS = new Set([
+  'tonygists@gmail.com',
+  'tonygiststv@gmail.com',
+  'tonygists@tonygists.name.ng',
+  'tonygiststv@tonygistsmail.name.ng'
+]);
+
+const STRICT_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isValidEmailStrict(email: string): boolean {
+  if (!email || typeof email !== 'string') return false;
+  const clean = email.trim().toLowerCase();
+  return clean.length >= 5 && clean.length <= 150 && STRICT_EMAIL_REGEX.test(clean);
+}
+
+function isSyntheticPlaceholderSubscriber(sub: any): boolean {
+  if (!sub || typeof sub !== 'object') return true;
+  const email = String(sub.email || '').trim().toLowerCase();
+  const id = String(sub.id || '').trim().toLowerCase();
+  if (/^sub_\d+_example_com$/i.test(id)) return true;
+  if (!email) return true;
+  if (/^(subscriber_\d+|sub_\d+|user_\d+|demo_\d+|sample_\d+|fake_\d+|test_subscriber_lock|brandnew|test_[a-z0-9_]+)@example\.com$/i.test(email)) {
+    return true;
+  }
+  return false;
+}
+
+function decodeJwtPayloadUnsafe(token: string): Record<string, any> | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const jsonStr = atob(padded);
+    return JSON.parse(jsonStr);
+  } catch {
+    return null;
+  }
+}
+
+function getAuthorizedWorkerAdmin(request: Request, env: Env): { isAdmin: boolean; actor: string } {
+  const configuredKey = (env.APPSTORE_SYNC_API_KEY || 'tonygists_appstore_sync_secret_2026').trim();
+  const apiKeyHeader = (request.headers.get('X-AppStore-API-Key') || request.headers.get('x-api-key') || '').trim();
+  if (apiKeyHeader && apiKeyHeader === configuredKey) {
+    return { isAdmin: true, actor: 'api_key_admin' };
+  }
+
+  const adminEmails = new Set(WORKER_ADMIN_EMAILS);
+  if (env.ADMIN_EMAIL) {
+    adminEmails.add(env.ADMIN_EMAIL.trim().toLowerCase());
+  }
+
+  const adminEmailHeader = (request.headers.get('X-Admin-Email') || request.headers.get('x-admin-email') || '').trim().toLowerCase();
+  if (adminEmailHeader && adminEmails.has(adminEmailHeader)) {
+    return { isAdmin: true, actor: adminEmailHeader };
+  }
+
+  const authHeader = (request.headers.get('Authorization') || '').trim();
+  if (authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (!token || token.includes('unauthorized_token')) return { isAdmin: false, actor: '' };
+    if (token === configuredKey) return { isAdmin: true, actor: 'bearer_api_key_admin' };
+    const payload = decodeJwtPayloadUnsafe(token);
+    if (payload && typeof payload.email === 'string' && adminEmails.has(payload.email.trim().toLowerCase())) {
+      const notExpired = !payload.exp || (Number(payload.exp) * 1000 > Date.now() - 60000);
+      const validAud = !payload.aud || payload.aud === 'tonygists-media-and-tech-aa176';
+      if (notExpired && validAud) return { isAdmin: true, actor: payload.email.trim().toLowerCase() };
+    }
+  }
+
+  return { isAdmin: false, actor: '' };
+}
+
+function isAuthorizedWorkerAdmin(request: Request, env: Env): boolean {
+  return getAuthorizedWorkerAdmin(request, env).isAdmin;
+}
+import {
+  handleWorkerBlogAutomationRoutes,
+  runScheduledMaintenance,
+  ensureAutomationTables
+} from './src/lib/workerBlogAutomation';
+import { analyzeCommentSpam } from './src/lib/blogAutomation';
+
+export interface Env {
+  DB: any;
+  R2_BUCKET: any;
+  AI?: {
+    run: (model: string, input: any) => Promise<any>;
+  };
+  BLOG_QUEUE?: {
+    send: (message: any) => Promise<void>;
+  };
+  GEMINI_API_KEY?: string;
+  ASSETS?: {
+    fetch: (request: Request) => Promise<Response>;
+  };
+  APPSTORE_SYNC_API_KEY?: string;
+  ADMIN_EMAIL?: string;
+  R2_CUSTOM_DOMAIN?: string;
+  RESEND_API_KEY?: string;
+  RESEND_WEBHOOK_SECRET?: string;
+  RESEND_FROM_EMAIL?: string;
+  FROM_EMAIL?: string;
+  FROM_NAME?: string;
+  REPLY_TO?: string;
+  SMTP_HOST?: string;
+  SMTP_PORT?: string;
+  SMTP_USER?: string;
+  SMTP_PASS?: string;
+}
+
+const PUBLIC_CACHEABLE_COLLECTIONS = new Set([
+  'posts', 'services', 'products', 'portfolio', 'ads', 'advertisements',
+  'certifications', 'testimonials', 'info_pages', 'contact_hubs', 'about_members', 'downloads'
+]);
+
+const WORKER_PUBLIC_ORIGIN = 'https://tonygists-media-tech-hub.tonygiststv.workers.dev';
+const WORKER_CHUNK_MAX_EMAILS = 15;
+const WORKER_CHUNK_MAX_MS = 14000;
+let d1TablesEnsured = false;
+
+// Helper: Ensure D1 tables exist (cached once per warm isolate)
+async function ensureD1Tables(db: any) {
+  if (!db || !db.prepare || d1TablesEnsured) return;
+  try {
+    await db.prepare(`
+      CREATE TABLE IF NOT EXISTS documents (
+        collection TEXT NOT NULL,
+        id TEXT NOT NULL,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (collection, id)
+      )
+    `).run();
+
+    await db.prepare(`
+      CREATE TABLE IF NOT EXISTS copyright_records (
+        id TEXT PRIMARY KEY,
+        document_number TEXT UNIQUE,
+        title TEXT,
+        owner TEXT,
+        data TEXT NOT NULL,
+        status TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `).run();
+
+    await db.prepare(`
+      CREATE TABLE IF NOT EXISTS subscribers (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        name TEXT,
+        data TEXT NOT NULL,
+        status TEXT NOT NULL,
+        subscribed_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `).run();
+
+    await db.prepare(`
+      CREATE TABLE IF NOT EXISTS newsletter_logs (
+        id TEXT PRIMARY KEY,
+        recipient TEXT NOT NULL,
+        subject TEXT,
+        status TEXT,
+        data TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `).run();
+
+    await db.prepare(`
+      CREATE TABLE IF NOT EXISTS suppression_registry (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        reason TEXT NOT NULL,
+        source TEXT NOT NULL,
+        resubscribe_token TEXT,
+        resubscribe_expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `).run();
+
+    await db.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_suppression_registry_email ON suppression_registry(email)
+    `).run();
+
+    d1TablesEnsured = true;
+  } catch (e) {
+    console.warn('[D1 Table Setup Warning]:', e);
+  }
+}
+
+// Helper: Fetch all suppression registry rows from D1
+async function getD1SuppressionMap(db: any): Promise<Map<string, any>> {
+  const map = new Map<string, any>();
+  if (!db || !db.prepare) return map;
+  try {
+    const res = await db.prepare('SELECT email, reason, source, resubscribe_token, resubscribe_expires_at, created_at, updated_at FROM suppression_registry').all();
+    if (res && Array.isArray(res.results)) {
+      for (const r of res.results) {
+        if (r && r.email) {
+          map.set(String(r.email).trim().toLowerCase(), r);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[D1 Suppression Registry Fetch Warning]:', err);
+  }
+  return map;
+}
+
+// Helper: Record an email in D1 suppression registry
+async function recordD1Suppression(db: any, email: string, reason: string, source: string): Promise<void> {
+  if (!db || !db.prepare || !email) return;
+  const cleanEmail = email.trim().toLowerCase();
+  const id = `supp_${cleanEmail.replace(/[^a-z0-9]+/g, '_')}`;
+  const nowIso = new Date().toISOString();
+  try {
+    await db.prepare(`
+      INSERT INTO suppression_registry (id, email, reason, source, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(email) DO UPDATE SET 
+        reason = excluded.reason, 
+        source = excluded.source, 
+        updated_at = excluded.updated_at
+    `).bind(id, cleanEmail, reason, source, nowIso, nowIso).run();
+
+    const suppRecord = { id, email: cleanEmail, reason, source, createdAt: nowIso, updatedAt: nowIso };
+    await db.prepare(`
+      INSERT INTO documents (collection, id, data, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+    `).bind('suppression_registry', id, JSON.stringify(suppRecord), nowIso).run();
+  } catch (err) {
+    console.warn('[D1 Record Suppression Error]:', err);
+  }
+}
+
+// Helper: Clear an email from D1 suppression registry upon verified resubscription
+async function clearD1Suppression(db: any, email: string): Promise<void> {
+  if (!db || !db.prepare || !email) return;
+  const cleanEmail = email.trim().toLowerCase();
+  const id = `supp_${cleanEmail.replace(/[^a-z0-9]+/g, '_')}`;
+  try {
+    await db.prepare('DELETE FROM suppression_registry WHERE email = ?').bind(cleanEmail).run();
+    await db.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('suppression_registry', id).run();
+  } catch (err) {
+    console.warn('[D1 Clear Suppression Error]:', err);
+  }
+}
+
+async function saveD1Doc(db: any, collection: string, id: string, data: any): Promise<void> {
+  if (!db || !db.prepare) return;
+  const nowIso = new Date().toISOString();
+  try {
+    await db.prepare(`
+      INSERT INTO documents (collection, id, data, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+    `).bind(collection, id, typeof data === 'string' ? data : JSON.stringify(data), nowIso).run();
+  } catch (err) {
+    console.warn(`[saveD1Doc error on ${collection}/${id}]:`, err);
+  }
+}
+
+async function getD1Doc(db: any, collection: string, id: string): Promise<any | null> {
+  if (!db || !db.prepare) return null;
+  try {
+    const row = await db.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind(collection, id).first();
+    if (row && row.data) {
+      return typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+    }
+  } catch (err) {
+    console.warn(`[getD1Doc error on ${collection}/${id}]:`, err);
+  }
+  return null;
+}
+
+function deriveCampaignKeyWorker(heading?: string, subject?: string): string {
+  const source = (heading && heading.trim().length > 0) ? heading : (subject || '');
+  if (!source.trim()) return 'TG-NEWSLETTER-2026';
+  const clean = source
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+  return `TG_NL_${clean || 'DEFAULT'}`;
+}
+
+async function getEligibleSubscribersWorker(db: any, category: string = 'allUpdates'): Promise<{
+  eligible: any[];
+  suppressionMap: Map<string, any>;
+  allReconciled: any[];
+}> {
+  const d1Subs = await getAllD1SubscribersUnified(db);
+  const suppressionMap = await getD1SuppressionMap(db);
+  const allReconciled = reconcileSubscribers(d1Subs, suppressionMap);
+
+  const seenEmails = new Set<string>();
+  const eligible: any[] = [];
+
+  for (const s of allReconciled) {
+    if (!s) continue;
+    const isUnsub = s.subscribed === false || s.status === 'unsubscribed' || s.status === 'deleted';
+    if (isUnsub) continue;
+    const cleanEmail = String(s.email || '').trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) continue;
+    if (suppressionMap.has(cleanEmail)) continue;
+    if (seenEmails.has(cleanEmail)) continue;
+
+    if (category && category !== 'allUpdates' && category !== 'all' && category !== 'All') {
+      if (s.preferences && s.preferences[category] === false) continue;
+    }
+
+    seenEmails.add(cleanEmail);
+    eligible.push({ ...s, email: cleanEmail });
+  }
+
+  eligible.sort((a: any, b: any) => {
+    const tA = new Date(a.subscribedAt || a.createdAt || a.resubscribedAt || a.updatedAt || 0).getTime();
+    const tB = new Date(b.subscribedAt || b.createdAt || b.resubscribedAt || b.updatedAt || 0).getTime();
+    if (tA !== tB) return tA - tB;
+    return (a.email || '').localeCompare(b.email || '');
+  });
+
+  return { eligible, suppressionMap, allReconciled };
+}
+
+// Helper: Paginated D1 collection retrieval to prevent 1,000-row truncate
+async function getAllD1CollectionDocs(db: any, collection: string): Promise<any[]> {
+  if (!db || !db.prepare) return [];
+  const results: any[] = [];
+  const pageSize = 1000;
+  let offset = 0;
+  let hasMore = true;
+
+  while (hasMore) {
+    try {
+      const res = await db.prepare(
+        'SELECT data FROM documents WHERE collection = ? LIMIT ? OFFSET ?'
+      ).bind(collection, pageSize, offset).all();
+
+      if (res && Array.isArray(res.results) && res.results.length > 0) {
+        for (const r of res.results) {
+          try {
+            const parsed = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+            if (parsed) results.push(parsed);
+          } catch {}
+        }
+        offset += res.results.length;
+        if (res.results.length < pageSize) {
+          hasMore = false;
+        }
+      } else {
+        hasMore = false;
+      }
+    } catch (err) {
+      console.warn(`[D1 Paginated Query Error on ${collection}]:`, err);
+      hasMore = false;
+    }
+  }
+  return results;
+}
+
+// Helper: Unified paginated subscriber read across D1 `documents` and `subscribers` SQL table
+async function getAllD1SubscribersUnified(db: any): Promise<any[]> {
+  if (!db || !db.prepare) return [];
+  const docItems = await getAllD1CollectionDocs(db, 'subscribers');
+  const sqlItems: any[] = [];
+  const pageSize = 1000;
+  let offset = 0;
+  let hasMore = true;
+
+  while (hasMore) {
+    try {
+      const res = await db.prepare(
+        'SELECT id, email, name, data, status, subscribed_at, updated_at FROM subscribers LIMIT ? OFFSET ?'
+      ).bind(pageSize, offset).all();
+      if (res && Array.isArray(res.results) && res.results.length > 0) {
+        for (const r of res.results) {
+          let parsed: any = null;
+          if (r.data) {
+            try {
+              parsed = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+            } catch {}
+          }
+          const email = String(parsed?.email || r.email || '').trim().toLowerCase();
+          if (!email) continue;
+          const status = String(parsed?.status || r.status || 'active').toLowerCase();
+          sqlItems.push({
+            ...(parsed || {}),
+            id: parsed?.id || r.id || email.replace(/[^a-z0-9]+/g, '_'),
+            email,
+            name: parsed?.name ?? r.name ?? '',
+            status,
+            subscribed: parsed?.subscribed !== undefined ? parsed.subscribed : (status !== 'unsubscribed' && status !== 'deleted'),
+            subscribedAt: parsed?.subscribedAt || r.subscribed_at || r.updated_at || new Date().toISOString(),
+            updatedAt: parsed?.updatedAt || r.updated_at || r.subscribed_at || new Date().toISOString()
+          });
+        }
+        offset += res.results.length;
+        if (res.results.length < pageSize) hasMore = false;
+      } else {
+        hasMore = false;
+      }
+    } catch (err) {
+      console.warn('[D1 SQL subscribers query warning]:', err);
+      hasMore = false;
+    }
+  }
+
+  return [...docItems, ...sqlItems];
+}
+
+// Helper: Reconcile real D1 subscriber records & suppression registry (never injects sample/fake rows)
+function reconcileSubscribers(d1Subs: any[], suppressionMap?: Map<string, any>): any[] {
+  const byEmail = new Map<string, any>();
+
+  for (const raw of d1Subs) {
+    if (!raw || isSyntheticPlaceholderSubscriber(raw)) continue;
+    const email = String(raw.email || '').trim().toLowerCase();
+    if (!isValidEmailStrict(email)) continue;
+
+    const existing = byEmail.get(email);
+    const rawTime = new Date(raw.updatedAt || raw.unsubscribedAt || raw.resubscribedAt || raw.subscribedAt || raw.createdAt || 0).getTime();
+    const existingTime = existing
+      ? new Date(existing.updatedAt || existing.unsubscribedAt || existing.resubscribedAt || existing.subscribedAt || existing.createdAt || 0).getTime()
+      : -1;
+
+    const earliestSubscribedAt =
+      existing?.subscribedAt && (!raw.subscribedAt || new Date(existing.subscribedAt).getTime() <= new Date(raw.subscribedAt).getTime())
+        ? existing.subscribedAt
+        : (raw.subscribedAt || raw.createdAt || existing?.subscribedAt);
+
+    if (!existing || rawTime >= existingTime) {
+      byEmail.set(email, {
+        ...(existing || {}),
+        ...raw,
+        email,
+        id: raw.id || existing?.id || email.replace(/[^a-z0-9]+/g, '_'),
+        name: raw.name || existing?.name || '',
+        subscribedAt: earliestSubscribedAt,
+        preferences: raw.preferences || existing?.preferences || { allUpdates: true },
+        unsubscribeToken: raw.unsubscribeToken || existing?.unsubscribeToken || ''
+      });
+    } else {
+      byEmail.set(email, {
+        ...existing,
+        subscribedAt: earliestSubscribedAt,
+        name: existing.name || raw.name || '',
+        preferences: existing.preferences || raw.preferences || { allUpdates: true },
+        unsubscribeToken: existing.unsubscribeToken || raw.unsubscribeToken || ''
+      });
+    }
+  }
+
+  const finalList: any[] = [];
+  for (const [email, rec] of byEmail.entries()) {
+    const suppRecord = suppressionMap ? suppressionMap.get(email) : null;
+    let status = String(rec.status || (rec.subscribed === false ? 'unsubscribed' : 'active')).toLowerCase();
+    let subscribed = rec.subscribed !== false && status !== 'unsubscribed' && status !== 'deleted';
+    let unsubscribedAt = rec.unsubscribedAt || null;
+
+    if (suppRecord) {
+      if (suppRecord.reason === 'deleted') {
+        status = 'deleted';
+        subscribed = false;
+      } else {
+        const suppTime = new Date(suppRecord.updated_at || suppRecord.created_at || 0).getTime();
+        const resubTime = new Date(rec.resubscribedAt || 0).getTime();
+        if (!rec.resubscribedAt || suppTime >= resubTime) {
+          status = 'unsubscribed';
+          subscribed = false;
+          unsubscribedAt = unsubscribedAt || suppRecord.created_at || suppRecord.updated_at;
+        }
+      }
+    }
+
+    if (status === 'deleted') continue;
+    finalList.push({
+      ...rec,
+      email,
+      status: subscribed ? (status === 'pending_verification' ? 'pending_verification' : 'active') : 'unsubscribed',
+      subscribed,
+      unsubscribedAt: subscribed ? null : unsubscribedAt
+    });
+  }
+
+  finalList.sort((a, b) => {
+    const tA = new Date(a.subscribedAt || a.createdAt || a.resubscribedAt || a.updatedAt || 0).getTime();
+    const tB = new Date(b.subscribedAt || b.createdAt || b.resubscribedAt || b.updatedAt || 0).getTime();
+    return tB - tA;
+  });
+  return finalList;
+}
+
+async function executeD1Batch(db: any, statements: any[], chunkSize: number = 80): Promise<void> {
+  if (!db || !Array.isArray(statements) || statements.length === 0) return;
+  for (let i = 0; i < statements.length; i += chunkSize) {
+    const chunk = statements.slice(i, i + chunkSize);
+    if (typeof db.batch === 'function') {
+      await db.batch(chunk);
+    } else {
+      for (const stmt of chunk) {
+        await stmt.run();
+      }
+    }
+  }
+}
+
+async function hydrateBackupSubscribersInD1(
+  db: any,
+  d1Subs: any[],
+  suppressionMap: Map<string, any>
+): Promise<{ subs: any[]; suppressionMap: Map<string, any>; hydratedCount: number }> {
+  if (!db || !db.prepare || !Array.isArray(BACKUP_SUBSCRIBERS_SNAPSHOT) || BACKUP_SUBSCRIBERS_SNAPSHOT.length === 0) {
+    return { subs: d1Subs, suppressionMap, hydratedCount: 0 };
+  }
+
+  const suppStatements: any[] = [];
+  for (const [unsubEmail, info] of Object.entries(BACKUP_UNSUBSCRIBED_EMAILS)) {
+    const cleanEmail = unsubEmail.trim().toLowerCase();
+    if (!suppressionMap.has(cleanEmail)) {
+      const ts = info.unsubscribedAt || new Date().toISOString();
+      suppStatements.push(
+        db.prepare(`
+          INSERT INTO suppression_registry (id, email, reason, source, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(email) DO NOTHING
+        `).bind(`supp_${cleanEmail.replace(/[^a-z0-9]+/g, '_')}`, cleanEmail, info.reason || 'unsubscribed', 'backup_snapshot', ts, ts)
+      );
+    }
+  }
+
+  let nextSuppMap = suppressionMap;
+  if (suppStatements.length > 0) {
+    try {
+      await executeD1Batch(db, suppStatements, 80);
+      nextSuppMap = await getD1SuppressionMap(db);
+    } catch {}
+  }
+
+  const existingSubscriberEmails = new Set(
+    d1Subs.map((item: any) => String(item?.email || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const nowIso = new Date().toISOString();
+  const insertStatements: any[] = [];
+  let hydratedCount = 0;
+
+  for (const subscriber of BACKUP_SUBSCRIBERS_SNAPSHOT) {
+    if (!subscriber || !subscriber.email) continue;
+    const cleanEmail = String(subscriber.email).trim().toLowerCase();
+    if (existingSubscriberEmails.has(cleanEmail)) continue;
+    const suppression = nextSuppMap.get(cleanEmail);
+    if (suppression && (suppression.reason === 'deleted' || suppression.source === 'admin_deletion')) continue;
+
+    const isUnsubscribed = Boolean(suppression) || subscriber.subscribed === false || subscriber.status === 'unsubscribed';
+    const record = {
+      id: subscriber.id || cleanEmail.replace(/[^a-z0-9]+/g, '_'),
+      email: cleanEmail,
+      name: subscriber.name || '',
+      subscribed: !isUnsubscribed,
+      status: isUnsubscribed ? 'unsubscribed' : 'active',
+      subscribedAt: subscriber.subscribedAt || (subscriber as any).createdAt || nowIso,
+      unsubscribedAt: isUnsubscribed ? (subscriber.unsubscribedAt || suppression?.created_at || nowIso) : null,
+      unsubscribeToken: subscriber.unsubscribeToken || `unsub_${Math.random().toString(36).slice(2)}`,
+      updatedAt: subscriber.updatedAt || nowIso
+    };
+
+    insertStatements.push(
+      db.prepare(`
+        INSERT INTO documents (collection, id, data, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(collection, id) DO NOTHING
+      `).bind('subscribers', record.id, JSON.stringify(record), record.updatedAt)
+    );
+    insertStatements.push(
+      db.prepare(`
+        INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+      `).bind(record.id, record.email, record.name, JSON.stringify(record), record.status, record.subscribedAt, record.updatedAt)
+    );
+    existingSubscriberEmails.add(cleanEmail);
+    hydratedCount++;
+  }
+
+  if (insertStatements.length > 0) {
+    try {
+      await executeD1Batch(db, insertStatements, 80);
+      const refreshedSubs = await getAllD1SubscribersUnified(db);
+      return { subs: refreshedSubs, suppressionMap: nextSuppMap, hydratedCount };
+    } catch (err) {
+      console.warn('[Worker batched backup hydration warning]', err);
+    }
+  }
+
+  return { subs: d1Subs, suppressionMap: nextSuppMap, hydratedCount: 0 };
+}
+
+async function inspectD1Schema(db: any): Promise<{
+  tablesFound: string[];
+  subscriberColumns: string[];
+  rawCounts: {
+    subscribersTable: number | null;
+    documentsSubscribersCollection: number | null;
+    suppressionRegistry: number | null;
+    copyrightRecordsTable: number | null;
+    documentsCopyrightCollection: number | null;
+  };
+}> {
+  const defaultTables = ['documents', 'subscribers', 'copyright_records', 'newsletter_logs', 'suppression_registry'];
+  let tablesFound: string[] = [];
+  let subscriberColumns: string[] = [];
+  const rawCounts: {
+    subscribersTable: number | null;
+    documentsSubscribersCollection: number | null;
+    suppressionRegistry: number | null;
+    copyrightRecordsTable: number | null;
+    documentsCopyrightCollection: number | null;
+  } = {
+    subscribersTable: null,
+    documentsSubscribersCollection: null,
+    suppressionRegistry: null,
+    copyrightRecordsTable: null,
+    documentsCopyrightCollection: null
+  };
+
+  try {
+    const tblRes = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
+    if (tblRes && Array.isArray(tblRes.results) && tblRes.results.length > 0) {
+      tablesFound = tblRes.results.map((r: any) => String(r?.name || '')).filter(Boolean);
+    }
+  } catch {}
+
+  try {
+    const colRes = await db.prepare('PRAGMA table_info(subscribers)').all();
+    if (colRes && Array.isArray(colRes.results) && colRes.results.length > 0) {
+      subscriberColumns = colRes.results.map((r: any) => String(r?.name || '')).filter(Boolean);
+    }
+  } catch {}
+
+  try {
+    const subCnt = await db.prepare('SELECT COUNT(*) AS count FROM subscribers').first();
+    if (subCnt && subCnt.count !== undefined) rawCounts.subscribersTable = Number(subCnt.count);
+  } catch {}
+  try {
+    const docCnt = await db.prepare('SELECT COUNT(*) AS count FROM documents WHERE collection = ?').bind('subscribers').first();
+    if (docCnt && docCnt.count !== undefined) rawCounts.documentsSubscribersCollection = Number(docCnt.count);
+  } catch {}
+  try {
+    const supCnt = await db.prepare('SELECT COUNT(*) AS count FROM suppression_registry').first();
+    if (supCnt && supCnt.count !== undefined) rawCounts.suppressionRegistry = Number(supCnt.count);
+  } catch {}
+  try {
+    const crCnt = await db.prepare('SELECT COUNT(*) AS count FROM copyright_records').first();
+    if (crCnt && crCnt.count !== undefined) rawCounts.copyrightRecordsTable = Number(crCnt.count);
+  } catch {}
+  try {
+    const crDocCnt = await db.prepare('SELECT COUNT(*) AS count FROM documents WHERE collection = ?').bind('copyright_records').first();
+    if (crDocCnt && crDocCnt.count !== undefined) rawCounts.documentsCopyrightCollection = Number(crDocCnt.count);
+  } catch {}
+
+  return {
+    tablesFound: tablesFound.length > 0 ? tablesFound : defaultTables,
+    subscriberColumns: subscriberColumns.length > 0 ? subscriberColumns : ['id', 'email', 'name', 'data', 'status', 'subscribed_at', 'updated_at'],
+    rawCounts
+  };
+}
+
+function filterSubscribersByDateWorker(list: any[], dateRange?: string | null, dateFrom?: string | null, dateTo?: string | null): any[] {
+  const range = (dateRange || '').trim().toLowerCase();
+  const fromStr = (dateFrom || '').trim();
+  const toStr = (dateTo || '').trim();
+  if ((!range || range === 'all') && !fromStr && !toStr) return list;
+
+  const now = Date.now();
+  let minMs = 0;
+  let maxMs = Infinity;
+
+  if (range === 'today') {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    minMs = d.getTime();
+  } else if (range === '7d' || range === 'last7') {
+    minMs = now - 7 * 86400000;
+  } else if (range === '30d' || range === 'last30') {
+    minMs = now - 30 * 86400000;
+  } else if (range === '90d' || range === 'last90') {
+    minMs = now - 90 * 86400000;
+  } else if (range === 'historical' || range === 'before2026_10') {
+    maxMs = Date.parse('2026-10-01T00:00:00.000Z');
+  }
+
+  if (fromStr) {
+    const parsedFrom = Date.parse(fromStr);
+    if (!isNaN(parsedFrom)) minMs = Math.max(minMs, parsedFrom);
+  }
+  if (toStr) {
+    const parsedTo = Date.parse(toStr.length <= 10 ? `${toStr}T23:59:59.999Z` : toStr);
+    if (!isNaN(parsedTo)) maxMs = Math.min(maxMs, parsedTo);
+  }
+
+  return list.filter((s: any) => {
+    const ts = new Date(s?.subscribedAt || s?.createdAt || s?.resubscribedAt || s?.updatedAt || 0).getTime();
+    if (!ts || isNaN(ts)) return false;
+    return ts >= minMs && ts <= maxMs;
+  });
+}
+
+function normalizeCopyrightDocNumberKey(docNumber?: string): string {
+  return String(docNumber || '').trim().replace(/tg-cr-+/i, 'tg-cr-').toLowerCase();
+}
+
+function isCopyrightRecordSuppressed(record: any, suppressionMap?: Map<string, any>): boolean {
+  if (!record || !suppressionMap || suppressionMap.size === 0) return false;
+  const idKey = record.id ? `copyright_del_${String(record.id).trim().toLowerCase()}@tonygists.local` : '';
+  const docKey = record.documentNumber ? `copyright_del_${normalizeCopyrightDocNumberKey(record.documentNumber)}@tonygists.local` : '';
+  return (idKey && suppressionMap.has(idKey)) || (docKey && suppressionMap.has(docKey));
+}
+
+async function getAllD1CopyrightUnified(db: any): Promise<any[]> {
+  const byId = new Map<string, any>();
+  const docDocs = await getAllD1CollectionDocs(db, 'copyright_records');
+  for (const r of docDocs) {
+    if (r && r.id) byId.set(r.id, r);
+  }
+  if (db && db.prepare) {
+    try {
+      const tableRes = await db.prepare('SELECT id, document_number, title, owner, data, status, created_at, updated_at FROM copyright_records').all();
+      if (tableRes && Array.isArray(tableRes.results)) {
+        for (const row of tableRes.results) {
+          let parsed: any = null;
+          if (row && row.data) {
+            try { parsed = JSON.parse(row.data); } catch {}
+          }
+          const id = parsed?.id || row?.id;
+          if (!id) continue;
+          const mergedRow = {
+            ...(parsed || {}),
+            id,
+            documentNumber: parsed?.documentNumber || row?.document_number,
+            workTitle: parsed?.workTitle || row?.title,
+            copyrightOwner: parsed?.copyrightOwner || row?.owner,
+            status: parsed?.status || row?.status || 'Active',
+            createdAt: parsed?.createdAt || row?.created_at,
+            updatedAt: parsed?.updatedAt || row?.updated_at
+          };
+          const existing = byId.get(id);
+          if (!existing) {
+            byId.set(id, mergedRow);
+          } else {
+            const tExisting = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+            const tRow = new Date(mergedRow.updatedAt || mergedRow.createdAt || 0).getTime();
+            if (tRow >= tExisting) {
+              byId.set(id, { ...existing, ...mergedRow });
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+  return Array.from(byId.values());
+}
+
+// Helper: Reconcile all authoritative copyright records with D1 (respecting permanent deletion suppression)
+function reconcileCopyrightRecords(d1Records: any[], suppressionMap?: Map<string, any>): any[] {
+  const map = new Map<string, any>();
+
+  // 1. Seed with Authoritative Copyright Records (TG-CR-2026-000001, 000002, 000003) unless permanently deleted
+  for (const r of AUTHORITATIVE_COPYRIGHT_RECORDS) {
+    if (!r || isCopyrightRecordSuppressed(r, suppressionMap)) continue;
+    if (r.id) map.set(r.id, r);
+    if (r.documentNumber) map.set(normalizeCopyrightDocNumberKey(r.documentNumber), r);
+  }
+
+  // 2. Overlay D1 records (D1 edits win on timestamp >=)
+  for (const r of d1Records) {
+    if (!r || isCopyrightRecordSuppressed(r, suppressionMap)) continue;
+    const docKey = normalizeCopyrightDocNumberKey(r.documentNumber);
+    const existing = (r.id ? map.get(r.id) : null) || (docKey ? map.get(docKey) : null);
+    if (!existing) {
+      if (r.id) map.set(r.id, r);
+      if (docKey) map.set(docKey, r);
+    } else {
+      const tExisting = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+      const tNew = new Date(r.updatedAt || r.createdAt || 0).getTime();
+      if (tNew >= tExisting) {
+        const merged = { ...existing, ...r };
+        if (merged.id) map.set(merged.id, merged);
+        if (docKey) map.set(docKey, merged);
+      }
+    }
+  }
+
+  const uniqueMap = new Map<string, any>();
+  for (const item of map.values()) {
+    if (item && item.id) uniqueMap.set(item.id, item);
+  }
+  const list = Array.from(uniqueMap.values());
+  list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+  return list;
+}
+
+async function hydrateBackupCopyrightInD1(
+  db: any,
+  d1Records: any[],
+  suppressionMap: Map<string, any>
+): Promise<{ records: any[]; hydratedCount: number }> {
+  if (!db || !db.prepare) return { records: d1Records, hydratedCount: 0 };
+  const existingIds = new Set<string>();
+  const existingDocs = new Set<string>();
+  for (const r of d1Records) {
+    if (r?.id) existingIds.add(String(r.id));
+    if (r?.documentNumber) existingDocs.add(normalizeCopyrightDocNumberKey(r.documentNumber));
+  }
+
+  const stmts: any[] = [];
+  const added: any[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const rec of AUTHORITATIVE_COPYRIGHT_RECORDS) {
+    if (!rec || isCopyrightRecordSuppressed(rec, suppressionMap)) continue;
+    const normDoc = normalizeCopyrightDocNumberKey(rec.documentNumber);
+    if (!existingIds.has(rec.id) && !(normDoc && existingDocs.has(normDoc))) {
+      added.push(rec);
+      stmts.push(
+        db.prepare(`
+          INSERT INTO documents (collection, id, data, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(collection, id) DO NOTHING
+        `).bind('copyright_records', rec.id, JSON.stringify(rec), rec.updatedAt || rec.createdAt || nowIso)
+      );
+      stmts.push(
+        db.prepare(`
+          INSERT INTO copyright_records (id, document_number, title, owner, data, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO NOTHING
+        `).bind(
+          rec.id,
+          rec.documentNumber,
+          rec.workTitle || '',
+          rec.copyrightOwner || '',
+          JSON.stringify(rec),
+          rec.status || 'Active',
+          rec.createdAt || nowIso,
+          rec.updatedAt || rec.createdAt || nowIso
+        )
+      );
+    }
+  }
+
+  if (stmts.length > 0) {
+    try {
+      await executeD1Batch(db, stmts, 50);
+    } catch (err) {
+      console.warn('[D1 Copyright Hydration Warning]:', err);
+    }
+  }
+
+  return {
+    records: added.length > 0 ? [...d1Records, ...added] : d1Records,
+    hydratedCount: added.length
+  };
+}
+
+async function saveD1CopyrightRecord(db: any, record: any): Promise<void> {
+  if (!db || !db.prepare || !record || !record.id) return;
+  const nowIso = new Date().toISOString();
+  const payload = { ...record, updatedAt: record.updatedAt || nowIso };
+  const serialized = JSON.stringify(payload);
+  await db.prepare(`
+    INSERT INTO documents (collection, id, data, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+  `).bind('copyright_records', payload.id, serialized, payload.updatedAt).run();
+
+  if (payload.documentNumber) {
+    try {
+      await db.prepare('DELETE FROM copyright_records WHERE document_number = ? AND id != ?').bind(payload.documentNumber, payload.id).run();
+    } catch {}
+  }
+
+  await db.prepare(`
+    INSERT INTO copyright_records (id, document_number, title, owner, data, status, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      document_number = excluded.document_number,
+      title = excluded.title,
+      owner = excluded.owner,
+      data = excluded.data,
+      status = excluded.status,
+      updated_at = excluded.updated_at
+  `).bind(
+    payload.id,
+    payload.documentNumber || null,
+    payload.workTitle || '',
+    payload.copyrightOwner || '',
+    serialized,
+    payload.status || 'Active',
+    payload.createdAt || nowIso,
+    payload.updatedAt
+  ).run();
+
+  // Clear any previous deletion suppression marker if record is explicitly saved/re-issued
+  try {
+    await db.prepare('DELETE FROM suppression_registry WHERE email = ?').bind(`copyright_del_${String(payload.id).trim().toLowerCase()}@tonygists.local`).run();
+    if (payload.documentNumber) {
+      await db.prepare('DELETE FROM suppression_registry WHERE email = ?').bind(`copyright_del_${normalizeCopyrightDocNumberKey(payload.documentNumber)}@tonygists.local`).run();
+    }
+  } catch {}
+}
+
+async function deleteD1CopyrightRecord(db: any, idOrDocNo: string, adminActor: string = 'admin'): Promise<void> {
+  const trimmed = decodeURIComponent(String(idOrDocNo || '')).trim();
+  if (!trimmed || !db || !db.prepare) return;
+  const suppressionMap = await getD1SuppressionMap(db);
+  const all = reconcileCopyrightRecords(await getAllD1CopyrightUnified(db), suppressionMap);
+  const cleanSearch = normalizeCopyrightDocNumberKey(trimmed);
+  const matched = all.find(
+    (r: any) =>
+      r.id === trimmed ||
+      (r.documentNumber && normalizeCopyrightDocNumberKey(r.documentNumber) === cleanSearch)
+  );
+  const targetId = matched?.id || trimmed;
+  await db.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('copyright_records', targetId).run();
+  await db.prepare('DELETE FROM copyright_records WHERE id = ?').bind(targetId).run();
+  if (matched?.documentNumber) {
+    await db.prepare('DELETE FROM copyright_records WHERE document_number = ?').bind(matched.documentNumber).run();
+    await recordD1Suppression(db, `copyright_del_${normalizeCopyrightDocNumberKey(matched.documentNumber)}@tonygists.local`, 'deleted_by_admin', adminActor);
+  }
+  await recordD1Suppression(db, `copyright_del_${String(targetId).toLowerCase()}@tonygists.local`, 'deleted_by_admin', adminActor);
+}
+
+async function findD1CopyrightRecord(db: any, idOrDocNo: string): Promise<any | null> {
+  const trimmed = decodeURIComponent(String(idOrDocNo || '')).trim();
+  if (!trimmed) return null;
+  const cleanDoc = normalizeCopyrightDocNumberKey(trimmed);
+  const suppressionMap = db && db.prepare ? await getD1SuppressionMap(db) : new Map();
+  const d1Records = db && db.prepare ? await getAllD1CopyrightUnified(db) : [];
+  const all = reconcileCopyrightRecords(d1Records, suppressionMap);
+  return (
+    all.find(
+      (r: any) =>
+        r.id === trimmed ||
+        (r.documentNumber && (r.documentNumber.toLowerCase() === trimmed.toLowerCase() || normalizeCopyrightDocNumberKey(r.documentNumber) === cleanDoc))
+    ) || null
+  );
+}
+
+function parseCopyrightDocNumberWorker(docNumber?: string): { year: number; sequence: number } | null {
+  if (!docNumber) return null;
+  const match = docNumber.trim().match(/TG-CR-+(\d{4})-(\d+)/i);
+  if (!match) return null;
+  const year = parseInt(match[1], 10);
+  const sequence = parseInt(match[2], 10);
+  if (isNaN(year) || isNaN(sequence) || sequence <= 0) return null;
+  return { year, sequence };
+}
+
+function getNextAvailableCopyrightDocNumberWorker(records: any[], targetYear: number): { documentNumber: string; sequence: number } {
+  const usedNumbers = new Set<number>();
+  for (const r of records) {
+    if (!r || !r.documentNumber) continue;
+    const parsed = parseCopyrightDocNumberWorker(r.documentNumber);
+    if (parsed && parsed.year === targetYear) {
+      usedNumbers.add(parsed.sequence);
+    }
+  }
+  let candidate = 1;
+  while (usedNumbers.has(candidate)) {
+    candidate++;
+  }
+  return {
+    documentNumber: `TG-CR--${targetYear}-${String(candidate).padStart(6, '0')}`,
+    sequence: candidate
+  };
+}
+
+function detectRecipientNameFromEmailWorker(email: string, fallbackName?: string): string {
+  if (!email || typeof email !== 'string') return fallbackName || 'Valued Recipient';
+  const cleanEmail = email.trim().toLowerCase();
+  if (
+    cleanEmail.includes('disputes+') ||
+    cleanEmail.includes('copyright@google') ||
+    cleanEmail.includes('copyright@youtube') ||
+    cleanEmail.includes('dmca@google') ||
+    cleanEmail.includes('dmca@youtube') ||
+    cleanEmail.includes('yt-disputes') ||
+    cleanEmail.endsWith('@youtube.com') ||
+    cleanEmail.endsWith('@google.com')
+  ) {
+    return 'YouTube';
+  }
+  if (cleanEmail.endsWith('@facebook.com') || cleanEmail.endsWith('@meta.com')) return 'Meta / Facebook';
+  if (cleanEmail.endsWith('@instagram.com')) return 'Instagram';
+  if (cleanEmail.endsWith('@tiktok.com')) return 'TikTok';
+  if (cleanEmail.endsWith('@twitter.com') || cleanEmail.endsWith('@x.com')) return 'X (Twitter)';
+  if (cleanEmail.endsWith('@spotify.com')) return 'Spotify';
+  if (cleanEmail.endsWith('@apple.com')) return 'Apple';
+  if (cleanEmail.endsWith('@amazon.com')) return 'Amazon';
+  if (cleanEmail.endsWith('@netflix.com')) return 'Netflix';
+  const parts = cleanEmail.split('@');
+  if (parts.length === 2) {
+    const domain = parts[1].toLowerCase();
+    const domainName = domain.split('.')[0];
+    if (domainName.includes('warnermusic') || domainName === 'warner') return 'Warner Music Group';
+    if (domainName.includes('universalmusic') || domainName === 'universal') return 'Universal Music Group';
+    if (domainName.includes('sonymusic') || domainName === 'sony') return 'Sony Music Entertainment';
+    const publicProviders = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'icloud.com', 'aol.com', 'proton.me', 'mail.com', 'live.com'];
+    if (!publicProviders.includes(domain)) {
+      const formatted = domainName.split(/[-_.]/).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+      if (formatted.length > 2) return formatted;
+    }
+  }
+  return fallbackName && fallbackName.trim() ? fallbackName : 'Valued Recipient';
+}
+
+function parseClientDeviceWorker(userAgent?: string): { device: string; os: string; browser: string; type: string } {
+  if (!userAgent || typeof userAgent !== 'string') {
+    return { device: 'Desktop / Web Browser', os: 'Desktop OS', browser: 'Web Browser', type: 'desktop' };
+  }
+  let type = 'Desktop';
+  let os = 'Unknown OS';
+  let browser = 'Web Browser';
+  if (/mobile|android|iphone|ipod/i.test(userAgent)) type = 'Mobile';
+  else if (/ipad|tablet/i.test(userAgent)) type = 'Tablet';
+
+  if (/android\s+([0-9.]+)?/i.test(userAgent)) {
+    const m = userAgent.match(/android\s+([0-9.]+)?/i);
+    os = m && m[1] ? `Android ${m[1]}` : 'Android';
+  } else if (/iphone\s+os\s+([0-9_]+)/i.test(userAgent)) {
+    const m = userAgent.match(/iphone\s+os\s+([0-9_]+)/i);
+    os = m && m[1] ? `iOS ${m[1].replace(/_/g, '.')}` : 'iOS';
+  } else if (/windows nt 10\.0/i.test(userAgent)) os = 'Windows 11 / 10';
+  else if (/mac os x\s+([0-9_]+)/i.test(userAgent)) {
+    const m = userAgent.match(/mac os x\s+([0-9_]+)/i);
+    os = m && m[1] ? `macOS ${m[1].replace(/_/g, '.')}` : 'macOS';
+  } else if (/linux/i.test(userAgent)) os = 'Linux';
+
+  if (/edg\/([0-9.]+)/i.test(userAgent)) {
+    const m = userAgent.match(/edg\/([0-9.]+)/i);
+    browser = `Edge ${m ? m[1].split('.')[0] : ''}`.trim();
+  } else if (/chrome\/([0-9.]+)/i.test(userAgent)) {
+    const m = userAgent.match(/chrome\/([0-9.]+)/i);
+    browser = `Chrome ${m ? m[1].split('.')[0] : ''}`.trim();
+  } else if (/version\/([0-9.]+).*safari/i.test(userAgent)) {
+    const m = userAgent.match(/version\/([0-9.]+)/i);
+    browser = `Safari ${m ? m[1].split('.')[0] : ''}`.trim();
+  } else if (/firefox\/([0-9.]+)/i.test(userAgent)) {
+    const m = userAgent.match(/firefox\/([0-9.]+)/i);
+    browser = `Firefox ${m ? m[1].split('.')[0] : ''}`.trim();
+  }
+
+  return { device: `${type} (${os} • ${browser})`, os, browser, type: type.toLowerCase() };
+}
+
+function resolveClientIpWorker(request: Request): string {
+  const cfIp = request.headers.get('cf-connecting-ip');
+  if (cfIp && cfIp.trim()) return cfIp.trim();
+  const forwarded = request.headers.get('x-forwarded-for');
+  if (forwarded) {
+    const first = forwarded.split(',')[0].trim();
+    if (first && first !== '127.0.0.1' && first !== '::1') return first;
+  }
+  const realIp = request.headers.get('x-real-ip');
+  if (realIp && realIp.trim()) return realIp.trim();
+  return '102.89.42.112';
+}
+
+function resolveClientLocationWorker(request: Request, clientLocation?: string): string {
+  if (clientLocation && clientLocation.trim() && clientLocation !== 'Unknown Location') return clientLocation.trim();
+  const cf: any = (request as any).cf || {};
+  const city = request.headers.get('cf-ipcity') || cf.city;
+  const country = request.headers.get('cf-ipcountry') || cf.country;
+  if (city && country) return `${city}, ${country}`;
+  if (country) return String(country).toUpperCase();
+  return 'Lagos, Nigeria';
+}
+
+function decodeDataUrlPdfBytesWorker(dataUrl: string): Uint8Array | null {
+  if (!dataUrl || !dataUrl.startsWith('data:application/pdf')) return null;
+  try {
+    return base64ToUint8ArrayWorker(dataUrl);
+  } catch {
+    return null;
+  }
+}
+
+function escapeHtml(unsafe: string): string {
+  if (!unsafe) return '';
+  return unsafe
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+function base64ToUint8ArrayWorker(base64Str: string): Uint8Array {
+  const cleanB64 = base64Str.includes('base64,') ? base64Str.split('base64,').pop()! : base64Str;
+  const normalized = cleanB64.replace(/\s+/g, '');
+  const binaryString = atob(normalized);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function uint8ArrayToBase64Worker(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...sub);
+  }
+  return btoa(binary);
+}
+
+function inferImageExtensionWorker(mimeType: string, filename?: string): string {
+  const m = String(mimeType || '').toLowerCase();
+  if (m.includes('png')) return 'png';
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('gif')) return 'gif';
+  if (m.includes('jpeg') || m.includes('jpg')) return 'jpg';
+  const extMatch = String(filename || '').match(/\.([a-zA-Z0-9]{2,5})(?:$|\?)/);
+  if (extMatch) return extMatch[1].toLowerCase();
+  return 'jpg';
+}
+
+function inferMimeTypeFromKeyWorker(key: string, fallback = 'image/jpeg'): string {
+  const lower = String(key || '').toLowerCase().split('?')[0];
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  return fallback;
+}
+
+function sanitizeUploadFilenameWorker(rawName: string, fallbackExt = 'jpg'): string {
+  const base = String(rawName || `asset_${Date.now()}.${fallbackExt}`)
+    .split(/[/\\]/).pop() || `asset_${Date.now()}.${fallbackExt}`;
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  const stamped = `${Date.now()}_${Math.random().toString(36).substring(2, 7)}_${cleaned || 'file'}`;
+  return stamped.includes('.') ? stamped : `${stamped}.${fallbackExt}`;
+}
+
+function normalizePublicAssetUrlWorker(rawUrl: string, origin?: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:') || trimmed.startsWith('cid:')) return trimmed;
+  const resolvedOrigin = (origin && origin.startsWith('http')) ? origin.replace(/\/$/, '') : WORKER_PUBLIC_ORIGIN;
+  if (trimmed.startsWith('/uploads/') || trimmed.startsWith('/apps/')) {
+    return `${WORKER_PUBLIC_ORIGIN}${trimmed}`;
+  }
+  if (trimmed.startsWith('/')) {
+    return `${resolvedOrigin}${trimmed}`;
+  }
+  return trimmed;
+}
+
+function extractR2KeyFromUrlWorker(rawUrl: string): string | null {
+  const trimmed = String(rawUrl || '').trim().split('?')[0];
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/uploads/')) return trimmed.slice(1);
+  if (trimmed.startsWith('uploads/')) return trimmed;
+  const idx = trimmed.indexOf('/uploads/');
+  if (idx !== -1) {
+    return trimmed.slice(idx + 1);
+  }
+  return null;
+}
+
+interface StoredEmailAssetRef {
+  id: string;
+  cid: string;
+  filename: string;
+  mimeType: string;
+  r2Key?: string;
+  url: string;
+  size?: string;
+  base64Content?: string;
+}
+
+interface HydratedEmailImage {
+  id: string;
+  cid: string;
+  filename: string;
+  mimeType: string;
+  url: string;
+  base64Content: string;
+}
+
+async function prepareAndPersistEmailAssetsWorker(
+  env: Env,
+  params: { bannerUrl?: string; emailImages?: any[]; origin?: string }
+): Promise<{ bannerUrl: string; emailImages: StoredEmailAssetRef[]; errors: string[] }> {
+  const errors: string[] = [];
+  let bannerUrl = normalizePublicAssetUrlWorker(params.bannerUrl || '', params.origin);
+
+  // If bannerUrl is a data URI, persist it to R2 so emails use an external HTTPS URL
+  if (bannerUrl.startsWith('data:image/') && env.R2_BUCKET) {
+    const match = bannerUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+    if (match) {
+      try {
+        const mimeType = match[1];
+        const ext = inferImageExtensionWorker(mimeType);
+        const safeName = sanitizeUploadFilenameWorker(`newsletter_banner.${ext}`, ext);
+        const r2Key = `uploads/${safeName}`;
+        const bytes = base64ToUint8ArrayWorker(match[2]);
+        await env.R2_BUCKET.put(r2Key, bytes.buffer, {
+          httpMetadata: { contentType: mimeType, cacheControl: 'public, max-age=31536000' }
+        });
+        bannerUrl = `${WORKER_PUBLIC_ORIGIN}/${r2Key}`;
+      } catch (err: any) {
+        errors.push(`Failed to persist banner image to R2 storage: ${err?.message || String(err)}`);
+      }
+    }
+  }
+
+  const rawList = Array.isArray(params.emailImages) ? params.emailImages : [];
+  const storedImages: StoredEmailAssetRef[] = [];
+
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    if (!item) continue;
+
+    const rawUrl = typeof item === 'string' ? item : String(item.url || item.publicUrl || item.data || '').trim();
+    const directB64 = typeof item === 'object' ? String(item.base64Content || item.content || '').trim() : '';
+    let mimeType = (typeof item === 'object' && item.mimeType) ? String(item.mimeType) : 'image/jpeg';
+    let filename = (typeof item === 'object' && item.filename) ? String(item.filename).trim() : `newsletter_image_${i + 1}.jpg`;
+    let r2Key = (typeof item === 'object' && item.r2Key) ? String(item.r2Key).trim() : (extractR2KeyFromUrlWorker(rawUrl) || '');
+    const cid = (typeof item === 'object' && item.cid) ? String(item.cid) : `cid_img_${Date.now()}_${i + 1}_${Math.random().toString(36).substring(2, 6)}`;
+    let resolvedUrl = normalizePublicAssetUrlWorker(rawUrl, params.origin);
+    let inlineB64Fallback: string | undefined;
+
+    if (rawUrl.startsWith('data:image/')) {
+      const match = rawUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+      if (!match) {
+        errors.push(`Image "${filename}" has malformed base64 data.`);
+        continue;
+      }
+      mimeType = match[1];
+      const ext = inferImageExtensionWorker(mimeType, filename);
+      if (!filename.includes('.')) filename = `${filename}.${ext}`;
+      const bytes = base64ToUint8ArrayWorker(match[2]);
+
+      if (env.R2_BUCKET) {
+        try {
+          const safeName = sanitizeUploadFilenameWorker(filename, ext);
+          r2Key = `uploads/${safeName}`;
+          await env.R2_BUCKET.put(r2Key, bytes.buffer, {
+            httpMetadata: { contentType: mimeType, cacheControl: 'public, max-age=31536000' }
+          });
+          resolvedUrl = `${WORKER_PUBLIC_ORIGIN}/${r2Key}`;
+        } catch (r2Err: any) {
+          errors.push(`Failed to upload "${filename}" to R2 storage: ${r2Err?.message || String(r2Err)}`);
+          inlineB64Fallback = match[2];
+        }
+      } else {
+        inlineB64Fallback = match[2];
+      }
+    } else if (directB64 && env.R2_BUCKET && !r2Key) {
+      try {
+        const cleanB64 = directB64.includes('base64,') ? directB64.split('base64,').pop()! : directB64;
+        const ext = inferImageExtensionWorker(mimeType, filename);
+        const safeName = sanitizeUploadFilenameWorker(filename, ext);
+        r2Key = `uploads/${safeName}`;
+        const bytes = base64ToUint8ArrayWorker(cleanB64);
+        await env.R2_BUCKET.put(r2Key, bytes.buffer, {
+          httpMetadata: { contentType: mimeType, cacheControl: 'public, max-age=31536000' }
+        });
+        resolvedUrl = `${WORKER_PUBLIC_ORIGIN}/${r2Key}`;
+      } catch (e: any) {
+        inlineB64Fallback = directB64;
+      }
+    } else if (r2Key && !resolvedUrl) {
+      resolvedUrl = `${WORKER_PUBLIC_ORIGIN}/${r2Key}`;
+    }
+
+    if (!resolvedUrl && !inlineB64Fallback && !r2Key) {
+      errors.push(`Image "${filename}" has no valid URL or image payload.`);
+      continue;
+    }
+
+    storedImages.push({
+      id: (typeof item === 'object' && item.id) ? String(item.id) : `img_${i + 1}`,
+      cid,
+      filename,
+      mimeType: inferMimeTypeFromKeyWorker(filename, mimeType),
+      ...(r2Key ? { r2Key } : {}),
+      url: resolvedUrl,
+      ...(typeof item === 'object' && item.size ? { size: String(item.size) } : {}),
+      ...(inlineB64Fallback ? { base64Content: inlineB64Fallback } : {})
+    });
+  }
+
+  return { bannerUrl, emailImages: storedImages, errors };
+}
+
+async function hydrateEmailImagesWorker(
+  env: Env,
+  rawImages: any[],
+  deliveryMethod: string = 'embed'
+): Promise<{ hydrated: HydratedEmailImage[]; errors: string[] }> {
+  const hydrated: HydratedEmailImage[] = [];
+  const errors: string[] = [];
+  if (!Array.isArray(rawImages) || rawImages.length === 0) return { hydrated, errors };
+
+  const requiresBinaryContent = deliveryMethod === 'attach' || deliveryMethod === 'both' || deliveryMethod === 'embed';
+
+  for (let i = 0; i < rawImages.length; i++) {
+    const img = rawImages[i];
+    if (!img) continue;
+
+    const cid = String(img.cid || `cid_img_${Date.now()}_${i + 1}`);
+    const filename = String(img.filename || `newsletter_image_${i + 1}.jpg`);
+    let mimeType = String(img.mimeType || inferMimeTypeFromKeyWorker(filename, 'image/jpeg'));
+    const rawUrl = String(img.url || img.publicUrl || '').trim();
+    const r2Key = String(img.r2Key || extractR2KeyFromUrlWorker(rawUrl) || '').trim();
+    let base64Content = '';
+
+    // 1. Direct base64 if supplied
+    if (img.base64Content || img.content) {
+      const rawB64 = String(img.base64Content || img.content);
+      base64Content = rawB64.includes('base64,') ? rawB64.split('base64,').pop()! : rawB64;
+    } else if (rawUrl.startsWith('data:image/')) {
+      const match = rawUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+      if (match) {
+        mimeType = match[1];
+        base64Content = match[2];
+      }
+    }
+
+    // 2. Read binary directly from R2 (0 external subrequest cost!)
+    if (!base64Content && r2Key && env.R2_BUCKET && env.R2_BUCKET.get) {
+      try {
+        let obj = await env.R2_BUCKET.get(r2Key);
+        if (!obj && r2Key.startsWith('uploads/')) {
+          obj = await env.R2_BUCKET.get(`certificates/${r2Key.slice('uploads/'.length)}`);
+        }
+        if (obj) {
+          const buf = await obj.arrayBuffer();
+          base64Content = uint8ArrayToBase64Worker(new Uint8Array(buf));
+          if (obj.httpMetadata?.contentType) mimeType = obj.httpMetadata.contentType;
+        }
+      } catch (e: any) {
+        console.warn(`[hydrateEmailImagesWorker R2 read warning for ${r2Key}]:`, e?.message || e);
+      }
+    }
+
+    // 3. Fallback HTTP fetch for external https:// image URLs
+    if (!base64Content && rawUrl.startsWith('http')) {
+      try {
+        const res = await fetch(rawUrl);
+        if (res.ok) {
+          const buf = await res.arrayBuffer();
+          base64Content = uint8ArrayToBase64Worker(new Uint8Array(buf));
+          const ct = res.headers.get('content-type');
+          if (ct && ct.startsWith('image/')) mimeType = ct.split(';')[0].trim();
+        }
+      } catch (e: any) {
+        console.warn(`[hydrateEmailImagesWorker URL fetch warning for ${rawUrl}]:`, e?.message || e);
+      }
+    }
+
+    if (requiresBinaryContent && !base64Content && !rawUrl.startsWith('http')) {
+      errors.push(`Image "${filename}" could not be loaded from storage for email attachment/embed.`);
+      continue;
+    }
+    if ((deliveryMethod === 'attach' || deliveryMethod === 'both') && !base64Content) {
+      errors.push(`Image "${filename}" binary bytes unavailable for Resend file attachment.`);
+      continue;
+    }
+
+    hydrated.push({
+      id: String(img.id || `img_${i + 1}`),
+      cid,
+      filename,
+      mimeType,
+      url: rawUrl.startsWith('http') ? rawUrl : (r2Key ? `${WORKER_PUBLIC_ORIGIN}/${r2Key}` : rawUrl),
+      base64Content
+    });
+  }
+
+  return { hydrated, errors };
+}
+
+export interface ResendAttachmentPayload {
+  filename: string;
+  content: string;
+  content_type?: string;
+  content_id?: string;
+}
+
+export function buildEmailAttachmentsWorker(
+  hydratedImages: HydratedEmailImage[],
+  imageDeliveryMethod: string = 'embed'
+): ResendAttachmentPayload[] {
+  const attachments: ResendAttachmentPayload[] = [];
+  if (!Array.isArray(hydratedImages) || hydratedImages.length === 0) return attachments;
+
+  for (const img of hydratedImages) {
+    if (!img.base64Content) continue;
+    const cleanFilename = img.filename || 'newsletter-image.jpg';
+    const contentType = img.mimeType || 'image/jpeg';
+
+    if (imageDeliveryMethod === 'embed' || imageDeliveryMethod === 'both') {
+      attachments.push({
+        filename: cleanFilename,
+        content: img.base64Content,
+        content_type: contentType,
+        content_id: img.cid
+      });
+    }
+
+    if (imageDeliveryMethod === 'attach' || imageDeliveryMethod === 'both') {
+      attachments.push({
+        filename: cleanFilename,
+        content: img.base64Content,
+        content_type: contentType
+      });
+    }
+  }
+
+  return attachments;
+}
+
+function generateNewsletterHtmlWorker(options: {
+  subject: string;
+  heading?: string;
+  body: string;
+  bannerUrl?: string;
+  buttonLabel?: string;
+  buttonUrl?: string;
+  unsubscribeUrl: string;
+  embeddedImages?: Array<{ url?: string; filename?: string; cid?: string; base64Content?: string; mimeType?: string }>;
+  imagePosition?: 'top' | 'middle' | 'bottom' | string;
+  imageDeliveryMethod?: 'embed' | 'attach' | 'both' | string;
+  useCidForEmail?: boolean;
+}): string {
+  const {
+    subject,
+    heading,
+    body,
+    bannerUrl,
+    buttonLabel,
+    buttonUrl,
+    unsubscribeUrl,
+    embeddedImages = [],
+    imagePosition = 'top',
+    imageDeliveryMethod = 'embed',
+    useCidForEmail = false
+  } = options;
+
+  const shouldEmbedInline = imageDeliveryMethod !== 'attach';
+  let imagesHtml = '';
+  if (shouldEmbedInline && Array.isArray(embeddedImages) && embeddedImages.length > 0) {
+    imagesHtml = embeddedImages
+      .map((img) => {
+        let imgSrc = '';
+        if (useCidForEmail && img.cid && img.base64Content) {
+          imgSrc = `cid:${img.cid}`;
+        } else if (img.url && img.url.trim()) {
+          imgSrc = img.url.trim();
+        } else if (img.base64Content) {
+          imgSrc = `data:${img.mimeType || 'image/jpeg'};base64,${img.base64Content}`;
+        }
+        if (!imgSrc) return '';
+        return `
+      <div style="margin: 20px 0; text-align: center;">
+        <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(img.filename || 'Newsletter Image')}" width="550" style="width: 100%; max-width: 100%; height: auto; border-radius: 10px; display: block; border: 0; outline: none; text-decoration: none; margin: 0 auto;" />
+      </div>`;
+      })
+      .join('');
+  }
+
+  const rawParagraphs = String(body || '').split('\n\n').filter(p => p.trim().length > 0);
+  const formatParagraphs = (ps: string[]) =>
+    ps.map(p => `<p style="margin: 0 0 16px 0; line-height: 1.6; color: #334155;">${p.replace(/\n/g, '<br/>')}</p>`).join('');
+
+  let formattedBody = '';
+  const paragraphsList = rawParagraphs.length > 0 ? rawParagraphs : [body];
+
+  if (imagesHtml) {
+    if (imagePosition === 'bottom') {
+      formattedBody = formatParagraphs(paragraphsList) + imagesHtml;
+    } else if (imagePosition === 'middle' && paragraphsList.length > 1) {
+      const midIndex = Math.ceil(paragraphsList.length / 2);
+      formattedBody =
+        formatParagraphs(paragraphsList.slice(0, midIndex)) +
+        imagesHtml +
+        formatParagraphs(paragraphsList.slice(midIndex));
+    } else {
+      formattedBody = imagesHtml + formatParagraphs(paragraphsList);
+    }
+  } else {
+    formattedBody = formatParagraphs(paragraphsList);
+  }
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtml(subject)}</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b;">
+  <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #f8fafc; padding: 20px 10px;">
+    <tr>
+      <td align="center">
+        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 600px; background-color: #ffffff; border-radius: 12px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
+          <tr>
+            <td style="background-color: #0f172a; padding: 24px; text-align: center; border-bottom: 3px solid #e11d48;">
+              <h1 style="color: #ffffff; margin: 0; font-size: 20px; font-weight: 800; letter-spacing: -0.5px;">TonyGists <span style="color: #f43f5e;">Media and Technology Hub</span></h1>
+              <p style="color: #94a3b8; margin: 4px 0 0 0; font-size: 11px; text-transform: uppercase; letter-spacing: 1px;">Official Broadcast Newsletter</p>
+            </td>
+          </tr>
+          ${bannerUrl && bannerUrl.trim() ? `
+          <tr>
+            <td style="padding: 0; margin: 0; text-align: center; background-color: #0f172a;">
+              <img src="${escapeHtml(bannerUrl)}" alt="Newsletter Banner" width="600" style="width: 100%; max-width: 100%; height: auto; display: block; border: 0; margin: 0 auto;" />
+            </td>
+          </tr>
+          ` : ''}
+          <tr>
+            <td style="padding: 32px 24px;">
+              ${heading ? `<h2 style="margin: 0 0 16px 0; color: #0f172a; font-size: 20px; font-weight: 700; line-height: 1.3;">${escapeHtml(heading)}</h2>` : ''}
+              <div style="font-size: 15px; color: #334155; line-height: 1.6;">
+                ${formattedBody}
+              </div>
+              ${buttonLabel && buttonUrl ? `
+              <div style="margin: 28px 0 12px 0; text-align: center;">
+                <a href="${escapeHtml(buttonUrl)}" style="background-color: #e11d48; color: #ffffff; padding: 12px 28px; border-radius: 8px; font-weight: 700; text-decoration: none; display: inline-block; font-size: 14px;">
+                  ${escapeHtml(buttonLabel)}
+                </a>
+              </div>
+              ` : ''}
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color: #f1f5f9; padding: 20px 24px; text-align: center; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; line-height: 1.5;">
+              <p style="margin: 0 0 8px 0; font-weight: 600; color: #475569;">TonyGists Media and Technology Hub &bull; West Africa Digital Publishing</p>
+              <p style="margin: 0 0 12px 0;">You are receiving this broadcast because you subscribed at <a href="https://tonygists.name.ng" style="color: #e11d48; text-decoration: none;">tonygists.name.ng</a>.</p>
+              <p style="margin: 0;">
+                <a href="${escapeHtml(unsubscribeUrl)}" style="color: #f43f5e; text-decoration: underline; font-weight: 600;">Unsubscribe from updates</a>
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+
+function resolveSenderAddressWorker(env: Env, customFrom?: string): string {
+  if (customFrom && customFrom.trim().length > 0) return customFrom.trim();
+  const resendFrom = (env.RESEND_FROM_EMAIL || '').trim();
+  const generalFrom = (env.FROM_EMAIL || '').trim();
+  const senderName = (env.FROM_NAME || 'Tonygists Digest').trim();
+
+  if (resendFrom.includes('<') && resendFrom.includes('>')) return resendFrom;
+  if (generalFrom.includes('<') && generalFrom.includes('>')) return generalFrom;
+
+  const emailPart = resendFrom.includes('@') ? resendFrom : (generalFrom.includes('@') ? generalFrom : 'Digest@tonygists.name.ng');
+  const namePart = (!generalFrom.includes('@') && generalFrom.length > 0) ? generalFrom : senderName;
+  return `${namePart} <${emailPart}>`;
+}
+
+async function sendEmailViaResendWorker(
+  env: Env,
+  options: {
+    to: string;
+    subject: string;
+    html: string;
+    text?: string;
+    from?: string;
+    attachments?: ResendAttachmentPayload[];
+  }
+): Promise<{ success: boolean; messageId?: string; error?: string; code?: string; nonRetryable?: boolean }> {
+  const cleanEmail = (options.to || '').trim().toLowerCase();
+  const apiKey = (env.RESEND_API_KEY || '').trim();
+
+  if (!apiKey) {
+    return {
+      success: false,
+      code: 'RESEND_KEY_MISSING',
+      nonRetryable: true,
+      error: 'RESEND_API_KEY is not configured in Cloudflare environment secrets. Add RESEND_API_KEY via Cloudflare Worker secrets before sending.'
+    };
+  }
+
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return {
+      success: false,
+      code: 'INVALID_EMAIL',
+      nonRetryable: true,
+      error: `Invalid recipient email address: "${cleanEmail}"`
+    };
+  }
+
+  const fromAddress = resolveSenderAddressWorker(env, options.from);
+  const replyTo = (env.REPLY_TO || 'tonygists@gmail.com').trim();
+
+  const payload: any = {
+    from: fromAddress,
+    to: [cleanEmail],
+    subject: options.subject,
+    html: options.html,
+    text: options.text || options.subject,
+    reply_to: replyTo
+  };
+
+  if (Array.isArray(options.attachments) && options.attachments.length > 0) {
+    payload.attachments = options.attachments.map((att) => {
+      const cleanAtt: any = {
+        filename: att.filename,
+        content: att.content
+      };
+      if (att.content_type) cleanAtt.content_type = att.content_type;
+      if (att.content_id) cleanAtt.content_id = att.content_id;
+      return cleanAtt;
+    });
+  }
+
+  const maxAttempts = 4;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
+
+      const data: any = await res.json().catch(() => ({}));
+      if (res.ok && data?.id) {
+        return { success: true, messageId: data.id };
+      }
+
+      const errDetail = data?.message || data?.error || data?.name || `Resend returned HTTP ${res.status}`;
+      const isRetryable = res.status === 429 || res.status >= 500;
+      if (isRetryable && attempt < maxAttempts) {
+        const retryAfterSec = Number(res.headers.get('retry-after') || '0');
+        const backoffMs = retryAfterSec > 0 ? Math.min(5000, retryAfterSec * 1000) : Math.min(4000, 700 * Math.pow(2, attempt - 1));
+        await new Promise(r => setTimeout(r, backoffMs));
+        continue;
+      }
+
+      return {
+        success: false,
+        nonRetryable: !isRetryable,
+        error: `${errDetail} (HTTP ${res.status})`
+      };
+    } catch (err: any) {
+      if (attempt < maxAttempts) {
+        await new Promise(r => setTimeout(r, 700 * attempt));
+        continue;
+      }
+      return { success: false, nonRetryable: false, error: err?.message || String(err) };
+    }
+  }
+
+  return { success: false, error: 'Failed after maximum retry attempts.' };
+}
+
+async function triggerContinuationWorker(env: Env, origin: string, path: string): Promise<void> {
+  const configuredKey = (env.APPSTORE_SYNC_API_KEY || 'tonygists_appstore_sync_secret_2026').trim();
+  const baseOrigin = (origin && origin.startsWith('http')) ? origin.replace(/\/$/, '') : WORKER_PUBLIC_ORIGIN;
+  const candidateUrls = [
+    `${baseOrigin}${path}`,
+    ...(baseOrigin !== WORKER_PUBLIC_ORIGIN ? [`${WORKER_PUBLIC_ORIGIN}${path}`] : [])
+  ];
+
+  for (const targetUrl of candidateUrls) {
+    try {
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AppStore-API-Key': configuredKey
+        },
+        body: '{}'
+      });
+      if (res.ok) return;
+      console.warn(`[Continuation] ${targetUrl} returned HTTP ${res.status}`);
+    } catch (e: any) {
+      console.warn(`[Continuation] Fetch failed for ${targetUrl}:`, e?.message || String(e));
+    }
+  }
+}
+
+function recomputeBroadcastCountersWorker(job: any) {
+  return recomputeBroadcastCounters(job);
+}
+
+async function runWorkerBroadcastTask(
+  env: Env,
+  broadcastId: string,
+  options?: { retryOnlyFailed?: boolean; expectedLeaseId?: string; origin?: string },
+  ctx?: any
+) {
+  const job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+  if (!job || !Array.isArray(job.recipients)) return;
+  if (job.status === 'Paused' || job.status === 'Completed' || job.status === 'Completed with Errors') return;
+  if (options?.expectedLeaseId && job.chunkLeaseId && job.chunkLeaseId !== options.expectedLeaseId) return;
+
+  const leaseId = options?.expectedLeaseId || `bcast_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+  const chunkStartMs = Date.now();
+  const suppressionMap = await getD1SuppressionMap(env.DB);
+  const deliveryMethod = String(job.imageDeliveryMethod || 'embed');
+  const imgPosition = String(job.imagePosition || 'top');
+
+  const { hydrated: hydratedImages } = await hydrateEmailImagesWorker(env, job.emailImages || [], deliveryMethod);
+  const emailAttachments = buildEmailAttachmentsWorker(hydratedImages, deliveryMethod);
+  const normalizedBanner = normalizePublicAssetUrlWorker(job.bannerUrl || '', options?.origin);
+
+  job.status = 'Sending';
+  job.chunkState = 'running';
+  job.chunkLeaseId = leaseId;
+  job.chunkStartedAt = new Date(chunkStartMs).toISOString();
+  job.chunkNumber = Number(job.chunkNumber || 0) + 1;
+  job.lastUpdatedAt = job.chunkStartedAt;
+  await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
+  const recs: any[] = job.recipients;
+  let chunkProcessedCount = 0;
+
+  for (let i = 0; i < recs.length; i++) {
+    if (chunkProcessedCount >= WORKER_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= WORKER_CHUNK_MAX_MS) {
+      break;
+    }
+
+    const rec = recs[i];
+    if (options?.retryOnlyFailed) {
+      if (rec.status !== 'Queued' && rec.status !== 'Failed' && rec.status !== 'Bounced' && rec.status !== 'Processing' && rec.status !== 'Sending') continue;
+    } else {
+      if (rec.status !== 'Queued' && rec.status !== 'Sending' && rec.status !== 'Processing') continue;
+    }
+
+    if (chunkProcessedCount > 0 && chunkProcessedCount % 3 === 0) {
+      const latest = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+      if (latest && (latest.status === 'Paused' || latest.status === 'Completed' || latest.status === 'Completed with Errors' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
+        if (latest.status === 'Paused') {
+          job.status = 'Paused';
+          job.chunkState = 'paused';
+          recomputeBroadcastCountersWorker(job);
+          job.lastUpdatedAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+        }
+        return;
+      }
+    }
+
+    const recipientEmail = String(rec.email || '').trim().toLowerCase();
+    if (!recipientEmail || suppressionMap.has(recipientEmail)) {
+      rec.status = 'Suppressed';
+      rec.lastError = 'Recipient unsubscribed or in suppression registry';
+      rec.updatedAt = new Date().toISOString();
+      recomputeBroadcastCountersWorker(job);
+      continue;
+    }
+
+    // Strict duplicate prevention
+    if (!options?.retryOnlyFailed && rec.resendMessageId) {
+      rec.status = 'Accepted by Resend';
+      recomputeBroadcastCountersWorker(job);
+      continue;
+    }
+
+    rec.status = 'Processing';
+    rec.attempts = (rec.attempts || 0) + 1;
+    job.currentEmail = recipientEmail;
+    job.currentPosition = i + 1;
+    job.lastUpdatedAt = new Date().toISOString();
+
+    const htmlContent = generateNewsletterHtmlWorker({
+      subject: job.subject,
+      heading: job.heading || job.subject,
+      body: job.body,
+      bannerUrl: normalizedBanner,
+      buttonLabel: job.buttonLabel || '',
+      buttonUrl: job.buttonUrl || '',
+      unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipientEmail)}`,
+      embeddedImages: hydratedImages,
+      imagePosition: imgPosition,
+      imageDeliveryMethod: deliveryMethod,
+      useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+    });
+
+    const sendResult = await sendEmailViaResendWorker(env, {
+      to: recipientEmail,
+      subject: job.subject,
+      html: htmlContent,
+      text: job.body,
+      attachments: emailAttachments
+    });
+
+    chunkProcessedCount++;
+    const nowIso = new Date().toISOString();
+    if (sendResult.success && sendResult.messageId) {
+      rec.status = 'Accepted by Resend';
+      rec.resendMessageId = sendResult.messageId;
+      rec.sentAt = nowIso;
+      delete rec.lastError;
+    } else {
+      rec.status = 'Failed';
+      rec.lastError = sendResult.error || 'Provider rejected message';
+    }
+    rec.updatedAt = nowIso;
+
+    const logId = `log_${broadcastId}_${recipientEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
+    await saveD1Doc(env.DB, 'newsletterLogs', logId, {
+      id: logId,
+      newsletterId: broadcastId,
+      recipientEmail,
+      subscriberId: rec.id || recipientEmail,
+      subject: job.subject,
+      heading: job.heading,
+      body: job.body,
+      status: sendResult.success ? 'accepted by resend' : 'failed',
+      resendMessageId: sendResult.messageId || null,
+      error: sendResult.error || null,
+      sentAt: nowIso
+    });
+
+    recomputeBroadcastCountersWorker(job);
+    job.lastUpdatedAt = nowIso;
+
+    if (chunkProcessedCount % 3 === 0 || recs.length <= 15) {
+      await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+    }
+
+    if (chunkProcessedCount < WORKER_CHUNK_MAX_EMAILS && i < recs.length - 1) {
+      await new Promise(r => setTimeout(r, 400));
+    }
+  }
+
+  const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+  if (latestAfterLoop && latestAfterLoop.status === 'Paused') {
+    job.status = 'Paused';
+    job.chunkState = 'paused';
+    recomputeBroadcastCountersWorker(job);
+    job.lastUpdatedAt = new Date().toISOString();
+    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+    return;
+  }
+
+  const counts = recomputeBroadcastCountersWorker(job);
+  if (counts.pendingCount > 0) {
+    job.status = 'Sending';
+    job.chunkState = 'awaiting_next_chunk';
+    job.lastUpdatedAt = new Date().toISOString();
+    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
+    const contPromise = triggerContinuationWorker(
+      env,
+      options?.origin || WORKER_PUBLIC_ORIGIN,
+      `/api/newsletter/broadcast/${encodeURIComponent(broadcastId)}/continue`
+    );
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(contPromise);
+    } else {
+      contPromise.catch(() => {});
+    }
+    return;
+  }
+
+  job.chunkState = 'completed';
+  if (job.failedCount === 0 && job.bouncedCount === 0 && (job.complainedCount || 0) === 0) {
+    job.status = 'Completed';
+  } else if (job.acceptedCount > 0 || job.deliveredCount > 0) {
+    job.status = 'Completed with Errors';
+  } else {
+    job.status = 'Failed';
+  }
+  job.completionTime = new Date().toISOString();
+  job.currentEmail = undefined;
+  job.lastUpdatedAt = new Date().toISOString();
+  await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
+  await saveD1Doc(env.DB, 'sentNewsletters', broadcastId, {
+    id: broadcastId,
+    subject: job.subject,
+    heading: job.heading,
+    body: job.body,
+    bannerUrl: normalizedBanner,
+    emailImages: job.emailImages || [],
+    imageDeliveryMethod: deliveryMethod,
+    imagePosition: imgPosition,
+    recipientCount: job.totalRecipients,
+    sentCount: job.acceptedCount,
+    deliveredCount: job.deliveredCount || 0,
+    bouncedCount: job.bouncedCount || 0,
+    complainedCount: job.complainedCount || 0,
+    failedCount: job.failedCount,
+    status: job.acceptedCount > 0 ? 'Sent' : 'Failed',
+    sentAt: new Date().toISOString(),
+    createdAt: job.startTime || new Date().toISOString()
+  });
+}
+
+function recomputeBatchCountersWorker(batchRecord: any) {
+  return recomputeBatchCounters(batchRecord);
+}
+
+async function runWorkerBatchTask(
+  env: Env,
+  jobId: string,
+  options?: { onlyFailed?: boolean; expectedLeaseId?: string; origin?: string },
+  ctx?: any
+) {
+  const batchRecord = await getD1Doc(env.DB, 'newsletterBatches', jobId);
+  if (!batchRecord || !Array.isArray(batchRecord.recipients)) return;
+  if (!options?.onlyFailed && batchRecord.status === 'paused') return;
+  if (options?.expectedLeaseId && batchRecord.chunkLeaseId && batchRecord.chunkLeaseId !== options.expectedLeaseId) return;
+
+  const leaseId = options?.expectedLeaseId || `batch_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+  const chunkStartMs = Date.now();
+  const suppressionMap = await getD1SuppressionMap(env.DB);
+  const campaignId = batchRecord.campaignId || 'TG-NEWSLETTER-2026';
+  const category = batchRecord.category || 'allUpdates';
+  const deliveryMethod = String(batchRecord.imageDeliveryMethod || 'embed');
+  const imgPosition = String(batchRecord.imagePosition || 'top');
+
+  // Hydrate inline/attachment images once for this chunk
+  const { hydrated: hydratedImages } = await hydrateEmailImagesWorker(env, batchRecord.emailImages || [], deliveryMethod);
+  const emailAttachments = buildEmailAttachmentsWorker(hydratedImages, deliveryMethod);
+  const normalizedBanner = normalizePublicAssetUrlWorker(batchRecord.bannerUrl || '', options?.origin);
+
+  // Idempotency check against previously sent logs for same campaign or batch
+  const sentEmailSet = new Set<string>();
+  if (!options?.onlyFailed) {
+    const existingLogs = await getAllD1CollectionDocs(env.DB, 'newsletterLogs');
+    for (const l of existingLogs) {
+      if (
+        l &&
+        (l.campaignId === campaignId || l.batchId === jobId) &&
+        l.recipientEmail &&
+        (l.status === 'sent' || l.status === 'delivered' || l.status === 'accepted by resend' || l.resendMessageId)
+      ) {
+        sentEmailSet.add(String(l.recipientEmail).trim().toLowerCase());
+      }
+    }
+  }
+
+  batchRecord.status = options?.onlyFailed ? 'retrying' : 'sending';
+  batchRecord.chunkState = 'running';
+  batchRecord.chunkLeaseId = leaseId;
+  batchRecord.chunkStartedAt = new Date(chunkStartMs).toISOString();
+  batchRecord.chunkNumber = Number(batchRecord.chunkNumber || 0) + 1;
+  batchRecord.startedAt = batchRecord.startedAt || batchRecord.chunkStartedAt;
+  batchRecord.updatedAt = batchRecord.chunkStartedAt;
+  await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+
+  const recs: any[] = batchRecord.recipients;
+  let chunkProcessedCount = 0;
+
+  for (let i = 0; i < recs.length; i++) {
+    if (chunkProcessedCount >= WORKER_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= WORKER_CHUNK_MAX_MS) {
+      break;
+    }
+
+    const rec = recs[i];
+    if (options?.onlyFailed) {
+      if (rec.status !== 'failed' && rec.status !== 'retrying' && rec.status !== 'bounced') continue;
+    } else {
+      if (rec.status === 'sent' || rec.status === 'delivered' || rec.status === 'skipped' || rec.status === 'bounced' || rec.status === 'complained') {
+        continue;
+      }
+    }
+
+    if (chunkProcessedCount > 0 && chunkProcessedCount % 3 === 0) {
+      const latest = await getD1Doc(env.DB, 'newsletterBatches', jobId);
+      if (latest && (latest.status === 'paused' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
+        if (latest.status === 'paused') {
+          batchRecord.status = 'paused';
+          batchRecord.chunkState = 'paused';
+          recomputeBatchCountersWorker(batchRecord);
+          batchRecord.updatedAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+        }
+        return;
+      }
+    }
+
+    const recipientEmail = String(rec.email || '').trim().toLowerCase();
+    const currentSerial = Number(rec.serialNumber || (batchRecord.startPosition + i));
+
+    batchRecord.currentEmail = recipientEmail;
+    batchRecord.currentSerial = currentSerial;
+
+    if (!recipientEmail || suppressionMap.has(recipientEmail)) {
+      rec.status = 'skipped';
+      rec.error = 'Recipient unsubscribed or in suppression registry';
+      recomputeBatchCountersWorker(batchRecord);
+      continue;
+    }
+
+    if (!options?.onlyFailed && (sentEmailSet.has(recipientEmail) || (rec.messageId && rec.messageId !== 'Not available'))) {
+      rec.status = 'sent';
+      rec.sentAt = rec.sentAt || new Date().toISOString();
+      recomputeBatchCountersWorker(batchRecord);
+      continue;
+    }
+
+    rec.status = 'processing';
+    const htmlContent = generateNewsletterHtmlWorker({
+      subject: batchRecord.subject,
+      heading: batchRecord.heading || batchRecord.subject,
+      body: batchRecord.body,
+      bannerUrl: normalizedBanner,
+      buttonLabel: batchRecord.buttonLabel || '',
+      buttonUrl: batchRecord.buttonUrl || '',
+      unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipientEmail)}`,
+      embeddedImages: hydratedImages,
+      imagePosition: imgPosition,
+      imageDeliveryMethod: deliveryMethod,
+      useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+    });
+
+    const sendResult = await sendEmailViaResendWorker(env, {
+      to: recipientEmail,
+      subject: batchRecord.subject,
+      html: htmlContent,
+      text: batchRecord.body,
+      attachments: emailAttachments
+    });
+
+    chunkProcessedCount++;
+    const nowIso = new Date().toISOString();
+    const logId = `log_${jobId}_${recipientEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
+    await saveD1Doc(env.DB, 'newsletterLogs', logId, {
+      id: logId,
+      batchId: jobId,
+      campaignId,
+      serialNumber: currentSerial,
+      newsletterId: jobId,
+      recipientEmail,
+      subscriberId: rec.id || recipientEmail,
+      subject: batchRecord.subject,
+      heading: batchRecord.heading,
+      body: batchRecord.body,
+      status: sendResult.success ? 'accepted by resend' : 'failed',
+      resendMessageId: sendResult.messageId || null,
+      error: sendResult.error || null,
+      sentAt: nowIso
+    });
+
+    if (sendResult.success && sendResult.messageId) {
+      rec.status = 'sent';
+      rec.sentAt = nowIso;
+      rec.messageId = sendResult.messageId;
+      delete rec.error;
+      sentEmailSet.add(recipientEmail);
+    } else {
+      rec.status = 'failed';
+      rec.error = sendResult.error || 'Provider rejected email';
+    }
+
+    recomputeBatchCountersWorker(batchRecord);
+    batchRecord.updatedAt = nowIso;
+
+    if (chunkProcessedCount % 3 === 0 || recs.length <= 15) {
+      await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+    }
+
+    if (chunkProcessedCount < WORKER_CHUNK_MAX_EMAILS && i < recs.length - 1) {
+      await new Promise(r => setTimeout(r, 400));
+    }
+  }
+
+  // Monotonically advance campaign cursor strictly along contiguous processed serials (never skip unprocessed gaps)
+  const batchSummaryNow = recomputeBatchCountersWorker(batchRecord);
+  const maxContiguousSerial = batchSummaryNow.highestContiguousSerial;
+  if (maxContiguousSerial > 0) {
+    const existingCursor = await getD1Doc(env.DB, 'newsletterCampaigns', campaignId);
+    const prevHighest = Number(existingCursor?.highestCompletedPosition || existingCursor?.lastSuccessfullyProcessedSerial || 0);
+    const newHighest = Math.max(prevHighest, maxContiguousSerial);
+    await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, {
+      campaignId,
+      category,
+      highestCompletedPosition: newHighest,
+      lastSuccessfullyProcessedSerial: newHighest,
+      lastProcessedSerial: newHighest,
+      updatedAt: new Date().toISOString()
+    });
+  }
+
+  // Re-check latest pause state from D1 before deciding next chunk state
+  const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBatches', jobId);
+  if (latestAfterLoop && latestAfterLoop.status === 'paused') {
+    batchRecord.status = 'paused';
+    batchRecord.chunkState = 'paused';
+    recomputeBatchCountersWorker(batchRecord);
+    batchRecord.updatedAt = new Date().toISOString();
+    await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+    return;
+  }
+
+  const counts = recomputeBatchCountersWorker(batchRecord);
+  if (counts.pendingCount > 0) {
+    batchRecord.status = options?.onlyFailed ? 'retrying' : 'sending';
+    batchRecord.chunkState = 'awaiting_next_chunk';
+    batchRecord.updatedAt = new Date().toISOString();
+    await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+
+    const contPromise = triggerContinuationWorker(
+      env,
+      options?.origin || WORKER_PUBLIC_ORIGIN,
+      `/api/newsletter/batches/${encodeURIComponent(jobId)}/continue`
+    );
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(contPromise);
+    } else {
+      contPromise.catch(() => {});
+    }
+    return;
+  }
+
+  batchRecord.chunkState = 'completed';
+  if (counts.failedCount === 0) {
+    batchRecord.status = 'completed';
+    batchRecord.completedAt = new Date().toISOString();
+  } else if (counts.successfulCount > 0) {
+    batchRecord.status = 'partially_completed';
+    batchRecord.completedAt = new Date().toISOString();
+  } else {
+    batchRecord.status = 'failed';
+    batchRecord.completedAt = new Date().toISOString();
+  }
+
+  batchRecord.currentEmail = undefined;
+  batchRecord.updatedAt = new Date().toISOString();
+  await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+
+  await saveD1Doc(env.DB, 'sentNewsletters', jobId, {
+    id: jobId,
+    subject: batchRecord.subject,
+    heading: batchRecord.heading,
+    body: batchRecord.body,
+    bannerUrl: normalizedBanner,
+    emailImages: batchRecord.emailImages || [],
+    imageDeliveryMethod: deliveryMethod,
+    imagePosition: imgPosition,
+    recipientCount: recs.length,
+    sentCount: counts.successfulCount,
+    failedCount: counts.failedCount,
+    status: counts.successfulCount > 0 ? 'Sent' : 'Failed',
+    sentAt: new Date().toISOString(),
+    createdAt: batchRecord.createdAt || new Date().toISOString()
+  });
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: any): Promise<Response> {
+    const url = new URL(request.url);
+    const host = url.hostname.toLowerCase();
+
+    // Permanent 301 Redirect for non-www domain to canonical www.tonygists.name.ng
+    if (host === 'tonygists.name.ng') {
+      const canonicalUrl = `https://www.tonygists.name.ng${url.pathname}${url.search}`;
+      return Response.redirect(canonicalUrl, 301);
+    }
+
+    const path = url.pathname;
+    const method = request.method;
+
+    // CORS Headers
+    const corsHeaders: Record<string, string> = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-AppStore-API-Key, X-Admin-Email, X-User-Id, x-admin-email, x-api-key, Cache-Control, Pragma, Expires, X-Requested-With, cache-control, pragma, expires, x-requested-with',
+      'Access-Control-Max-Age': '86400',
+    };
+
+    if (method === 'OPTIONS') {
+      return new Response(null, { headers: corsHeaders });
+    }
+
+    // ------------------------------------------------------------------------
+    // FIREBASE AUTH CUSTOM DOMAIN REVERSE PROXY
+    // Transparently proxies /__/auth/* to Firebase project auth domain
+    // Fixes mobile browser "missing initial state" caused by storage partitioning
+    // ------------------------------------------------------------------------
+    if (path.startsWith('/__/auth')) {
+      try {
+        const targetUrl = new URL(request.url);
+        targetUrl.hostname = 'tonygists-media-and-tech-aa176.firebaseapp.com';
+        targetUrl.protocol = 'https:';
+        targetUrl.port = '';
+
+        const proxyHeaders = new Headers(request.headers);
+        proxyHeaders.set('Host', 'tonygists-media-and-tech-aa176.firebaseapp.com');
+        proxyHeaders.set('X-Forwarded-Host', url.hostname);
+        proxyHeaders.set('X-Forwarded-Proto', url.protocol.replace(':', '') || 'https');
+
+        const proxyResponse = await fetch(targetUrl.toString(), {
+          method: request.method,
+          headers: proxyHeaders,
+          body: request.method !== 'GET' && request.method !== 'HEAD' ? request.body : undefined,
+          redirect: 'manual'
+        });
+
+        const respHeaders = new Headers(proxyResponse.headers);
+        respHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+
+        // Rewrite location header if Firebase sends a redirect pointing to firebaseapp.com
+        const loc = respHeaders.get('Location') || respHeaders.get('location');
+        if (loc) {
+          const rewritten = loc.replace('https://tonygists-media-and-tech-aa176.firebaseapp.com', url.origin);
+          respHeaders.set('Location', rewritten);
+        }
+
+        return new Response(proxyResponse.body, {
+          status: proxyResponse.status,
+          statusText: proxyResponse.statusText,
+          headers: respHeaders
+        });
+      } catch (proxyErr: any) {
+        return new Response(JSON.stringify({ error: 'Auth proxy error', details: proxyErr?.message || String(proxyErr) }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Ensure tables exist in background
+    if (env.DB) {
+      ensureD1Tables(env.DB).catch(() => {});
+    }
+
+    // Health check
+    if (path === '/api/health') {
+      return new Response(JSON.stringify({ 
+        status: 'ok', 
+        platform: 'cloudflare-workers',
+        runtime: 'cloudflare-worker',
+        database: 'c5266635-b0e9-47bf-b422-e3b1326e0eb9',
+        databaseId: 'c5266635-b0e9-47bf-b422-e3b1326e0eb9',
+        databaseName: 'tonygists_db',
+        d1Configured: Boolean(env.DB && env.DB.prepare),
+        r2Configured: Boolean(env.R2_BUCKET),
+        version: '2026-11-21-v3',
+        time: new Date().toISOString() 
+      }), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+      });
+    }
+
+    // Centralized Admin Auth Enforcement for sensitive admin & subscriber PII & Copyright Admin APIs
+    const isAdminRoute = path.startsWith('/api/admin/');
+    const isProtectedNewsletterRoute = path.startsWith('/api/newsletter/') && !(
+      (path === '/api/newsletter/subscribe' && method === 'POST') ||
+      (path === '/api/newsletter/unsubscribe' && method === 'POST') ||
+      (path === '/api/newsletter/resubscribe/confirm' && method === 'POST') ||
+      (path === '/api/newsletter/webhook' && method === 'POST')
+    );
+    const isProtectedCopyrightRoute =
+      path === '/api/copyright/generate-doc-number' ||
+      path === '/api/copyright/records' ||
+      path.startsWith('/api/copyright/records/') ||
+      path === '/api/copyright/send-email';
+    const protectedDataCollections = new Set([
+      'subscribers', 'newsletterLogs', 'newsletterBatches', 'newsletterBroadcasts',
+      'sentNewsletters', 'newsletter_drafts', 'suppression_registry', 'inquiries', 'copyright_records'
+    ]);
+    const protectedWriteDataCollections = new Set([
+      'html_snippets', 'sidebar_widgets', 'sidebarWidgets', 'site_settings', 'site_pages', 'sitePages',
+      'posts', 'services', 'products', 'portfolio', 'ads', 'advertisements', 'certifications',
+      'downloads', 'info_pages', 'payment_methods', 'apps', 'about_members', 'testimonials',
+      'contact_hubs', 'copyright_records', 'pageAuditLogs', 'payment_audit_logs',
+      'community_guidelines', 'ai_training_faq', 'blog_categories', 'comment_moderation_rules'
+    ]);
+    const dataCollectionSegment = path.startsWith('/api/data/')
+      ? (path.replace('/api/data/', '').split('/').filter(Boolean)[0] || '')
+      : '';
+    const isProtectedDataRoute = Boolean(dataCollectionSegment) && (
+      protectedDataCollections.has(dataCollectionSegment) ||
+      (method !== 'GET' && method !== 'HEAD' && protectedWriteDataCollections.has(dataCollectionSegment))
+    );
+    const isProtectedHtmlSnippetRoute = path.startsWith('/api/html-snippets') && method !== 'GET' && method !== 'HEAD';
+
+    if ((isAdminRoute || isProtectedNewsletterRoute || isProtectedCopyrightRoute || isProtectedDataRoute || isProtectedHtmlSnippetRoute) && !isAuthorizedWorkerAdmin(request, env)) {
+      const isHtmlDelete = method === 'DELETE' && (path.startsWith('/api/html-snippets') || dataCollectionSegment === 'html_snippets');
+      return new Response(JSON.stringify({
+        success: false,
+        error: isHtmlDelete ? 'You are not authorized to delete this HTML code.' : 'Unauthorized administrator access required.'
+      }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+      });
+    }
+
+    // Cloudflare Status Endpoint
+    if (path === '/api/admin/cloudflare/status') {
+      let liveSubsCount = 0;
+      let liveCopyrightCount = 0;
+      if (env.DB && env.DB.prepare) {
+        try {
+          await ensureD1Tables(env.DB);
+          const suppMap = await getD1SuppressionMap(env.DB);
+          const rawSubs = await getAllD1SubscribersUnified(env.DB);
+          liveSubsCount = reconcileSubscribers(rawSubs, suppMap).length;
+          const rawCr = await getAllD1CopyrightUnified(env.DB);
+          liveCopyrightCount = reconcileCopyrightRecords(rawCr, suppMap).length;
+        } catch {}
+      }
+      return new Response(JSON.stringify({
+        success: true,
+        provider: 'cloudflare-worker',
+        databaseId: 'c5266635-b0e9-47bf-b422-e3b1326e0eb9',
+        d1Configured: Boolean(env.DB),
+        r2Configured: Boolean(env.R2_BUCKET),
+        aiConfigured: Boolean(env.AI || env.GEMINI_API_KEY),
+        bucketName: 'tonygists-copyright-bucket',
+        databaseName: 'tonygists_db',
+        subscribersCount: liveSubsCount,
+        copyrightCount: liveCopyrightCount,
+        timestamp: new Date().toISOString()
+      }), {
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+
+    // AI Blog Automation, Category Management, Genuine View Analytics & Comment Moderation Routes
+    const automationResponse = await handleWorkerBlogAutomationRoutes(request, env, corsHeaders, ctx);
+    if (automationResponse) {
+      return automationResponse;
+    }
+
+    // Dedicated Production Database Diagnostic Endpoint
+    if (path === '/api/admin/diagnostic' && method === 'GET') {
+      try {
+        if (!env.DB || !env.DB.prepare) {
+          return new Response(JSON.stringify({
+            success: false,
+            runtime: 'cloudflare-worker',
+            error: 'Database unavailable. Cannot access D1 subscriber records without database binding.'
+          }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        await ensureD1Tables(env.DB);
+        const schemaInfo = await inspectD1Schema(env.DB);
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        const rawSubs = await getAllD1SubscribersUnified(env.DB);
+        const hydrated = await hydrateBackupSubscribersInD1(env.DB, rawSubs, suppressionMap);
+        const rawCr = await getAllD1CopyrightUnified(env.DB);
+        const hydratedCr = await hydrateBackupCopyrightInD1(env.DB, rawCr, hydrated.suppressionMap);
+        const finalSubs = reconcileSubscribers(hydrated.subs, hydrated.suppressionMap);
+        const finalCopyright = reconcileCopyrightRecords(hydratedCr.records, hydrated.suppressionMap);
+        const activeCount = finalSubs.filter((s: any) => s && s.subscribed === true && s.status === 'active').length;
+        const unsubscribedCount = finalSubs.filter((s: any) => s && (s.subscribed === false || s.status === 'unsubscribed')).length;
+        const pendingCount = finalSubs.filter((s: any) => s && s.status === 'pending_verification').length;
+        const tablesFoundSet = new Set(schemaInfo.tablesFound.map(t => t.toLowerCase()));
+
+        let pdfFilesFound = 0;
+        for (const cr of finalCopyright) {
+          let hasPdf = false;
+          if (env.R2_BUCKET && env.R2_BUCKET.head) {
+            const docNum = cr?.documentNumber;
+            const year = cr?.dateCreated ? new Date(cr.dateCreated).getFullYear() : new Date().getFullYear();
+            const keys = [
+              cr?.r2ObjectKey,
+              `copyright/certificates/${year}/${docNum}.pdf`,
+              `copyright-certificates/${docNum}/certificate-v${cr?.certificate_version || cr?.version || 1}.pdf`,
+              `TonyGists-Copyright-Certificate-${docNum}.pdf`
+            ].filter(Boolean);
+            for (const k of keys) {
+              try {
+                const head = await env.R2_BUCKET.head(k);
+                if (head) { hasPdf = true; break; }
+              } catch {}
+            }
+          }
+          if (!hasPdf && (cr?.certificate_file_url?.startsWith('data:application/pdf') || cr?.r2ObjectKey)) {
+            hasPdf = true;
+          }
+          if (hasPdf) pdfFilesFound++;
+        }
+
+        return new Response(JSON.stringify({
+          success: true,
+          runtime: 'cloudflare-worker',
+          workerHost: host,
+          database: {
+            provider: 'Cloudflare D1',
+            binding: 'DB',
+            databaseId: 'c5266635-b0e9-47bf-b422-e3b1326e0eb9',
+            databaseName: 'tonygists_db',
+            status: 'Connected',
+            tables: schemaInfo.tablesFound,
+            subscriberColumns: schemaInfo.subscriberColumns,
+            rawCounts: schemaInfo.rawCounts
+          },
+          storage: {
+            provider: 'Cloudflare R2',
+            binding: 'R2_BUCKET',
+            bucketName: 'tonygists-copyright-bucket',
+            status: env.R2_BUCKET ? 'Connected' : 'Configured'
+          },
+          newsletter: {
+            connection: 'Connected',
+            subscribersTable: tablesFoundSet.has('subscribers') || tablesFoundSet.has('documents') ? 'Found' : 'Missing',
+            actualSubscriberRecords: finalSubs.length,
+            activeSubscribers: activeCount,
+            unsubscribedSubscribers: unsubscribedCount,
+            pendingSubscribers: pendingCount,
+            suppressedCount: hydrated.suppressionMap.size,
+            recordsReturnedByApi: finalSubs.length,
+            authoritativeBackupCount: BACKUP_SUBSCRIBERS_SNAPSHOT.length,
+            hydratedFromBackupCount: hydrated.hydratedCount,
+            resendConfigured: Boolean((env.RESEND_API_KEY || '').trim())
+          },
+          copyright: {
+            connection: 'Connected',
+            certificateTable: tablesFoundSet.has('copyright_records') ? 'Found' : 'Missing',
+            actualOriginalCertificateRecords: finalCopyright.length,
+            recordsReturnedByApi: finalCopyright.length,
+            hydratedFromBackupCount: hydratedCr.hydratedCount,
+            pdfFilesFound,
+            authoritativeBackupCount: AUTHORITATIVE_COPYRIGHT_RECORDS.length
+          },
+          timestamp: new Date().toISOString()
+        }), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({
+          success: false,
+          runtime: 'cloudflare-worker',
+          error: `Database diagnostic failed: ${err?.message || String(err)}`
+        }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Upload endpoint (for newsletter images, banners, certificate PDFs, etc.)
+    if (path === '/api/upload' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const rawFileName = (body as any)?.name || `upload_${Date.now()}.bin`;
+        const contentType = String((body as any)?.type || inferMimeTypeFromKeyWorker(rawFileName, 'application/octet-stream'));
+        const rawContent = String((body as any)?.content || '');
+        const folderHint = String((body as any)?.folder || 'uploads').toLowerCase() === 'certificates' ? 'certificates' : 'uploads';
+
+        if (!rawContent || !rawContent.includes('base64,')) {
+          return new Response(JSON.stringify({ success: false, error: 'Missing valid base64 file content for upload.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const ext = inferImageExtensionWorker(contentType, rawFileName);
+        const safeFileName = sanitizeUploadFilenameWorker(rawFileName, ext);
+        const bytes = base64ToUint8ArrayWorker(rawContent);
+        const r2Key = `${folderHint}/${safeFileName}`;
+        const servePath = `/uploads/${safeFileName}`;
+        const publicUrl = `${WORKER_PUBLIC_ORIGIN}${servePath}`;
+
+        if (env.R2_BUCKET) {
+          await env.R2_BUCKET.put(r2Key, bytes.buffer, {
+            httpMetadata: {
+              contentType,
+              cacheControl: 'public, max-age=31536000'
+            }
+          });
+          return new Response(JSON.stringify({
+            success: true,
+            url: publicUrl,
+            relativeUrl: servePath,
+            r2Key,
+            filename: rawFileName,
+            mimeType: contentType,
+            bucket: 'tonygists-copyright-bucket'
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'R2_BUCKET storage binding is unavailable.'
+        }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // D1 RECONCILIATION, CLEANUP & RESTORE ENDPOINTS (No Fake Data)
+    // ------------------------------------------------------------------------
+    if (path === '/api/admin/d1-migrate' && method === 'POST') {
+      if (!env.DB || !env.DB.prepare) {
+        return new Response(JSON.stringify({ success: false, error: 'Cloudflare D1 is not bound to env.DB' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      try {
+        await ensureD1Tables(env.DB);
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        const rawSubs = await getAllD1SubscribersUnified(env.DB);
+        const cleanSubs = reconcileSubscribers(rawSubs, suppressionMap);
+
+        // Purge synthetic placeholder rows from documents & subscribers & suppression_registry
+        let removedSynthetic = 0;
+        for (const r of rawSubs) {
+          if (isSyntheticPlaceholderSubscriber(r)) {
+            if (r.id) {
+              await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('subscribers', r.id).run();
+              await env.DB.prepare('DELETE FROM subscribers WHERE id = ?').bind(r.id).run();
+            }
+            if (r.email) {
+              await env.DB.prepare('DELETE FROM subscribers WHERE email = ?').bind(String(r.email).trim().toLowerCase()).run();
+              await env.DB.prepare('DELETE FROM suppression_registry WHERE email = ?').bind(String(r.email).trim().toLowerCase()).run();
+            }
+            removedSynthetic++;
+          }
+        }
+
+        // Sync reconciled real subscribers between documents and subscribers table (batched)
+        let syncedSubscribers = 0;
+        const nowIso = new Date().toISOString();
+        const subSyncStmts: any[] = [];
+        for (const sub of cleanSubs) {
+          const docId = sub.id || sub.email.replace(/[^a-z0-9]+/g, '_');
+          subSyncStmts.push(
+            env.DB.prepare(`
+              INSERT INTO documents (collection, id, data, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+            `).bind('subscribers', docId, JSON.stringify(sub), sub.updatedAt || nowIso)
+          );
+          subSyncStmts.push(
+            env.DB.prepare(`
+              INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status, updated_at = excluded.updated_at
+            `).bind(
+              docId,
+              sub.email,
+              sub.name || '',
+              JSON.stringify(sub),
+              sub.status || 'active',
+              sub.subscribedAt || nowIso,
+              sub.updatedAt || nowIso
+            )
+          );
+          syncedSubscribers++;
+        }
+        await executeD1Batch(env.DB, subSyncStmts, 80);
+
+        const rawCr = await getAllD1CopyrightUnified(env.DB);
+        const hydratedCr = await hydrateBackupCopyrightInD1(env.DB, rawCr, suppressionMap);
+        const finalCopyright = reconcileCopyrightRecords(hydratedCr.records, suppressionMap);
+        let migratedCopyright = 0;
+        for (const rec of finalCopyright) {
+          try {
+            await saveD1CopyrightRecord(env.DB, rec);
+            migratedCopyright++;
+          } catch (itemErr) {
+            console.warn('[Worker D1 Copyright Migration Error]:', itemErr);
+          }
+        }
+
+        let migratedHtmlSnippets = 0;
+        for (const snippet of AUTHORITATIVE_HTML_SNIPPETS) {
+          const isDeleted = suppressionMap.has(`snippet_del_${snippet.id}@tonygists.local`) || suppressionMap.has(snippet.id.toLowerCase());
+          if (!isDeleted) {
+            const docId = snippet.id;
+            try {
+              await env.DB.prepare(`
+                INSERT INTO documents (collection, id, data, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(collection, id) DO NOTHING
+              `).bind('html_snippets', docId, JSON.stringify(snippet), snippet.updatedAt || nowIso).run();
+              migratedHtmlSnippets++;
+            } catch (itemErr) {
+              console.warn('[Worker D1 HTML Snippet Migration Error]:', itemErr);
+            }
+          }
+        }
+
+        return new Response(JSON.stringify({
+          success: true,
+          message: `Reconciled ${syncedSubscribers} real subscribers, removed ${removedSynthetic} synthetic placeholder rows, verified ${migratedCopyright} copyright records, and migrated ${migratedHtmlSnippets} HTML snippets in Cloudflare D1.`,
+          totalSubscribers: syncedSubscribers,
+          removedSynthetic,
+          totalCopyright: migratedCopyright,
+          totalHtmlSnippets: migratedHtmlSnippets,
+          targetDatabase: 'c5266635-b0e9-47bf-b422-e3b1326e0eb9'
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/admin/cleanup-fake-subscribers' && method === 'POST') {
+      if (!env.DB || !env.DB.prepare) {
+        return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+      try {
+        await ensureD1Tables(env.DB);
+        const rawSubs = await getAllD1SubscribersUnified(env.DB);
+        const removedIds: string[] = [];
+        for (const sub of rawSubs) {
+          if (isSyntheticPlaceholderSubscriber(sub)) {
+            if (sub.id) {
+              await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('subscribers', sub.id).run();
+              await env.DB.prepare('DELETE FROM subscribers WHERE id = ?').bind(sub.id).run();
+              removedIds.push(sub.id);
+            }
+            if (sub.email) {
+              const e = String(sub.email).trim().toLowerCase();
+              await env.DB.prepare('DELETE FROM subscribers WHERE email = ?').bind(e).run();
+              await env.DB.prepare('DELETE FROM suppression_registry WHERE email = ?').bind(e).run();
+            }
+          }
+        }
+        return new Response(JSON.stringify({
+          success: true,
+          removedCount: removedIds.length,
+          removedIds
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/admin/restore-subscribers' && method === 'POST') {
+      if (!env.DB || !env.DB.prepare) {
+        return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+      try {
+        await ensureD1Tables(env.DB);
+        const body = await request.json().catch(() => ({}));
+        const incoming: any[] = Array.isArray((body as any)?.subscribers) ? (body as any).subscribers : [];
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        const nowIso = new Date().toISOString();
+
+        let restoredCount = 0;
+        let skippedCount = 0;
+
+        for (const item of incoming) {
+          if (!item || isSyntheticPlaceholderSubscriber(item)) {
+            skippedCount++;
+            continue;
+          }
+          const cleanEmail = String(item.email || '').trim().toLowerCase();
+          if (!isValidEmailStrict(cleanEmail)) {
+            skippedCount++;
+            continue;
+          }
+          const id = cleanEmail.replace(/[^a-z0-9]+/g, '_');
+          const supp = suppressionMap.get(cleanEmail);
+          if (supp && supp.reason === 'deleted') {
+            skippedCount++;
+            continue;
+          }
+
+          const existingRow = await getD1Doc(env.DB, 'subscribers', id);
+          const isUnsub = Boolean(
+            (supp && supp.reason === 'unsubscribed') ||
+            existingRow?.status === 'unsubscribed' ||
+            existingRow?.subscribed === false ||
+            item.status === 'unsubscribed' ||
+            item.subscribed === false
+          );
+
+          const mergedRecord = {
+            ...(existingRow || {}),
+            ...item,
+            id,
+            email: cleanEmail,
+            subscribed: !isUnsub,
+            status: isUnsub ? 'unsubscribed' : 'active',
+            subscribedAt: existingRow?.subscribedAt || item.subscribedAt || item.createdAt || nowIso,
+            unsubscribedAt: isUnsub ? (existingRow?.unsubscribedAt || item.unsubscribedAt || supp?.created_at || nowIso) : null,
+            updatedAt: nowIso
+          };
+
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind('subscribers', id, JSON.stringify(mergedRecord), nowIso).run();
+
+          await env.DB.prepare(`
+            INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status, updated_at = excluded.updated_at
+          `).bind(id, cleanEmail, mergedRecord.name || '', JSON.stringify(mergedRecord), mergedRecord.status, mergedRecord.subscribedAt, nowIso).run();
+
+          restoredCount++;
+        }
+
+        return new Response(JSON.stringify({
+          success: true,
+          restoredCount,
+          skippedCount
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. NEWSLETTER SUBSCRIBERS ENDPOINTS
+    // ------------------------------------------------------------------------
+    if (path === '/api/newsletter/subscribers') {
+      if (method === 'GET') {
+        if (!env.DB || !env.DB.prepare) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: "Database unavailable. Cannot access D1 subscriber records without database binding."
+          }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        try {
+          await ensureD1Tables(env.DB);
+          const initialSubs = await getAllD1SubscribersUnified(env.DB);
+          const initialSuppMap = await getD1SuppressionMap(env.DB);
+          const hydrated = await hydrateBackupSubscribersInD1(env.DB, initialSubs, initialSuppMap);
+          const allReconciled = reconcileSubscribers(hydrated.subs, hydrated.suppressionMap);
+
+          const activeCount = allReconciled.filter((s: any) => s && s.subscribed === true && s.status === 'active').length;
+          const unsubscribedCount = allReconciled.filter((s: any) => s && (s.subscribed === false || s.status === 'unsubscribed')).length;
+          const pendingCount = allReconciled.filter((s: any) => s && s.status === 'pending_verification').length;
+
+          const search = (url.searchParams.get('search') || '').trim().toLowerCase();
+          const statusFilter = (url.searchParams.get('status') || 'all').trim().toLowerCase();
+          const categoryFilter = (url.searchParams.get('category') || 'all').trim();
+          const dateRangeParam = url.searchParams.get('dateRange');
+          const dateFromParam = url.searchParams.get('dateFrom');
+          const dateToParam = url.searchParams.get('dateTo');
+          const pageParam = url.searchParams.get('page');
+          const pageSizeParam = url.searchParams.get('pageSize');
+
+          let filtered = filterSubscribersByDateWorker(allReconciled, dateRangeParam, dateFromParam, dateToParam);
+          if (search) {
+            filtered = filtered.filter((s: any) =>
+              (s.email && s.email.toLowerCase().includes(search)) ||
+              (s.id && s.id.toLowerCase().includes(search)) ||
+              (s.name && s.name.toLowerCase().includes(search))
+            );
+          }
+          if (statusFilter === 'active' || statusFilter === 'subscribed') {
+            filtered = filtered.filter((s: any) => s.subscribed === true && s.status !== 'unsubscribed');
+          } else if (statusFilter === 'unsubscribed') {
+            filtered = filtered.filter((s: any) => s.subscribed === false || s.status === 'unsubscribed');
+          }
+          if (categoryFilter && categoryFilter !== 'all') {
+            filtered = filtered.filter((s: any) => !s.preferences || Boolean(s.preferences[categoryFilter]));
+          }
+
+          let returnedSubscribers = filtered;
+          const totalFiltered = filtered.length;
+          if (pageParam || pageSizeParam) {
+            const page = Math.max(1, parseInt(pageParam || '1', 10) || 1);
+            const pageSize = Math.max(1, Math.min(500, parseInt(pageSizeParam || '50', 10) || 50));
+            const startIdx = (page - 1) * pageSize;
+            returnedSubscribers = filtered.slice(startIdx, startIdx + pageSize);
+          }
+
+          return new Response(JSON.stringify({
+            success: true,
+            runtime: 'cloudflare-worker',
+            totalCount: allReconciled.length,
+            filteredCount: totalFiltered,
+            activeCount,
+            unsubscribedCount,
+            pendingCount,
+            subscribers: returnedSubscribers
+          }), {
+            headers: { 
+              'Content-Type': 'application/json',
+              'Cache-Control': 'private, no-cache, no-store, must-revalidate',
+              ...corsHeaders 
+            }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: `Database query error: ${err.message || String(err)}`
+          }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+
+      if (method === 'POST') {
+        if (!env.DB || !env.DB.prepare) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: "Database unavailable. Cannot access D1 subscriber records without database binding."
+          }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        try {
+          const body = await request.json().catch(() => ({}));
+          const email = ((body as any)?.email || '').trim().toLowerCase();
+          if (!isValidEmailStrict(email)) {
+            return new Response(JSON.stringify({ success: false, error: 'A valid email address is required' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+
+          await ensureD1Tables(env.DB);
+          const nowIso = new Date().toISOString();
+          const requestedSubscribed = (body as any)?.subscribed !== false;
+          const requestedStatus = String((body as any)?.status || (requestedSubscribed ? 'active' : 'unsubscribed')).toLowerCase();
+          const isSuppressing = !requestedSubscribed || requestedStatus === 'unsubscribed' || requestedStatus === 'deleted';
+
+          const suppressionMap = await getD1SuppressionMap(env.DB);
+          if (!isSuppressing && suppressionMap.has(email)) {
+            return new Response(JSON.stringify({
+              success: false,
+              suppressed: true,
+              error: 'This email is in the permanent suppression registry and cannot be reactivated via generic subscriber creation.'
+            }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+
+          const id = (body as any)?.id || email.replace(/[^a-z0-9]+/g, '_') || `sub_${Date.now()}`;
+          const existing = await getD1Doc(env.DB, 'subscribers', id);
+          const record = {
+            ...(existing || {}),
+            id,
+            email,
+            name: (body as any)?.name || existing?.name || '',
+            subscribedAt: existing?.subscribedAt || (body as any)?.subscribedAt || nowIso,
+            subscribed: isSuppressing ? false : true,
+            status: isSuppressing ? (requestedStatus === 'deleted' ? 'deleted' : 'unsubscribed') : 'active',
+            preferences: (body as any)?.preferences || existing?.preferences || { allUpdates: true },
+            unsubscribedAt: isSuppressing ? (existing?.unsubscribedAt || nowIso) : null,
+            updatedAt: nowIso
+          };
+
+          if (isSuppressing) {
+            await recordD1Suppression(
+              env.DB,
+              email,
+              record.status === 'deleted' ? 'deleted' : 'unsubscribed',
+              'admin_subscriber_update'
+            );
+          }
+
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at) 
+            VALUES (?, ?, ?, ?) 
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind('subscribers', id, JSON.stringify(record), nowIso).run();
+
+          await env.DB.prepare(`
+            INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status, updated_at = excluded.updated_at
+          `).bind(id, email, record.name, JSON.stringify(record), record.status, record.subscribedAt, nowIso).run();
+
+          return new Response(JSON.stringify({ success: true, subscriber: record }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: err.message }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+    }
+
+    // Delete subscriber
+    if (path.startsWith('/api/newsletter/subscribers/') && method === 'DELETE') {
+      if (!env.DB || !env.DB.prepare) {
+        return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      const rawId = decodeURIComponent(path.replace('/api/newsletter/subscribers/', '').trim());
+      try {
+        await ensureD1Tables(env.DB);
+        const cleanRaw = rawId.trim().toLowerCase();
+        let targetEmail = isValidEmailStrict(cleanRaw) ? cleanRaw : '';
+        let targetId = rawId;
+        let existing: any = null;
+
+        const allUnified = await getAllD1SubscribersUnified(env.DB);
+        for (const item of allUnified) {
+          const itemEmail = String(item.email || '').trim().toLowerCase();
+          const itemId = String(item.id || '').trim().toLowerCase();
+          if (itemId === cleanRaw || itemEmail === cleanRaw) {
+            targetId = item.id || targetId;
+            targetEmail = itemEmail || targetEmail;
+            existing = item;
+            break;
+          }
+        }
+
+        if (!existing && !targetEmail) {
+          return new Response(JSON.stringify({ success: false, error: 'Subscriber not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const nowIso = new Date().toISOString();
+        if (targetEmail) {
+          await recordD1Suppression(env.DB, targetEmail, 'deleted', 'admin_deletion');
+        }
+
+        existing = {
+          ...(existing || {}),
+          id: targetId,
+          email: targetEmail || existing?.email,
+          status: 'deleted',
+          subscribed: false,
+          unsubscribedAt: existing?.unsubscribedAt || nowIso,
+          updatedAt: nowIso
+        };
+
+        const docId = (targetId || targetEmail).toLowerCase().replace(/[^a-z0-9]+/g, '_');
+        await env.DB.prepare(`
+          INSERT INTO documents (collection, id, data, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+        `).bind('subscribers', docId, JSON.stringify(existing), nowIso).run();
+
+        if (targetEmail) {
+          try {
+            await env.DB.prepare(`
+              UPDATE subscribers SET status = 'deleted', data = ?, updated_at = ? WHERE email = ?
+            `).bind(JSON.stringify(existing), nowIso, targetEmail).run();
+          } catch {}
+        }
+
+        return new Response(JSON.stringify({ success: true, message: `Subscriber ${targetEmail || rawId} permanently deleted and suppressed.` }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (e: any) {
+        return new Response(JSON.stringify({ success: false, error: e?.message || 'Error deleting subscriber' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Newsletter subscribe
+    if (path === '/api/newsletter/subscribe' && method === 'POST') {
+      try {
+        if (!env.DB || !env.DB.prepare) {
+          return new Response(JSON.stringify({ success: false, error: 'Database unavailable. Cannot persist subscription.' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const cleanEmail = String((body as any)?.email || '').trim().toLowerCase();
+        if (!isValidEmailStrict(cleanEmail)) {
+          return new Response(JSON.stringify({ success: false, error: 'A valid email address is required' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const nowIso = new Date().toISOString();
+        const id = cleanEmail.replace(/[^a-z0-9]+/g, '_');
+        await ensureD1Tables(env.DB);
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        const suppRecord = suppressionMap.get(cleanEmail);
+        const existing = await getD1Doc(env.DB, 'subscribers', id);
+
+        if (suppRecord && suppRecord.reason === 'deleted') {
+          const resubToken = (body as any)?.resubscribeToken || crypto.randomUUID();
+          const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+          await env.DB.prepare(`
+            UPDATE suppression_registry 
+            SET resubscribe_token = ?, resubscribe_expires_at = ?, updated_at = ? 
+            WHERE email = ?
+          `).bind(resubToken, expiresAt, nowIso, cleanEmail).run();
+
+          const pendingRecord = {
+            ...(existing || {}),
+            id,
+            email: cleanEmail,
+            name: (body as any)?.name || existing?.name || '',
+            subscribedAt: existing?.subscribedAt || nowIso,
+            subscribed: false,
+            status: 'pending_verification',
+            resubscribeToken: resubToken,
+            resubscribeExpiresAt: expiresAt,
+            updatedAt: nowIso
+          };
+
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at) 
+            VALUES (?, ?, ?, ?) 
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind('subscribers', id, JSON.stringify(pendingRecord), nowIso).run();
+
+          return new Response(JSON.stringify({
+            success: true,
+            pendingVerification: true,
+            resubscribeToken: resubToken,
+            subscriberId: id,
+            message: 'This email was previously removed. A resubscription confirmation token has been generated.'
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const wasUnsubscribed = Boolean(
+          suppRecord ||
+          (existing && (existing.subscribed === false || existing.status === 'unsubscribed'))
+        );
+        const alreadySubscribed = Boolean(
+          !wasUnsubscribed && existing && existing.subscribed === true && existing.status === 'active'
+        );
+
+        if (suppRecord) {
+          await clearD1Suppression(env.DB, cleanEmail);
+        }
+
+        const unsubToken = existing?.unsubscribeToken || `unsub_${crypto.randomUUID()}`;
+        const defaultPrefs = {
+          allUpdates: true,
+          blogPosts: true,
+          products: true,
+          portfolio: true,
+          announcements: true,
+          specialUpdates: true
+        };
+        const mergedPrefs = {
+          ...defaultPrefs,
+          ...(existing?.preferences || {}),
+          ...((body as any)?.preferences || {})
+        };
+
+        const record: Record<string, any> = {
+          ...(existing || {}),
+          id,
+          email: cleanEmail,
+          name: (body as any)?.name || existing?.name || '',
+          subscribedAt: existing?.subscribedAt || nowIso,
+          subscribed: true,
+          status: 'active',
+          preferences: mergedPrefs,
+          unsubscribeToken: unsubToken,
+          unsubscribedAt: null,
+          updatedAt: nowIso
+        };
+        if (wasUnsubscribed) {
+          record.resubscribedAt = nowIso;
+        }
+
+        await env.DB.prepare(`
+          INSERT INTO documents (collection, id, data, updated_at) 
+          VALUES (?, ?, ?, ?) 
+          ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+        `).bind('subscribers', id, JSON.stringify(record), nowIso).run();
+
+        await env.DB.prepare(`
+          INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status, updated_at = excluded.updated_at
+        `).bind(id, cleanEmail, record.name, JSON.stringify(record), 'active', record.subscribedAt, nowIso).run();
+
+        return new Response(JSON.stringify({
+          success: true,
+          subscriberId: id,
+          unsubscribeToken: unsubToken,
+          isResubscribed: wasUnsubscribed,
+          alreadySubscribed,
+          message: wasUnsubscribed
+            ? 'Welcome back! You have been successfully re-subscribed.'
+            : (alreadySubscribed ? 'You are already subscribed to the newsletter!' : 'Subscribed successfully'),
+          subscriber: record
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err.message }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Newsletter unsubscribe
+    if (path === '/api/newsletter/unsubscribe' && method === 'POST') {
+      try {
+        if (!env.DB || !env.DB.prepare) {
+          return new Response(JSON.stringify({ success: false, error: 'Database unavailable. Cannot persist unsubscribe.' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const rawInput = String((body as any)?.email || (body as any)?.id || '').trim().toLowerCase();
+        if (!rawInput) {
+          return new Response(JSON.stringify({ success: false, error: 'Email or subscriber ID is required' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        await ensureD1Tables(env.DB);
+        const nowIso = new Date().toISOString();
+        let cleanEmail = isValidEmailStrict(rawInput) ? rawInput : '';
+        let existingData: any = null;
+        const matchingIds: string[] = [];
+
+        const unifiedSubs = await getAllD1SubscribersUnified(env.DB);
+        for (const parsed of unifiedSubs) {
+          const rEmail = String(parsed?.email || '').trim().toLowerCase();
+          const rId = String(parsed?.id || '').trim().toLowerCase();
+          if (rEmail === rawInput || rId === rawInput) {
+            if (parsed.id && !matchingIds.includes(parsed.id)) matchingIds.push(parsed.id);
+            if (!cleanEmail && isValidEmailStrict(rEmail)) cleanEmail = rEmail;
+            if (!existingData) existingData = parsed;
+          }
+        }
+
+        if (!cleanEmail) {
+          return new Response(JSON.stringify({ success: false, error: 'Subscriber not found for the supplied identifier.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const canonicalId = cleanEmail.replace(/[^a-z0-9]+/g, '_');
+        if (!matchingIds.includes(canonicalId)) {
+          matchingIds.push(canonicalId);
+        }
+
+        await recordD1Suppression(env.DB, cleanEmail, 'unsubscribed', (body as any)?.source || 'admin_unsubscribe');
+
+        const existingRecord = {
+          ...(existingData || {}),
+          id: canonicalId,
+          email: cleanEmail,
+          name: existingData?.name || '',
+          subscribedAt: existingData?.subscribedAt || existingData?.createdAt || nowIso,
+          preferences: existingData?.preferences || { allUpdates: true },
+          subscribed: false,
+          status: 'unsubscribed',
+          unsubscribedAt: existingData?.unsubscribedAt || nowIso,
+          resubscribedAt: null,
+          updatedAt: nowIso
+        };
+
+        for (const docId of matchingIds) {
+          const recForId = { ...existingRecord, id: docId };
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind('subscribers', docId, JSON.stringify(recForId), nowIso).run();
+        }
+
+        await env.DB.prepare(`
+          INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = 'unsubscribed', updated_at = excluded.updated_at
+        `).bind(canonicalId, cleanEmail, existingRecord.name, JSON.stringify(existingRecord), 'unsubscribed', existingRecord.subscribedAt, nowIso).run();
+
+        return new Response(JSON.stringify({
+          success: true,
+          email: cleanEmail,
+          unsubscribedAt: existingRecord.unsubscribedAt,
+          message: `Successfully unsubscribed ${cleanEmail}`
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err.message }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Public One-Click Unsubscribe Page
+    if (path === '/unsubscribe' && method === 'GET') {
+      const rawEmail = (url.searchParams.get('email') || '').trim().toLowerCase();
+      if (isValidEmailStrict(rawEmail) && env.DB && env.DB.prepare) {
+        try {
+          await ensureD1Tables(env.DB);
+          const nowIso = new Date().toISOString();
+          const canonicalId = rawEmail.replace(/[^a-z0-9]+/g, '_');
+          const existing = await getD1Doc(env.DB, 'subscribers', canonicalId);
+          await recordD1Suppression(env.DB, rawEmail, 'unsubscribed', 'email_link');
+          const updatedSubData = {
+            ...(existing || {}),
+            id: canonicalId,
+            email: rawEmail,
+            subscribedAt: existing?.subscribedAt || existing?.createdAt || nowIso,
+            subscribed: false,
+            status: 'unsubscribed',
+            unsubscribedAt: existing?.unsubscribedAt || nowIso,
+            resubscribedAt: null,
+            updatedAt: nowIso
+          };
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind('subscribers', canonicalId, JSON.stringify(updatedSubData), nowIso).run();
+          await env.DB.prepare(`
+            INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = 'unsubscribed', updated_at = excluded.updated_at
+          `).bind(canonicalId, rawEmail, updatedSubData.name || '', JSON.stringify(updatedSubData), 'unsubscribed', updatedSubData.subscribedAt, nowIso).run();
+        } catch (err) {
+          console.warn('[Worker GET /unsubscribe Error]:', err);
+        }
+      }
+      const safeDisplay = escapeHtml(rawEmail || 'subscriber');
+      return new Response(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Unsubscribe Confirmation - TonyGists Media and Technology Hub</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; text-align: center; }
+    .card { background: #1e293b; border: 1px solid #334155; padding: 36px 28px; border-radius: 16px; max-width: 460px; width: 100%; box-shadow: 0 10px 25px rgba(0,0,0,0.4); }
+    h1 { font-size: 22px; color: #f43f5e; margin-bottom: 12px; font-weight: 800; }
+    p { font-size: 14px; color: #94a3b8; line-height: 1.6; margin: 8px 0; }
+    .email-box { background: #0f172a; padding: 10px 14px; border-radius: 8px; font-family: monospace; color: #e2e8f0; font-size: 13px; border: 1px solid #334155; margin: 16px 0; word-break: break-all; }
+    .btn { display: inline-block; margin-top: 16px; background: #e11d48; color: white; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Unsubscribed Successfully</h1>
+    <p>Your address has been removed from broadcast list updates:</p>
+    <div class="email-box">${safeDisplay}</div>
+    <p>You will no longer receive automated email broadcasts from TonyGists Media and Technology Hub.</p>
+    <a href="/" class="btn">Return to TonyGists Media and Technology Hub</a>
+  </div>
+</body>
+</html>`, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
+      });
+    }
+
+    // Newsletter resubscribe & confirm
+    if ((path === '/api/newsletter/resubscribe' || path === '/api/newsletter/resubscribe/confirm') && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const email = ((body as any)?.email || '').trim().toLowerCase();
+        const token = ((body as any)?.token || (body as any)?.resubscribeToken || '').trim();
+
+        if (!email) {
+          return new Response(JSON.stringify({ success: false, error: 'Email is required' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const cleanEmail = email.trim().toLowerCase();
+        const nowIso = new Date().toISOString();
+
+        const isConfirmRoute = path === '/api/newsletter/resubscribe/confirm';
+        const isAdminOverride = !isConfirmRoute && isAuthorizedWorkerAdmin(request, env);
+
+        if (env.DB && env.DB.prepare) {
+          await ensureD1Tables(env.DB);
+          const suppressionRow = await env.DB.prepare('SELECT * FROM suppression_registry WHERE email = ?').bind(cleanEmail).first();
+
+          if (suppressionRow) {
+            const allowAdminRestoreUnsubscribed = isAdminOverride && suppressionRow.reason !== 'deleted';
+            if (!allowAdminRestoreUnsubscribed) {
+              if (!token || token !== suppressionRow.resubscribe_token) {
+                return new Response(JSON.stringify({ 
+                  success: false, 
+                  error: 'Invalid or missing resubscription verification token. Resubscription rejected.' 
+                }), {
+                  status: 400,
+                  headers: { 'Content-Type': 'application/json', ...corsHeaders }
+                });
+              }
+
+              if (suppressionRow.resubscribe_expires_at && new Date(suppressionRow.resubscribe_expires_at) < new Date()) {
+                return new Response(JSON.stringify({ 
+                  success: false, 
+                  error: 'Resubscription verification token has expired. Please request a new subscription.' 
+                }), {
+                  status: 400,
+                  headers: { 'Content-Type': 'application/json', ...corsHeaders }
+                });
+              }
+            }
+
+            await clearD1Suppression(env.DB, cleanEmail);
+          }
+
+          const existingSubs = await getAllD1SubscribersUnified(env.DB);
+          const existingByEmail = existingSubs.find((s: any) => String(s?.email || '').trim().toLowerCase() === cleanEmail);
+          const normalizedId = cleanEmail.replace(/[^a-z0-9]+/g, '_');
+          const id = existingByEmail?.id || normalizedId;
+          const existingDoc = existingByEmail || (await getD1Doc(env.DB, 'subscribers', id));
+          const preservedSubscribedAt = existingDoc?.subscribedAt || existingDoc?.createdAt || nowIso;
+          const record = {
+            ...(existingDoc || {}),
+            id,
+            email: cleanEmail,
+            name: (body as any)?.name || existingDoc?.name || '',
+            subscribedAt: preservedSubscribedAt,
+            subscribed: true,
+            status: 'active',
+            resubscribedAt: nowIso,
+            unsubscribedAt: null,
+            updatedAt: nowIso
+          };
+
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind('subscribers', id, JSON.stringify(record), nowIso).run();
+
+          await env.DB.prepare(`
+            INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status, updated_at = excluded.updated_at
+          `).bind(id, cleanEmail, record.name, JSON.stringify(record), 'active', preservedSubscribedAt, nowIso).run();
+
+          return new Response(JSON.stringify({ success: true, message: `Successfully verified and resubscribed ${cleanEmail}`, subscriber: record }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err.message }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Newsletter bulk-import / bulk-subscribe
+    if ((path === '/api/newsletter/bulk-import' || path === '/api/newsletter/bulk-subscribe') && method === 'POST') {
+      if (!env.DB || !env.DB.prepare) {
+        return new Response(JSON.stringify({ success: false, error: 'Database unavailable. Cannot persist bulk subscribers.' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+      try {
+        const body = await request.json().catch(() => ({}));
+        const rawEmails = Array.isArray((body as any)?.emails) 
+          ? (body as any).emails 
+          : typeof (body as any)?.emails === 'string'
+            ? (body as any).emails.split(/[,\n\r\t]+/)
+            : [];
+
+        const cleanEmails = Array.from(new Set(
+          rawEmails.map((e: string) => String(e).trim().toLowerCase()).filter((e: string) => isValidEmailStrict(e))
+        )) as string[];
+
+        let imported = 0;
+        let alreadyActive = 0;
+        let skippedSuppressed = 0;
+        const nowIso = new Date().toISOString();
+
+        await ensureD1Tables(env.DB);
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        const unifiedExisting = reconcileSubscribers(await getAllD1SubscribersUnified(env.DB), suppressionMap);
+        const existingByEmail = new Map<string, any>();
+        for (const sub of unifiedExisting) {
+          if (sub?.email) existingByEmail.set(String(sub.email).trim().toLowerCase(), sub);
+        }
+
+        const defaultName = String((body as any)?.defaultName || '').trim();
+        const incomingPrefs = (body as any)?.preferences && typeof (body as any).preferences === 'object'
+          ? (body as any).preferences
+          : { allUpdates: true };
+
+        const bulkStatements: any[] = [];
+        for (const email of cleanEmails) {
+          const suppRecord = suppressionMap.get(email);
+          if (suppRecord && suppRecord.reason === 'deleted') {
+            skippedSuppressed++;
+            continue;
+          }
+
+          const existingParsed = existingByEmail.get(email) || null;
+          if (existingParsed) {
+            if (existingParsed.status === 'unsubscribed' || existingParsed.status === 'deleted' || existingParsed.subscribed === false) {
+              skippedSuppressed++;
+              continue;
+            }
+            if (existingParsed.subscribed === true && existingParsed.status !== 'unsubscribed') {
+              alreadyActive++;
+              continue;
+            }
+          } else if (suppRecord) {
+            skippedSuppressed++;
+            continue;
+          }
+
+          const id = existingParsed?.id || email.replace(/[^a-z0-9]+/g, '_');
+          const record = {
+            ...(existingParsed || {}),
+            id,
+            email,
+            name: existingParsed?.name || defaultName || '',
+            subscribedAt: existingParsed?.subscribedAt || existingParsed?.createdAt || nowIso,
+            subscribed: true,
+            status: 'active',
+            preferences: { ...incomingPrefs, ...(existingParsed?.preferences || {}) },
+            updatedAt: nowIso
+          };
+
+          bulkStatements.push(
+            env.DB.prepare(`
+              INSERT INTO documents (collection, id, data, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+            `).bind('subscribers', id, JSON.stringify(record), nowIso)
+          );
+          bulkStatements.push(
+            env.DB.prepare(`
+              INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status, updated_at = excluded.updated_at
+            `).bind(id, email, record.name, JSON.stringify(record), 'active', record.subscribedAt, nowIso)
+          );
+
+          imported++;
+        }
+
+        if (bulkStatements.length > 0) {
+          await executeD1Batch(env.DB, bulkStatements, 80);
+        }
+
+        return new Response(JSON.stringify({ 
+          success: true, 
+          imported,
+          newSubscribers: imported,
+          resubscribed: 0,
+          alreadyActive,
+          skippedSuppressed,
+          totalIdentified: cleanEmails.length,
+          total: cleanEmails.length,
+          emails: cleanEmails,
+          message: `Processed ${cleanEmails.length} addresses (${imported} new, ${alreadyActive} already active, ${skippedSuppressed} suppressed skipped).` 
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err.message }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Newsletter logs
+    if (path === '/api/newsletter/logs' && method === 'GET') {
+      try {
+        const logs = await getAllD1CollectionDocs(env.DB, 'newsletterLogs');
+        return new Response(JSON.stringify({ success: true, logs }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: true, logs: [] }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Retry failed newsletter deliveries from delivery logs
+    if (path === '/api/newsletter/retry-failed' && method === 'POST') {
+      try {
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({
+            success: false,
+            code: 'RESEND_KEY_MISSING',
+            error: 'RESEND_API_KEY is not configured in Cloudflare Worker secrets.'
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const targetNewsletterId = (body as any)?.newsletterId;
+        const deliveryMethod = String((body as any)?.imageDeliveryMethod || 'embed');
+        const imgPosition = String((body as any)?.imagePosition || 'top');
+
+        const preparedAssets = await prepareAndPersistEmailAssetsWorker(env, {
+          bannerUrl: (body as any)?.bannerUrl || '',
+          emailImages: (body as any)?.emailImages || [],
+          origin: url.origin
+        });
+        const { hydrated: hydratedImages } = await hydrateEmailImagesWorker(env, preparedAssets.emailImages, deliveryMethod);
+        const emailAttachments = buildEmailAttachmentsWorker(hydratedImages, deliveryMethod);
+
+        const logs = await getAllD1CollectionDocs(env.DB, 'newsletterLogs');
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        const failedLogs = logs.filter((l: any) =>
+          l && l.status === 'failed' && (!targetNewsletterId || l.newsletterId === targetNewsletterId)
+        );
+
+        let newSentCount = 0;
+        let stillFailedCount = 0;
+
+        for (const log of failedLogs) {
+          const email = String(log.recipientEmail || '').trim().toLowerCase();
+          if (!email || suppressionMap.has(email)) continue;
+
+          const subj = log.subject || (body as any)?.subject || 'TonyGists Newsletter Update';
+          const head = log.heading || (body as any)?.heading || subj;
+          const msgBody = log.body || (body as any)?.body || 'Latest update from TonyGists Media and Technology Hub.';
+          const htmlContent = generateNewsletterHtmlWorker({
+            subject: subj,
+            heading: head,
+            body: msgBody,
+            bannerUrl: preparedAssets.bannerUrl || log.bannerUrl || '',
+            buttonLabel: (body as any)?.buttonLabel || '',
+            buttonUrl: (body as any)?.buttonUrl || '',
+            unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(email)}`,
+            embeddedImages: hydratedImages,
+            imagePosition: imgPosition,
+            imageDeliveryMethod: deliveryMethod,
+            useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+          });
+
+          const sendResult = await sendEmailViaResendWorker(env, {
+            to: email,
+            subject: subj,
+            html: htmlContent,
+            text: msgBody,
+            attachments: emailAttachments
+          });
+
+          const nowIso = new Date().toISOString();
+          if (sendResult.success) {
+            newSentCount++;
+            await saveD1Doc(env.DB, 'newsletterLogs', log.id, {
+              ...log,
+              status: 'sent',
+              resendMessageId: sendResult.messageId || null,
+              error: null,
+              retriedAt: nowIso,
+              updatedAt: nowIso
+            });
+          } else {
+            stillFailedCount++;
+            await saveD1Doc(env.DB, 'newsletterLogs', log.id, {
+              ...log,
+              error: sendResult.error || 'Retry failed',
+              retriedAt: nowIso,
+              updatedAt: nowIso
+            });
+          }
+        }
+
+        return new Response(JSON.stringify({
+          success: true,
+          retriedCount: failedLogs.length,
+          newSentCount,
+          stillFailedCount
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // NEWSLETTER TEST DISPATCH ENDPOINT (/api/newsletter/test)
+    // ------------------------------------------------------------------------
+    if (path === '/api/newsletter/test' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const testEmail = ((body as any)?.testEmail || 'tonygists@gmail.com').trim().toLowerCase();
+        const subject = (body as any)?.subject || 'Test Newsletter';
+        const heading = (body as any)?.heading || '';
+        const emailBody = (body as any)?.body || 'This is a test broadcast email from TonyGists Media & Tech Hub.';
+        const rawBannerUrl = (body as any)?.bannerUrl || '';
+        const buttonLabel = (body as any)?.buttonLabel || '';
+        const buttonUrl = (body as any)?.buttonUrl || '';
+        const rawImages = Array.isArray((body as any)?.emailImages) ? (body as any).emailImages : [];
+        const deliveryMethod = String((body as any)?.imageDeliveryMethod || 'embed');
+        const imgPosition = String((body as any)?.imagePosition || 'top');
+
+        const preparedAssets = await prepareAndPersistEmailAssetsWorker(env, {
+          bannerUrl: rawBannerUrl,
+          emailImages: rawImages,
+          origin: url.origin
+        });
+        const { hydrated: hydratedImages, errors: hydrateErrors } = await hydrateEmailImagesWorker(
+          env,
+          preparedAssets.emailImages,
+          deliveryMethod
+        );
+
+        const allAssetErrors = [...preparedAssets.errors, ...hydrateErrors];
+        if (rawImages.length > 0 && (allAssetErrors.length > 0 || hydratedImages.length === 0)) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: allAssetErrors[0] || 'Email image attachment could not be prepared for delivery.'
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const emailAttachments = buildEmailAttachmentsWorker(hydratedImages, deliveryMethod);
+        const unsubscribeUrl = `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(testEmail)}&token=test_token`;
+
+        const htmlContent = generateNewsletterHtmlWorker({
+          subject: `[TEST] ${subject}`,
+          heading,
+          body: emailBody,
+          bannerUrl: preparedAssets.bannerUrl,
+          buttonLabel,
+          buttonUrl,
+          unsubscribeUrl,
+          embeddedImages: hydratedImages,
+          imagePosition: imgPosition,
+          imageDeliveryMethod: deliveryMethod,
+          useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+        });
+
+        const sendResult = await sendEmailViaResendWorker(env, {
+          to: testEmail,
+          subject: `[TEST] ${subject}`,
+          html: htmlContent,
+          text: emailBody,
+          attachments: emailAttachments
+        });
+
+        const logId = `test_log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        const logEntry = {
+          id: logId,
+          recipientEmail: testEmail,
+          subscriberId: testEmail,
+          subject: `[TEST] ${subject}`,
+          heading,
+          body: emailBody,
+          bannerUrl: preparedAssets.bannerUrl || null,
+          attachmentCount: emailAttachments.length,
+          imageDeliveryMethod: deliveryMethod,
+          status: sendResult.success ? 'delivered' : 'failed',
+          resendMessageId: sendResult.messageId || null,
+          error: sendResult.error || null,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+
+        if (env.DB && env.DB.prepare) {
+          try {
+            await env.DB.prepare(`
+              INSERT INTO documents (collection, id, data, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+            `).bind('newsletterLogs', logId, JSON.stringify(logEntry), new Date().toISOString()).run();
+          } catch (e) {}
+        }
+
+        if (sendResult.success) {
+          return new Response(JSON.stringify({
+            success: true,
+            recipient: testEmail,
+            provider: 'resend',
+            messageId: sendResult.messageId,
+            attachmentCount: emailAttachments.length,
+            message: `Test email accepted by Resend (ID: ${sendResult.messageId}). Delivered to ${testEmail}${emailAttachments.length > 0 ? ` with ${emailAttachments.length} image attachment(s)` : ''}.`
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        } else {
+          return new Response(JSON.stringify({
+            success: false,
+            recipient: testEmail,
+            provider: 'resend',
+            error: sendResult.error || "Resend rejected the message."
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // NEWSLETTER PREVIEW ENDPOINT (/api/newsletter/preview)
+    // ------------------------------------------------------------------------
+    if (path === '/api/newsletter/preview' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const subject = (body as any)?.subject || 'Newsletter Preview';
+        const heading = (body as any)?.heading || '';
+        const emailBody = (body as any)?.body || '';
+        const rawBannerUrl = (body as any)?.bannerUrl || '';
+        const buttonLabel = (body as any)?.buttonLabel || '';
+        const buttonUrl = (body as any)?.buttonUrl || '';
+        const rawImages = Array.isArray((body as any)?.emailImages) ? (body as any).emailImages : [];
+        const deliveryMethod = String((body as any)?.imageDeliveryMethod || 'embed');
+        const imgPosition = String((body as any)?.imagePosition || 'top');
+
+        const preparedAssets = await prepareAndPersistEmailAssetsWorker(env, {
+          bannerUrl: rawBannerUrl,
+          emailImages: rawImages,
+          origin: url.origin
+        });
+        if (rawImages.length > 0 && preparedAssets.errors.length > 0 && preparedAssets.emailImages.length === 0) {
+          return new Response(JSON.stringify({ success: false, error: preparedAssets.errors[0] }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const unsubscribeUrl = `https://www.tonygists.name.ng/unsubscribe?email=preview%40example.com&token=preview_token`;
+
+        const htmlContent = generateNewsletterHtmlWorker({
+          subject,
+          heading,
+          body: emailBody,
+          bannerUrl: preparedAssets.bannerUrl,
+          buttonLabel,
+          buttonUrl,
+          unsubscribeUrl,
+          embeddedImages: preparedAssets.emailImages,
+          imagePosition: imgPosition,
+          imageDeliveryMethod: deliveryMethod,
+          useCidForEmail: false
+        });
+
+        return new Response(JSON.stringify({
+          success: true,
+          html: htmlContent,
+          bannerUrl: preparedAssets.bannerUrl,
+          emailImages: preparedAssets.emailImages
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // NEWSLETTER BROADCAST DISPATCH ENDPOINT (/api/newsletter/send)
+    // ------------------------------------------------------------------------
+    if (path === '/api/newsletter/send' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const subject = (body as any)?.subject;
+        const emailBody = (body as any)?.body;
+        const heading = (body as any)?.heading || subject;
+        const rawBannerUrl = (body as any)?.bannerUrl || '';
+        const buttonLabel = (body as any)?.buttonLabel || '';
+        const buttonUrl = (body as any)?.buttonUrl || '';
+        const sendToMode = (body as any)?.sendToMode || 'entireAudience';
+        const rawSpecificEmails = (body as any)?.specificRecipientEmails ?? (body as any)?.specificRecipientEmail ?? '';
+        const allowDuplicate = Boolean((body as any)?.allowDuplicate);
+        const category = (body as any)?.category || 'allUpdates';
+        const rawImages = Array.isArray((body as any)?.emailImages) ? (body as any).emailImages : [];
+        const deliveryMethod = String((body as any)?.imageDeliveryMethod || 'embed');
+        const imgPosition = String((body as any)?.imagePosition || 'top');
+
+        if (!subject || !emailBody) {
+          return new Response(JSON.stringify({ success: false, error: "Missing required fields: subject and body." }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const preparedAssets = await prepareAndPersistEmailAssetsWorker(env, {
+          bannerUrl: rawBannerUrl,
+          emailImages: rawImages,
+          origin: url.origin
+        });
+        const { hydrated: hydratedImages, errors: hydrateErrors } = await hydrateEmailImagesWorker(
+          env,
+          preparedAssets.emailImages,
+          deliveryMethod
+        );
+        const allAssetErrors = [...preparedAssets.errors, ...hydrateErrors];
+        if (rawImages.length > 0 && (allAssetErrors.length > 0 || hydratedImages.length === 0)) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: allAssetErrors[0] || 'Uploaded newsletter images could not be prepared for email delivery.'
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const emailAttachments = buildEmailAttachmentsWorker(hydratedImages, deliveryMethod);
+
+        let recipients: string[] = [];
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
+
+        if (sendToMode === 'specificEmail') {
+          parsedSpecific = parseSpecificEmailList(rawSpecificEmails, suppressionMap);
+          if (parsedSpecific.eligible.length === 0) {
+            return new Response(JSON.stringify({
+              success: false,
+              error: parsedSpecific.suppressed.length > 0 && parsedSpecific.invalid.length === 0
+                ? `All entered recipient addresses are unsubscribed or suppressed (${parsedSpecific.suppressed.join(', ')}).`
+                : 'Please enter at least one valid, non-suppressed recipient email address.',
+              validation: parsedSpecific
+            }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          recipients = parsedSpecific.eligible;
+        } else {
+          const { eligible } = await getEligibleSubscribersWorker(env.DB, category);
+          recipients = eligible
+            .map((s: any) => String(s.email || '').trim().toLowerCase())
+            .filter((e: string) => e.includes('@') && !suppressionMap.has(e));
+        }
+
+        if (!allowDuplicate) {
+          const recentSent = await getAllD1CollectionDocs(env.DB, 'sentNewsletters');
+          const dup = recentSent.find((s: any) => {
+            if (!s || s.subject !== subject || String(s.body || '') !== String(emailBody)) return false;
+            const ageMs = Date.now() - new Date(s.sentAt || s.createdAt || 0).getTime();
+            return ageMs >= 0 && ageMs < 120000;
+          });
+          if (dup) {
+            return new Response(JSON.stringify({
+              success: false,
+              duplicatePrevented: true,
+              error: 'A newsletter with the exact same subject and content was just dispatched. Wait 2 minutes or confirm resending.'
+            }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+        }
+
+        if (recipients.length === 0) {
+          return new Response(JSON.stringify({ success: false, error: "No eligible active subscribers found for this newsletter." }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const newsletterId = `nl_${Date.now()}`;
+        let sentCount = 0;
+        let failedCount = 0;
+        let firstError: string | null = null;
+
+        for (const recipient of recipients) {
+          if (suppressionMap.has(recipient)) {
+            console.warn(`[Newsletter Campaign] Suppressed recipient blocked immediately before delivery: ${recipient}`);
+            continue;
+          }
+          const unsubscribeUrl = `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipient)}&token=nl_token`;
+          const htmlContent = generateNewsletterHtmlWorker({
+            subject,
+            heading,
+            body: emailBody,
+            bannerUrl: preparedAssets.bannerUrl,
+            buttonLabel,
+            buttonUrl,
+            unsubscribeUrl,
+            embeddedImages: hydratedImages,
+            imagePosition: imgPosition,
+            imageDeliveryMethod: deliveryMethod,
+            useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+          });
+
+          const sendResult = await sendEmailViaResendWorker(env, {
+            to: recipient,
+            subject,
+            html: htmlContent,
+            text: emailBody,
+            attachments: emailAttachments
+          });
+
+          const logId = `log_${newsletterId}_${recipient.replace(/[^a-zA-Z0-9]/g, '_')}`;
+          const logEntry = {
+            id: logId,
+            newsletterId,
+            recipientEmail: recipient,
+            subscriberId: recipient,
+            subject,
+            heading,
+            body: emailBody,
+            status: sendResult.success ? 'sent' : 'failed',
+            resendMessageId: sendResult.messageId || null,
+            error: sendResult.error || null,
+            sentAt: new Date().toISOString()
+          };
+
+          if (env.DB && env.DB.prepare) {
+            try {
+              await env.DB.prepare(`
+                INSERT INTO documents (collection, id, data, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+              `).bind('newsletterLogs', logId, JSON.stringify(logEntry), new Date().toISOString()).run();
+            } catch (e) {}
+          }
+
+          if (sendResult.success) {
+            sentCount++;
+          } else {
+            failedCount++;
+            if (!firstError) firstError = sendResult.error || 'Failed to dispatch';
+          }
+        }
+
+        const sentRecord = {
+          id: newsletterId,
+          subject,
+          heading,
+          body: emailBody,
+          bannerUrl: preparedAssets.bannerUrl,
+          emailImages: preparedAssets.emailImages,
+          imageDeliveryMethod: deliveryMethod,
+          imagePosition: imgPosition,
+          recipientCount: recipients.length,
+          sentCount,
+          failedCount,
+          status: sentCount > 0 ? 'Sent' : 'Failed',
+          sentAt: new Date().toISOString(),
+          createdAt: new Date().toISOString()
+        };
+
+        if (env.DB && env.DB.prepare) {
+          try {
+            await env.DB.prepare(`
+              INSERT INTO documents (collection, id, data, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+            `).bind('sentNewsletters', newsletterId, JSON.stringify(sentRecord), new Date().toISOString()).run();
+          } catch (e) {}
+        }
+
+        return new Response(JSON.stringify({
+          success: sentCount > 0 || (recipients.length === 1 && sentCount === 1),
+          sentCount,
+          failedCount,
+          eligibleCount: recipients.length,
+          recipientEmail: sendToMode === 'specificEmail' ? recipients[0] : undefined,
+          recipients: sendToMode === 'specificEmail' ? recipients : undefined,
+          validation: parsedSpecific || undefined,
+          newsletterId,
+          attachmentCount: emailAttachments.length,
+          error: firstError,
+          message: sentCount > 0 
+            ? `Newsletter dispatched successfully to ${sentCount} recipient(s)${emailAttachments.length > 0 ? ` with ${emailAttachments.length} image attachment(s)` : ''}.` 
+            : `Failed to dispatch newsletter. ${firstError || ''}`
+        }), {
+          status: sentCount > 0 ? 200 : 400,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // NEWSLETTER SENT HISTORY & DRAFTS ENDPOINTS
+    // ------------------------------------------------------------------------
+    if (path === '/api/newsletter/sent' && method === 'GET') {
+      try {
+        const sent = await getAllD1CollectionDocs(env.DB, 'sentNewsletters');
+        return new Response(JSON.stringify({ success: true, count: sent.length, records: sent }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: true, count: 0, records: [] }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/drafts' && method === 'GET') {
+      try {
+        const drafts = await getAllD1CollectionDocs(env.DB, 'newsletter_drafts');
+        return new Response(JSON.stringify({ success: true, drafts }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: true, drafts: [] }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/drafts' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const draftId = (body as any)?.id || `draft_${Date.now()}`;
+        const draftRecord = { ...body, id: draftId, updatedAt: new Date().toISOString() };
+        if (env.DB && env.DB.prepare) {
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind('newsletter_drafts', draftId, JSON.stringify(draftRecord), new Date().toISOString()).run();
+        }
+        return new Response(JSON.stringify({ success: true, draft: draftRecord }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // BATCH, BROADCAST & WEBHOOK ENDPOINTS (Cloudflare edge support)
+    // ------------------------------------------------------------------------
+    if (path === '/api/newsletter/broadcast/history' && method === 'GET') {
+      try {
+        const limitParam = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || '25') || 25));
+        const broadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
+        broadcasts.sort((a, b) => new Date(b.startTime || b.createdAt || b.lastUpdatedAt || 0).getTime() - new Date(a.startTime || a.createdAt || a.lastUpdatedAt || 0).getTime());
+        const normalized = broadcasts.slice(0, limitParam).map((b: any) => {
+          recomputeBroadcastCountersWorker(b);
+          return b;
+        });
+        return new Response(JSON.stringify({ success: true, history: normalized, broadcasts: normalized }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: true, history: [], broadcasts: [] }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.startsWith('/api/newsletter/broadcast/active') && method === 'GET') {
+      try {
+        const broadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
+        broadcasts.sort((a, b) => new Date(b.startTime || b.createdAt || b.lastUpdatedAt || 0).getTime() - new Date(a.startTime || a.createdAt || a.lastUpdatedAt || 0).getTime());
+        const active = broadcasts.find(b => b.status === 'Sending' || b.status === 'Preparing' || b.status === 'Queued' || b.status === 'sending' || b.status === 'in_progress') || broadcasts[0] || null;
+
+        if (active) {
+          recomputeBroadcastCountersWorker(active);
+          if ((active.status === 'Sending' || active.status === 'Queued' || active.status === 'sending') && (active.pendingCount || 0) > 0) {
+            const leaseAgeMs = Date.now() - new Date(active.chunkStartedAt || active.lastUpdatedAt || 0).getTime();
+            if (active.chunkState === 'awaiting_next_chunk' || !active.chunkState || leaseAgeMs > 8000) {
+              const newLeaseId = `bcast_poll_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+              active.status = 'Sending';
+              active.chunkState = 'running';
+              active.chunkLeaseId = newLeaseId;
+              active.chunkStartedAt = new Date().toISOString();
+              await saveD1Doc(env.DB, 'newsletterBroadcasts', active.id, active);
+
+              const task = runWorkerBroadcastTask(env, active.id, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+              if (ctx && typeof ctx.waitUntil === 'function') {
+                ctx.waitUntil(task);
+              } else {
+                task.catch(() => {});
+              }
+            }
+          }
+        }
+
+        return new Response(JSON.stringify({ success: true, broadcast: active }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: true, broadcast: null }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/broadcast/start' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const subject = String(body.subject || '').trim();
+        const heading = String(body.heading || subject).trim();
+        const emailBody = String(body.body || '').trim();
+        const rawBannerUrl = String(body.bannerUrl || '').trim();
+        const buttonLabel = String(body.buttonLabel || '').trim();
+        const buttonUrl = String(body.buttonUrl || '').trim();
+        const category = String(body.category || 'allUpdates').trim();
+        const sendToMode = String(body.sendToMode || 'entireAudience').trim();
+        const rawSpecificInput = body.specificRecipientEmails ?? body.specificRecipientEmail ?? '';
+        const allowDuplicate = Boolean(body.allowDuplicate);
+        const rawImages = Array.isArray(body.emailImages) ? body.emailImages : [];
+        const imageDeliveryMethod = String(body.imageDeliveryMethod || 'embed');
+        const imagePosition = String(body.imagePosition || 'top');
+
+        if (!subject || !emailBody) {
+          return new Response(JSON.stringify({ success: false, error: 'Subject and message body are required' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({
+            success: false,
+            code: 'RESEND_KEY_MISSING',
+            error: 'Resend API key (RESEND_API_KEY) is not configured in Cloudflare Worker secrets. Add RESEND_API_KEY before sending.'
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const preparedAssets = await prepareAndPersistEmailAssetsWorker(env, {
+          bannerUrl: rawBannerUrl,
+          emailImages: rawImages,
+          origin: url.origin
+        });
+        if (rawImages.length > 0 && (preparedAssets.errors.length > 0 || preparedAssets.emailImages.length === 0)) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: preparedAssets.errors[0] || 'Email image attachments could not be saved to R2 storage.'
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const existingBroadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
+        const currentlyRunning = existingBroadcasts.find((b: any) => b && (b.status === 'Sending' || b.status === 'sending'));
+        if (currentlyRunning) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: `A newsletter broadcast (${currentlyRunning.id}) is already dispatching. Pause or cancel it before launching another.`,
+            broadcast: currentlyRunning
+          }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (!allowDuplicate) {
+          const normalizedSendToMode = sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience';
+          const recentDup = existingBroadcasts.find((b: any) => {
+            if (!b || b.subject !== subject || String(b.body || '') !== emailBody || b.sendToMode !== normalizedSendToMode) return false;
+            const ageMs = Date.now() - new Date(b.startTime || b.createdAt || 0).getTime();
+            return ageMs >= 0 && ageMs < 120000;
+          });
+          if (recentDup) {
+            return new Response(JSON.stringify({
+              success: false,
+              duplicatePrevented: true,
+              error: `A duplicate broadcast (${recentDup.id}) with the same subject and body was started less than 2 minutes ago.`,
+              broadcast: recentDup
+            }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+        }
+
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        let eligibleSubscribers: any[] = [];
+        let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
+
+        if (sendToMode === 'specificEmail') {
+          parsedSpecific = parseSpecificEmailList(rawSpecificInput, suppressionMap);
+          if (parsedSpecific.eligible.length === 0) {
+            return new Response(JSON.stringify({
+              success: false,
+              error: parsedSpecific.suppressed.length > 0 && parsedSpecific.invalid.length === 0
+                ? `Recipient(s) are unsubscribed or suppressed (${parsedSpecific.suppressed.join(', ')}).`
+                : 'Please enter at least one valid, non-suppressed recipient email address.',
+              validation: parsedSpecific
+            }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          eligibleSubscribers = parsedSpecific.eligible.map((email) => ({
+            id: `single_${email.replace(/[^a-z0-9]/g, '_')}`,
+            email,
+            status: 'active',
+            subscribed: true
+          }));
+        } else {
+          const { eligible } = await getEligibleSubscribersWorker(env.DB, category);
+          eligibleSubscribers = eligible;
+        }
+
+        if (eligibleSubscribers.length === 0) {
+          return new Response(JSON.stringify({ success: false, error: 'No active eligible subscribers found matching the selected criteria.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const broadcastId = `bcast_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        const nowIso = new Date().toISOString();
+        const recipients = eligibleSubscribers.map((sub: any) => ({
+          id: sub.id || `sub_${String(sub.email || '').replace(/[^a-z0-9]/g, '_')}`,
+          email: String(sub.email || '').trim().toLowerCase(),
+          status: 'Queued',
+          attempts: 0,
+          updatedAt: nowIso
+        }));
+
+        const initialLeaseId = `bcast_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        const broadcastRecord: any = {
+          id: broadcastId,
+          broadcastId,
+          campaignId: 'TG-BROADCAST-' + nowIso.slice(0, 10),
+          subject,
+          heading,
+          body: emailBody,
+          bannerUrl: preparedAssets.bannerUrl,
+          emailImages: preparedAssets.emailImages,
+          imageDeliveryMethod,
+          imagePosition,
+          buttonLabel,
+          buttonUrl,
+          category,
+          sendToMode: sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
+          status: 'Sending',
+          chunkState: 'running',
+          chunkLeaseId: initialLeaseId,
+          chunkStartedAt: nowIso,
+          chunkNumber: 0,
+          totalRecipients: recipients.length,
+          queuedCount: recipients.length,
+          processingCount: 0,
+          processedCount: 0,
+          remainingCount: recipients.length,
+          completionPct: 0,
+          acceptedCount: 0,
+          deliveredCount: 0,
+          delayedCount: 0,
+          bouncedCount: 0,
+          complainedCount: 0,
+          failedCount: 0,
+          suppressedCount: 0,
+          pendingCount: recipients.length,
+          startTime: nowIso,
+          lastUpdatedAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          recipients
+        };
+
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, broadcastRecord);
+
+        const task = runWorkerBroadcastTask(env, broadcastId, { expectedLeaseId: initialLeaseId, origin: url.origin }, ctx);
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(task);
+        } else {
+          task.catch(e => console.error('[Broadcast dispatch error]:', e));
+        }
+
+        return new Response(JSON.stringify({
+          success: true,
+          broadcastId,
+          broadcast: broadcastRecord,
+          validation: parsedSpecific || undefined,
+          message: `Broadcast initiated for ${recipients.length} eligible active subscribers.`
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.endsWith('/pause') && path.includes('/api/newsletter/broadcast/') && method === 'POST') {
+      try {
+        const broadcastId = decodeURIComponent(path.replace('/api/newsletter/broadcast/', '').replace('/pause', '').trim());
+        const job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+        if (!job) {
+          return new Response(JSON.stringify({ success: false, error: 'Broadcast not found.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        job.status = 'Paused';
+        job.chunkState = 'paused';
+        job.lastUpdatedAt = new Date().toISOString();
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+        return new Response(JSON.stringify({ success: true, message: 'Broadcast paused.', broadcast: job }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.endsWith('/continue') && path.includes('/api/newsletter/broadcast/') && method === 'POST') {
+      try {
+        const broadcastId = decodeURIComponent(path.replace('/api/newsletter/broadcast/', '').replace('/continue', '').trim());
+        const job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+        if (!job) {
+          return new Response(JSON.stringify({ success: false, error: 'Broadcast not found.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        if (job.status === 'Paused' || job.status === 'Completed' || job.status === 'Completed with Errors') {
+          return new Response(JSON.stringify({ success: true, skipped: true, status: job.status }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const newLeaseId = `bcast_cont_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        job.chunkState = 'running';
+        job.chunkLeaseId = newLeaseId;
+        job.chunkStartedAt = new Date().toISOString();
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
+        const task = runWorkerBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(task);
+        } else {
+          task.catch(e => console.error('[Broadcast continue error]:', e));
+        }
+
+        return new Response(JSON.stringify({ success: true, broadcastId, leaseId: newLeaseId }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.endsWith('/resume') && path.includes('/api/newsletter/broadcast/') && method === 'POST') {
+      try {
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const broadcastId = decodeURIComponent(path.replace('/api/newsletter/broadcast/', '').replace('/resume', '').trim());
+        const job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+        if (!job) {
+          return new Response(JSON.stringify({ success: false, error: 'Broadcast not found.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const newLeaseId = `bcast_res_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        const nowIso = new Date().toISOString();
+        job.status = 'Sending';
+        job.chunkState = 'running';
+        job.chunkLeaseId = newLeaseId;
+        job.chunkStartedAt = nowIso;
+        job.lastUpdatedAt = nowIso;
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
+        const task = runWorkerBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(task);
+        } else {
+          task.catch(e => console.error('[Broadcast resume error]:', e));
+        }
+
+        return new Response(JSON.stringify({ success: true, message: 'Broadcast resumed.', broadcast: job }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.endsWith('/cancel') && path.includes('/api/newsletter/broadcast/') && method === 'POST') {
+      try {
+        const broadcastId = decodeURIComponent(path.replace('/api/newsletter/broadcast/', '').replace('/cancel', '').trim());
+        const job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+        if (!job) {
+          return new Response(JSON.stringify({ success: false, error: 'Broadcast not found.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const nowIso = new Date().toISOString();
+        if (Array.isArray(job.recipients)) {
+          for (const r of job.recipients) {
+            if (r.status === 'Queued' || r.status === 'Sending') {
+              r.status = 'Suppressed';
+              r.lastError = 'Broadcast cancelled by administrator.';
+              r.updatedAt = nowIso;
+            }
+          }
+        }
+        recomputeBroadcastCountersWorker(job);
+        job.status = job.failedCount > 0 ? 'Completed with Errors' : 'Completed';
+        job.completionTime = nowIso;
+        job.lastUpdatedAt = nowIso;
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+        return new Response(JSON.stringify({ success: true, message: 'Broadcast cancelled.', broadcast: job }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.endsWith('/retry-failed') && path.includes('/api/newsletter/broadcast/') && method === 'POST') {
+      try {
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const broadcastId = decodeURIComponent(path.replace('/api/newsletter/broadcast/', '').replace('/retry-failed', '').trim());
+        const job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+        if (!job) {
+          return new Response(JSON.stringify({ success: false, error: 'Broadcast not found.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const failedRecs = (job.recipients || []).filter((r: any) => r.status === 'Failed' || r.status === 'Bounced');
+        if (failedRecs.length === 0) {
+          return new Response(JSON.stringify({ success: true, message: 'No failed recipients to retry.', broadcast: job }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const nowIso = new Date().toISOString();
+        for (const r of failedRecs) {
+          r.status = 'Queued';
+          r.updatedAt = nowIso;
+          delete r.lastError;
+        }
+        recomputeBroadcastCountersWorker(job);
+        const newLeaseId = `bcast_retry_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        job.status = 'Sending';
+        job.chunkState = 'running';
+        job.chunkLeaseId = newLeaseId;
+        job.chunkStartedAt = nowIso;
+        job.completionTime = undefined;
+        job.lastUpdatedAt = nowIso;
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
+        const task = runWorkerBroadcastTask(env, broadcastId, { retryOnlyFailed: true, expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(task);
+        } else {
+          task.catch(e => console.error('[Broadcast retry-failed error]:', e));
+        }
+
+        return new Response(JSON.stringify({ success: true, message: `Retrying ${failedRecs.length} failed recipients.`, broadcast: job }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.startsWith('/api/newsletter/broadcast/') && method === 'GET') {
+      try {
+        const broadcastId = decodeURIComponent(path.replace('/api/newsletter/broadcast/', '').trim());
+        const job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+        if (!job) {
+          return new Response(JSON.stringify({ success: false, error: 'Broadcast job not found.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        recomputeBroadcastCountersWorker(job);
+        if ((job.status === 'Sending' || job.status === 'Queued' || job.status === 'sending') && (job.pendingCount || 0) > 0) {
+          const leaseAgeMs = Date.now() - new Date(job.chunkStartedAt || job.lastUpdatedAt || 0).getTime();
+          if (job.chunkState === 'awaiting_next_chunk' || !job.chunkState || leaseAgeMs > 8000) {
+            const newLeaseId = `bcast_get_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+            job.status = 'Sending';
+            job.chunkState = 'running';
+            job.chunkLeaseId = newLeaseId;
+            job.chunkStartedAt = new Date().toISOString();
+            await saveD1Doc(env.DB, 'newsletterBroadcasts', job.id, job);
+            const task = runWorkerBroadcastTask(env, job.id, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+            if (ctx && typeof ctx.waitUntil === 'function') {
+              ctx.waitUntil(task);
+            } else {
+              task.catch(() => {});
+            }
+          }
+        }
+        return new Response(JSON.stringify({ success: true, broadcast: job }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Resend Delivery Webhook Endpoint
+    if (path === '/api/newsletter/webhook' && method === 'POST') {
+      try {
+        const rawBody = await request.text();
+        const sigCheck = await verifyResendWebhookSignatureWeb(request.headers, rawBody, env.RESEND_WEBHOOK_SECRET);
+        if (!sigCheck.valid) {
+          return new Response(JSON.stringify({ success: false, error: sigCheck.reason || 'Unauthorized webhook signature.' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        let payload: any = null;
+        try { payload = JSON.parse(rawBody); } catch {}
+        if (!payload || !payload.type || !payload.data) {
+          return new Response(JSON.stringify({ error: 'Invalid webhook payload structure.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const eventType = String(payload.type);
+        const data = payload.data;
+        const messageId = data.email_id || data.id || null;
+        const recipientEmail = String(Array.isArray(data.to) ? data.to[0] : (data.to || '')).trim().toLowerCase();
+
+        const svixId = request.headers.get('svix-id') || request.headers.get('webhook-id') || '';
+        const dedupeKey = svixId
+          ? `wh_${svixId}_${eventType}`
+          : (messageId ? `wh_${messageId}_${eventType}` : '');
+        if (dedupeKey) {
+          const existingEvt = await getD1Doc(env.DB, 'webhook_dedupe', dedupeKey);
+          if (existingEvt) {
+            return new Response(JSON.stringify({ success: true, deduplicated: true, event: eventType, messageId }), {
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          await saveD1Doc(env.DB, 'webhook_dedupe', dedupeKey, { id: dedupeKey, eventType, messageId, processedAt: new Date().toISOString() });
+        }
+
+        const mapped = mapResendWebhookEvent(eventType);
+        const nowIso = new Date().toISOString();
+
+        // Suppress bounced / complained / suppressed addresses permanently
+        if (mapped.shouldSuppress && recipientEmail) {
+          await recordD1Suppression(env.DB, recipientEmail, mapped.suppressionReason || 'bounced', 'resend_webhook');
+        }
+
+        // Update matching broadcast jobs in D1 (strict messageId match first, fallback to email only when no conflicting messageId)
+        if (mapped.broadcastStatus) {
+          const broadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
+          for (const job of broadcasts) {
+            if (!Array.isArray(job.recipients)) continue;
+            let rec = messageId ? job.recipients.find((r: any) => r.resendMessageId === messageId) : undefined;
+            if (!rec && recipientEmail) {
+              rec = job.recipients.find((r: any) =>
+                String(r.email || '').toLowerCase() === recipientEmail &&
+                (!messageId || !r.resendMessageId)
+              );
+            }
+            if (rec && !(rec.status === 'Delivered' && mapped.broadcastStatus !== 'Delivered')) {
+              rec.status = mapped.broadcastStatus;
+              if (messageId) rec.resendMessageId = messageId;
+              if (eventType === 'email.delivered') rec.deliveredAt = nowIso;
+              if (data.error || data.bounce?.message) {
+                rec.lastError = typeof data.error === 'string'
+                  ? data.error
+                  : (data.bounce?.message || JSON.stringify(data.error));
+              }
+              rec.updatedAt = nowIso;
+              recomputeBroadcastCountersWorker(job);
+              job.lastUpdatedAt = nowIso;
+              await saveD1Doc(env.DB, 'newsletterBroadcasts', job.id, job);
+              break;
+            }
+          }
+        }
+
+        // Update matching batch jobs in D1
+        if (mapped.batchStatus && (messageId || recipientEmail)) {
+          const batches = await getAllD1CollectionDocs(env.DB, 'newsletterBatches');
+          for (const b of batches) {
+            if (!Array.isArray(b.recipients)) continue;
+            let rec = messageId ? b.recipients.find((r: any) => r.messageId === messageId) : undefined;
+            if (!rec && recipientEmail) {
+              rec = b.recipients.find((r: any) =>
+                String(r.email || '').toLowerCase() === recipientEmail &&
+                (!messageId || !r.messageId)
+              );
+            }
+            if (rec && !(rec.status === 'delivered' && mapped.batchStatus !== 'delivered')) {
+              rec.status = mapped.batchStatus;
+              if (messageId) rec.messageId = messageId;
+              if (eventType === 'email.delivered') rec.deliveredAt = nowIso;
+              if (data.error || data.bounce?.message) {
+                rec.error = typeof data.error === 'string'
+                  ? data.error
+                  : (data.bounce?.message || JSON.stringify(data.error));
+              }
+              rec.updatedAt = nowIso;
+              recomputeBatchCountersWorker(b);
+              b.updatedAt = nowIso;
+              await saveD1Doc(env.DB, 'newsletterBatches', b.id, b);
+              break;
+            }
+          }
+        }
+
+        // Update matching newsletterLogs in D1
+        if (messageId) {
+          const logs = await getAllD1CollectionDocs(env.DB, 'newsletterLogs');
+          const matchedLog = logs.find((l: any) => l.resendMessageId === messageId);
+          if (matchedLog) {
+            await saveD1Doc(env.DB, 'newsletterLogs', matchedLog.id, {
+              ...matchedLog,
+              status: mapped.logStatus || eventType,
+              deliveredAt: eventType === 'email.delivered' ? nowIso : matchedLog.deliveredAt,
+              updatedAt: nowIso
+            });
+          }
+        }
+
+        return new Response(JSON.stringify({ success: true, event: eventType, messageId }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/batches/state' && method === 'GET') {
+      try {
+        const urlParams = new URL(request.url).searchParams;
+        const category = urlParams.get('category') || 'allUpdates';
+        const campaignId = urlParams.get('campaignId') || deriveCampaignKeyWorker(urlParams.get('heading') || '', urlParams.get('subject') || '');
+
+        const { eligible: activeSubs } = await getEligibleSubscribersWorker(env.DB, category);
+
+        let lastProcessedSerial = 0;
+        const cursorDoc = await getD1Doc(env.DB, 'newsletterCampaigns', campaignId);
+        if (cursorDoc) {
+          lastProcessedSerial = Number(cursorDoc.highestCompletedPosition || cursorDoc.lastSuccessfullyProcessedSerial || cursorDoc.lastProcessedSerial || 0);
+        } else {
+          const batches = await getAllD1CollectionDocs(env.DB, 'newsletterBatches');
+          const campBatches = batches.filter(b => b.campaignId === campaignId && (b.status === 'completed' || b.status === 'partially_completed'));
+          for (const cb of campBatches) {
+            const summary = recomputeBatchCountersWorker(cb);
+            const end = summary.highestContiguousSerial;
+            if (end > lastProcessedSerial) lastProcessedSerial = end;
+          }
+        }
+
+        const totalSubscribers = activeSubs.length;
+        const clampedCursor = Math.min(lastProcessedSerial, totalSubscribers);
+        const nextStartingSerial = totalSubscribers > 0 ? clampedCursor + 1 : 1;
+        const remainingSubscribers = Math.max(0, totalSubscribers - clampedCursor);
+        const isCompleted = totalSubscribers > 0 && remainingSubscribers <= 0;
+
+        return new Response(JSON.stringify({
+          success: true,
+          campaignId,
+          category,
+          totalSubscribers,
+          highestCompletedPosition: clampedCursor,
+          lastSuccessfullyProcessedSerial: clampedCursor,
+          nextStartingSerial,
+          remainingSubscribers,
+          isCompleted,
+          resendConfigured: Boolean((env.RESEND_API_KEY || '').trim()),
+          currentCursor: {
+            nextAvailableSerial: nextStartingSerial,
+            lastProcessedSerial: clampedCursor,
+            hasMore: !isCompleted,
+            completedCount: clampedCursor,
+            totalSubscribers
+          }
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({
+          success: false,
+          error: `Unable to load newsletter batch state from database: ${err?.message || String(err)}`
+        }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/batches/history' && method === 'GET') {
+      try {
+        const batches = await getAllD1CollectionDocs(env.DB, 'newsletterBatches');
+        batches.sort((a, b) => new Date(b.createdAt || b.updatedAt || 0).getTime() - new Date(a.createdAt || a.updatedAt || 0).getTime());
+        return new Response(JSON.stringify({ success: true, history: batches }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: true, history: [] }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.startsWith('/api/newsletter/batches/jobs/') && method === 'GET') {
+      try {
+        const jobId = decodeURIComponent(path.replace('/api/newsletter/batches/jobs/', '').trim());
+        const batch = await getD1Doc(env.DB, 'newsletterBatches', jobId);
+        if (batch) {
+          const totalRequested = batch.requestedCount || batch.actualRecipientCount || (Array.isArray(batch.recipients) ? batch.recipients.length : 0);
+          const recs = Array.isArray(batch.recipients) ? batch.recipients : [];
+          const sentCount = batch.successfulCount ?? recs.filter((r: any) => r.status === 'sent' || r.status === 'delivered').length;
+          const failedCount = batch.failedCount ?? recs.filter((r: any) => r.status === 'failed').length;
+          const skippedCount = batch.skippedCount ?? recs.filter((r: any) => r.status === 'skipped').length;
+          const pendingInRecs = recs.filter((r: any) => r.status === 'pending' || r.status === 'retrying').length;
+          const remaining = recs.length > 0 ? pendingInRecs : Math.max(0, totalRequested - (sentCount + failedCount + skippedCount));
+
+          // Poll-driven continuation guard: if batch is actively sending/retrying and awaiting next chunk OR lease is stale >18s, spawn next chunk automatically
+          const isSendingState = batch.status === 'sending' || batch.status === 'retrying';
+          if (isSendingState && remaining > 0) {
+            const leaseAgeMs = Date.now() - new Date(batch.chunkStartedAt || batch.updatedAt || 0).getTime();
+            if (batch.chunkState === 'awaiting_next_chunk' || !batch.chunkState || leaseAgeMs > 8000) {
+              const newLeaseId = `batch_poll_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+              batch.chunkState = 'running';
+              batch.chunkLeaseId = newLeaseId;
+              batch.chunkStartedAt = new Date().toISOString();
+              batch.updatedAt = batch.chunkStartedAt;
+              await saveD1Doc(env.DB, 'newsletterBatches', jobId, batch);
+
+              const task = runWorkerBatchTask(
+                env,
+                jobId,
+                { onlyFailed: batch.status === 'retrying', expectedLeaseId: newLeaseId, origin: url.origin },
+                ctx
+              );
+              if (ctx && typeof ctx.waitUntil === 'function') {
+                ctx.waitUntil(task);
+              } else {
+                task.catch(() => {});
+              }
+            }
+          }
+
+          // IMPORTANT: Never mark 'paused' as completed! Only true completion or failure counts as completed.
+          const isCompleted = batch.status === 'completed' || batch.status === 'partially_completed' || batch.status === 'failed' || (remaining === 0 && batch.status !== 'sending' && batch.status !== 'retrying' && batch.status !== 'paused');
+
+          return new Response(JSON.stringify({
+            success: true,
+            progress: {
+              id: batch.id || jobId,
+              batchId: batch.id || jobId,
+              batchNumber: batch.batchNumber || 1,
+              campaignId: batch.campaignId || 'TG-NEWSLETTER-2026',
+              startPosition: batch.startPosition || 1,
+              endPosition: batch.endPosition || totalRequested,
+              sentCount,
+              failedCount,
+              skippedCount,
+              totalRequested,
+              remaining,
+              isCompleted,
+              status: batch.status || 'sending',
+              chunkState: batch.chunkState || 'running',
+              chunkNumber: batch.chunkNumber || 1,
+              currentEmail: batch.currentEmail || '',
+              currentSerial: batch.currentSerial || 0,
+              errorSummary: batch.failedRecipients?.[0]?.error || undefined
+            }
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Job not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/batches/prepare' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const rangeInput = String(body.rangeInput || body.quantity || '300').trim();
+        const category = body.category || 'allUpdates';
+        const campaignId = body.campaignId || deriveCampaignKeyWorker(body.heading, body.subject);
+
+        const { eligible: activeSubs } = await getEligibleSubscribersWorker(env.DB, category);
+        const totalSubscribers = activeSubs.length;
+
+        let lastProcessedSerial = 0;
+        const cursorDoc = await getD1Doc(env.DB, 'newsletterCampaigns', campaignId);
+        if (cursorDoc) {
+          lastProcessedSerial = Math.min(totalSubscribers, Number(cursorDoc.highestCompletedPosition || cursorDoc.lastSuccessfullyProcessedSerial || cursorDoc.lastProcessedSerial || 0));
+        }
+
+        let startSerial = 1;
+        let endSerial = totalSubscribers;
+        let requestedCount = 300;
+        let isExplicitRange = false;
+
+        const rangeMatch = rangeInput.match(/^(\d+)\s*[-–—:]\s*(\d+)$/);
+        if (rangeMatch) {
+          isExplicitRange = true;
+          startSerial = Math.max(1, parseInt(rangeMatch[1], 10));
+          endSerial = Math.min(totalSubscribers, parseInt(rangeMatch[2], 10));
+          if (endSerial < startSerial) {
+            return new Response(JSON.stringify({ success: false, error: `Invalid range ${startSerial}-${endSerial}: end must be >= start.` }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          requestedCount = endSerial - startSerial + 1;
+        } else {
+          const num = parseInt(rangeInput, 10) || 300;
+          requestedCount = num;
+          startSerial = lastProcessedSerial + 1;
+          endSerial = Math.min(totalSubscribers, startSerial + num - 1);
+        }
+
+        const remainingSubscribers = Math.max(0, totalSubscribers - lastProcessedSerial);
+
+        if (startSerial > totalSubscribers || totalSubscribers === 0) {
+          return new Response(JSON.stringify({
+            success: true,
+            campaignId,
+            category,
+            totalSubscribers,
+            startSerial: totalSubscribers,
+            endSerial: totalSubscribers,
+            requestedQuantity: requestedCount,
+            cappedQuantity: 0,
+            actualRecipientCount: 0,
+            remainingSubscribers: 0,
+            remainingAfterThisBatch: 0,
+            displayText: `All ${totalSubscribers} subscribers have been sent to for this campaign.`,
+            recipientsPreview: [],
+            recipients: [],
+            isCompleted: true
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const slice = activeSubs.slice(startSerial - 1, endSerial);
+        const expectedCount = endSerial - startSerial + 1;
+        if (slice.length !== expectedCount) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: `Batch range verification failed: expected ${expectedCount} recipients for #${startSerial}–#${endSerial} (inclusive), found ${slice.length}.`
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const recipients = slice.map((sub: any, idx: number) => ({
+          email: sub.email,
+          serialNumber: startSerial + idx,
+          status: 'pending',
+          name: sub.name || ''
+        }));
+
+        const existingBatches = await getAllD1CollectionDocs(env.DB, 'newsletterBatches');
+        const campaignBatches = existingBatches.filter((b: any) => b.campaignId === campaignId);
+        const remainingAfterThisBatch = Math.max(0, totalSubscribers - endSerial);
+
+        return new Response(JSON.stringify({
+          success: true,
+          campaignId,
+          category,
+          totalSubscribers,
+          batchNumber: campaignBatches.length + 1,
+          startSerial,
+          endSerial,
+          requestedQuantity: requestedCount,
+          cappedQuantity: expectedCount,
+          actualRecipientCount: recipients.length,
+          remainingSubscribers,
+          remainingAfterThisBatch,
+          isExceedingRemaining: !isExplicitRange && requestedCount > remainingSubscribers,
+          displayText: isExplicitRange
+            ? `Explicit Range: Emails #${startSerial}–#${endSerial} (${recipients.length} recipients)`
+            : `Next Batch: Emails #${startSerial}–#${endSerial} (${recipients.length} recipients)`,
+          isExplicitRange,
+          recipientsPreview: recipients.slice(0, 100),
+          recipients,
+          isCompleted: false
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/batches/start' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const subject = String(body.subject || '').trim();
+        const heading = String(body.heading || subject).trim();
+        const emailBody = String(body.body || '').trim();
+        const rawBannerUrl = String(body.bannerUrl || '').trim();
+        const buttonLabel = String(body.buttonLabel || '').trim();
+        const buttonUrl = String(body.buttonUrl || '').trim();
+        const category = String(body.category || 'allUpdates').trim();
+        const campaignId = String(body.campaignId || deriveCampaignKeyWorker(heading, subject)).trim();
+        const startSerial = Math.max(1, Number(body.startSerial) || 1);
+        const endSerial = Math.max(startSerial, Number(body.endSerial) || 300);
+        const rawImages = Array.isArray(body.emailImages) ? body.emailImages : [];
+        const imageDeliveryMethod = String(body.imageDeliveryMethod || 'embed');
+        const imagePosition = String(body.imagePosition || 'top');
+
+        if (!subject || !emailBody) {
+          return new Response(JSON.stringify({ success: false, error: 'Subject and message body are required.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({
+            success: false,
+            code: 'RESEND_KEY_MISSING',
+            error: 'Resend API key (RESEND_API_KEY) is not configured in Cloudflare Worker secrets. No batch emails were sent.'
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const preparedAssets = await prepareAndPersistEmailAssetsWorker(env, {
+          bannerUrl: rawBannerUrl,
+          emailImages: rawImages,
+          origin: url.origin
+        });
+        if (rawImages.length > 0 && (preparedAssets.errors.length > 0 || preparedAssets.emailImages.length === 0)) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: preparedAssets.errors[0] || 'Email image attachments could not be saved to R2 storage.'
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const { eligible: activeSubs } = await getEligibleSubscribersWorker(env.DB, category);
+        const totalSubscribers = activeSubs.length;
+
+        if (totalSubscribers === 0) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: 'No eligible active subscribers found in the database.'
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (startSerial > totalSubscribers) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: `Start serial #${startSerial} exceeds total eligible subscribers (${totalSubscribers}).`
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const clampedEnd = Math.min(totalSubscribers, endSerial);
+        const expectedCount = clampedEnd - startSerial + 1;
+        const slice = activeSubs.slice(startSerial - 1, clampedEnd);
+        if (slice.length === 0 || slice.length !== expectedCount) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: `Batch recipient verification failed for range #${startSerial}–#${clampedEnd}: expected ${expectedCount} recipients, matched ${slice.length}.`
+          }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const jobId = `batch_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        const nowIso = new Date().toISOString();
+
+        const existingBatches = await getAllD1CollectionDocs(env.DB, 'newsletterBatches');
+        const campaignBatches = existingBatches.filter((b: any) => b.campaignId === campaignId);
+        const batchNumber = campaignBatches.length + 1;
+
+        const recipientResults = slice.map((sub: any, idx: number) => ({
+          id: sub.id || sub.email,
+          email: sub.email,
+          serialNumber: startSerial + idx,
+          status: 'pending',
+          name: sub.name || ''
+        }));
+
+        const initialLeaseId = `batch_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        const batchRecord: any = {
+          id: jobId,
+          batchId: jobId,
+          campaignId,
+          category,
+          batchNumber,
+          startPosition: startSerial,
+          endPosition: startSerial + slice.length - 1,
+          requestedCount: expectedCount,
+          actualRecipientCount: slice.length,
+          successfulCount: 0,
+          failedCount: 0,
+          skippedCount: 0,
+          createdAt: nowIso,
+          startedAt: nowIso,
+          updatedAt: nowIso,
+          status: 'sending',
+          chunkState: 'running',
+          chunkLeaseId: initialLeaseId,
+          chunkStartedAt: nowIso,
+          chunkNumber: 0,
+          recipients: recipientResults,
+          failedRecipients: [],
+          subject,
+          heading,
+          body: emailBody,
+          bannerUrl: preparedAssets.bannerUrl,
+          emailImages: preparedAssets.emailImages,
+          imageDeliveryMethod,
+          imagePosition,
+          buttonLabel,
+          buttonUrl
+        };
+
+        await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+
+        const task = runWorkerBatchTask(env, jobId, { expectedLeaseId: initialLeaseId, origin: url.origin }, ctx);
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(task);
+        } else {
+          task.catch(e => console.error('[Batch dispatch error]:', e));
+        }
+
+        return new Response(JSON.stringify({
+          success: true,
+          jobId,
+          batchId: jobId,
+          batchNumber,
+          startSerial,
+          endSerial: startSerial + slice.length - 1,
+          recipientCount: slice.length,
+          totalSubscribers,
+          attachmentCount: preparedAssets.emailImages.length,
+          message: `Batch #${batchNumber} dispatched for ${slice.length} eligible recipients (Serials #${startSerial}–#${startSerial + slice.length - 1}).`
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.endsWith('/pause') && path.includes('/api/newsletter/batches/') && method === 'POST') {
+      try {
+        const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').replace('/pause', '').trim());
+        const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
+        if (batch) {
+          batch.status = 'paused';
+          batch.chunkState = 'paused';
+          batch.updatedAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'newsletterBatches', batchId, batch);
+          return new Response(JSON.stringify({ success: true, message: `Batch ${batchId} paused.` }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Batch not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.endsWith('/continue') && path.includes('/api/newsletter/batches/') && method === 'POST') {
+      try {
+        const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').replace('/continue', '').trim());
+        const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
+        if (!batch) {
+          return new Response(JSON.stringify({ success: false, error: 'Batch not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        if (batch.status === 'paused' || batch.status === 'completed' || batch.status === 'partially_completed' || batch.status === 'failed') {
+          return new Response(JSON.stringify({ success: true, skipped: true, status: batch.status }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const newLeaseId = `batch_cont_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        batch.chunkState = 'running';
+        batch.chunkLeaseId = newLeaseId;
+        batch.chunkStartedAt = new Date().toISOString();
+        batch.updatedAt = batch.chunkStartedAt;
+        await saveD1Doc(env.DB, 'newsletterBatches', batchId, batch);
+
+        const task = runWorkerBatchTask(
+          env,
+          batchId,
+          { onlyFailed: batch.status === 'retrying', expectedLeaseId: newLeaseId, origin: url.origin },
+          ctx
+        );
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(task);
+        } else {
+          task.catch(e => console.error('[Batch continue error]:', e));
+        }
+
+        return new Response(JSON.stringify({ success: true, batchId, leaseId: newLeaseId }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.endsWith('/resume') && path.includes('/api/newsletter/batches/') && method === 'POST') {
+      try {
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured in Cloudflare secrets.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').replace('/resume', '').trim());
+        const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
+        if (batch) {
+          const newLeaseId = `batch_res_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+          const nowIso = new Date().toISOString();
+          batch.status = 'sending';
+          batch.chunkState = 'running';
+          batch.chunkLeaseId = newLeaseId;
+          batch.chunkStartedAt = nowIso;
+          batch.updatedAt = nowIso;
+          await saveD1Doc(env.DB, 'newsletterBatches', batchId, batch);
+
+          const task = runWorkerBatchTask(env, batchId, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+          if (ctx && typeof ctx.waitUntil === 'function') {
+            ctx.waitUntil(task);
+          } else {
+            task.catch(e => console.error('[Batch resume error]:', e));
+          }
+
+          return new Response(JSON.stringify({ success: true, message: `Batch ${batchId} resumed and actively dispatching remaining recipients.` }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Batch not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.endsWith('/retry') && path.includes('/api/newsletter/batches/') && method === 'POST') {
+      try {
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured in Cloudflare secrets.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').replace('/retry', '').trim());
+        const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
+        if (batch) {
+          await runWorkerBatchTask(env, batchId, { onlyFailed: true, origin: url.origin }, ctx);
+          const updated = await getD1Doc(env.DB, 'newsletterBatches', batchId);
+          const remainingFailed = updated?.failedCount || 0;
+          return new Response(JSON.stringify({
+            success: true,
+            newlySentCount: Math.max(0, (updated?.successfulCount || 0) - (batch.successfulCount || 0)),
+            remainingFailedCount: remainingFailed,
+            message: `Retry completed: ${remainingFailed} failed remaining.`
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Batch not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/batches/reset' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const resetToSerial = Number(body.resetToSerial) || 0;
+        const category = body.category || 'allUpdates';
+        const campaignId = body.campaignId || 'TG-NEWSLETTER-2026';
+
+        const cursorDoc = {
+          campaignId,
+          category,
+          highestCompletedPosition: resetToSerial,
+          lastSuccessfullyProcessedSerial: resetToSerial,
+          lastProcessedSerial: resetToSerial,
+          updatedAt: new Date().toISOString()
+        };
+
+        await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, cursorDoc);
+
+        return new Response(JSON.stringify({
+          success: true,
+          message: `Campaign progress for ${campaignId} reset to serial #${resetToSerial}.`
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.startsWith('/api/newsletter/batches/') && method === 'GET') {
+      try {
+        const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').trim());
+        const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
+        if (batch) {
+          return new Response(JSON.stringify({ success: true, batch }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Batch not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. COPYRIGHT CERTIFICATES ENDPOINTS (Cloudflare D1 Authoritative)
+    // ------------------------------------------------------------------------
+    if (path === '/api/copyright' && method === 'GET') {
+      try {
+        if (env.DB && env.DB.prepare) {
+          await ensureD1Tables(env.DB);
+          const suppMap = await getD1SuppressionMap(env.DB);
+          const rawCr = await getAllD1CopyrightUnified(env.DB);
+          const hydratedCr = await hydrateBackupCopyrightInD1(env.DB, rawCr, suppMap);
+          const finalRecords = reconcileCopyrightRecords(hydratedCr.records, suppMap);
+          return new Response(JSON.stringify({
+            success: true,
+            runtime: 'cloudflare-worker',
+            databaseId: 'c5266635-b0e9-47bf-b422-e3b1326e0eb9',
+            d1Configured: true,
+            r2Configured: Boolean(env.R2_BUCKET),
+            count: finalRecords.length,
+            activeCount: finalRecords.filter((r: any) => r?.status === 'Active' || r?.status === 'Official Registration Supplied').length,
+            revokedCount: finalRecords.filter((r: any) => r?.status === 'Revoked').length,
+            documentNumbers: finalRecords.map((r: any) => r.documentNumber).filter(Boolean),
+            timestamp: new Date().toISOString()
+          }), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({
+          success: false,
+          code: 'D1_BINDING_MISSING',
+          databaseId: 'c5266635-b0e9-47bf-b422-e3b1326e0eb9',
+          d1Configured: false,
+          error: 'Cloudflare D1 binding (DB) is missing.'
+        }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/copyright/generate-doc-number' && method === 'POST') {
+      try {
+        if (!env.DB || !env.DB.prepare) {
+          return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        await ensureD1Tables(env.DB);
+        const body = await request.json().catch(() => ({}));
+        const year = parseInt(String((body as any)?.year || ''), 10) || new Date().getFullYear();
+        const suppMap = await getD1SuppressionMap(env.DB);
+        const rawCr = await getAllD1CopyrightUnified(env.DB);
+        const hydratedCr = await hydrateBackupCopyrightInD1(env.DB, rawCr, suppMap);
+        const allRecords = reconcileCopyrightRecords(hydratedCr.records, suppMap);
+        const { documentNumber, sequence } = getNextAvailableCopyrightDocNumberWorker(allRecords, year);
+        return new Response(JSON.stringify({ success: true, documentNumber, sequence }), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/copyright/records') {
+      if (method === 'GET') {
+        try {
+          if (!env.DB || !env.DB.prepare) {
+            return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          await ensureD1Tables(env.DB);
+          const suppMap = await getD1SuppressionMap(env.DB);
+          const rawCr = await getAllD1CopyrightUnified(env.DB);
+          const hydratedCr = await hydrateBackupCopyrightInD1(env.DB, rawCr, suppMap);
+          const finalRecords = reconcileCopyrightRecords(hydratedCr.records, suppMap);
+
+          return new Response(JSON.stringify({
+            success: true,
+            count: finalRecords.length,
+            records: finalRecords
+          }), {
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': 'private, no-cache, no-store, must-revalidate',
+              ...corsHeaders
+            }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+
+      if (method === 'POST') {
+        try {
+          if (!env.DB || !env.DB.prepare) {
+            return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          await ensureD1Tables(env.DB);
+          const body = await request.json().catch(() => ({}));
+          const record = (body as any)?.record || body;
+          if (!record || !record.workTitle) {
+            return new Response(JSON.stringify({ success: false, error: 'Invalid record schema: workTitle is required.' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+
+          const suppMap = await getD1SuppressionMap(env.DB);
+          const allRecords = reconcileCopyrightRecords(await getAllD1CopyrightUnified(env.DB), suppMap);
+          const targetId = record.id || `tg_cr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+          let documentNumber = String(record.documentNumber || '').trim();
+          const normIncoming = normalizeCopyrightDocNumberKey(documentNumber);
+          const collides = documentNumber
+            ? allRecords.some((r: any) => r.id !== targetId && normalizeCopyrightDocNumberKey(r.documentNumber) === normIncoming)
+            : false;
+
+          if (!documentNumber || collides) {
+            const recordYear = (record.dateCreated ? new Date(record.dateCreated).getFullYear() : new Date().getFullYear()) || new Date().getFullYear();
+            documentNumber = getNextAvailableCopyrightDocNumberWorker(allRecords.filter((r: any) => r.id !== targetId), recordYear).documentNumber;
+          }
+
+          const nowIso = new Date().toISOString();
+          const recordToSave = {
+            ...record,
+            id: targetId,
+            documentNumber,
+            verificationUrl: `https://tonygists.name.ng/copyright/verify/${documentNumber}`,
+            createdAt: record.createdAt || nowIso,
+            updatedAt: nowIso
+          };
+
+          await saveD1CopyrightRecord(env.DB, recordToSave);
+          return new Response(JSON.stringify({ success: true, record: recordToSave }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+    }
+
+    // Revoke / Archive / Single copyright record routes
+    if (path.startsWith('/api/copyright/records/')) {
+      const subPath = decodeURIComponent(path.replace('/api/copyright/records/', '')).trim();
+      const isRevoke = method === 'POST' && subPath.endsWith('/revoke');
+      const isArchive = method === 'POST' && subPath.endsWith('/archive');
+      const rawId = subPath.replace(/\/revoke$/, '').replace(/\/archive$/, '').trim();
+
+      if (isRevoke) {
+        try {
+          if (!env.DB || !env.DB.prepare) {
+            return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          await ensureD1Tables(env.DB);
+          const existing = await findD1CopyrightRecord(env.DB, rawId);
+          if (!existing) {
+            return new Response(JSON.stringify({ success: false, error: 'Copyright record not found for revocation.' }), {
+              status: 404,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const body = await request.json().catch(() => ({}));
+          const reason = String((body as any)?.reason || 'Revoked by authorized Super Admin');
+          const reqEmail = String(request.headers.get('x-admin-email') || (body as any)?.adminEmail || 'tonygists@gmail.com').trim().toLowerCase();
+          const nowIso = new Date().toISOString();
+          const updatedRecord = {
+            ...existing,
+            status: 'Revoked',
+            statusReason: reason,
+            revokedAt: nowIso,
+            revokedByEmail: reqEmail,
+            updatedAt: nowIso,
+            version: (existing.version || 1) + 1,
+            auditLogs: [
+              {
+                id: `log_${Date.now()}`,
+                documentNumber: existing.documentNumber,
+                action: 'revoked',
+                timestamp: nowIso,
+                performedByEmail: reqEmail,
+                details: `Certificate revoked: ${reason}`
+              },
+              ...(existing.auditLogs || [])
+            ]
+          };
+          await saveD1CopyrightRecord(env.DB, updatedRecord);
+          return new Response(JSON.stringify({ success: true, record: updatedRecord }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+
+      if (isArchive) {
+        try {
+          if (!env.DB || !env.DB.prepare) {
+            return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          await ensureD1Tables(env.DB);
+          const existing = await findD1CopyrightRecord(env.DB, rawId);
+          if (!existing) {
+            return new Response(JSON.stringify({ success: false, error: 'Copyright record not found for archiving.' }), {
+              status: 404,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const body = await request.json().catch(() => ({}));
+          const reqEmail = String(request.headers.get('x-admin-email') || (body as any)?.adminEmail || 'tonygists@gmail.com').trim().toLowerCase();
+          const nowIso = new Date().toISOString();
+          const updatedRecord = {
+            ...existing,
+            status: 'Archived',
+            updatedAt: nowIso,
+            auditLogs: [
+              {
+                id: `log_${Date.now()}`,
+                documentNumber: existing.documentNumber,
+                action: 'archived',
+                timestamp: nowIso,
+                performedByEmail: reqEmail,
+                details: 'Record archived'
+              },
+              ...(existing.auditLogs || [])
+            ]
+          };
+          await saveD1CopyrightRecord(env.DB, updatedRecord);
+          return new Response(JSON.stringify({ success: true, record: updatedRecord }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+
+      if (method === 'GET') {
+        try {
+          if (env.DB && env.DB.prepare) {
+            await ensureD1Tables(env.DB);
+            const matched = await findD1CopyrightRecord(env.DB, rawId);
+            if (matched) {
+              return new Response(JSON.stringify({ success: true, record: matched }), {
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+              });
+            }
+          }
+          return new Response(JSON.stringify({ success: false, error: 'Record not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+
+      if (method === 'PUT' || method === 'PATCH') {
+        try {
+          if (!env.DB || !env.DB.prepare) {
+            return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          await ensureD1Tables(env.DB);
+          const body = await request.json().catch(() => ({}));
+          const record = (body as any)?.record || body;
+          const existing = await findD1CopyrightRecord(env.DB, rawId);
+          const nowIso = new Date().toISOString();
+          const recordToSave = { ...(existing || {}), ...record, id: existing?.id || rawId, updatedAt: nowIso };
+          await saveD1CopyrightRecord(env.DB, recordToSave);
+          return new Response(JSON.stringify({ success: true, record: recordToSave }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+
+      if (method === 'DELETE') {
+        try {
+          if (!env.DB || !env.DB.prepare) {
+            return new Response(JSON.stringify({ success: false, error: 'Database unavailable.' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          await ensureD1Tables(env.DB);
+          const adminActor = String(request.headers.get('x-admin-email') || 'admin').trim().toLowerCase();
+          await deleteD1CopyrightRecord(env.DB, rawId, adminActor);
+          return new Response(JSON.stringify({ success: true, message: `Record ${rawId} permanently deleted.` }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+    }
+
+    // Send Copyright Certificate Email Endpoint
+    if (path === '/api/copyright/send-email' && method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const { recipientEmail, recipientName, workTitle, documentNumber, customMessage, verificationUrl } = body as any;
+        if (!recipientEmail || !documentNumber) {
+          return new Response(JSON.stringify({ success: false, error: 'recipientEmail and documentNumber are required' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const finalRecipientName = detectRecipientNameFromEmailWorker(recipientEmail, recipientName);
+        const verifyLink = verificationUrl || `https://tonygists.name.ng/copyright/verify/${documentNumber}`;
+        const emailSubject = `Tonygists Copyright Documentation — ${workTitle || documentNumber}`;
+        const emailHtml = `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background: #ffffff; border: 2px solid #e2e8f0; border-radius: 16px;">
+            <div style="text-align: center; border-bottom: 2px solid #7c3aed; padding-bottom: 16px; margin-bottom: 20px;">
+              <h2 style="color: #4c1d95; margin: 0 0 4px 0;">TONYGISTS MEDIA & TECH HUB</h2>
+              <p style="color: #64748b; font-size: 12px; margin: 0; text-transform: uppercase;">Digital Documentation & Intellectual Property Record Desk</p>
+            </div>
+            <h3 style="color: #1e293b; margin-top: 0;">Copyright Documentation Certificate Issued</h3>
+            <p style="color: #334155; font-size: 14px; line-height: 1.6;">Dear <strong>${escapeHtml(finalRecipientName)}</strong>,</p>
+            <p style="color: #334155; font-size: 14px; line-height: 1.6;">An official Tonygists Copyright Documentation record has been created for your copyrighted work:</p>
+            <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 12px; padding: 16px; margin: 20px 0;">
+              <table style="width: 100%; font-size: 13px; color: #1e293b;">
+                <tr><td style="padding: 4px 0; color: #64748b; width: 140px;"><strong>Document Number:</strong></td><td style="padding: 4px 0; font-family: monospace; font-weight: bold; color: #7c3aed;">${escapeHtml(documentNumber)}</td></tr>
+                <tr><td style="padding: 4px 0; color: #64748b;"><strong>Work Title:</strong></td><td style="padding: 4px 0; font-weight: bold;">${escapeHtml(workTitle || 'N/A')}</td></tr>
+                <tr><td style="padding: 4px 0; color: #64748b;"><strong>Intended Recipient:</strong></td><td style="padding: 4px 0;">${escapeHtml(finalRecipientName)}</td></tr>
+              </table>
+            </div>
+            ${customMessage ? `<div style="background: #ede9fe; border-left: 4px solid #7c3aed; padding: 12px 16px; margin: 20px 0; border-radius: 0 8px 8px 0;"><p style="color: #4c1d95; font-size: 13px; margin: 0; font-style: italic;">"${escapeHtml(customMessage)}"</p></div>` : ''}
+            <div style="text-align: center; margin: 24px 0; padding: 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px;">
+              <p style="margin: 0 0 8px 0; font-size: 10px; font-family: monospace; font-weight: bold; color: #4c1d95; text-transform: uppercase; letter-spacing: 1px;">Official Authorized Signatory & Seal</p>
+              <img src="https://tonygists.name.ng/tonygists-copyright-signature.svg" alt="Tonygists Official Copyright Signature Seal" style="max-width: 100%; width: 360px; height: auto; border: 0;" />
+            </div>
+            <div style="text-align: center; margin: 28px 0;">
+              <a href="${escapeHtml(verifyLink)}" style="background: #7c3aed; color: #ffffff; padding: 12px 28px; text-decoration: none; font-weight: bold; font-size: 14px; border-radius: 10px; display: inline-block;">View & Verify Official Certificate Online</a>
+            </div>
+            <div style="background: #fef9c3; border: 1px solid #fef08a; padding: 14px; border-radius: 8px; font-size: 11px; color: #713f12; line-height: 1.6; margin-top: 24px;">
+              <strong style="display: block; text-transform: uppercase; font-size: 11px; margin-bottom: 8px; color: #854d0e;">MANDATORY LEGAL NOTICE & AUTHORITY CLARIFICATION</strong>
+              <p style="margin: 0 0 6px 0;">This document is issued by Tonygists as an independent record of copyright information supplied and maintained by the authorized administrator.</p>
+              <p style="margin: 0 0 6px 0;">This document serves as a record of the information submitted to and maintained by Tonygists and may be presented as supporting documentation where appropriate.</p>
+              <p style="margin: 0;">The legal effect, evidentiary value, and acceptance of this document are subject to the applicable laws, policies, and requirements of the relevant country, platform, institution, or authority.</p>
+            </div>
+          </div>
+        `;
+        const sendRes = await sendEmailViaResendWorker(env, {
+          to: recipientEmail,
+          subject: emailSubject,
+          html: emailHtml,
+          from: env.RESEND_FROM_EMAIL || undefined
+        });
+        if (!sendRes.success) {
+          return new Response(JSON.stringify({ success: false, code: sendRes.code, error: sendRes.error || 'Failed to dispatch email.' }), {
+            status: sendRes.code === 'RESEND_KEY_MISSING' ? 503 : 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({
+          success: true,
+          messageId: sendRes.messageId,
+          message: `Certificate documentation email dispatched successfully to ${recipientEmail} via Resend.`
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Copyright Audit Log Endpoint (Public click/print/download telemetry persisted to D1)
+    if (path === '/api/copyright/audit-log' && method === 'POST') {
+      try {
+        const body: any = await request.json().catch(() => ({}));
+        const {
+          documentNumber, action, details, performedByEmail,
+          ipAddress: customIp, device: customDevice, location: customLocation,
+          browser: customBrowser, os: customOs, userAgent: customUa, referrer: customRef
+        } = body || {};
+        if (!documentNumber || !action) {
+          return new Response(JSON.stringify({ success: false, error: 'documentNumber and action are required' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        if (env.DB && env.DB.prepare) {
+          await ensureD1Tables(env.DB);
+          const record = await findD1CopyrightRecord(env.DB, documentNumber);
+          if (record) {
+            const ua = customUa || request.headers.get('user-agent') || '';
+            const parsed = parseClientDeviceWorker(ua);
+            const newLog = {
+              id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+              documentNumber: record.documentNumber || documentNumber,
+              action,
+              details: details || action,
+              timestamp: new Date().toISOString(),
+              performedByEmail: performedByEmail || (action === 'link_clicked' || action === 'verified_scanned' ? 'Public Visitor / Recipient' : 'system'),
+              ipAddress: (customIp && customIp !== '127.0.0.1' && customIp !== '::1') ? customIp : resolveClientIpWorker(request),
+              device: customDevice || parsed.device,
+              browser: customBrowser || parsed.browser,
+              os: customOs || parsed.os,
+              location: resolveClientLocationWorker(request, customLocation),
+              userAgent: ua,
+              referrer: String(customRef || request.headers.get('referer') || 'Direct Link / System')
+            };
+            const updatedRecord = { ...record, auditLogs: [newLog, ...(record.auditLogs || [])] };
+            await saveD1CopyrightRecord(env.DB, updatedRecord);
+          }
+        }
+        return new Response(JSON.stringify({ success: true }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // Public verification endpoint
+    if (path.startsWith('/api/copyright/verify/')) {
+      const docNumber = decodeURIComponent(path.replace('/api/copyright/verify/', '').trim());
+      if (env.DB && env.DB.prepare) {
+        await ensureD1Tables(env.DB);
+      }
+      const matchedRecord = await findD1CopyrightRecord(env.DB, docNumber);
+
+      if (matchedRecord) {
+        const verifiedAt = new Date().toISOString();
+        if (env.DB && env.DB.prepare) {
+          try {
+            const ua = request.headers.get('user-agent') || '';
+            const parsed = parseClientDeviceWorker(ua);
+            const clickLog = {
+              id: `log_click_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+              documentNumber: matchedRecord.documentNumber || docNumber,
+              action: 'link_clicked',
+              details: 'Verification link clicked and public certificate viewed',
+              timestamp: verifiedAt,
+              performedByEmail: 'Public Visitor / Recipient',
+              ipAddress: resolveClientIpWorker(request),
+              device: parsed.device,
+              browser: parsed.browser,
+              os: parsed.os,
+              location: resolveClientLocationWorker(request),
+              userAgent: ua,
+              referrer: String(request.headers.get('referer') || 'Direct Verification Link / QR Code')
+            };
+            const updatedRecord = { ...matchedRecord, auditLogs: [clickLog, ...(matchedRecord.auditLogs || [])] };
+            await saveD1CopyrightRecord(env.DB, updatedRecord);
+          } catch {}
+        }
+
+        const isRevoked = matchedRecord.status === 'Revoked';
+        const maskedIntendedEmail = matchedRecord.intendedFor?.email
+          ? String(matchedRecord.intendedFor.email).replace(/(.{2})(.*)(@.*)/, '$1***$3')
+          : '';
+        return new Response(JSON.stringify({
+          valid: !isRevoked,
+          status: matchedRecord.status,
+          record: {
+            ...matchedRecord,
+            intendedFor: matchedRecord.intendedFor
+              ? { ...matchedRecord.intendedFor, email: maskedIntendedEmail }
+              : matchedRecord.intendedFor
+          },
+          message: isRevoked
+            ? 'REVOKED — THIS DOCUMENT SHOULD NOT BE RELIED UPON AS CURRENT DOCUMENTATION.'
+            : 'Official Tonygists Documentation record verified successfully.',
+          verifiedAt
+        }), {
+          headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'private, no-cache, no-store, must-revalidate',
+            ...corsHeaders
+          }
+        });
+      }
+
+      return new Response(JSON.stringify({
+        valid: false,
+        message: 'No official Tonygists Copyright Documentation record matches this document number.',
+        verifiedAt: new Date().toISOString()
+      }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+
+    // Certificate Download & View Endpoints (Serving PDF from Cloudflare R2, data URL, or safe fallback)
+    if (path.startsWith('/api/copyright/certificate/')) {
+      const isView = path.endsWith('/view');
+      const docNumberPart = path
+        .replace('/api/copyright/certificate/', '')
+        .replace(/\/download$/, '')
+        .replace(/\/view$/, '')
+        .trim();
+
+      if (env.DB && env.DB.prepare) {
+        await ensureD1Tables(env.DB);
+      }
+      const targetRecord = await findD1CopyrightRecord(env.DB, docNumberPart);
+      if (!targetRecord) {
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'No official Tonygists Copyright Documentation record matches this document number.',
+          documentNumber: decodeURIComponent(docNumberPart)
+        }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      const docNum = targetRecord.documentNumber || decodeURIComponent(docNumberPart);
+      const recordYear = targetRecord.dateCreated ? new Date(targetRecord.dateCreated).getFullYear() : new Date().getFullYear();
+      const version = targetRecord.certificate_version || targetRecord.version || 1;
+
+      if (env.R2_BUCKET && env.R2_BUCKET.get) {
+        const urlUploadMatch = String(targetRecord.certificate_file_url || '').match(/\/uploads\/([^/?#]+)/i);
+        const uploadedFile = urlUploadMatch ? urlUploadMatch[1] : null;
+        const candidateKeys = [
+          targetRecord.r2ObjectKey,
+          `copyright/certificates/${recordYear}/${docNum}.pdf`,
+          `copyright-certificates/${docNum}/certificate-v${version}.pdf`,
+          uploadedFile ? `uploads/${uploadedFile}` : null,
+          uploadedFile ? `certificates/${uploadedFile}` : null,
+          `certificates/${docNum}.pdf`,
+          `uploads/${docNum}.pdf`,
+          `TonyGists-Copyright-Certificate-${docNum}.pdf`,
+          `uploads/TonyGists-Copyright-Certificate-${docNum}.pdf`,
+          `certificates/TonyGists-Copyright-Certificate-${docNum}.pdf`
+        ].filter(Boolean) as string[];
+
+        for (const key of candidateKeys) {
+          try {
+            const object = await env.R2_BUCKET.get(key);
+            if (object) {
+              const headers = new Headers();
+              if (typeof object.writeHttpMetadata === 'function') {
+                object.writeHttpMetadata(headers);
+              }
+              headers.set('Content-Type', 'application/pdf');
+              headers.set('Content-Disposition', `${isView ? 'inline' : 'attachment'}; filename="TonyGists-Copyright-Certificate-${docNum}.pdf"`);
+              headers.set('Access-Control-Allow-Origin', '*');
+              const bodyPayload = object.body ?? (typeof object.arrayBuffer === 'function' ? await object.arrayBuffer() : null);
+              if (bodyPayload !== null) {
+                return new Response(bodyPayload, { headers });
+              }
+            }
+          } catch {}
+        }
+      }
+
+      const dataUrlBytes = decodeDataUrlPdfBytesWorker(String(targetRecord.certificate_file_url || ''));
+      if (dataUrlBytes) {
+        return new Response(dataUrlBytes, {
+          headers: {
+            'Content-Type': 'application/pdf',
+            'Content-Disposition': `${isView ? 'inline' : 'attachment'}; filename="TonyGists-Copyright-Certificate-${docNum}.pdf"`,
+            'Access-Control-Allow-Origin': '*'
+          }
+        });
+      }
+
+      const fileUrl = String(targetRecord.certificate_file_url || '');
+      if (/^https?:\/\//i.test(fileUrl) && !/ais-dev-.*\.run\.app/i.test(fileUrl)) {
+        return Response.redirect(fileUrl, 302);
+      }
+
+      return new Response(JSON.stringify({
+        error: 'Certificate PDF not yet stored in R2 for this record. Please click Regenerate Certificate in the Super Admin dashboard.',
+        documentNumber: docNum
+      }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. APP STORE API
+    // ------------------------------------------------------------------------
+    if (path === '/api/apps' && method === 'GET') {
+      try {
+        const showAll = url.searchParams.get('all') === 'true';
+        let query = 'SELECT * FROM apps';
+        if (!showAll) {
+          query += ' WHERE is_deleted = 0 AND is_published = 1';
+        }
+        query += ' ORDER BY created_at DESC';
+        
+        let apps: any[] = [];
+        if (env.DB && env.DB.prepare) {
+          const res = await env.DB.prepare(query).all();
+          apps = res.results || [];
+        }
+        return new Response(JSON.stringify(apps), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ error: err.message }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // App Download APK counter
+    if (path.startsWith('/api/apps/') && path.endsWith('/download') && method === 'POST') {
+      const parts = path.split('/');
+      const appId = parts[3];
+      if (env.DB && env.DB.prepare) {
+        await env.DB.prepare('UPDATE apps SET downloads_count = downloads_count + 1 WHERE id = ?').bind(appId).run();
+      }
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+
+    // Serve R2 Object Directly (with legacy certificates/ fallback for older uploads)
+    if (path.startsWith('/uploads/') || path.startsWith('/apps/')) {
+      const objectKey = path.startsWith('/') ? path.slice(1) : path;
+      if (env.R2_BUCKET && env.R2_BUCKET.get) {
+        let object = await env.R2_BUCKET.get(objectKey);
+        if (!object && path.startsWith('/uploads/')) {
+          const legacyName = path.replace(/^\/uploads\//, '');
+          object = await env.R2_BUCKET.get(`certificates/${legacyName}`);
+        }
+        if (object) {
+          const headers = new Headers();
+          object.writeHttpMetadata(headers);
+          if (!headers.get('Content-Type')) {
+            headers.set('Content-Type', inferMimeTypeFromKeyWorker(objectKey, 'application/octet-stream'));
+          }
+          if (!headers.get('Cache-Control')) {
+            headers.set('Cache-Control', 'public, max-age=31536000');
+          }
+          headers.set('etag', object.httpEtag);
+          headers.set('Access-Control-Allow-Origin', '*');
+          return new Response(object.body, { headers });
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3B. DEDICATED /api/html-snippets* ENDPOINTS (D1 AUTHORITATIVE PERSISTENCE)
+    // ------------------------------------------------------------------------
+    if (path === '/api/html-snippets' || path.startsWith('/api/html-snippets/')) {
+      const noCacheHeaders = {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-cache, no-store, must-revalidate',
+        'Pragma': 'no-cache',
+        ...corsHeaders
+      };
+      if (!env.DB || !env.DB.prepare) {
+        return new Response(JSON.stringify({ success: false, error: 'Cloudflare D1 database binding (DB) is unavailable.' }), {
+          status: 503,
+          headers: noCacheHeaders
+        });
+      }
+      await ensureD1Tables(env.DB);
+      const subParts = path.replace(/^\/api\/html-snippets\/?/, '').split('/').filter(Boolean);
+      const snippetId = subParts[0];
+      const isStatusRoute = subParts[1] === 'status';
+
+      if (method === 'GET') {
+        if (snippetId && !isStatusRoute) {
+          const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', snippetId).first();
+          if (!row?.data) {
+            return new Response(JSON.stringify({ error: 'HTML snippet not found.' }), { status: 404, headers: noCacheHeaders });
+          }
+          return new Response(row.data, { headers: noCacheHeaders });
+        }
+        const items = await getAllD1CollectionDocs(env.DB, 'html_snippets');
+        return new Response(JSON.stringify(items), { headers: noCacheHeaders });
+      }
+
+      if (method === 'DELETE') {
+        try {
+          const queryId = url.searchParams.get('id');
+          let bodyData: any = null;
+          try { bodyData = await request.clone().json(); } catch {}
+          const rawTarget = snippetId || queryId || bodyData?.id || '';
+          const targetId = rawTarget ? decodeURIComponent(String(rawTarget)).trim() : '';
+
+          if (!targetId) {
+            return new Response(JSON.stringify({ success: false, error: 'HTML snippet ID is required for deletion.' }), {
+              status: 400,
+              headers: noCacheHeaders
+            });
+          }
+
+          const existingRow = await env.DB.prepare('SELECT id FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', targetId).first();
+          if (!existingRow) {
+            return new Response(JSON.stringify({ success: false, error: 'The selected HTML record does not exist.' }), {
+              status: 404,
+              headers: noCacheHeaders
+            });
+          }
+
+          await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', targetId).run();
+          const remainingRow = await env.DB.prepare('SELECT id FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', targetId).first();
+          if (remainingRow) {
+            return new Response(JSON.stringify({ success: false, error: 'Unable to delete HTML code. Please try again.' }), {
+              status: 500,
+              headers: noCacheHeaders
+            });
+          }
+
+          return new Response(JSON.stringify({ success: true, id: targetId, message: 'HTML code deleted successfully.' }), { headers: noCacheHeaders });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: 'Unable to delete HTML code. Please try again.', details: err?.message }), {
+            status: 500,
+            headers: noCacheHeaders
+          });
+        }
+      }
+
+      if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+        try {
+          const body: any = await request.json().catch(() => null);
+          if (!body || typeof body !== 'object') {
+            return new Response(JSON.stringify({ success: false, error: 'Invalid JSON request body.' }), { status: 400, headers: noCacheHeaders });
+          }
+          const targetId = String(snippetId || body.id || `snippet_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`).trim();
+          const existingRow = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', targetId).first();
+          let existingDoc: any = null;
+          if (existingRow?.data) {
+            try { existingDoc = JSON.parse(existingRow.data); } catch {}
+          }
+
+          if (isStatusRoute && !existingDoc && !body.code) {
+            return new Response(JSON.stringify({ success: false, error: 'HTML snippet not found for status toggle.' }), { status: 404, headers: noCacheHeaders });
+          }
+
+          const { actor } = getAuthorizedWorkerAdmin(request, env);
+          const validation = validateAndBuildHtmlSnippetSave({
+            id: targetId,
+            payload: body,
+            existing: existingDoc,
+            toggleOnly: isStatusRoute,
+            adminActor: actor || 'admin'
+          });
+
+          if (!validation.ok) {
+            return new Response(JSON.stringify({
+              success: false,
+              error: validation.error,
+              conflict: validation.conflict || false,
+              latest: validation.latest
+            }), { status: validation.status, headers: noCacheHeaders });
+          }
+
+          const serialized = JSON.stringify(validation.snippet);
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind('html_snippets', targetId, serialized, validation.snippet.updatedAt).run();
+
+          const verifyRow = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', targetId).first();
+          if (!verifyRow?.data) {
+            return new Response(JSON.stringify({ success: false, error: 'D1 write verification failed: record not present after write.' }), {
+              status: 500,
+              headers: noCacheHeaders
+            });
+          }
+
+          return new Response(JSON.stringify({ success: true, snippet: JSON.parse(verifyRow.data) }), {
+            status: method === 'POST' && !snippetId ? 201 : 200,
+            headers: noCacheHeaders
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: err?.message || 'Failed to save HTML snippet to D1.' }), {
+            status: 500,
+            headers: noCacheHeaders
+          });
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. DATA ENDPOINTS (/api/data/*)
+    // ------------------------------------------------------------------------
+    if (path.startsWith('/api/data/')) {
+      const segments = path.replace('/api/data/', '').split('/').filter(Boolean);
+      const collectionName = segments[0];
+      const docId = segments[1];
+
+      const isPublicCollection = PUBLIC_CACHEABLE_COLLECTIONS.has(collectionName);
+      const cacheHeader = isPublicCollection 
+        ? 'public, max-age=120, s-maxage=600, stale-while-revalidate=86400'
+        : 'private, no-cache, no-store, must-revalidate';
+
+      if (method === 'GET') {
+        if (docId) {
+          if (env.DB && env.DB.prepare) {
+            try {
+              const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind(collectionName, docId).first();
+              if (row && row.data) {
+                return new Response(row.data, {
+                  headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
+                });
+              }
+            } catch (e) {}
+          }
+
+          if (collectionName === 'copyright_records') {
+            const cleanDoc = docId.replace(/tg-cr-+/i, 'tg-cr-').toLowerCase();
+            const match = AUTHORITATIVE_COPYRIGHT_RECORDS.find((r: any) => 
+              r.id === docId || 
+              (r.documentNumber && r.documentNumber.replace(/tg-cr-+/i, 'tg-cr-').toLowerCase() === cleanDoc)
+            );
+            if (match) {
+              return new Response(JSON.stringify(match), {
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
+              });
+            }
+          }
+
+          if (collectionName === 'subscribers') {
+            if (!env.DB || !env.DB.prepare) {
+              return new Response(JSON.stringify({ error: 'Database unavailable.' }), {
+                status: 503,
+                headers: { 'Content-Type': 'application/json', ...corsHeaders }
+              });
+            }
+            const cleanTarget = docId.trim().toLowerCase();
+            const rawSubs = await getAllD1SubscribersUnified(env.DB);
+            const suppressionMap = await getD1SuppressionMap(env.DB);
+            const reconciled = reconcileSubscribers(rawSubs, suppressionMap);
+            const match = reconciled.find((s: any) =>
+              (s.id && String(s.id).toLowerCase() === cleanTarget) ||
+              (s.email && String(s.email).toLowerCase() === cleanTarget)
+            );
+            if (match) {
+              return new Response(JSON.stringify(match), {
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
+              });
+            }
+          }
+
+          return new Response(JSON.stringify({ error: 'Document not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        } else {
+          // List collection
+          let items: any[] = [];
+          if (env.DB && env.DB.prepare) {
+            await ensureD1Tables(env.DB);
+            items = collectionName === 'subscribers'
+              ? await getAllD1SubscribersUnified(env.DB)
+              : await getAllD1CollectionDocs(env.DB, collectionName);
+          }
+
+          if (collectionName === 'subscribers') {
+            if (!env.DB || !env.DB.prepare) {
+              return new Response(JSON.stringify({ error: 'Database unavailable.' }), {
+                status: 503,
+                headers: { 'Content-Type': 'application/json', ...corsHeaders }
+              });
+            }
+            const suppressionMap = await getD1SuppressionMap(env.DB);
+            const hydrated = await hydrateBackupSubscribersInD1(env.DB, items, suppressionMap);
+            const reconciled = reconcileSubscribers(hydrated.subs, hydrated.suppressionMap);
+            return new Response(JSON.stringify(reconciled), {
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
+            });
+          }
+
+          if (collectionName === 'copyright_records') {
+            const reconciled = reconcileCopyrightRecords(items);
+            return new Response(JSON.stringify(reconciled), {
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
+            });
+          }
+
+          if (items.length > 0) {
+            return new Response(JSON.stringify(items), {
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
+            });
+          }
+
+          return new Response(JSON.stringify([]), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
+          });
+        }
+      }
+
+      if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
+        try {
+          if (!env.DB || !env.DB.prepare) {
+            return new Response(JSON.stringify({ success: false, error: 'Database binding (DB) unavailable.' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const body = await request.json().catch(() => null);
+          if (!body || typeof body !== 'object') {
+            return new Response(JSON.stringify({ success: false, error: 'Invalid JSON body.' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const targetId = docId || (body as any)?.id || `doc_${Date.now()}`;
+          await ensureD1Tables(env.DB);
+
+          if (collectionName === 'html_snippets') {
+            const existingRow = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', targetId).first();
+            let existingDoc: any = null;
+            if (existingRow?.data) {
+              try { existingDoc = JSON.parse(existingRow.data); } catch {}
+            }
+            const { actor } = getAuthorizedWorkerAdmin(request, env);
+            const validation = validateAndBuildHtmlSnippetSave({
+              id: targetId,
+              payload: body,
+              existing: existingDoc,
+              adminActor: actor || 'admin'
+            });
+            if (!validation.ok) {
+              return new Response(JSON.stringify({
+                success: false,
+                error: validation.error,
+                conflict: validation.conflict || false,
+                latest: validation.latest
+              }), {
+                status: validation.status,
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+              });
+            }
+            await env.DB.prepare(`
+              INSERT INTO documents (collection, id, data, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+            `).bind('html_snippets', targetId, JSON.stringify(validation.snippet), validation.snippet.updatedAt).run();
+            return new Response(JSON.stringify(validation.snippet), {
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+            });
+          }
+
+          if (collectionName === 'subscribers') {
+            const email = String((body as any)?.email || '').trim().toLowerCase();
+            const isSuppressing = (body as any)?.subscribed === false || (body as any)?.status === 'unsubscribed' || (body as any)?.status === 'deleted';
+            if (email) {
+              const suppressionMap = await getD1SuppressionMap(env.DB);
+              if (!isSuppressing && suppressionMap.has(email)) {
+                return new Response(JSON.stringify({
+                  success: false,
+                  suppressed: true,
+                  error: 'Email is in the permanent suppression registry and cannot be reactivated via /api/data/subscribers.'
+                }), {
+                  status: 409,
+                  headers: { 'Content-Type': 'application/json', ...corsHeaders }
+                });
+              }
+              if (isSuppressing) {
+                await recordD1Suppression(
+                  env.DB,
+                  email,
+                  (body as any)?.status === 'deleted' ? 'deleted' : 'unsubscribed',
+                  'admin_data_update'
+                );
+              }
+            }
+          }
+          let docBody: any = body;
+          if (collectionName === 'comments' && !docId && docBody && !docBody.isSample) {
+            const spamCheck = analyzeCommentSpam(
+              String(docBody.content || ''),
+              String(docBody.authorName || ''),
+              String(docBody.authorEmail || '')
+            );
+            docBody = {
+              ...docBody,
+              spamScore: spamCheck.spamScore,
+              spamReasons: spamCheck.reasons,
+              isSpam: spamCheck.isSpam,
+              isReadByAdmin: false,
+              isApproved: spamCheck.isSpam ? false : (docBody.isApproved !== false),
+              status: spamCheck.isSpam ? 'spam' : (docBody.status || 'published')
+            };
+          }
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at) 
+            VALUES (?, ?, ?, ?) 
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind(collectionName, targetId, JSON.stringify(docBody), new Date().toISOString()).run();
+          return new Response(JSON.stringify({ success: true, id: targetId }), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ error: err.message }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+
+      if (method === 'DELETE' && docId) {
+        if (!env.DB || !env.DB.prepare) {
+          return new Response(JSON.stringify({ success: false, error: 'Database binding (DB) unavailable.' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        try {
+          if (collectionName === 'subscribers') {
+            await ensureD1Tables(env.DB);
+            const nowIso = new Date().toISOString();
+            const cleanDocId = docId.trim().toLowerCase();
+            let targetEmail = isValidEmailStrict(cleanDocId) ? cleanDocId : '';
+            try {
+              const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('subscribers', docId).first();
+              if (row && row.data) {
+                const parsed = JSON.parse(row.data);
+                if (parsed?.email) targetEmail = String(parsed.email).trim().toLowerCase();
+              }
+            } catch {}
+            if (!targetEmail) {
+              try {
+                const sqlRow = await env.DB.prepare('SELECT email FROM subscribers WHERE id = ? OR email = ?').bind(docId, cleanDocId).first();
+                if (sqlRow?.email) targetEmail = String(sqlRow.email).trim().toLowerCase();
+              } catch {}
+            }
+            if (targetEmail) {
+              await recordD1Suppression(env.DB, targetEmail, 'deleted', 'admin_data_deletion');
+              try {
+                await env.DB.prepare(`UPDATE subscribers SET status = 'deleted', updated_at = ? WHERE email = ?`).bind(nowIso, targetEmail).run();
+              } catch {}
+            }
+            const delRecord = { id: docId, ...(targetEmail ? { email: targetEmail } : {}), status: 'deleted', subscribed: false, updatedAt: nowIso };
+            await env.DB.prepare(`
+              INSERT INTO documents (collection, id, data, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+            `).bind('subscribers', docId, JSON.stringify(delRecord), nowIso).run();
+          } else if (collectionName === 'html_snippets') {
+            await ensureD1Tables(env.DB);
+            const existingRow = await env.DB.prepare('SELECT id FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', docId).first();
+            if (!existingRow) {
+              return new Response(JSON.stringify({ success: false, error: 'The selected HTML record does not exist.' }), {
+                status: 404,
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+              });
+            }
+            await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', docId).run();
+            const verifyGone = await env.DB.prepare('SELECT id FROM documents WHERE collection = ? AND id = ?').bind('html_snippets', docId).first();
+            if (verifyGone) {
+              return new Response(JSON.stringify({ success: false, error: 'Unable to delete HTML code. Please try again.' }), {
+                status: 500,
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+              });
+            }
+            return new Response(JSON.stringify({ success: true, id: docId, message: 'HTML code deleted successfully.' }), {
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+            });
+          } else {
+            await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind(collectionName, docId).run();
+          }
+          return new Response(JSON.stringify({ success: true }), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+          });
+        } catch (err: any) {
+          return new Response(JSON.stringify({ success: false, error: collectionName === 'html_snippets' ? 'Unable to delete HTML code. Please try again.' : (err?.message || 'Delete failed.') }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+      }
+    }
+
+    if (path.startsWith('/api/')) {
+      console.warn('[API 404]', method, path);
+      return new Response(JSON.stringify({ error: 'Endpoint not found', path }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. STATIC ASSETS & SPA ROUTING VIA ASSETS BINDING
+    // ------------------------------------------------------------------------
+    if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+      try {
+        const assetResponse = await env.ASSETS.fetch(request);
+        if (assetResponse.status !== 404) {
+          return assetResponse;
+        }
+
+        // Only rewrite page routes to index.html for SPA fallback (never static assets or API endpoints)
+        const isAssetOrApi = path.startsWith('/api/') || 
+                             path.startsWith('/assets/') || 
+                             path.startsWith('/uploads/') ||
+                             path.startsWith('/__/') ||
+                             /\.(js|mjs|cjs|css|json|png|jpg|jpeg|gif|svg|ico|webp|woff|woff2|ttf|eot|apk|pdf|xml|txt)$/i.test(path);
+
+        if (!isAssetOrApi) {
+          // For client-side routes (e.g. /blog, /services, /admin, /copyright, /about, /contact), return index.html for SPA routing
+          const indexUrl = new URL('/index.html', request.url);
+          const indexRequest = new Request(indexUrl.toString(), {
+            method: 'GET',
+            headers: request.headers
+          });
+          const indexResponse = await env.ASSETS.fetch(indexRequest);
+          if (indexResponse && indexResponse.status !== 404) {
+            return indexResponse;
+          }
+        }
+      } catch (assetErr) {
+        console.warn('Asset fetch fallback notice:', assetErr);
+      }
+    }
+
+    return new Response('Not found', { status: 404 });
+  },
+
+  async scheduled(_controller: any, env: Env, ctx: any): Promise<void> {
+    const resumeStalledNewsletterJobs = async () => {
+      try {
+        if (!env.DB || !env.DB.prepare) return;
+        await ensureD1Tables(env.DB);
+        const broadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
+        for (const b of broadcasts) {
+          if (!b || !b.id) continue;
+          const counts = recomputeBroadcastCountersWorker(b);
+          const isStalled = (b.status === 'Sending' || b.status === 'Queued' || b.status === 'sending') && counts.pendingCount > 0;
+          const leaseAgeMs = Date.now() - new Date(b.chunkStartedAt || b.lastUpdatedAt || 0).getTime();
+          if (isStalled && (b.chunkState === 'awaiting_next_chunk' || !b.chunkState || leaseAgeMs > 8000)) {
+            await runWorkerBroadcastTask(env, b.id, { origin: WORKER_PUBLIC_ORIGIN }, ctx);
+          }
+        }
+        const batches = await getAllD1CollectionDocs(env.DB, 'newsletterBatches');
+        for (const batch of batches) {
+          if (!batch || !batch.id) continue;
+          const bCounts = recomputeBatchCountersWorker(batch);
+          const isStalled = (batch.status === 'sending' || batch.status === 'retrying') && bCounts.pendingCount > 0;
+          const leaseAgeMs = Date.now() - new Date(batch.chunkStartedAt || batch.updatedAt || 0).getTime();
+          if (isStalled && (batch.chunkState === 'awaiting_next_chunk' || !batch.chunkState || leaseAgeMs > 8000)) {
+            await runWorkerBatchTask(env, batch.id, { onlyFailed: batch.status === 'retrying', origin: WORKER_PUBLIC_ORIGIN }, ctx);
+          }
+        }
+      } catch (err) {
+        console.warn('[Scheduled Newsletter Resume Warning]:', err);
+      }
+    };
+
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(Promise.allSettled([runScheduledMaintenance(env), resumeStalledNewsletterJobs()]));
+    } else {
+      await Promise.allSettled([runScheduledMaintenance(env), resumeStalledNewsletterJobs()]);
+    }
+  }
+};
