@@ -882,7 +882,7 @@ async function executeGeminiWithRetry(params: GeminiExecutionParams): Promise<an
 
 // ==================== CLOUDFLARE R2 STORAGE FOR COPYRIGHT CERTIFICATES ====================
 function getR2Client() {
-  const accountId = process.env.R2_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID || '4df2bcdbd6532618748127b85fdc0d88';
+  const accountId = process.env.R2_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID || '819aea26e95319aae7d7a5599015350e';
   const accessKeyId = process.env.R2_ACCESS_KEY_ID || process.env.ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID || '';
   const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY || process.env.SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY || '';
   const endpoint = process.env.R2_ENDPOINT || `https://${accountId}.r2.cloudflarestorage.com`;
@@ -897,7 +897,7 @@ function getR2Client() {
   });
 }
 
-const R2_BUCKET_NAME = process.env.R2_BUCKET_NAME || 'tonygists-copyright-bucket';
+const R2_BUCKET_NAME = process.env.R2_BUCKET_NAME || 'tonygists-copyright';
 
 async function uploadPdfToR2(documentNumber: string, dateCreated: string, pdfBuffer: Buffer): Promise<string> {
   const year = dateCreated ? new Date(dateCreated).getFullYear() : new Date().getFullYear();

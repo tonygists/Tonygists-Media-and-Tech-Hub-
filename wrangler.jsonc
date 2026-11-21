@@ -14,7 +14,7 @@
   "r2_buckets": [
     {
       "binding": "R2_BUCKET",
-      "bucket_name": "tonygists-copyright-bucket"
+      "bucket_name": "tonygists-copyright"
     }
   ],
   "ai": {

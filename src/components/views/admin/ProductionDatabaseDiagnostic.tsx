@@ -185,7 +185,7 @@ export const ProductionDatabaseDiagnostic: React.FC<ProductionDatabaseDiagnostic
     storage: {
       provider: 'Cloudflare R2',
       binding: 'R2_BUCKET',
-      bucketName: 'tonygists-copyright-bucket',
+      bucketName: 'tonygists-copyright',
       status: 'Disconnected'
     },
     newsletter: {
@@ -340,7 +340,7 @@ export const ProductionDatabaseDiagnostic: React.FC<ProductionDatabaseDiagnostic
           storage: {
             provider: raw.storage?.provider || 'Cloudflare R2',
             binding: raw.storage?.binding || 'R2_BUCKET',
-            bucketName: raw.storage?.bucketName || 'tonygists-copyright-bucket',
+            bucketName: raw.storage?.bucketName || 'tonygists-copyright',
             status: raw.storage?.status || 'Connected'
           },
           newsletter: {
@@ -898,7 +898,7 @@ export const ProductionDatabaseDiagnostic: React.FC<ProductionDatabaseDiagnostic
           </div>
           <div className="space-y-1">
             <div className="text-base font-bold font-mono text-white truncate">
-              {data?.storage.bucketName || 'tonygists-copyright-bucket'}
+              {data?.storage.bucketName || 'tonygists-copyright'}
             </div>
             <div className="text-[11px] font-mono text-slate-400">
               Certificate Storage & App APKs

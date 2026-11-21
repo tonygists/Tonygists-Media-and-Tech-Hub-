@@ -33,10 +33,10 @@ export interface CloudflareConfig {
 }
 
 export function getCloudflareConfig(): CloudflareConfig {
-  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.R2_ACCOUNT_ID || '4df2bcdbd6532618748127b85fdc0d88';
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.R2_ACCOUNT_ID || '819aea26e95319aae7d7a5599015350e';
   const apiToken = process.env.CLOUDFLARES3_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN || process.env.CLOUDFLARE_D1_TOKEN || '';
   const d1DatabaseId = process.env.CLOUDFLARE_D1_DATABASE_ID || process.env.D1_DATABASE_ID || 'c5266635-b0e9-47bf-b422-e3b1326e0eb9';
-  const r2BucketName = process.env.R2_BUCKET_NAME || 'tonygists-copyright-bucket';
+  const r2BucketName = process.env.R2_BUCKET_NAME || 'tonygists-copyright';
   const r2AccessKeyId = process.env.R2_ACCESS_KEY_ID || process.env.ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID || '';
   const r2SecretAccessKey = process.env.R2_SECRET_ACCESS_KEY || process.env.SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY || '';
   const r2Endpoint = process.env.R2_ENDPOINT || `https://${accountId}.r2.cloudflarestorage.com`;

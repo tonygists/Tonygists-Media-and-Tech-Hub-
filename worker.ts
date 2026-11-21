@@ -2345,7 +2345,7 @@ export default {
         d1Configured: Boolean(env.DB),
         r2Configured: Boolean(env.R2_BUCKET),
         aiConfigured: Boolean(env.AI || env.GEMINI_API_KEY),
-        bucketName: 'tonygists-copyright-bucket',
+        bucketName: 'tonygists-copyright',
         databaseName: 'tonygists_db',
         subscribersCount: liveSubsCount,
         copyrightCount: liveCopyrightCount,
@@ -2430,7 +2430,7 @@ export default {
           storage: {
             provider: 'Cloudflare R2',
             binding: 'R2_BUCKET',
-            bucketName: 'tonygists-copyright-bucket',
+            bucketName: 'tonygists-copyright',
             status: env.R2_BUCKET ? 'Connected' : 'Configured'
           },
           newsletter: {
@@ -2508,7 +2508,7 @@ export default {
             r2Key,
             filename: rawFileName,
             mimeType: contentType,
-            bucket: 'tonygists-copyright-bucket'
+            bucket: 'tonygists-copyright'
           }), {
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
           });

@@ -108,7 +108,7 @@ interface Env {
   CLOUDFLARE_D1_DATABASE_ID?: string;
 }
 
-const PAGES_D1_ACCOUNT_ID = '4df2bcdbd6532618748127b85fdc0d88';
+const PAGES_D1_ACCOUNT_ID = '819aea26e95319aae7d7a5599015350e';
 const PAGES_D1_DATABASE_ID = 'c5266635-b0e9-47bf-b422-e3b1326e0eb9';
 
 function createD1RestAdapterPages(env: Env): any | null {
@@ -2550,7 +2550,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         storage: {
           provider: 'Cloudflare R2',
           binding: 'R2_BUCKET',
-          bucketName: 'tonygists-copyright-bucket',
+          bucketName: 'tonygists-copyright',
           status: env.R2_BUCKET ? 'Connected' : 'Configured'
         },
         newsletter: {
@@ -2628,7 +2628,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           r2Key,
           filename: rawFileName,
           mimeType: contentType,
-          bucket: 'tonygists-copyright-bucket'
+          bucket: 'tonygists-copyright'
         }), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
