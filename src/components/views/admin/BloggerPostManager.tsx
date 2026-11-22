@@ -40,7 +40,8 @@ import {
   isBlogspotPost,
   deleteAllBlogspotPosts,
   draftAllBlogspotPosts,
-  publishAllBlogspotPosts
+  publishAllBlogspotPosts,
+  fetchAdminApi
 } from '../../../lib/db';
 import { deduplicateBlogPosts } from '../../../lib/blogDeduplication';
 import { deriveMeaningfulTitleFromContent, isPlaceholderTitle } from '../../../lib/postTitleGenerator';
@@ -126,7 +127,7 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
   const handleSyncFromBlogger = async () => {
     setSyncing(true);
     try {
-      const res = await fetch('/api/blogger/sync', { method: 'POST' });
+      const res = await fetchAdminApi('/api/blogger/sync', { method: 'POST' });
       const data = await res.json();
       if (res.ok && data.posts) {
         setPosts(deduplicateBlogPosts(data.posts));

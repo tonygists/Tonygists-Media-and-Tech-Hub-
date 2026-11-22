@@ -794,6 +794,38 @@ export async function handleWorkerBlogAutomationRoutes(
     return jsonResp({ success: true, post: updated }, corsHeaders);
   }
 
+  if (path === '/api/blog/save-post' && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    if (!body || typeof body !== 'object') {
+      return jsonResp({ success: false, error: 'Invalid post payload' }, corsHeaders, 400);
+    }
+    const targetId = String(body.id || `post_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).trim();
+    const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('posts', targetId).first().catch(() => null);
+    const existing = row?.data ? safeJsonParse<any>(row.data, {}) : {};
+    const nowIso = new Date().toISOString();
+    const cleanTitle = String(body.title || existing.title || 'Untitled Article').trim();
+    const rawSlug = String(body.slug || existing.slug || '').trim();
+    const cleanSlug = rawSlug && !rawSlug.startsWith('ai_gen_') ? rawSlug : generateSeoSlug(cleanTitle);
+    const status = String(body.status || existing.status || (body.published === false ? 'draft' : 'published'));
+    const published = status === 'published' || (body.published === true && status !== 'draft');
+
+    const saved = {
+      ...existing,
+      ...body,
+      id: targetId,
+      title: cleanTitle,
+      slug: cleanSlug,
+      status,
+      published,
+      createdAt: body.createdAt || existing.createdAt || nowIso,
+      publishedAt: body.publishedAt || existing.publishedAt || nowIso,
+      updatedAt: nowIso,
+    };
+    await saveD1Post(env.DB, saved);
+    return jsonResp({ success: true, id: targetId, post: saved }, corsHeaders);
+  }
+
   // ===========================================================================
   // 3. GENUINE POST VIEW TRACKING, ANALYTICS & MANUAL AUDIT LOGS
   // ===========================================================================
@@ -1313,6 +1345,74 @@ export async function handleWorkerBlogAutomationRoutes(
     }
 
     return jsonResp({ success: true, suggestedReply: suggestion, provider }, corsHeaders);
+  }
+
+  // ===========================================================================
+  // 6. BLOG DUPLICATE DETECTION & CLEANER
+  // ===========================================================================
+  if ((path === '/api/admin/blog/detect-duplicates' || path === '/api/admin/blog/remove-duplicates') && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const posts = (await getAllD1Posts(env.DB)).filter((p) => p && p.id && p.status !== 'deleted');
+
+    const scorePost = (p: any): number => {
+      let s = Math.min(String(p.content || '').length / 50, 100);
+      if (p.published === true || p.status === 'published') s += 20;
+      if (p.imageUrl && !String(p.imageUrl).includes('placeholder')) s += 15;
+      if (typeof p.views === 'number') s += Math.min(p.views / 10, 50);
+      if (p.summary || p.excerpt) s += 10;
+      return s;
+    };
+
+    const groupsMap = new Map<string, any[]>();
+    for (const p of posts) {
+      const tKey = getNormalizedTitleKey(p.title || '');
+      const fp = getContentFingerprint(p.content || '');
+      const clusterKey = tKey ? `title:${tKey}` : fp && fp.length >= 40 ? `fp:${fp}` : `id:${p.id}`;
+      const list = groupsMap.get(clusterKey) || [];
+      list.push(p);
+      groupsMap.set(clusterKey, list);
+    }
+
+    const duplicateGroups: any[] = [];
+    const duplicateIds: string[] = [];
+    for (const group of groupsMap.values()) {
+      if (group.length <= 1) continue;
+      const sorted = [...group].sort((a, b) => scorePost(b) - scorePost(a));
+      const canonical = sorted[0];
+      const dupes = sorted.slice(1);
+      dupes.forEach((d) => duplicateIds.push(String(d.id)));
+      duplicateGroups.push({
+        canonicalTitle: canonical.title,
+        canonicalId: canonical.id,
+        canonicalSlug: canonical.slug,
+        reason: 'Matching normalized title or content fingerprint',
+        duplicateCount: dupes.length,
+        duplicates: dupes.map((d) => ({ id: d.id, title: d.title, slug: d.slug, category: d.category })),
+      });
+    }
+
+    if (path === '/api/admin/blog/remove-duplicates' && body?.dryRun !== true) {
+      const nowIso = new Date().toISOString();
+      let removedCount = 0;
+      for (const id of duplicateIds) {
+        const existing = posts.find((p) => String(p.id) === id);
+        if (existing) {
+          await saveD1Post(env.DB, { ...existing, status: 'deleted', published: false, updatedAt: nowIso });
+          removedCount++;
+        }
+      }
+      return jsonResp({ success: true, removedCount, duplicateIds }, corsHeaders);
+    }
+
+    return jsonResp({
+      success: true,
+      totalAnalyzed: posts.length,
+      uniqueCount: posts.length - duplicateIds.length,
+      duplicateCount: duplicateIds.length,
+      duplicateGroups,
+      duplicateIds,
+    }, corsHeaders);
   }
 
   return null;

@@ -71,7 +71,7 @@ export interface SiteUser {
   email: string;
   displayName: string;
   photoURL?: string;
-  role: 'admin' | 'user';
+  role: 'super_admin' | 'admin' | 'user';
   createdAt: any;
   updatedAt: any;
   status: 'active' | 'suspended' | 'blocked';

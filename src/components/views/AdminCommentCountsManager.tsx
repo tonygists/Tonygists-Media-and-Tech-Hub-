@@ -23,7 +23,7 @@ import {
   formatExactViewCount, 
   getPostViewCount 
 } from '../../lib/viewCount';
-import { approveComment, hideComment, deleteComment } from '../../lib/db';
+import { approveComment, hideComment, deleteComment, fetchAdminApi } from '../../lib/db';
 
 interface AdminCommentCountsManagerProps {
   posts: BlogPost[];
@@ -697,11 +697,13 @@ export const AdminCommentCountsManager: React.FC<AdminCommentCountsManagerProps>
                 onClick={async () => {
                   setIsScanningSpam(true);
                   try {
-                    const res = await fetch('/api/admin/comments/auto-moderate', { method: 'POST' });
-                    const data = await res.json();
-                    if (data?.success) {
+                    const res = await fetchAdminApi('/api/admin/comments/auto-moderate', { method: 'POST' });
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok && data?.success) {
                       setActionNotice({ type: 'success', message: `AI Spam Scan completed: ${data.flaggedSpam || 0} spam flagged, ${data.autoApproved || 0} clean approved.` });
                       if (onRefreshData) await onRefreshData();
+                    } else {
+                      setActionNotice({ type: 'error', message: data?.error || 'Unauthorized administrator access required for AI Spam Scan.' });
                     }
                   } finally {
                     setIsScanningSpam(false);
@@ -807,9 +809,8 @@ export const AdminCommentCountsManager: React.FC<AdminCommentCountsManagerProps>
                                 onClick={async () => {
                                   setIsSuggestingAiReply(true);
                                   try {
-                                    const res = await fetch('/api/admin/comments/ai-assist', {
+                                    const res = await fetchAdminApi('/api/admin/comments/ai-assist', {
                                       method: 'POST',
-                                      headers: { 'Content-Type': 'application/json' },
                                       body: JSON.stringify({
                                         mode: 'suggest_reply',
                                         commentContent: c.content,
@@ -817,8 +818,12 @@ export const AdminCommentCountsManager: React.FC<AdminCommentCountsManagerProps>
                                         authorName: c.authorName,
                                       }),
                                     });
-                                    const data = await res.json();
-                                    if (data?.suggestedReply) setReplyDraft(data.suggestedReply);
+                                    const data = await res.json().catch(() => ({}));
+                                    if (res.ok && data?.suggestedReply) {
+                                      setReplyDraft(data.suggestedReply);
+                                    } else if (!res.ok) {
+                                      setActionNotice({ type: 'error', message: data?.error || 'Failed to generate AI reply suggestion.' });
+                                    }
                                   } finally {
                                     setIsSuggestingAiReply(false);
                                   }
@@ -838,15 +843,17 @@ export const AdminCommentCountsManager: React.FC<AdminCommentCountsManagerProps>
                                 type="button"
                                 onClick={async () => {
                                   if (!replyDraft.trim()) return;
-                                  const res = await fetch(`/api/admin/comments/${encodeURIComponent(c.id)}/reply`, {
+                                  const res = await fetchAdminApi(`/api/admin/comments/${encodeURIComponent(c.id)}/reply`, {
                                     method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
                                     body: JSON.stringify({ content: replyDraft.trim(), postId: c.postId }),
                                   });
                                   if (res.ok) {
                                     setReplyTargetId(null);
                                     setReplyDraft('');
                                     if (onRefreshData) onRefreshData();
+                                  } else {
+                                    const errData = await res.json().catch(() => ({}));
+                                    setActionNotice({ type: 'error', message: errData?.error || 'Failed to post admin reply.' });
                                   }
                                 }}
                                 className="px-3 py-1 rounded-lg bg-rose-600 text-white font-bold text-[10px] cursor-pointer"

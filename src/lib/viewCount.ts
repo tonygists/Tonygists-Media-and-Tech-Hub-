@@ -12,6 +12,7 @@ import { doc, updateDoc, serverTimestamp } from './firestoreMock';
 const db = null;
 import { BlogPost } from '../types';
 import { normalizeTrafficSource } from './blogAutomation';
+import { fetchApiWithWorkerFallback, getAdminAuthHeaders } from './db';
 
 const COLL_POSTS = 'posts';
 const VIEW_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes cooldown per visitor per post
@@ -306,10 +307,11 @@ export async function setPostViewCount(
   }
 
   // 2. Persist via audited Server Correction API (falls back to /set-views if needed)
+  const headers = await getAdminAuthHeaders(true);
   try {
-    const res = await fetch(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}/correct-views`, {
+    const res = await fetchApiWithWorkerFallback(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}/correct-views`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         viewCount: targetCount,
         reason,
@@ -322,9 +324,9 @@ export async function setPostViewCount(
   }
 
   try {
-    const res = await fetch(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}/set-views`, {
+    const res = await fetchApiWithWorkerFallback(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}/set-views`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ viewCount: targetCount, reason, adminEmail })
     });
     return res.ok;
@@ -354,9 +356,10 @@ export async function resetPostViewCount(
 
   if (resetToGenuine) {
     try {
-      const res = await fetch(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}/reset-views`, {
+      const headers = await getAdminAuthHeaders(true);
+      const res = await fetchApiWithWorkerFallback(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}/reset-views`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           reason: 'Reset to genuine tracked baseline',
           adminEmail
@@ -400,9 +403,10 @@ export async function migratePostsViewCounts(posts: BlogPost[]): Promise<{ updat
 
   // Send batch update to server
   try {
-    const res = await fetch('/api/admin/blog/migrate-views', {
+    const headers = await getAdminAuthHeaders(true);
+    const res = await fetchApiWithWorkerFallback('/api/admin/blog/migrate-views', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ updates })
     });
     if (res.ok) {

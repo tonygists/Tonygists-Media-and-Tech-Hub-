@@ -12,6 +12,7 @@
 import { doc, updateDoc, increment, getDoc, serverTimestamp, setDoc } from './firestoreMock';
 const db = null;
 import { BlogPost, Comment } from '../types';
+import { fetchApiWithWorkerFallback, getAdminAuthHeaders } from './db';
 
 const COLL_POSTS = 'posts';
 const COLL_COMMENTS = 'comments';
@@ -283,9 +284,10 @@ export async function setPostCommentCount(postId: string, count: number): Promis
 
   // Server persistence
   try {
-    const res = await fetch(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}/set-comment-count`, {
+    const headers = await getAdminAuthHeaders(true);
+    const res = await fetchApiWithWorkerFallback(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}/set-comment-count`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ commentCount: target })
     });
     return res.ok;

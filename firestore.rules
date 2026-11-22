@@ -12,16 +12,17 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Role-based rule ensuring only authorized administrators or users with role == 'admin' are permitted.
+    // Role-based rule ensuring only verified administrators / super administrators are permitted.
     function isVerifiedAdmin() {
       return isSignedIn() && (
         request.auth.uid == 'JgLQSdKwHhcRL3nmXi9sZwhvgNj1' || (
-          'email' in request.auth.token && (
+          'email' in request.auth.token &&
+          request.auth.token.email_verified == true && (
             request.auth.token.email.matches('(?i)^tonygists(tv)?@gmail\\.com$')
           )
         ) || (
           exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'super_admin']
         )
       );
     }
@@ -214,7 +215,7 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isVerifiedAdmin() || (isSignedIn() && request.auth.uid == userId);
       allow create: if isSignedIn() && request.auth.uid == userId && (
-        !('role' in incoming()) || incoming().role != 'admin' || isVerifiedAdmin()
+        !('role' in incoming()) || incoming().role == 'user' || isVerifiedAdmin()
       );
       allow update: if isVerifiedAdmin() || (
         isSignedIn() && request.auth.uid == userId && 
@@ -302,12 +303,13 @@ service cloud.firestore {
       allow delete: if isVerifiedAdmin();
     }
 
-    // 32. Super Admin Copyright Records (Restricted to authorized Super Admins)
+    // 32. Super Admin Copyright Records (Restricted to verified Super Admin tonygists@gmail.com)
     function isSuperAdminUser() {
       return isSignedIn() && (
         request.auth.uid == 'JgLQSdKwHhcRL3nmXi9sZwhvgNj1' || (
-          'email' in request.auth.token && (
-            request.auth.token.email.matches('(?i)^tonygists(tv)?@gmail\\.com$')
+          'email' in request.auth.token &&
+          request.auth.token.email_verified == true && (
+            request.auth.token.email.matches('(?i)^tonygists@gmail\\.com$')
           )
         )
       );

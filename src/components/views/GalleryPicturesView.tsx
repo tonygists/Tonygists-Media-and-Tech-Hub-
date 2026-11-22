@@ -9,7 +9,8 @@ import { GallerySection, GalleryImage, GalleryUploadSettings } from '../../types
 import { 
   fetchGallerySections, fetchGalleryImages, createGalleryImage, 
   fetchGalleryUploadSettings, safeFormatDate,
-  DEFAULT_GALLERY_SECTIONS, DEFAULT_GALLERY_IMAGES
+  DEFAULT_GALLERY_SECTIONS, DEFAULT_GALLERY_IMAGES,
+  fetchAdminApi
 } from '../../lib/db';
 import { getSafeGalleryImageUrl, handleImageErrorFallback } from '../../lib/imageFallback';
 
@@ -339,27 +340,25 @@ export const GalleryPicturesView: React.FC<GalleryPicturesViewProps> = ({
         // 1. Client-side compression
         const compressedBase64 = await compressImage(queueItem.file);
 
-        // 2. Post to server static /uploads path as complementary mirror
+        // 2. Post to server static /uploads path when authenticated as admin
         let serverUrl = '';
-        try {
-          const res = await fetch('/api/upload', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-            },
-            body: JSON.stringify({
-              name: queueItem.file.name,
-              type: 'image/jpeg',
-              content: compressedBase64
-            })
-          });
-          if (res.ok) {
-            const data = await res.json();
-            serverUrl = data.url;
+        if (isAdmin) {
+          try {
+            const res = await fetchAdminApi('/api/upload', {
+              method: 'POST',
+              body: JSON.stringify({
+                name: queueItem.file.name,
+                type: 'image/jpeg',
+                content: compressedBase64
+              })
+            });
+            if (res.ok) {
+              const data = await res.json();
+              serverUrl = data.url;
+            }
+          } catch (postErr) {
+            console.warn("Static upload mirror bypassed, storing direct compressed asset:", postErr);
           }
-        } catch (postErr) {
-          console.warn("Static upload mirror bypassed, storing direct compressed asset:", postErr);
         }
 
         const finalImageUrl = compressedBase64 || serverUrl;

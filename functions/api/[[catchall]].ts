@@ -8,6 +8,13 @@ import { AUTHORITATIVE_COPYRIGHT_RECORDS } from '../../src/data/authoritativeCop
 import { AUTHORITATIVE_HTML_SNIPPETS } from '../../src/data/authoritativeHtmlSnippets';
 import { BACKUP_SUBSCRIBERS_SNAPSHOT, BACKUP_UNSUBSCRIBED_EMAILS } from '../../src/data/backupSubscribersSnapshot';
 import { validateAndBuildHtmlSnippetSave } from '../../src/lib/htmlSnippetStore';
+import {
+  authorizeAdminRequestWeb,
+  signContinuationTokenWeb,
+  AdminAuthorizationResult
+} from '../../src/lib/firebaseTokenVerifier';
+import { handleWorkerBlogAutomationRoutes } from '../../src/lib/workerBlogAutomation';
+import { parseSpecificEmailList } from '../../src/lib/newsletterHelpers';
 
 const PAGES_ADMIN_EMAILS = new Set([
   'tonygists@gmail.com',
@@ -36,60 +43,31 @@ function isSyntheticPlaceholderSubscriber(sub: any): boolean {
   return false;
 }
 
-function decodeJwtPayloadUnsafe(token: string): Record<string, any> | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
-    const jsonStr = atob(padded);
-    return JSON.parse(jsonStr);
-  } catch {
-    return null;
-  }
-}
-
-function getAuthorizedPagesAdmin(request: Request, env: Env): { isAdmin: boolean; actor: string } {
-  const configuredKey = (env.APPSTORE_SYNC_API_KEY || 'tonygists_appstore_sync_secret_2026').trim();
-  const apiKeyHeader = (request.headers.get('X-AppStore-API-Key') || request.headers.get('x-api-key') || '').trim();
-  if (apiKeyHeader && apiKeyHeader === configuredKey) {
-    return { isAdmin: true, actor: 'api_key_admin' };
-  }
-
-  const adminEmails = new Set(PAGES_ADMIN_EMAILS);
-  if (env.ADMIN_EMAIL) {
-    adminEmails.add(env.ADMIN_EMAIL.trim().toLowerCase());
-  }
-
-  const adminEmailHeader = (request.headers.get('X-Admin-Email') || request.headers.get('x-admin-email') || '').trim().toLowerCase();
-  if (adminEmailHeader && adminEmails.has(adminEmailHeader)) {
-    return { isAdmin: true, actor: adminEmailHeader };
-  }
-
-  const authHeader = (request.headers.get('Authorization') || '').trim();
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (!token || token.includes('unauthorized_token')) return { isAdmin: false, actor: '' };
-    if (token === configuredKey) return { isAdmin: true, actor: 'bearer_api_key_admin' };
-    const payload = decodeJwtPayloadUnsafe(token);
-    if (payload && typeof payload.email === 'string' && adminEmails.has(payload.email.trim().toLowerCase())) {
-      const notExpired = !payload.exp || (Number(payload.exp) * 1000 > Date.now() - 60000);
-      const validAud = !payload.aud || payload.aud === 'tonygists-media-and-tech-aa176';
-      if (notExpired && validAud) return { isAdmin: true, actor: payload.email.trim().toLowerCase() };
+async function getAuthorizedPagesAdmin(request: Request, env: Env): Promise<AdminAuthorizationResult> {
+  const url = new URL(request.url);
+  return authorizeAdminRequestWeb(
+    (name) => request.headers.get(name),
+    {
+      configuredApiKey: env.APPSTORE_SYNC_API_KEY,
+      extraAdminEmail: env.ADMIN_EMAIL,
+      continuationSecret: env.INTERNAL_CONTINUATION_SECRET || env.APPSTORE_SYNC_API_KEY || env.RESEND_API_KEY,
+      requestPath: url.pathname,
     }
-  }
-
-  return { isAdmin: false, actor: '' };
+  );
 }
 
-function isAuthorizedPagesAdmin(request: Request, env: Env): boolean {
-  return getAuthorizedPagesAdmin(request, env).isAdmin;
+async function isAuthorizedPagesAdmin(request: Request, env: Env): Promise<boolean> {
+  return (await getAuthorizedPagesAdmin(request, env)).isAdmin;
 }
 
 interface Env {
   DB?: any;
   R2_BUCKET?: any;
+  AI?: any;
+  BLOG_QUEUE?: any;
+  GEMINI_API_KEY?: string;
   APPSTORE_SYNC_API_KEY?: string;
+  INTERNAL_CONTINUATION_SECRET?: string;
   ADMIN_EMAIL?: string;
   RESEND_API_KEY?: string;
   RESEND_WEBHOOK_SECRET?: string;
@@ -1797,21 +1775,26 @@ async function sendEmailViaResendPages(
 }
 
 async function triggerContinuationPages(env: Env, origin: string, path: string): Promise<void> {
-  const configuredKey = (env.APPSTORE_SYNC_API_KEY || 'tonygists_appstore_sync_secret_2026').trim();
+  const configuredKey = (env.APPSTORE_SYNC_API_KEY || '').trim();
+  const contSecret = (env.INTERNAL_CONTINUATION_SECRET || configuredKey || env.RESEND_API_KEY || '').trim();
+  const contToken = contSecret ? await signContinuationTokenWeb(contSecret, path) : '';
   const baseOrigin = (origin && origin.startsWith('http')) ? origin.replace(/\/$/, '') : PAGES_PUBLIC_ORIGIN;
   const candidateUrls = [
     `${baseOrigin}${path}`,
     ...(baseOrigin !== PAGES_PUBLIC_ORIGIN ? [`${PAGES_PUBLIC_ORIGIN}${path}`] : [])
   ];
 
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (configuredKey) headers['X-AppStore-API-Key'] = configuredKey;
+  if (contToken) headers['X-Internal-Continuation'] = contToken;
+
   for (const targetUrl of candidateUrls) {
     try {
       const res = await fetch(targetUrl, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-AppStore-API-Key': configuredKey
-        },
+        headers,
         body: '{}'
       });
       if (res.ok) return;
@@ -2434,10 +2417,31 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     (method !== 'GET' && method !== 'HEAD' && protectedWriteDataCollections.has(dataCollectionSegment))
   );
   const isProtectedHtmlSnippetRoute = path.startsWith('/api/html-snippets') && method !== 'GET' && method !== 'HEAD';
+  const isProtectedBlogWriteRoute =
+    path === '/api/blog/save-post' ||
+    path === '/api/blogger/publish-status' ||
+    path === '/api/blogger/sync' ||
+    ((path === '/api/blog/categories' || path.startsWith('/api/blog/categories/')) && method !== 'GET' && method !== 'HEAD');
+  const isProtectedUploadRoute = path === '/api/upload' && method === 'POST';
 
-  if ((isAdminRoute || isProtectedNewsletterRoute || isProtectedCopyrightRoute || isProtectedDataRoute || isProtectedHtmlSnippetRoute) && !isAuthorizedPagesAdmin(request, env)) {
+  const pagesAdminAuth = (isAdminRoute || isProtectedNewsletterRoute || isProtectedCopyrightRoute || isProtectedDataRoute || isProtectedHtmlSnippetRoute || isProtectedBlogWriteRoute || isProtectedUploadRoute)
+    ? await getAuthorizedPagesAdmin(request, env)
+    : null;
+
+  if (pagesAdminAuth && !pagesAdminAuth.isAdmin) {
     return new Response(JSON.stringify({ success: false, error: 'Unauthorized administrator access required.' }), {
       status: 401,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+    });
+  }
+
+  if (isProtectedCopyrightRoute && pagesAdminAuth && !pagesAdminAuth.isSuperAdmin) {
+    return new Response(JSON.stringify({
+      success: false,
+      error: 'Forbidden: Super Admin access is strictly restricted to authorized administrators.',
+      code: 'UNAUTHORIZED_SUPER_ADMIN'
+    }), {
+      status: 403,
       headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
     });
   }
@@ -2468,6 +2472,12 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     }), {
       headers: { 'Content-Type': 'application/json', ...corsHeaders }
     });
+  }
+
+  // AI Blog Automation, Category Management, Genuine View Analytics & Comment Moderation Routes
+  const automationResponse = await handleWorkerBlogAutomationRoutes(request, env as any, corsHeaders, context);
+  if (automationResponse) {
+    return automationResponse;
   }
 
   // Dedicated Production Database Diagnostic Endpoint (Read-only, Zero PII)
@@ -3465,7 +3475,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       const cleanEmail = email.trim().toLowerCase();
       const nowIso = new Date().toISOString();
       const isConfirmRoute = path === '/api/newsletter/resubscribe/confirm';
-      const isAdminOverride = !isConfirmRoute && isAuthorizedPagesAdmin(request, env);
+      const isAdminOverride = !isConfirmRoute && (await isAuthorizedPagesAdmin(request, env));
 
       if (env.DB && env.DB.prepare) {
         await ensureD1Tables(env.DB);
@@ -3974,7 +3984,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       const buttonLabel = (body as any)?.buttonLabel || '';
       const buttonUrl = (body as any)?.buttonUrl || '';
       const sendToMode = (body as any)?.sendToMode || 'entireAudience';
-      const specificRecipientEmail = ((body as any)?.specificRecipientEmail || '').trim().toLowerCase();
+      const rawSpecificEmails = (body as any)?.specificRecipientEmails ?? (body as any)?.specificRecipientEmail ?? '';
       const category = (body as any)?.category || 'allUpdates';
       const rawImages = Array.isArray((body as any)?.emailImages) ? (body as any).emailImages : [];
       const deliveryMethod = String((body as any)?.imageDeliveryMethod || 'embed');
@@ -4011,21 +4021,23 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
 
       let recipients: string[] = [];
       const suppressionMap = await getD1SuppressionMap(env.DB);
+      let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
 
       if (sendToMode === 'specificEmail') {
-        if (!isValidEmailStrict(specificRecipientEmail)) {
-          return new Response(JSON.stringify({ success: false, error: "Please enter a valid recipient email address." }), {
+        parsedSpecific = parseSpecificEmailList(rawSpecificEmails, suppressionMap);
+        if (parsedSpecific.eligible.length === 0) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: parsedSpecific.suppressed.length > 0 && parsedSpecific.invalid.length === 0
+              ? `All entered recipient addresses are unsubscribed or suppressed (${parsedSpecific.suppressed.join(', ')}).`
+              : 'Please enter at least one valid, non-suppressed recipient email address.',
+            validation: parsedSpecific
+          }), {
             status: 400,
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
           });
         }
-        if (suppressionMap.has(specificRecipientEmail)) {
-          return new Response(JSON.stringify({ success: false, error: `Recipient ${specificRecipientEmail} is unsubscribed or suppressed.` }), {
-            status: 400,
-            headers: { 'Content-Type': 'application/json', ...corsHeaders }
-          });
-        }
-        recipients = [specificRecipientEmail];
+        recipients = parsedSpecific.eligible;
       } else {
         const { eligible } = await getEligibleSubscribersPages(env.DB, category);
         recipients = eligible
@@ -4137,7 +4149,9 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         sentCount,
         failedCount,
         eligibleCount: recipients.length,
-        recipientEmail: sendToMode === 'specificEmail' ? specificRecipientEmail : undefined,
+        recipientEmail: sendToMode === 'specificEmail' ? recipients[0] : undefined,
+        recipients: sendToMode === 'specificEmail' ? recipients : undefined,
+        validation: parsedSpecific || undefined,
         newsletterId,
         attachmentCount: emailAttachments.length,
         error: firstError,
@@ -4276,7 +4290,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       const buttonUrl = String(body.buttonUrl || '').trim();
       const category = String(body.category || 'allUpdates').trim();
       const sendToMode = String(body.sendToMode || 'entireAudience').trim();
-      const specificRecipientEmail = String(body.specificRecipientEmail || '').trim().toLowerCase();
+      const rawSpecificInput = body.specificRecipientEmails ?? body.specificRecipientEmail ?? '';
       const rawImages = Array.isArray(body.emailImages) ? body.emailImages : [];
       const imageDeliveryMethod = String(body.imageDeliveryMethod || 'embed');
       const imagePosition = String(body.imagePosition || 'top');
@@ -4329,20 +4343,26 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
 
       const suppressionMap = await getD1SuppressionMap(env.DB);
       let eligibleSubscribers: any[] = [];
-      if (sendToMode === 'specificEmail' && specificRecipientEmail) {
-        if (!specificRecipientEmail.includes('@')) {
-          return new Response(JSON.stringify({ success: false, error: 'Please enter a valid recipient email address.' }), {
+      if (sendToMode === 'specificEmail') {
+        const parsedSpecific = parseSpecificEmailList(rawSpecificInput, suppressionMap);
+        if (parsedSpecific.eligible.length === 0) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: parsedSpecific.suppressed.length > 0 && parsedSpecific.invalid.length === 0
+              ? `Recipient(s) are unsubscribed or suppressed (${parsedSpecific.suppressed.join(', ')}).`
+              : 'Please enter at least one valid, non-suppressed recipient email address.',
+            validation: parsedSpecific
+          }), {
             status: 400,
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
           });
         }
-        if (suppressionMap.has(specificRecipientEmail)) {
-          return new Response(JSON.stringify({ success: false, error: `Recipient ${specificRecipientEmail} is unsubscribed or suppressed.` }), {
-            status: 400,
-            headers: { 'Content-Type': 'application/json', ...corsHeaders }
-          });
-        }
-        eligibleSubscribers = [{ id: `single_${specificRecipientEmail.replace(/[^a-z0-9]/g, '_')}`, email: specificRecipientEmail, status: 'active', subscribed: true }];
+        eligibleSubscribers = parsedSpecific.eligible.map((email) => ({
+          id: `single_${email.replace(/[^a-z0-9]/g, '_')}`,
+          email,
+          status: 'active',
+          subscribed: true
+        }));
       } else {
         const { eligible } = await getEligibleSubscribersPages(env.DB, category);
         eligibleSubscribers = eligible;
@@ -5570,7 +5590,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         }
         const body = await request.json().catch(() => ({}));
         const reason = String((body as any)?.reason || 'Revoked by authorized Super Admin');
-        const reqEmail = String(request.headers.get('x-admin-email') || (body as any)?.adminEmail || 'tonygists@gmail.com').trim().toLowerCase();
+        const { actor } = await getAuthorizedPagesAdmin(request, env);
+        const reqEmail = String(actor || 'tonygists@gmail.com').trim().toLowerCase();
         const nowIso = new Date().toISOString();
         const updatedRecord = {
           ...existing,
@@ -5621,7 +5642,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           });
         }
         const body = await request.json().catch(() => ({}));
-        const reqEmail = String(request.headers.get('x-admin-email') || (body as any)?.adminEmail || 'tonygists@gmail.com').trim().toLowerCase();
+        const { actor } = await getAuthorizedPagesAdmin(request, env);
+        const reqEmail = String(actor || 'tonygists@gmail.com').trim().toLowerCase();
         const nowIso = new Date().toISOString();
         const updatedRecord = {
           ...existing,
@@ -5709,7 +5731,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           });
         }
         await ensureD1Tables(env.DB);
-        const adminActor = String(request.headers.get('x-admin-email') || 'admin').trim().toLowerCase();
+        const { actor } = await getAuthorizedPagesAdmin(request, env);
+        const adminActor = String(actor || 'admin').trim().toLowerCase();
         await deleteD1CopyrightRecordPages(env.DB, rawId, adminActor);
         return new Response(JSON.stringify({ success: true, message: `Record ${rawId} permanently deleted.` }), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -6131,7 +6154,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           return new Response(JSON.stringify({ success: false, error: 'HTML snippet not found for status toggle.' }), { status: 404, headers: noCacheHeaders });
         }
 
-        const { actor } = getAuthorizedPagesAdmin(request, env);
+        const { actor } = await getAuthorizedPagesAdmin(request, env);
         const validation = validateAndBuildHtmlSnippetSave({
           id: targetId,
           payload: body,
@@ -6310,7 +6333,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           if (existingRow?.data) {
             try { existingDoc = JSON.parse(existingRow.data); } catch {}
           }
-          const { actor } = getAuthorizedPagesAdmin(request, env);
+          const { actor } = await getAuthorizedPagesAdmin(request, env);
           const validation = validateAndBuildHtmlSnippetSave({
             id: targetId,
             payload: body,

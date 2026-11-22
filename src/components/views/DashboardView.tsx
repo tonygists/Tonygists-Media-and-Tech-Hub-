@@ -57,7 +57,7 @@ import {
   fetchNewsletterDrafts, saveNewsletterDraft, deleteNewsletterDraft,
   fetchNewsletterBatchState, startNewsletterBatchJob, deriveCampaignKey, parseRangeInput,
   unsubscribeSubscriber, fetchApiWithWorkerFallback,
-  getAdminAuthHeaders, fetchNewsletterBatchHistory as fetchBroadcastHistory, fetchNewsletterBatchDetail as fetchBroadcastById
+  getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBatchHistory as fetchBroadcastHistory, fetchNewsletterBatchDetail as fetchBroadcastById
 } from '../../lib/db';
 import { parseSpecificEmailList } from '../../lib/newsletterHelpers';
 import { getSafeGalleryImageUrl, handleImageErrorFallback, compressImageFile } from '../../lib/imageFallback';
@@ -583,21 +583,13 @@ const AdminDashboard: React.FC<{
   const fetchAdminApps = async () => {
     try {
       setAdminAppsLoading(true);
-      const res = await fetch('/api/apps?all=true', {
-        headers: {
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        }
-      });
+      const res = await fetchAdminApi('/api/apps?all=true');
       if (res.ok) {
         const data = await res.json();
         setAdminApps(data);
       }
       
-      const logsRes = await fetch('/api/apps-analytics', {
-        headers: {
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        }
-      });
+      const logsRes = await fetchAdminApi('/api/apps-analytics');
       if (logsRes.ok) {
         const logs = await logsRes.json();
         setAppsAnalytics(logs);
@@ -614,12 +606,9 @@ const AdminDashboard: React.FC<{
   const handleForceSyncAppStore = async () => {
     setIsSyncingAppStore(true);
     try {
-      // Call the new server-side sync endpoint
-      const syncRes = await fetch('/api/apps/sync', {
-        method: 'POST',
-        headers: {
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        }
+      // Call the server-side sync endpoint with verified admin auth
+      const syncRes = await fetchAdminApi('/api/apps/sync', {
+        method: 'POST'
       });
       if (!syncRes.ok) {
         console.warn("Server-side sync failed:", await syncRes.text());
@@ -650,12 +639,8 @@ const AdminDashboard: React.FC<{
       const reader = new FileReader();
       reader.onloadend = async () => {
         const base64Content = reader.result as string;
-        const uploadRes = await fetch('/api/upload', {
+        const uploadRes = await fetchAdminApi('/api/upload', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-          },
           body: JSON.stringify({
             name: file.name,
             type: file.type,
@@ -704,12 +689,8 @@ const AdminDashboard: React.FC<{
       const url = isEdit ? `/api/apps/${editingApp.id}` : '/api/apps';
       const method = isEdit ? 'PUT' : 'POST';
       
-      const res = await fetch(url, {
+      const res = await fetchAdminApi(url, {
         method,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        },
         body: JSON.stringify({
           ...editingApp,
           starRating: editingApp.starRating || 4.5,
@@ -732,11 +713,8 @@ const AdminDashboard: React.FC<{
   const handleTogglePublish = async (app: AppStoreItem) => {
     try {
       const endpoint = app.isPublished ? `/api/apps/${app.id}/unpublish` : `/api/apps/${app.id}/publish`;
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        }
+      const res = await fetchAdminApi(endpoint, {
+        method: 'POST'
       });
       if (res.ok) {
         fetchAdminApps();
@@ -749,11 +727,8 @@ const AdminDashboard: React.FC<{
   const handleSoftDelete = async (id: string) => {
     if (!confirm("Are you sure you want to soft-delete this application? It will be hidden from the public download page but remains in your registry database for restoration.")) return;
     try {
-      const res = await fetch(`/api/apps/${id}`, {
-        method: 'DELETE',
-        headers: {
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        }
+      const res = await fetchAdminApi(`/api/apps/${id}`, {
+        method: 'DELETE'
       });
       if (res.ok) {
         fetchAdminApps();
@@ -765,11 +740,8 @@ const AdminDashboard: React.FC<{
 
   const handleRestoreApp = async (id: string) => {
     try {
-      const res = await fetch(`/api/apps/${id}/restore`, {
-        method: 'POST',
-        headers: {
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        }
+      const res = await fetchAdminApi(`/api/apps/${id}/restore`, {
+        method: 'POST'
       });
       if (res.ok) {
         fetchAdminApps();
@@ -938,12 +910,8 @@ const AdminDashboard: React.FC<{
         const compressedBase64 = await compressImageFile(file);
         let serverUrl = '';
         try {
-          const res = await fetch('/api/upload', {
+          const res = await fetchAdminApi('/api/upload', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-            },
             body: JSON.stringify({
               name: file.name,
               type: 'image/jpeg',
@@ -1115,12 +1083,8 @@ const AdminDashboard: React.FC<{
     reader.readAsDataURL(file);
     reader.onload = async () => {
       try {
-        const res = await fetch('/api/upload', {
+        const res = await fetchAdminApi('/api/upload', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-          },
           body: JSON.stringify({
             name: file.name,
             type: file.type,
@@ -1248,12 +1212,8 @@ const AdminDashboard: React.FC<{
     setIsUploadingPageCover(true);
     reader.onload = async () => {
       try {
-        const res = await fetch('/api/upload', {
+        const res = await fetchAdminApi('/api/upload', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-          },
           body: JSON.stringify({
             name: file.name,
             type: file.type,
@@ -1976,12 +1936,8 @@ const AdminDashboard: React.FC<{
     setIsLoadingPreviewHtml(true);
     setNewsletterErrorMsg('');
     try {
-      const res = await fetchApiWithWorkerFallback('/api/newsletter/preview', {
+      const res = await fetchAdminApi('/api/newsletter/preview', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        },
         body: JSON.stringify({
           subject: newsletterSubject,
           heading: newsletterHeading,
@@ -2041,12 +1997,8 @@ const AdminDashboard: React.FC<{
         reader.readAsDataURL(file);
       });
 
-      const res = await fetchApiWithWorkerFallback('/api/upload', {
+      const res = await fetchAdminApi('/api/upload', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        },
         body: JSON.stringify({
           name: file.name,
           type: file.type,
@@ -2081,11 +2033,7 @@ const AdminDashboard: React.FC<{
   const fetchNewsletterLogs = async () => {
     try {
       setIsLoadingLogs(true);
-      const res = await fetchApiWithWorkerFallback('/api/newsletter/logs', {
-        headers: {
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        }
-      });
+      const res = await fetchAdminApi('/api/newsletter/logs');
       if (res.ok) {
         const data = await res.json();
         setNewsletterLogs(data.logs || []);
@@ -2100,12 +2048,8 @@ const AdminDashboard: React.FC<{
   const handleRetryFailedDeliveries = async (newsletterId?: string) => {
     try {
       setIsRetryingFailed(true);
-      const res = await fetchApiWithWorkerFallback('/api/newsletter/retry-failed', {
+      const res = await fetchAdminApi('/api/newsletter/retry-failed', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-        },
         body: JSON.stringify({
           newsletterId,
           subject: newsletterSubject,
@@ -2250,7 +2194,7 @@ const AdminDashboard: React.FC<{
 
   const loadManagedCategories = async () => {
     try {
-      const res = await fetch('/api/blog/categories');
+      const res = await fetchApiWithWorkerFallback('/api/blog/categories');
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.categories)) setBlogCategories(data.categories);
@@ -2260,7 +2204,7 @@ const AdminDashboard: React.FC<{
 
   const loadCommentModerationSettings = async () => {
     try {
-      const res = await fetch('/api/admin/comments/settings');
+      const res = await fetchAdminApi('/api/admin/comments/settings');
       if (res.ok) {
         const data = await res.json();
         if (data?.success && data.settings) setCommentSettings(data.settings);
@@ -2271,7 +2215,7 @@ const AdminDashboard: React.FC<{
   // Poll for active background generation job
   const fetchActiveJobStatus = async () => {
     try {
-      const res = await fetch('/api/admin/blog/jobs/active');
+      const res = await fetchAdminApi('/api/admin/blog/jobs/active');
       if (res.ok) {
         const data = await res.json();
         if (data.success && data.job) {
@@ -2310,7 +2254,7 @@ const AdminDashboard: React.FC<{
       setIsGeneratingPosts(true);
       pollTimer = setInterval(async () => {
         try {
-          const res = await fetch(`/api/admin/blog/jobs/${activeGenerationJob.jobId}`);
+          const res = await fetchAdminApi(`/api/admin/blog/jobs/${activeGenerationJob.jobId}`);
           if (res.ok) {
             const data = await res.json();
             if (data.success && data.job) {
@@ -2345,14 +2289,13 @@ const AdminDashboard: React.FC<{
     setGenerationActionMessage(`Launching batch generation for ${count} posts...`);
 
     try {
-      const res = await fetch('/api/admin/blog/jobs/start', {
+      const res = await fetchAdminApi('/api/admin/blog/jobs/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ count, topics: customTopics })
-      });
+      }, 60000);
 
-      const data = await res.json();
-      if (data.success && data.job) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.job) {
         setActiveGenerationJob(data.job);
         prevCompletedCountRef.current = 0;
         setGenerationActionMessage(null);
@@ -2371,13 +2314,15 @@ const AdminDashboard: React.FC<{
   const handleCancelGeneration = async () => {
     if (!activeGenerationJob) return;
     try {
-      const res = await fetch(`/api/admin/blog/jobs/${activeGenerationJob.jobId}/cancel`, {
+      const res = await fetchAdminApi(`/api/admin/blog/jobs/${activeGenerationJob.jobId}/cancel`, {
         method: 'POST'
       });
-      const data = await res.json();
-      if (data.success && data.job) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.job) {
         setActiveGenerationJob(data.job);
         setIsGeneratingPosts(false);
+      } else if (!res.ok) {
+        alert('Failed to cancel generation job: ' + (data.error || 'Unauthorized or server error'));
       }
     } catch (err: any) {
       alert('Failed to cancel generation job: ' + (err?.message || String(err)));
@@ -2387,13 +2332,15 @@ const AdminDashboard: React.FC<{
   const handleResumeGeneration = async () => {
     if (!activeGenerationJob) return;
     try {
-      const res = await fetch(`/api/admin/blog/jobs/${activeGenerationJob.jobId}/resume`, {
+      const res = await fetchAdminApi(`/api/admin/blog/jobs/${activeGenerationJob.jobId}/resume`, {
         method: 'POST'
       });
-      const data = await res.json();
-      if (data.success && data.job) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.job) {
         setActiveGenerationJob(data.job);
         setIsGeneratingPosts(true);
+      } else if (!res.ok) {
+        alert('Failed to resume generation job: ' + (data.error || 'Unauthorized or server error'));
       }
     } catch (err: any) {
       alert('Failed to resume generation job: ' + (err?.message || String(err)));
@@ -2403,13 +2350,15 @@ const AdminDashboard: React.FC<{
   const handleRetryFailedGenerations = async () => {
     if (!activeGenerationJob) return;
     try {
-      const res = await fetch(`/api/admin/blog/jobs/${activeGenerationJob.jobId}/retry-failed`, {
+      const res = await fetchAdminApi(`/api/admin/blog/jobs/${activeGenerationJob.jobId}/retry-failed`, {
         method: 'POST'
       });
-      const data = await res.json();
-      if (data.success && data.job) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.job) {
         setActiveGenerationJob(data.job);
         setIsGeneratingPosts(true);
+      } else if (!res.ok) {
+        alert('Failed to retry failed posts: ' + (data.error || 'Unauthorized or server error'));
       }
     } catch (err: any) {
       alert('Failed to retry failed posts: ' + (err?.message || String(err)));
@@ -2421,16 +2370,15 @@ const AdminDashboard: React.FC<{
     setIsTriggeringJob(true);
     setGenerationActionMessage('Generating fact-checked draft article...');
     try {
-      const res = await fetch('/api/admin/blog/generate-single', {
+      const res = await fetchAdminApi('/api/admin/blog/generate-single', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           saveAsDraft: true,
           autoDetectCategory: true,
         })
-      });
-      const data = await res.json();
-      if (data.success && data.post) {
+      }, 60000);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.post) {
         alert(`Draft saved for admin review: "${data.post.title}" (${data.post.category}). Open Drafts to review & publish.`);
         await reloadAllAdminData();
       } else {
@@ -2503,9 +2451,8 @@ const AdminDashboard: React.FC<{
 
     const isLive = !!siteSettings?.socialLiveModeActive;
 
-    const res = await fetch('/api/social/publish', {
+    const res = await fetchAdminApi('/api/social/publish', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         post,
         configs: configsMap,
@@ -4081,8 +4028,9 @@ const AdminDashboard: React.FC<{
 
   // Live classification for Specific Email(s) mode supporting comma / newline / semicolon lists
   const specificEmailAnalysis = React.useMemo(() => {
+    const safeSubscribers = Array.isArray(subscribers) ? subscribers : [];
     const suppressedSet = new Set<string>();
-    for (const s of subscribers) {
+    for (const s of safeSubscribers) {
       if (s?.email) {
         const lower = s.email.trim().toLowerCase();
         if (s.subscribed === false || s.status === 'unsubscribed' || (s as any).status === 'bounced' || (s as any).status === 'complained') {
@@ -4090,16 +4038,24 @@ const AdminDashboard: React.FC<{
         }
       }
     }
-    const parsed = parseSpecificEmailList(specificRecipientEmail, suppressedSet);
-    return parsed;
+    const parsed = parseSpecificEmailList(specificRecipientEmail || '', suppressedSet);
+    return {
+      ...parsed,
+      totalRawTokens: parsed.rawTokens.length,
+      validEmails: parsed.eligible,
+      invalidTokens: parsed.invalid,
+      duplicateEmails: parsed.duplicates,
+      suppressedEmails: parsed.suppressed,
+    };
   }, [specificRecipientEmail, subscribers]);
 
   // Computed search results for specific email recipient selector
   const emailSearchResults = React.useMemo(() => {
+    const safeSubscribers = Array.isArray(subscribers) ? subscribers : [];
     const rawQuery = (emailSearchQuery || '').trim().toLowerCase();
     const lastToken = rawQuery.split(/[\s,;]+/).pop() || '';
-    if (!lastToken) return subscribers.slice(0, 8);
-    return subscribers.filter(s => s.email && s.email.toLowerCase().includes(lastToken)).slice(0, 10);
+    if (!lastToken) return safeSubscribers.slice(0, 8);
+    return safeSubscribers.filter(s => s?.email && s.email.toLowerCase().includes(lastToken)).slice(0, 10);
   }, [subscribers, emailSearchQuery]);
 
   // Newsletter Broadcast Action
@@ -4124,6 +4080,7 @@ const AdminDashboard: React.FC<{
   };
 
   const handleConfirmDispatch = async () => {
+    if (isSendingNewsletter) return;
     setShowSendConfirmModal(false);
     setIsSendingNewsletter(true);
     setNewsletterSuccessMsg('');
@@ -4433,12 +4390,8 @@ const AdminDashboard: React.FC<{
 
       let finalUrl = '';
       try {
-        const res = await fetch('/api/upload', {
+        const res = await fetchAdminApi('/api/upload', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-          },
           body: JSON.stringify({
             name: file.name,
             type: file.type || 'image/jpeg',
@@ -4500,12 +4453,8 @@ const AdminDashboard: React.FC<{
 
       let finalUrl = '';
       try {
-        const res = await fetch('/api/upload', {
+        const res = await fetchAdminApi('/api/upload', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-          },
           body: JSON.stringify({
             name: file.name,
             type: file.type || 'image/jpeg',
@@ -5636,7 +5585,8 @@ const AdminDashboard: React.FC<{
                       const matchSearch = !userSearchTerm || 
                         (u.displayName && u.displayName.toLowerCase().includes(userSearchTerm.toLowerCase())) ||
                         (u.email && u.email.toLowerCase().includes(userSearchTerm.toLowerCase()));
-                      const matchRole = userRoleFilter === 'all' || u.role === userRoleFilter;
+                      const isSuperAdminAccount = u.email?.toLowerCase().trim() === 'tonygists@gmail.com' || u.role === 'super_admin';
+                      const matchRole = userRoleFilter === 'all' || (userRoleFilter === 'admin' ? (u.role === 'admin' || u.role === 'super_admin' || isSuperAdminAccount) : (u.role === userRoleFilter && !isSuperAdminAccount));
                       const matchStatus = userStatusFilter === 'all' || (u.status || 'active') === userStatusFilter;
                       return matchSearch && matchRole && matchStatus;
                     });
@@ -5650,8 +5600,8 @@ const AdminDashboard: React.FC<{
                     }
 
                     return filteredUsers.map(u => {
-                      const isSuperAdmin = u.email?.toLowerCase() === 'tonygists@gmail.com';
-                      const isUserAdmin = u.role === 'admin';
+                      const isSuperAdmin = u.email?.toLowerCase().trim() === 'tonygists@gmail.com' || u.role === 'super_admin';
+                      const isUserAdmin = u.role === 'admin' || isSuperAdmin;
                       const userStatus = u.status || 'active';
 
                       return (
@@ -6460,12 +6410,11 @@ const AdminDashboard: React.FC<{
                         onClick={async () => {
                           if (!confirm("Run Duplicate Detection & Cleaner across all blog posts? This will identify identical or duplicate articles, keep the best version, and remove duplicates.")) return;
                           try {
-                            const detRes = await fetch('/api/admin/blog/detect-duplicates', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' }
+                            const detRes = await fetchAdminApi('/api/admin/blog/detect-duplicates', {
+                              method: 'POST'
                             });
                             const detData = await detRes.json();
-                            if (!detData.success) {
+                            if (!detRes.ok || !detData.success) {
                               alert("Detection failed: " + (detData.error || "Unknown error"));
                               return;
                             }
@@ -6476,13 +6425,12 @@ const AdminDashboard: React.FC<{
                             const doRemove = confirm(`Detected ${detData.duplicateCount} duplicate post(s) across ${detData.totalAnalyzed} analyzed articles.\n\nWould you like to permanently remove these ${detData.duplicateCount} duplicates now?`);
                             if (!doRemove) return;
 
-                            const remRes = await fetch('/api/admin/blog/remove-duplicates', {
+                            const remRes = await fetchAdminApi('/api/admin/blog/remove-duplicates', {
                               method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ dryRun: false })
                             });
                             const remData = await remRes.json();
-                            if (remData.success) {
+                            if (remRes.ok && remData.success) {
                               alert(`✓ Success! Removed ${remData.removedCount} duplicate articles. Your catalog is now clean and unique.`);
                               reloadAllAdminData();
                             } else {
@@ -7181,16 +7129,17 @@ const AdminDashboard: React.FC<{
                 if (targetIds.length === 0) return;
                 if (action === 'delete' && !confirm(`Permanently delete ${targetIds.length} comment(s)?`)) return;
                 try {
-                  const res = await fetch('/api/admin/comments/bulk-action', {
+                  const res = await fetchAdminApi('/api/admin/comments/bulk-action', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ commentIds: targetIds, action })
                   });
                   const data = await res.json();
-                  if (data?.success) {
+                  if (res.ok && data?.success) {
                     setSelectedCommentIds(new Set());
                     setCommentActionNotice(`Applied "${action}" to ${data.updatedCount || targetIds.length} comment(s).`);
                     await reloadAllAdminData();
+                  } else if (!res.ok) {
+                    alert(data?.error || 'Unauthorized administrator access required.');
                   }
                 } catch {
                   alert('Bulk comment action failed.');
@@ -7227,11 +7176,13 @@ const AdminDashboard: React.FC<{
                         onClick={async () => {
                           setCommentSpamScanning(true);
                           try {
-                            const res = await fetch('/api/admin/comments/auto-moderate', { method: 'POST' });
+                            const res = await fetchAdminApi('/api/admin/comments/auto-moderate', { method: 'POST' });
                             const data = await res.json();
-                            if (data?.success) {
+                            if (res.ok && data?.success) {
                               setCommentActionNotice(`AI Spam Scan complete: ${data.flaggedSpam || 0} spam flagged, ${data.autoApproved || 0} clean approved.`);
                               await reloadAllAdminData();
+                            } else if (!res.ok) {
+                              alert(data?.error || 'Unauthorized administrator access required.');
                             }
                           } finally {
                             setCommentSpamScanning(false);
@@ -7343,14 +7294,16 @@ const AdminDashboard: React.FC<{
                         <button
                           type="button"
                           onClick={async () => {
-                            const res = await fetch('/api/admin/comments/settings', {
+                            const res = await fetchAdminApi('/api/admin/comments/settings', {
                               method: 'PUT',
-                              headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify(commentSettings)
                             });
                             if (res.ok) {
                               setCommentActionNotice('Comment moderation rules saved cleanly.');
                               setShowCommentSettings(false);
+                            } else {
+                              const errData = await res.json().catch(() => ({}));
+                              alert(errData?.error || 'Failed to save comment moderation rules.');
                             }
                           }}
                           className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
@@ -7398,9 +7351,8 @@ const AdminDashboard: React.FC<{
                           if (!targetPost) return;
                           setIsGeneratingSamples(true);
                           try {
-                            const res = await fetch('/api/admin/comments/ai-assist', {
+                            const res = await fetchAdminApi('/api/admin/comments/ai-assist', {
                               method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({
                                 mode: 'generate_test_samples',
                                 postId: targetPost.id,
@@ -7411,10 +7363,12 @@ const AdminDashboard: React.FC<{
                               })
                             });
                             const data = await res.json();
-                            if (data?.success) {
+                            if (res.ok && data?.success) {
                               setCommentStatusFilter('sample');
                               setCommentActionNotice(`Generated ${data.samples?.length || sampleGenCount} labelled [Test Sample] comment(s) (hidden from live public pages).`);
                               await reloadAllAdminData();
+                            } else if (!res.ok) {
+                              alert(data?.error || 'Failed to generate test sample comments.');
                             }
                           } finally {
                             setIsGeneratingSamples(false);
@@ -7610,9 +7564,8 @@ const AdminDashboard: React.FC<{
                                           onClick={async () => {
                                             setIsSuggestingReply(true);
                                             try {
-                                              const res = await fetch('/api/admin/comments/ai-assist', {
+                                              const res = await fetchAdminApi('/api/admin/comments/ai-assist', {
                                                 method: 'POST',
-                                                headers: { 'Content-Type': 'application/json' },
                                                 body: JSON.stringify({
                                                   mode: 'suggest_reply',
                                                   commentContent: c.content,
@@ -7622,7 +7575,7 @@ const AdminDashboard: React.FC<{
                                                 })
                                               });
                                               const data = await res.json();
-                                              if (data?.suggestedReply) setReplyDraftText(data.suggestedReply);
+                                              if (res.ok && data?.suggestedReply) setReplyDraftText(data.suggestedReply);
                                             } finally {
                                               setIsSuggestingReply(false);
                                             }
@@ -7652,9 +7605,8 @@ const AdminDashboard: React.FC<{
                                         type="button"
                                         onClick={async () => {
                                           if (!replyDraftText.trim()) return;
-                                          const res = await fetch(`/api/admin/comments/${encodeURIComponent(c.id)}/reply`, {
+                                          const res = await fetchAdminApi(`/api/admin/comments/${encodeURIComponent(c.id)}/reply`, {
                                             method: 'POST',
-                                            headers: { 'Content-Type': 'application/json' },
                                             body: JSON.stringify({
                                               content: replyDraftText.trim(),
                                               postId: c.postId,
@@ -7667,6 +7619,9 @@ const AdminDashboard: React.FC<{
                                             setReplyDraftText('');
                                             setCommentActionNotice('Admin reply posted cleanly.');
                                             await reloadAllAdminData();
+                                          } else {
+                                            const errData = await res.json().catch(() => ({}));
+                                            alert(errData?.error || 'Failed to post admin reply.');
                                           }
                                         }}
                                         className="px-3.5 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
@@ -8647,11 +8602,12 @@ const AdminDashboard: React.FC<{
                         </button>
                         <button
                           type="button"
+                          disabled={isSendingNewsletter}
                           onClick={handleConfirmDispatch}
-                          className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs transition-all shadow-lg shadow-rose-950/50 flex items-center space-x-1.5 cursor-pointer"
+                          className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold rounded-xl text-xs transition-all shadow-lg shadow-rose-950/50 flex items-center space-x-1.5 cursor-pointer"
                         >
                           <Send className="w-3.5 h-3.5" />
-                          <span>Confirm &amp; Send</span>
+                          <span>{isSendingNewsletter ? 'Sending...' : 'Confirm & Send'}</span>
                         </button>
                       </div>
                     </div>
@@ -12127,13 +12083,12 @@ const AdminDashboard: React.FC<{
                         onClick={async () => {
                           setIsDetectingEditorCat(true);
                           try {
-                            const res = await fetch('/api/admin/blog/classify-category', {
+                            const res = await fetchAdminApi('/api/admin/blog/classify-category', {
                               method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ title: editingPost.title || '', content: editingPost.content || '' })
                             });
                             const data = await res.json();
-                            if (data?.success && data.category) {
+                            if (res.ok && data?.success && data.category) {
                               setEditingPost(prev => ({ ...prev, category: data.category }));
                             }
                           } finally {
@@ -12254,11 +12209,24 @@ const AdminDashboard: React.FC<{
                           if (!file) return;
                           setBlogImageUrlUploading(true);
                           try {
-                            const formData = new FormData();
-                            formData.append('file', file);
-                            const res = await fetch('/api/upload', {
+                            let base64Content = '';
+                            try {
+                              base64Content = await compressImageFile(file, 1400, 0.88);
+                            } catch {
+                              base64Content = await new Promise<string>((resolve, reject) => {
+                                const reader = new FileReader();
+                                reader.onload = () => resolve(String(reader.result || ''));
+                                reader.onerror = () => reject(new Error('Failed to read image file.'));
+                                reader.readAsDataURL(file);
+                              });
+                            }
+                            const res = await fetchAdminApi('/api/upload', {
                               method: 'POST',
-                              body: formData
+                              body: JSON.stringify({
+                                name: file.name,
+                                type: file.type || 'image/jpeg',
+                                content: base64Content
+                              })
                             });
                             if (res.ok) {
                               const data = await res.json();
@@ -12267,7 +12235,8 @@ const AdminDashboard: React.FC<{
                                 setEditingPost(prev => ({ ...prev, imageUrl: url }));
                               }
                             } else {
-                              alert("Upload failed. Please try again.");
+                              const errData = await res.json().catch(() => ({}));
+                              alert("Upload failed: " + (errData?.error || "Please try again."));
                             }
                           } catch (err: any) {
                             alert(`Upload error: ${err?.message || String(err)}`);

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { HelpCircle, Save, Upload, Users, ShieldCheck, Mail, Phone, MapPin, Globe, Loader2, CheckCircle2, Image as ImageIcon, Trash2 } from 'lucide-react';
 import { SiteSettings, AboutMember } from '../../../types';
-import { updateSiteSettings } from '../../../lib/db';
+import { updateSiteSettings, fetchAdminApi } from '../../../lib/db';
 import { compressImageFile } from '../../../lib/imageFallback';
 
 interface AboutUsAdminSectionProps {
@@ -59,15 +59,11 @@ export const AboutUsAdminSection: React.FC<AboutUsAdminSectionProps> = ({
         });
       }
 
-      // 2. Upload to existing server storage endpoint
+      // 2. Upload to existing server storage endpoint with authenticated admin session
       let finalUrl = '';
       try {
-        const res = await fetch('/api/upload', {
+        const res = await fetchAdminApi('/api/upload', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-          },
           body: JSON.stringify({
             name: file.name,
             type: file.type || 'image/jpeg',

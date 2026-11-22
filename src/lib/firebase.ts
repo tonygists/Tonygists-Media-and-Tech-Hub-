@@ -48,9 +48,18 @@ googleProvider.setCustomParameters({
   prompt: 'select_account' // Always prompt the user to match account selection
 });
 
-// Admin Email Addresses Definition (Primary and alternate admin emails)
+// Admin Email Addresses Definition (Official Super Admin and alternate admin emails)
+export const SUPER_ADMIN_EMAIL = 'tonygists@gmail.com';
 export const ADMIN_EMAIL = 'tonygists@gmail.com';
 export const ADMIN_EMAILS = ['tonygists@gmail.com', 'tonygiststv@gmail.com'];
+
+/**
+ * Checks whether the signed-in user is the official Super Administrator (tonygists@gmail.com).
+ */
+export function isUserSuperAdmin(user: User | null): boolean {
+  if (!user || !user.email) return false;
+  return user.email.toLowerCase().trim() === SUPER_ADMIN_EMAIL;
+}
 
 /**
  * Checks if a given user has global administrative permissions.
@@ -59,6 +68,15 @@ export const ADMIN_EMAILS = ['tonygists@gmail.com', 'tonygiststv@gmail.com'];
 export function isUserAdmin(user: User | null): boolean {
   if (!user) return false;
   return user.email ? ADMIN_EMAILS.includes(user.email.toLowerCase().trim()) : false;
+}
+
+/**
+ * Resolves the authoritative role for an authenticated Firebase user.
+ */
+export function getUserRole(user: User | null): 'super_admin' | 'admin' | 'user' {
+  if (isUserSuperAdmin(user)) return 'super_admin';
+  if (isUserAdmin(user)) return 'admin';
+  return 'user';
 }
 
 /**

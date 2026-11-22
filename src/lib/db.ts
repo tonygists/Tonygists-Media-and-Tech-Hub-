@@ -18,7 +18,7 @@ import {
   onSnapshot,
   notifyCollectionListeners
 } from './firestoreMock';
-import { auth, isUserAdmin, ADMIN_EMAILS } from './firebase';
+import { auth, isUserAdmin, getUserRole } from './firebase';
 
 const db = null;
 export enum OperationType {
@@ -282,7 +282,7 @@ export async function syncUserProfile(user: any): Promise<SiteUser> {
   const userRef = doc(db, 'users', uid);
   const userSnap = await safeGetDoc(userRef, 15000);
 
-  const isAdm = isUserAdmin(user);
+  const resolvedRole = getUserRole(user);
   const now = new Date().toISOString();
 
   if (userSnap === null) {
@@ -292,7 +292,7 @@ export async function syncUserProfile(user: any): Promise<SiteUser> {
       email: user.email || '',
       displayName: user.displayName || user.email?.split('@')[0] || 'User',
       photoURL: user.photoURL || '',
-      role: isAdm ? 'admin' : 'user',
+      role: resolvedRole,
       createdAt: now,
       updatedAt: now,
       status: 'active',
@@ -303,7 +303,7 @@ export async function syncUserProfile(user: any): Promise<SiteUser> {
 
   if (userSnap.exists()) {
     const existing = userSnap.data();
-    const role: 'admin' | 'user' = isAdm ? 'admin' : (existing.role === 'admin' && isAdm ? 'admin' : 'user');
+    const role: 'super_admin' | 'admin' | 'user' = resolvedRole;
     const updatedUser: SiteUser = {
       uid,
       email: user.email || '',
@@ -324,7 +324,7 @@ export async function syncUserProfile(user: any): Promise<SiteUser> {
       email: user.email || '',
       displayName: user.displayName || user.email?.split('@')[0] || 'User',
       photoURL: user.photoURL || '',
-      role: isAdm ? 'admin' : 'user',
+      role: resolvedRole,
       createdAt: now,
       updatedAt: now,
       status: 'active',
@@ -1221,9 +1221,10 @@ export async function bulkUpdateBlogPostStatus(
 
   // Update server cache
   try {
-    const res = await fetch('/api/admin/blog/bulk-status', {
+    const headers = await getAdminAuthHeaders(true);
+    const res = await fetchApiWithWorkerFallback('/api/admin/blog/bulk-status', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ postIds, status, published })
     });
     const data = await res.json();
@@ -1285,10 +1286,11 @@ export async function deleteAllBlogspotPosts(
 
   // 3. Inform server to purge memory cache and disk files
   let serverCount = 0;
+  const authHeaders = await getAdminAuthHeaders(true);
   try {
-    const res = await fetch('/api/admin/blog/delete-all-blogger', {
+    const res = await fetchApiWithWorkerFallback('/api/admin/blog/delete-all-blogger', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({ permanent, postIds: blogspotIds })
     });
     if (res.ok) {
@@ -1300,9 +1302,9 @@ export async function deleteAllBlogspotPosts(
   // 4. Also call bulk-delete endpoint as secondary guarantee
   if (blogspotIds.length > 0) {
     try {
-      await fetch('/api/admin/blog/bulk-delete', {
+      await fetchApiWithWorkerFallback('/api/admin/blog/bulk-delete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({ postIds: blogspotIds, permanent })
       });
     } catch (e) {}
@@ -1392,9 +1394,10 @@ export async function bulkDeleteBlogPosts(
   }
 
   try {
-    const res = await fetch('/api/admin/blog/bulk-delete', {
+    const headers = await getAdminAuthHeaders(true);
+    const res = await fetchApiWithWorkerFallback('/api/admin/blog/bulk-delete', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ postIds, permanent })
     });
     const data = await res.json();
@@ -1441,9 +1444,10 @@ export async function updateBlogPostPublishStatus(
 
   // 2. Persist to server API to ensure server cache & disk sync are updated
   try {
-    const res = await fetch('/api/blogger/publish-status', {
+    const headers = await getAdminAuthHeaders(true);
+    const res = await fetchApiWithWorkerFallback('/api/blogger/publish-status', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ postId, published, status })
     });
     if (res.ok) {
@@ -1562,17 +1566,19 @@ export async function saveBlogPost(post: Partial<BlogPost> & { id?: string }): P
     console.warn("[saveBlogPost] Client Firestore SDK write warning:", error?.message || error);
     // 3. Fallback to server API if permissions fail
     try {
-      const res = await fetch('/api/blog/save-post', {
+      const headers = await getAdminAuthHeaders(true);
+      const res = await fetchApiWithWorkerFallback('/api/blog/save-post', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(payload)
       });
       if (!res.ok) {
-        throw new Error("Server API write failed.");
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || "Server API write failed.");
       }
     } catch (apiErr: any) {
-      console.error("[saveBlogPost] Both client and server fallback failed.");
-      throw new Error("Failed to save post");
+      console.error("[saveBlogPost] Both client and server fallback failed:", apiErr?.message || apiErr);
+      throw new Error(apiErr?.message || "Failed to save post");
     }
   }
 
@@ -1701,13 +1707,10 @@ export async function deleteBlogPost(id: string, postDetails?: Partial<BlogPost>
   // 4. Request server backend deletion to purge from REST API, server cache, and disk persistence
   let serverDeleteSuccess = false;
   try {
-    const idToken = await auth.currentUser?.getIdToken();
-    const serverRes = await fetch(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}`, {
+    const headers = await getAdminAuthHeaders(true);
+    const serverRes = await fetchApiWithWorkerFallback(`/api/admin/blog/posts/${encodeURIComponent(decodedId)}`, {
       method: 'DELETE',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { 'Authorization': `Bearer ${idToken}` } : {})
-      },
+      headers,
       body: JSON.stringify({
         associatedIds: Array.from(candidateKeys),
         firestoreDocIds: Array.from(realDocIds)
@@ -2301,32 +2304,30 @@ async function fetchWithTimeout(input: string, init?: RequestInit, timeoutMs: nu
 
 export async function getAdminAuthHeaders(
   includeJsonContentType: boolean = false,
-  fallbackAdminEmail?: string
+  _fallbackAdminEmail?: string,
+  forceRefreshToken: boolean = false
 ): Promise<Record<string, string>> {
   const headers: Record<string, string> = {};
   if (includeJsonContentType) {
     headers['Content-Type'] = 'application/json';
   }
 
-  let sessionAdminEmail = '';
-  try {
-    if (typeof window !== 'undefined' && window.sessionStorage) {
-      sessionAdminEmail = sessionStorage.getItem('tg_admin_email') || '';
-    }
-  } catch {}
-
-  const user = auth?.currentUser || null;
-  const candidateEmail = (user?.email || fallbackAdminEmail || sessionAdminEmail || '').trim().toLowerCase();
-
-  if (candidateEmail && ADMIN_EMAILS.includes(candidateEmail)) {
-    headers['X-Admin-Email'] = candidateEmail;
+  // Wait briefly for Firebase Auth persistence initialization on cold load
+  if (auth && typeof (auth as any).authStateReady === 'function') {
+    try {
+      await Promise.race([
+        (auth as any).authStateReady().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500))
+      ]);
+    } catch {}
   }
 
+  const user = auth?.currentUser || null;
   if (user && typeof user.getIdToken === 'function') {
     try {
       const token = await Promise.race<string | null>([
-        user.getIdToken().catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+        user.getIdToken(forceRefreshToken).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
       ]);
       if (token) {
         headers['Authorization'] = `Bearer ${token}`;
@@ -2335,6 +2336,60 @@ export async function getAdminAuthHeaders(
   }
 
   return headers;
+}
+
+export async function fetchAdminApi(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs: number = 15000
+): Promise<Response> {
+  const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData;
+  const hasJsonBody = init.body !== undefined && init.body !== null && !isFormData;
+
+  const buildHeaders = async (forceRefresh: boolean): Promise<Record<string, string>> => {
+    const authHeaders = await getAdminAuthHeaders(hasJsonBody, undefined, forceRefresh);
+    const callerHeaders: Record<string, string> = {};
+    if (init.headers) {
+      if (init.headers instanceof Headers) {
+        init.headers.forEach((v, k) => {
+          callerHeaders[k] = v;
+        });
+      } else if (Array.isArray(init.headers)) {
+        for (const [k, v] of init.headers) {
+          callerHeaders[k] = v;
+        }
+      } else {
+        Object.assign(callerHeaders, init.headers);
+      }
+    }
+    return {
+      ...callerHeaders,
+      ...authHeaders,
+    };
+  };
+
+  let res = await fetchApiWithWorkerFallback(
+    path,
+    {
+      ...init,
+      headers: await buildHeaders(false),
+    },
+    timeoutMs
+  );
+
+  // If cached token just expired or Auth was settling, force-refresh once and retry
+  if (res.status === 401 && auth?.currentUser) {
+    res = await fetchApiWithWorkerFallback(
+      path,
+      {
+        ...init,
+        headers: await buildHeaders(true),
+      },
+      timeoutMs
+    );
+  }
+
+  return res;
 }
 
 export async function subscribeToNewsletter(

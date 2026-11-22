@@ -24,6 +24,24 @@ import {
 } from 'lucide-react';
 import { BlogCategory, BlogPost, GenerationJob, GenerationJobSettings } from '../../../types';
 import { MASTER_BLOG_CATEGORIES } from '../../../lib/blogAutomation';
+import { fetchAdminApi, fetchApiWithWorkerFallback } from '../../../lib/db';
+
+async function readJsonSafe(res: Response): Promise<any> {
+  const text = await res.text().catch(() => '');
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: text };
+  }
+}
+
+function formatStudioErrorMessage(res: Response, data: any, fallback: string): string {
+  if (res.status === 401 || res.status === 403) {
+    return data?.error || 'Unauthorized administrator access required. Please confirm you are signed in with tonygists@gmail.com.';
+  }
+  return data?.error || data?.message || fallback;
+}
 
 interface AiBlogGeneratorModalProps {
   isOpen: boolean;
@@ -104,9 +122,9 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
     }
     const timer = setInterval(async () => {
       try {
-        const res = await fetch(`/api/admin/blog/jobs/${encodeURIComponent(activeJob.jobId)}`);
+        const res = await fetchAdminApi(`/api/admin/blog/jobs/${encodeURIComponent(activeJob.jobId)}`);
         if (!res.ok) return;
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (data?.success && data.job) {
           setActiveJob(data.job);
           if (data.job.status === 'completed') {
@@ -129,9 +147,9 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
   const loadCategories = async () => {
     setLoadingCategories(true);
     try {
-      const res = await fetch('/api/blog/categories');
+      const res = await fetchApiWithWorkerFallback('/api/blog/categories');
       if (res.ok) {
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (Array.isArray(data.categories)) {
           setCategories(data.categories);
         }
@@ -145,9 +163,9 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
 
   const loadActiveJob = async () => {
     try {
-      const res = await fetch('/api/admin/blog/jobs/active');
+      const res = await fetchAdminApi('/api/admin/blog/jobs/active');
       if (res.ok) {
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (data?.success && data.job) {
           setActiveJob(data.job);
         }
@@ -220,17 +238,16 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
     try {
       if (effectiveCount === 1) {
         setStatusNotice({ type: 'info', message: 'Generating fact-checked article with AI...' });
-        const res = await fetch('/api/admin/blog/generate-single', {
+        const res = await fetchAdminApi('/api/admin/blog/generate-single', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ...payload,
             topic: parsedTopics[0],
           }),
-        });
-        const data = await res.json();
+        }, 60000);
+        const data = await readJsonSafe(res);
         if (!res.ok || !data.success || !data.post) {
-          throw new Error(data.error || 'Failed to generate post');
+          throw new Error(formatStudioErrorMessage(res, data, 'Failed to generate post'));
         }
         await onPostsChanged();
         setEditingDraft(data.post);
@@ -240,14 +257,13 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
           message: `Generated draft "${data.post.title}" (${data.post.category}). Review and edit below before publishing.`,
         });
       } else {
-        const res = await fetch('/api/admin/blog/jobs/start', {
+        const res = await fetchAdminApi('/api/admin/blog/jobs/start', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
-        });
-        const data = await res.json();
+        }, 60000);
+        const data = await readJsonSafe(res);
         if (!res.ok || !data.success || !data.job) {
-          throw new Error(data.error || 'Failed to start AI generation job');
+          throw new Error(formatStudioErrorMessage(res, data, 'Failed to start AI generation job'));
         }
         setActiveJob(data.job);
         setShowTerminalLogs(true);
@@ -269,10 +285,13 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
   const handleJobAction = async (action: 'cancel' | 'resume' | 'retry-failed') => {
     if (!activeJob) return;
     try {
-      const res = await fetch(`/api/admin/blog/jobs/${encodeURIComponent(activeJob.jobId)}/${action}`, {
+      const res = await fetchAdminApi(`/api/admin/blog/jobs/${encodeURIComponent(activeJob.jobId)}/${action}`, {
         method: 'POST',
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(formatStudioErrorMessage(res, data, `Failed to ${action} job`));
+      }
       if (data?.success && data.job) {
         setActiveJob(data.job);
       }
@@ -284,9 +303,8 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
   const handlePublishDraft = async (post: BlogPost) => {
     setIsPublishingId(post.id);
     try {
-      const res = await fetch(`/api/admin/blog/posts/${encodeURIComponent(post.id)}/publish`, {
+      const res = await fetchAdminApi(`/api/admin/blog/posts/${encodeURIComponent(post.id)}/publish`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: post.title,
           slug: post.slug,
@@ -298,9 +316,9 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
           seoKeywords: post.seoKeywords,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Publish failed');
+        throw new Error(formatStudioErrorMessage(res, data, 'Publish failed'));
       }
       if (editingDraft?.id === post.id) {
         setEditingDraft(null);
@@ -321,9 +339,8 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
         await handlePublishDraft(post);
         return;
       }
-      const res = await fetch('/api/blog/save-post', {
+      const res = await fetchAdminApi('/api/blog/save-post', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...post,
           status: 'draft',
@@ -331,8 +348,9 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
           updatedAt: new Date().toISOString(),
         }),
       });
-      if (!res.ok) {
-        throw new Error('Failed to save draft changes');
+      const data = await readJsonSafe(res);
+      if (!res.ok || data?.success === false) {
+        throw new Error(formatStudioErrorMessage(res, data, 'Failed to save draft changes'));
       }
       setEditingDraft(null);
       setStatusNotice({ type: 'success', message: `Saved draft changes for "${post.title}".` });
@@ -350,12 +368,16 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
     let published = 0;
     try {
       for (const id of Array.from(selectedDraftIds)) {
-        const res = await fetch(`/api/admin/blog/posts/${encodeURIComponent(String(id))}/publish`, {
+        const res = await fetchAdminApi(`/api/admin/blog/posts/${encodeURIComponent(String(id))}/publish`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({}),
         });
-        if (res.ok) published++;
+        if (res.ok) {
+          published++;
+        } else if (res.status === 401 || res.status === 403) {
+          const data = await readJsonSafe(res);
+          throw new Error(formatStudioErrorMessage(res, data, 'Unauthorized administrator access required.'));
+        }
       }
       setSelectedDraftIds(new Set());
       setStatusNotice({ type: 'success', message: `Approved & published ${published} draft article(s).` });
@@ -371,15 +393,18 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
     if (!editingDraft) return;
     setIsDetectingCat(true);
     try {
-      const res = await fetch('/api/admin/blog/classify-category', {
+      const res = await fetchAdminApi('/api/admin/blog/classify-category', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: editingDraft.title,
           content: editingDraft.content,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        setStatusNotice({ type: 'error', message: formatStudioErrorMessage(res, data, 'Category detection failed') });
+        return;
+      }
       if (data?.success && data.category) {
         setEditingDraft({ ...editingDraft, category: data.category });
         setStatusNotice({
@@ -399,17 +424,16 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
     if (!newCatName.trim()) return;
     setIsCategorySaving(true);
     try {
-      const res = await fetch('/api/admin/blog/categories', {
+      const res = await fetchAdminApi('/api/admin/blog/categories', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: newCatName.trim(),
           description: newCatDesc.trim(),
           keywords: newCatKeywords.split(',').map((k) => k.trim()).filter(Boolean),
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to add category');
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data.success) throw new Error(formatStudioErrorMessage(res, data, 'Failed to add category'));
       setCategories(data.categories || []);
       setNewCatName('');
       setNewCatDesc('');
@@ -426,17 +450,16 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
     if (!editCatName.trim()) return;
     setIsCategorySaving(true);
     try {
-      const res = await fetch(`/api/admin/blog/categories/${encodeURIComponent(id)}`, {
+      const res = await fetchAdminApi(`/api/admin/blog/categories/${encodeURIComponent(id)}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: editCatName.trim(),
           description: editCatDesc.trim(),
           keywords: editCatKeywords.split(',').map((k) => k.trim()).filter(Boolean),
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update category');
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data.success) throw new Error(formatStudioErrorMessage(res, data, 'Failed to update category'));
       setCategories(data.categories || []);
       setEditingCatId(null);
       await onPostsChanged();
@@ -451,15 +474,16 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
   const handleDeleteCategory = async (cat: BlogCategory) => {
     if (!confirm(`Delete category "${cat.name}"? Existing articles will be safely reassigned to "General News".`)) return;
     try {
-      const res = await fetch(`/api/admin/blog/categories/${encodeURIComponent(cat.id)}?reassignTo=General%20News`, {
+      const res = await fetchAdminApi(`/api/admin/blog/categories/${encodeURIComponent(cat.id)}?reassignTo=General%20News`, {
         method: 'DELETE',
       });
-      const data = await res.json();
-      if (data?.success) {
-        setCategories(data.categories || []);
-        await onPostsChanged();
-        setStatusNotice({ type: 'success', message: `Deleted category "${cat.name}". Affected articles reassigned.` });
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data?.success) {
+        throw new Error(formatStudioErrorMessage(res, data, 'Failed to delete category'));
       }
+      setCategories(data.categories || []);
+      await onPostsChanged();
+      setStatusNotice({ type: 'success', message: `Deleted category "${cat.name}". Affected articles reassigned.` });
     } catch (err: any) {
       setStatusNotice({ type: 'error', message: err?.message || 'Failed to delete category' });
     }
@@ -476,20 +500,20 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
     }
     setIsCategorySaving(true);
     try {
-      const res = await fetch('/api/admin/blog/posts/reassign-category', {
+      const res = await fetchAdminApi('/api/admin/blog/posts/reassign-category', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ postIds: matchingIds, category: reassignToCat }),
       });
-      const data = await res.json();
-      if (data?.success) {
-        await onPostsChanged();
-        await loadCategories();
-        setStatusNotice({
-          type: 'success',
-          message: `Reassigned ${data.updatedCount || matchingIds.length} article(s) from "${reassignFromCat}" to "${reassignToCat}".`,
-        });
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data?.success) {
+        throw new Error(formatStudioErrorMessage(res, data, 'Reassignment failed'));
       }
+      await onPostsChanged();
+      await loadCategories();
+      setStatusNotice({
+        type: 'success',
+        message: `Reassigned ${data.updatedCount || matchingIds.length} article(s) from "${reassignFromCat}" to "${reassignToCat}".`,
+      });
     } catch (err: any) {
       setStatusNotice({ type: 'error', message: err?.message || 'Reassignment failed' });
     } finally {

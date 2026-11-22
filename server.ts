@@ -32,6 +32,7 @@ import {
   normalizeTrafficSource,
   PRIORITY_EDITORIAL_CATEGORIES,
 } from './src/lib/blogAutomation';
+import { authorizeAdminRequestWeb, AdminAuthorizationResult } from './src/lib/firebaseTokenVerifier';
 
 // Load environment variables
 dotenv.config();
@@ -58,6 +59,20 @@ app.use(express.json({
   }
 }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
+// Global authentication gate for all /api/admin/* endpoints (verified Firebase RS256 token or configured API key)
+app.use('/api/admin', async (req, res, next) => {
+  if (req.method === 'OPTIONS') return next();
+  const check = await getExpressAdminCheck(req);
+  if (!check.isAdmin) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized administrator access required.'
+    });
+  }
+  (req as any).adminAuth = check;
+  return next();
+});
 
 // Permanent 301 Redirect for non-www domain to canonical www.tonygists.name.ng
 app.use((req, res, next) => {
@@ -249,60 +264,18 @@ const SERVER_ADMIN_EMAILS = new Set([
   'tonygiststv@tonygistsmail.name.ng'
 ]);
 
-function decodeServerJwtPayloadUnsafe(token: string): Record<string, any> | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
-    return JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function getExpressAdminCheck(req: express.Request): { isAdmin: boolean; actor: string } {
-  const configuredKey = (process.env.APPSTORE_SYNC_API_KEY || 'tonygists_appstore_sync_secret_2026').trim();
-  const apiKeyHeader = String(req.headers['x-appstore-api-key'] || req.headers['x-api-key'] || '').trim();
-  if (apiKeyHeader && apiKeyHeader === configuredKey) {
-    return { isAdmin: true, actor: 'api_key_admin' };
-  }
-
-  const adminEmails = new Set(SERVER_ADMIN_EMAILS);
-  if (process.env.ADMIN_EMAIL) {
-    adminEmails.add(process.env.ADMIN_EMAIL.trim().toLowerCase());
-  }
-
-  const reqEmail = String(
-    req.headers['x-admin-email'] ||
-    req.body?.adminEmail ||
-    req.query?.adminEmail ||
-    ''
-  ).trim().toLowerCase();
-  if (reqEmail && adminEmails.has(reqEmail)) {
-    return { isAdmin: true, actor: reqEmail };
-  }
-
-  const authHeader = String(req.headers['authorization'] || '').trim();
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (!token || token.includes('unauthorized_token')) {
-      return { isAdmin: false, actor: '' };
+async function getExpressAdminCheck(req: express.Request): Promise<AdminAuthorizationResult> {
+  return authorizeAdminRequestWeb(
+    (name) => {
+      const val = req.headers[name.toLowerCase()];
+      return Array.isArray(val) ? val[0] : val;
+    },
+    {
+      configuredApiKey: process.env.APPSTORE_SYNC_API_KEY,
+      extraAdminEmail: process.env.ADMIN_EMAIL,
+      requestPath: req.path,
     }
-    if (token === configuredKey) {
-      return { isAdmin: true, actor: 'bearer_api_key_admin' };
-    }
-    const payload = decodeServerJwtPayloadUnsafe(token);
-    if (payload && typeof payload.email === 'string' && adminEmails.has(payload.email.trim().toLowerCase())) {
-      const notExpired = !payload.exp || (Number(payload.exp) * 1000 > Date.now() - 60000);
-      const validAud = !payload.aud || payload.aud === 'tonygists-media-and-tech-aa176';
-      if (notExpired && validAud) {
-        return { isAdmin: true, actor: payload.email.trim().toLowerCase() };
-      }
-    }
-  }
-
-  return { isAdmin: false, actor: reqEmail || '' };
+  );
 }
 
 function setNoCacheHeaders(res: express.Response): void {
@@ -311,8 +284,8 @@ function setNoCacheHeaders(res: express.Response): void {
   res.setHeader('Expires', '0');
 }
 
-function isCollectionAuthorized(req: express.Request, collection: string, docId: string | undefined, isWrite: boolean): boolean {
-  const { isAdmin } = getExpressAdminCheck(req);
+async function isCollectionAuthorized(req: express.Request, collection: string, docId: string | undefined, isWrite: boolean): Promise<boolean> {
+  const { isAdmin } = await getExpressAdminCheck(req);
   if (isAdmin) return true;
 
   if (collection === 'users' && docId) {
@@ -350,7 +323,7 @@ app.get('/api/data/:collection', async (req, res) => {
   // Prevent browser & Cloudflare caching on dynamic data endpoints
   setNoCacheHeaders(res);
 
-  if (!isCollectionAuthorized(req, collection, undefined, false)) {
+  if (!(await isCollectionAuthorized(req, collection, undefined, false))) {
     return res.status(403).json({ error: 'Unauthorized access.' });
   }
 
@@ -362,7 +335,7 @@ app.get('/api/data/:collection', async (req, res) => {
   }
 
   const reqUserId = req.headers['x-user-id'] || req.body?.userId || req.query?.userId || '';
-  const { isAdmin } = getExpressAdminCheck(req);
+  const { isAdmin } = await getExpressAdminCheck(req);
 
   if (collection === 'orders' && !isAdmin && reqUserId) {
     list = list.filter((item: any) => item.userId === reqUserId);
@@ -379,7 +352,7 @@ app.get('/api/data/:collection/:id', async (req, res) => {
 
   setNoCacheHeaders(res);
 
-  if (!isCollectionAuthorized(req, collection, id, false)) {
+  if (!(await isCollectionAuthorized(req, collection, id, false))) {
     return res.status(403).json({ error: 'Unauthorized access.' });
   }
 
@@ -407,7 +380,7 @@ app.post('/api/data/:collection', async (req, res) => {
     const payload = req.body || {};
     const id = payload.id || `doc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
-    if (!isCollectionAuthorized(req, collection, id, true)) {
+    if (!(await isCollectionAuthorized(req, collection, id, true))) {
       return res.status(403).json({ error: 'Unauthorized administrator access required.' });
     }
 
@@ -419,7 +392,7 @@ app.post('/api/data/:collection', async (req, res) => {
 
     const list = readLocalCollection(collection);
     if (collection === 'html_snippets') {
-      const { actor } = getExpressAdminCheck(req);
+      const { actor } = await getExpressAdminCheck(req);
       const existing = list.find((d: any) => d.id === id) || null;
       const validation = validateAndBuildHtmlSnippetSave({
         id,
@@ -464,7 +437,7 @@ const handleExpressDataUpsert = async (req: express.Request, res: express.Respon
     }
     setNoCacheHeaders(res);
 
-    if (!isCollectionAuthorized(req, collection, id, true)) {
+    if (!(await isCollectionAuthorized(req, collection, id, true))) {
       return res.status(403).json({ error: 'Unauthorized administrator access required.' });
     }
 
@@ -478,7 +451,7 @@ const handleExpressDataUpsert = async (req: express.Request, res: express.Respon
     const idx = list.findIndex((d: any) => d.id === id);
 
     if (collection === 'html_snippets') {
-      const { actor } = getExpressAdminCheck(req);
+      const { actor } = await getExpressAdminCheck(req);
       const existing = idx >= 0 ? list[idx] : null;
       const validation = validateAndBuildHtmlSnippetSave({
         id,
@@ -557,7 +530,7 @@ app.get('/api/html-snippets/:id', async (req, res) => {
 const handleExpressHtmlSnippetSave = async (req: express.Request, res: express.Response, forceToggleOnly = false) => {
   try {
     setNoCacheHeaders(res);
-    const { isAdmin, actor } = getExpressAdminCheck(req);
+    const { isAdmin, actor } = await getExpressAdminCheck(req);
     if (!isAdmin) {
       return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
     }
@@ -617,7 +590,7 @@ app.patch('/api/html-snippets/:id/status', (req, res) => handleExpressHtmlSnippe
 app.delete(['/api/html-snippets', '/api/html-snippets/:id'], async (req, res) => {
   try {
     setNoCacheHeaders(res);
-    const { isAdmin } = getExpressAdminCheck(req);
+    const { isAdmin } = await getExpressAdminCheck(req);
     if (!isAdmin) {
       return res.status(401).json({ success: false, error: 'You are not authorized to delete this HTML code.' });
     }
@@ -651,7 +624,7 @@ app.delete('/api/data/:collection/:id', async (req, res) => {
     }
     setNoCacheHeaders(res);
 
-    if (!isCollectionAuthorized(req, collection, id, true)) {
+    if (!(await isCollectionAuthorized(req, collection, id, true))) {
       return res.status(401).json({
         success: false,
         error: collection === 'html_snippets' ? 'You are not authorized to delete this HTML code.' : 'Unauthorized administrator access required.'
@@ -1252,19 +1225,9 @@ async function findCopyrightRecordServer(idOrDocNo: string): Promise<any | null>
   return null;
 }
 
-function verifySuperAdminRequest(req: express.Request, res: express.Response): boolean {
-  if (getExpressAdminCheck(req).isAdmin) {
-    return true;
-  }
-
-  const reqEmail = (
-    req.headers['x-admin-email'] ||
-    req.body?.adminEmail ||
-    req.query?.adminEmail ||
-    ''
-  ).toString().trim().toLowerCase();
-
-  if (reqEmail && COPYRIGHT_SUPER_ADMIN_EMAILS.some(email => email.toLowerCase() === reqEmail)) {
+async function verifySuperAdminRequest(req: express.Request, res: express.Response): Promise<boolean> {
+  const check = await getExpressAdminCheck(req);
+  if (check.isAdmin && check.isSuperAdmin) {
     return true;
   }
 
@@ -1311,16 +1274,16 @@ app.get('/api/copyright', (_req, res) => {
 });
 
 // 1. Generate Next Unique Sequential Document Number (Reuses lowest missing number)
-app.post('/api/copyright/generate-doc-number', (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+app.post('/api/copyright/generate-doc-number', async (req, res) => {
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const year = parseInt(req.body?.year, 10) || new Date().getFullYear();
   const { documentNumber, sequence } = getNextAvailableCopyrightDocNumber(year);
   res.json({ success: true, documentNumber, sequence });
 });
 
 // 2. Fetch All Copyright Records (Super Admin Only)
-app.get('/api/copyright/records', (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+app.get('/api/copyright/records', async (req, res) => {
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const records = Array.from(memoryCopyrightRecords.values()).sort((a, b) => {
     return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
   });
@@ -1329,7 +1292,7 @@ app.get('/api/copyright/records', (req, res) => {
 
 // 3. Fetch Single Copyright Record (Super Admin Only)
 app.get('/api/copyright/records/:id', async (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const idOrDocNo = decodeURIComponent(req.params.id).trim();
 
   const record = await findCopyrightRecordServer(idOrDocNo);
@@ -1341,7 +1304,7 @@ app.get('/api/copyright/records/:id', async (req, res) => {
 
 // 4. Create or Save Copyright Record (Super Admin Only with Uniqueness Guarantee)
 app.post('/api/copyright/records', async (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const { record } = req.body;
   if (!record || !record.workTitle) {
     return res.status(400).json({ error: 'Invalid record schema: workTitle is required.' });
@@ -1395,7 +1358,7 @@ app.post('/api/copyright/records', async (req, res) => {
 
 // 4b. Update Copyright Record by ID (Super Admin Only)
 app.put('/api/copyright/records/:id', async (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const idOrDocNo = decodeURIComponent(req.params.id).trim();
   const existing = await findCopyrightRecordServer(idOrDocNo);
   const incoming = req.body?.record || req.body || {};
@@ -1413,7 +1376,7 @@ app.put('/api/copyright/records/:id', async (req, res) => {
 });
 
 app.patch('/api/copyright/records/:id', async (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const idOrDocNo = decodeURIComponent(req.params.id).trim();
   const existing = await findCopyrightRecordServer(idOrDocNo);
   const incoming = req.body?.record || req.body || {};
@@ -1431,8 +1394,8 @@ app.patch('/api/copyright/records/:id', async (req, res) => {
 });
 
 // 5. Revoke Copyright Record (Super Admin Only)
-app.post('/api/copyright/records/:id/revoke', (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+app.post('/api/copyright/records/:id/revoke', async (req, res) => {
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const idOrDocNo = decodeURIComponent(req.params.id).trim();
   const normalizedSearch = idOrDocNo.replace(/TG-CR-+/i, 'TG-CR-').toLowerCase();
 
@@ -1447,14 +1410,8 @@ app.post('/api/copyright/records/:id/revoke', (req, res) => {
 
   const { reason = 'Revoked by authorized Super Admin' } = req.body;
   const now = new Date().toISOString();
-  const { actor } = getExpressAdminCheck(req);
-  const reqEmail = (
-    req.headers['x-admin-email'] ||
-    req.body?.adminEmail ||
-    req.query?.adminEmail ||
-    actor ||
-    'tonygists@gmail.com'
-  ).toString().trim().toLowerCase();
+  const { actor } = await getExpressAdminCheck(req);
+  const reqEmail = (actor || 'tonygists@gmail.com').toString().trim().toLowerCase();
 
   const updatedRecord = {
     ...record,
@@ -1484,8 +1441,8 @@ app.post('/api/copyright/records/:id/revoke', (req, res) => {
 });
 
 // 5b. Archive Copyright Record (Super Admin Only)
-app.post('/api/copyright/records/:id/archive', (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+app.post('/api/copyright/records/:id/archive', async (req, res) => {
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const idOrDocNo = decodeURIComponent(req.params.id).trim();
   const normalizedSearch = idOrDocNo.replace(/TG-CR-+/i, 'TG-CR-').toLowerCase();
 
@@ -1499,14 +1456,8 @@ app.post('/api/copyright/records/:id/archive', (req, res) => {
   }
 
   const now = new Date().toISOString();
-  const { actor } = getExpressAdminCheck(req);
-  const reqEmail = (
-    req.headers['x-admin-email'] ||
-    req.body?.adminEmail ||
-    req.query?.adminEmail ||
-    actor ||
-    'tonygists@gmail.com'
-  ).toString().trim().toLowerCase();
+  const { actor } = await getExpressAdminCheck(req);
+  const reqEmail = (actor || 'tonygists@gmail.com').toString().trim().toLowerCase();
 
   const updatedRecord = {
     ...record,
@@ -1532,8 +1483,8 @@ app.post('/api/copyright/records/:id/archive', (req, res) => {
 });
 
 // Delete Copyright Record (Super Admin Only - frees up certificate number for immediate reuse)
-app.delete('/api/copyright/records/:id', (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+app.delete('/api/copyright/records/:id', async (req, res) => {
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const idOrDocNo = decodeURIComponent(req.params.id).trim();
   const normalizedSearch = idOrDocNo.replace(/TG-CR-+/i, 'TG-CR-').toLowerCase();
 
@@ -1918,7 +1869,7 @@ function detectRecipientNameFromEmailServer(email: string, fallbackName?: string
 }
 
 app.post('/api/copyright/send-email', async (req, res) => {
-  if (!verifySuperAdminRequest(req, res)) return;
+  if (!(await verifySuperAdminRequest(req, res))) return;
   const { recipientEmail, recipientName, workTitle, documentNumber, customMessage, verificationUrl } = req.body;
 
   if (!recipientEmail || !documentNumber) {
@@ -2932,14 +2883,14 @@ async function sendEmailViaProvider(options: {
   };
 }
 
-function isAuthorizedAdmin(req: express.Request): boolean {
-  return getExpressAdminCheck(req).isAdmin;
+async function isAuthorizedAdmin(req: express.Request): Promise<boolean> {
+  return (await getExpressAdminCheck(req)).isAdmin;
 }
 
 // Live Newsletter HTML Preview Endpoint
 app.post('/api/newsletter/preview', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access required." });
     }
 
@@ -3006,7 +2957,7 @@ app.post('/api/newsletter/preview', async (req, res) => {
     // Broadcast Newsletter Dispatch Endpoint
 app.post('/api/newsletter/send', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized. Administrator authorization required." });
     }
 
@@ -3365,7 +3316,7 @@ app.post('/api/newsletter/send', async (req, res) => {
 // Single Test Email Dispatch Endpoint
 app.post('/api/newsletter/test', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized. Administrator authorization required." });
     }
 
@@ -3566,7 +3517,7 @@ app.post('/api/newsletter/test', async (req, res) => {
 // Retry Failed Newsletter Recipients Endpoint
 app.post('/api/newsletter/retry-failed', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access required." });
     }
 
@@ -4112,7 +4063,7 @@ async function runDurableBroadcastRunner(
 // Start or queue a new broadcast
 app.post('/api/newsletter/broadcast/start', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized. Administrator authorization required." });
     }
 
@@ -4303,9 +4254,9 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
 });
 
 // Get broadcast campaign history
-app.get('/api/newsletter/broadcast/history', (req, res) => {
+app.get('/api/newsletter/broadcast/history', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized." });
     }
     const limitParam = parseInt(String(req.query.limit || '25'), 10);
@@ -4323,9 +4274,9 @@ app.get('/api/newsletter/broadcast/history', (req, res) => {
 });
 
 // Get currently active or latest broadcast status with live metrics
-app.get('/api/newsletter/broadcast/active', (req, res) => {
+app.get('/api/newsletter/broadcast/active', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized." });
     }
 
@@ -4346,9 +4297,9 @@ app.get('/api/newsletter/broadcast/active', (req, res) => {
 });
 
 // Get specific broadcast details
-app.get('/api/newsletter/broadcast/:id', (req, res) => {
+app.get('/api/newsletter/broadcast/:id', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized." });
     }
 
@@ -4366,7 +4317,7 @@ app.get('/api/newsletter/broadcast/:id', (req, res) => {
 // Pause broadcast
 app.post('/api/newsletter/broadcast/:id/pause', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized." });
     }
 
@@ -4388,7 +4339,7 @@ app.post('/api/newsletter/broadcast/:id/pause', async (req, res) => {
 // Resume broadcast
 app.post('/api/newsletter/broadcast/:id/resume', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized." });
     }
 
@@ -4413,7 +4364,7 @@ app.post('/api/newsletter/broadcast/:id/resume', async (req, res) => {
 // Cancel broadcast (stops unsent queued recipients)
 app.post('/api/newsletter/broadcast/:id/cancel', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized." });
     }
 
@@ -4454,7 +4405,7 @@ app.post('/api/newsletter/broadcast/:id/cancel', async (req, res) => {
 // Retry failed recipients
 app.post('/api/newsletter/broadcast/:id/retry-failed', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized." });
     }
 
@@ -4986,7 +4937,7 @@ async function deleteSubscriberFromStore(idOrEmail: string): Promise<void> {
 // Fetch Subscribers Endpoint (returns reconciled real subscribers with search/status/category/date/pagination)
 app.get('/api/newsletter/subscribers', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const allSubscribers = await getAllSubscribersReconciled();
@@ -5078,7 +5029,7 @@ app.get('/api/newsletter/subscribers', async (req, res) => {
 // Cloudflare D1, R2 & Workers Status & Diagnostics Endpoint
 app.get('/api/admin/cloudflare/status', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const cfConfig = getCloudflareConfig();
@@ -5140,7 +5091,7 @@ app.get('/api/admin/cloudflare/status', async (req, res) => {
 // Secure Diagnostic Endpoint
 app.get('/api/admin/diagnostic', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
 
@@ -5212,7 +5163,7 @@ app.get('/api/admin/diagnostic', async (req, res) => {
 
 app.post('/api/admin/cloudflare/sync', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const result = await syncAllCollectionsToR2();
@@ -5228,7 +5179,7 @@ app.post('/api/admin/cloudflare/sync', async (req, res) => {
 
 app.post('/api/admin/cleanup-fake-subscribers', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: 'Unauthorized access.' });
     }
     const rawList = readSubscribersFromBackupFile();
@@ -5256,7 +5207,7 @@ app.post('/api/admin/cleanup-fake-subscribers', async (req, res) => {
 
 app.post('/api/admin/restore-subscribers', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: 'Unauthorized access.' });
     }
     const incoming: any[] = Array.isArray(req.body?.subscribers) ? req.body.subscribers : [];
@@ -5312,7 +5263,7 @@ app.post('/api/admin/restore-subscribers', async (req, res) => {
 // Delete Subscriber Endpoint
 app.delete('/api/newsletter/subscribers/:id', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const { id } = req.params;
@@ -5326,7 +5277,7 @@ app.delete('/api/newsletter/subscribers/:id', async (req, res) => {
 // Fetch Delivery Logs Endpoint
 app.get('/api/newsletter/logs', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const logs = await queryCloudflareD1Docs('newsletterLogs');
@@ -5339,7 +5290,7 @@ app.get('/api/newsletter/logs', async (req, res) => {
 // Fetch Sent Newsletters History Endpoint (Super Admin)
 app.get('/api/newsletter/sent', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const sentNewsletters = await queryCloudflareD1Docs('sentNewsletters');
@@ -5352,7 +5303,7 @@ app.get('/api/newsletter/sent', async (req, res) => {
 // Delete Sent Newsletter History Record Endpoint (Super Admin)
 app.delete('/api/newsletter/sent/:id', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const { id } = req.params;
@@ -5366,7 +5317,7 @@ app.delete('/api/newsletter/sent/:id', async (req, res) => {
 // Fetch Newsletter Drafts Endpoint
 app.get('/api/newsletter/drafts', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const drafts = await queryCloudflareD1Docs('newsletter_drafts');
@@ -5384,7 +5335,7 @@ app.get('/api/newsletter/drafts', async (req, res) => {
 // Save / Update Newsletter Draft Endpoint
 app.post('/api/newsletter/drafts', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const {
@@ -5433,7 +5384,7 @@ app.post('/api/newsletter/drafts', async (req, res) => {
 // Delete Newsletter Draft Endpoint
 app.delete('/api/newsletter/drafts/:id', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized access." });
     }
     const { id } = req.params;
@@ -5851,7 +5802,7 @@ function getCampaignKeyFromReq(reqObj: any): string {
 // 1. GET BATCH STATE ENDPOINT
 app.get('/api/newsletter/batches/state', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access." });
     }
 
@@ -5889,7 +5840,7 @@ app.get('/api/newsletter/batches/state', async (req, res) => {
 // 2. POST PREPARE BATCH ENDPOINT
 app.post('/api/newsletter/batches/prepare', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access." });
     }
 
@@ -6198,7 +6149,7 @@ async function runDurableBatchRunner(
 // 3. POST START BATCH JOB ENDPOINT
 app.post('/api/newsletter/batches/start', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access." });
     }
 
@@ -6365,7 +6316,7 @@ app.get('/api/newsletter/batches/jobs/:jobId', async (req, res) => {
 // 5. GET BATCH HISTORY ENDPOINT
 app.get('/api/newsletter/batches/history', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access." });
     }
 
@@ -6389,7 +6340,7 @@ app.get('/api/newsletter/batches/history', async (req, res) => {
 // 6. GET SINGLE BATCH DETAILS ENDPOINT
 app.get('/api/newsletter/batches/:batchId', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access." });
     }
 
@@ -6412,7 +6363,7 @@ app.get('/api/newsletter/batches/:batchId', async (req, res) => {
 // 7. POST PAUSE BATCH ENDPOINT
 app.post('/api/newsletter/batches/:batchId/pause', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access." });
     }
 
@@ -6443,7 +6394,7 @@ app.post('/api/newsletter/batches/:batchId/pause', async (req, res) => {
 // 8. POST RESUME BATCH ENDPOINT
 app.post('/api/newsletter/batches/:batchId/resume', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access." });
     }
 
@@ -6474,7 +6425,7 @@ app.post('/api/newsletter/batches/:batchId/resume', async (req, res) => {
 // 9. POST RETRY FAILED RECIPIENTS IN BATCH ENDPOINT
 app.post('/api/newsletter/batches/:batchId/retry', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access." });
     }
 
@@ -6521,7 +6472,7 @@ app.post('/api/newsletter/batches/:batchId/retry', async (req, res) => {
 // 8. POST RESET CAMPAIGN PROGRESS ENDPOINT
 app.post('/api/newsletter/batches/reset', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access." });
     }
 
@@ -8503,6 +8454,9 @@ app.get('/api/blogger/posts', async (req, res) => {
 // Route to update publish status for one or multiple Blogger/blog posts
 app.post(['/api/blogger/publish-status', '/api/admin/blog/bulk-status'], async (req, res) => {
   try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+    }
     const { postId, postIds, published, status } = req.body || {};
     
     // Determine new status & published flag
@@ -8853,6 +8807,9 @@ function targetIdsMatch(p: any, id: string): boolean {
 // Route to force synchronize with Blogger feed without overwriting user publish preferences
 app.post('/api/blogger/sync', async (req, res) => {
   try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+    }
     lastBloggerFetchTime = 0; // force refresh
     const bloggerResult = await getBloggerPostsInternal();
     if (bloggerResult.error) {
@@ -8985,6 +8942,9 @@ function sanitizeSlug(inputSlug: string, fallbackTitle?: string): string {
 // Route to manually save/update a blog post on the server
 app.post('/api/blog/save-post', async (req, res) => {
   try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+    }
     const postData = req.body;
     if (!postData || (!postData.id && !postData.title)) {
       return res.status(400).json({ error: 'Invalid post payload' });
@@ -9831,7 +9791,10 @@ app.get(['/api/blog/categories', '/api/admin/blog/categories'], (_req, res) => {
   });
 });
 
-app.post(['/api/blog/categories', '/api/admin/blog/categories'], (req, res) => {
+app.post(['/api/blog/categories', '/api/admin/blog/categories'], async (req, res) => {
+  if (!await isAuthorizedAdmin(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
   const body = req.body || {};
   const name = String(body.name || '').trim();
   if (!name) return res.status(400).json({ success: false, error: 'Category name is required' });
@@ -9859,7 +9822,10 @@ app.post(['/api/blog/categories', '/api/admin/blog/categories'], (req, res) => {
   return res.json({ success: true, categories: cats });
 });
 
-app.put(['/api/blog/categories/:id', '/api/admin/blog/categories/:id'], (req, res) => {
+app.put(['/api/blog/categories/:id', '/api/admin/blog/categories/:id'], async (req, res) => {
+  if (!await isAuthorizedAdmin(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
   const id = decodeURIComponent(req.params.id);
   const body = req.body || {};
   const name = String(body.name || '').trim();
@@ -9900,7 +9866,10 @@ app.put(['/api/blog/categories/:id', '/api/admin/blog/categories/:id'], (req, re
   return res.json({ success: true, categories: cats });
 });
 
-app.delete(['/api/blog/categories/:id', '/api/admin/blog/categories/:id'], (req, res) => {
+app.delete(['/api/blog/categories/:id', '/api/admin/blog/categories/:id'], async (req, res) => {
+  if (!await isAuthorizedAdmin(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
   const id = decodeURIComponent(req.params.id);
   const reassignTo = String(req.query.reassignTo || 'General News');
   const cats = ensureLocalCategoriesSeeded();
@@ -10215,7 +10184,7 @@ app.post('/api/admin/comments/ai-assist', async (req, res) => {
 
 const COLL_APPS = 'apps';
 const COLL_APP_DOWNLOAD_LOGS = 'app_download_logs';
-const APPSTORE_SYNC_API_KEY = process.env.APPSTORE_SYNC_API_KEY || 'tonygists_appstore_sync_secret_2026';
+const APPSTORE_SYNC_API_KEY = process.env.APPSTORE_SYNC_API_KEY || '';
 
 // Create uploads directory if not exists
 const uploadsDir = path.join(process.cwd(), 'uploads');
@@ -10353,7 +10322,7 @@ function fromFirestoreValue(fVal: any): any {
 // File upload handler
 app.post('/api/upload', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ error: 'Unauthorized administrative upload' });
     }
     const { name, type, content, packageName } = req.body;
@@ -10668,7 +10637,7 @@ async function getAllAppsSeeded(): Promise<any[]> {
 app.get('/api/apps', async (req, res) => {
   try {
     const { search, category, filter, all } = req.query;
-    const showAll = all === 'true' && isAuthorizedAdmin(req);
+    const showAll = all === 'true' && await isAuthorizedAdmin(req);
     const allApps = await d1Database.getAllApps(showAll);
     
     let filtered = allApps.filter(app => {
@@ -10737,7 +10706,7 @@ app.get('/api/apps/trending', async (req, res) => {
 
 app.post('/api/apps/sync', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ error: 'Unauthorized administrative credentials' });
     }
     const success = await syncWithExternalAppStore();
@@ -10778,7 +10747,7 @@ app.get('/api/apps/:id', async (req, res) => {
 
 app.post('/api/apps', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ error: 'Unauthorized administrative credentials' });
     }
     const appData = req.body;
@@ -10794,7 +10763,7 @@ app.post('/api/apps', async (req, res) => {
 
 app.put('/api/apps/:id', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ error: 'Unauthorized administrative credentials' });
     }
     const { id } = req.params;
@@ -10811,7 +10780,7 @@ app.put('/api/apps/:id', async (req, res) => {
 
 app.delete('/api/apps/:id', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ error: 'Unauthorized administrative credentials' });
     }
     const { id } = req.params;
@@ -10839,7 +10808,7 @@ app.delete('/api/apps/:id', async (req, res) => {
 
 app.post('/api/apps/:id/publish', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ error: 'Unauthorized' });
     }
     const { id } = req.params;
@@ -10864,7 +10833,7 @@ app.post('/api/apps/:id/publish', async (req, res) => {
 
 app.post('/api/apps/:id/unpublish', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ error: 'Unauthorized' });
     }
     const { id } = req.params;
@@ -10880,7 +10849,7 @@ app.post('/api/apps/:id/unpublish', async (req, res) => {
 
 app.post('/api/apps/:id/restore', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ error: 'Unauthorized' });
     }
     const { id } = req.params;
@@ -10912,7 +10881,7 @@ app.post('/api/apps/:id/download', async (req, res) => {
 
 app.get('/api/apps-analytics', async (req, res) => {
   try {
-    if (!isAuthorizedAdmin(req)) {
+    if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ error: 'Unauthorized' });
     }
     const allLogs = await d1Database.getDownloadAnalytics();
@@ -11442,6 +11411,9 @@ async function postToTwitter(accessToken: string, text: string) {
 
 // D. Social Syndication Route to auto-post to Facebook, Instagram and Twitter (5 Target Profiles)
 app.post('/api/social/publish', async (req, res) => {
+  if (!(await isAuthorizedAdmin(req))) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
   try {
     const { post, configs = {}, isLiveMode = false } = req.body;
     

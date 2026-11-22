@@ -19,6 +19,11 @@ import {
   mapResendWebhookEvent,
   verifyResendWebhookSignatureWeb
 } from './src/lib/newsletterHelpers';
+import {
+  authorizeAdminRequestWeb,
+  signContinuationTokenWeb,
+  AdminAuthorizationResult
+} from './src/lib/firebaseTokenVerifier';
 
 const WORKER_ADMIN_EMAILS = new Set([
   'tonygists@gmail.com',
@@ -47,54 +52,21 @@ function isSyntheticPlaceholderSubscriber(sub: any): boolean {
   return false;
 }
 
-function decodeJwtPayloadUnsafe(token: string): Record<string, any> | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
-    const jsonStr = atob(padded);
-    return JSON.parse(jsonStr);
-  } catch {
-    return null;
-  }
-}
-
-function getAuthorizedWorkerAdmin(request: Request, env: Env): { isAdmin: boolean; actor: string } {
-  const configuredKey = (env.APPSTORE_SYNC_API_KEY || 'tonygists_appstore_sync_secret_2026').trim();
-  const apiKeyHeader = (request.headers.get('X-AppStore-API-Key') || request.headers.get('x-api-key') || '').trim();
-  if (apiKeyHeader && apiKeyHeader === configuredKey) {
-    return { isAdmin: true, actor: 'api_key_admin' };
-  }
-
-  const adminEmails = new Set(WORKER_ADMIN_EMAILS);
-  if (env.ADMIN_EMAIL) {
-    adminEmails.add(env.ADMIN_EMAIL.trim().toLowerCase());
-  }
-
-  const adminEmailHeader = (request.headers.get('X-Admin-Email') || request.headers.get('x-admin-email') || '').trim().toLowerCase();
-  if (adminEmailHeader && adminEmails.has(adminEmailHeader)) {
-    return { isAdmin: true, actor: adminEmailHeader };
-  }
-
-  const authHeader = (request.headers.get('Authorization') || '').trim();
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (!token || token.includes('unauthorized_token')) return { isAdmin: false, actor: '' };
-    if (token === configuredKey) return { isAdmin: true, actor: 'bearer_api_key_admin' };
-    const payload = decodeJwtPayloadUnsafe(token);
-    if (payload && typeof payload.email === 'string' && adminEmails.has(payload.email.trim().toLowerCase())) {
-      const notExpired = !payload.exp || (Number(payload.exp) * 1000 > Date.now() - 60000);
-      const validAud = !payload.aud || payload.aud === 'tonygists-media-and-tech-aa176';
-      if (notExpired && validAud) return { isAdmin: true, actor: payload.email.trim().toLowerCase() };
+async function getAuthorizedWorkerAdmin(request: Request, env: Env): Promise<AdminAuthorizationResult> {
+  const url = new URL(request.url);
+  return authorizeAdminRequestWeb(
+    (name) => request.headers.get(name),
+    {
+      configuredApiKey: env.APPSTORE_SYNC_API_KEY,
+      extraAdminEmail: env.ADMIN_EMAIL,
+      continuationSecret: env.INTERNAL_CONTINUATION_SECRET || env.APPSTORE_SYNC_API_KEY || env.RESEND_API_KEY,
+      requestPath: url.pathname,
     }
-  }
-
-  return { isAdmin: false, actor: '' };
+  );
 }
 
-function isAuthorizedWorkerAdmin(request: Request, env: Env): boolean {
-  return getAuthorizedWorkerAdmin(request, env).isAdmin;
+async function isAuthorizedWorkerAdmin(request: Request, env: Env): Promise<boolean> {
+  return (await getAuthorizedWorkerAdmin(request, env)).isAdmin;
 }
 import {
   handleWorkerBlogAutomationRoutes,
@@ -117,6 +89,7 @@ export interface Env {
     fetch: (request: Request) => Promise<Response>;
   };
   APPSTORE_SYNC_API_KEY?: string;
+  INTERNAL_CONTINUATION_SECRET?: string;
   ADMIN_EMAIL?: string;
   R2_CUSTOM_DOMAIN?: string;
   RESEND_API_KEY?: string;
@@ -1697,21 +1670,26 @@ async function sendEmailViaResendWorker(
 }
 
 async function triggerContinuationWorker(env: Env, origin: string, path: string): Promise<void> {
-  const configuredKey = (env.APPSTORE_SYNC_API_KEY || 'tonygists_appstore_sync_secret_2026').trim();
+  const configuredKey = (env.APPSTORE_SYNC_API_KEY || '').trim();
+  const contSecret = (env.INTERNAL_CONTINUATION_SECRET || configuredKey || env.RESEND_API_KEY || '').trim();
+  const contToken = contSecret ? await signContinuationTokenWeb(contSecret, path) : '';
   const baseOrigin = (origin && origin.startsWith('http')) ? origin.replace(/\/$/, '') : WORKER_PUBLIC_ORIGIN;
   const candidateUrls = [
     `${baseOrigin}${path}`,
     ...(baseOrigin !== WORKER_PUBLIC_ORIGIN ? [`${WORKER_PUBLIC_ORIGIN}${path}`] : [])
   ];
 
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (configuredKey) headers['X-AppStore-API-Key'] = configuredKey;
+  if (contToken) headers['X-Internal-Continuation'] = contToken;
+
   for (const targetUrl of candidateUrls) {
     try {
       const res = await fetch(targetUrl, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-AppStore-API-Key': configuredKey
-        },
+        headers,
         body: '{}'
       });
       if (res.ok) return;
@@ -2312,14 +2290,35 @@ export default {
       (method !== 'GET' && method !== 'HEAD' && protectedWriteDataCollections.has(dataCollectionSegment))
     );
     const isProtectedHtmlSnippetRoute = path.startsWith('/api/html-snippets') && method !== 'GET' && method !== 'HEAD';
+    const isProtectedBlogWriteRoute =
+      path === '/api/blog/save-post' ||
+      path === '/api/blogger/publish-status' ||
+      path === '/api/blogger/sync' ||
+      ((path === '/api/blog/categories' || path.startsWith('/api/blog/categories/')) && method !== 'GET' && method !== 'HEAD');
+    const isProtectedUploadRoute = path === '/api/upload' && method === 'POST';
 
-    if ((isAdminRoute || isProtectedNewsletterRoute || isProtectedCopyrightRoute || isProtectedDataRoute || isProtectedHtmlSnippetRoute) && !isAuthorizedWorkerAdmin(request, env)) {
+    const workerAdminAuth = (isAdminRoute || isProtectedNewsletterRoute || isProtectedCopyrightRoute || isProtectedDataRoute || isProtectedHtmlSnippetRoute || isProtectedBlogWriteRoute || isProtectedUploadRoute)
+      ? await getAuthorizedWorkerAdmin(request, env)
+      : null;
+
+    if (workerAdminAuth && !workerAdminAuth.isAdmin) {
       const isHtmlDelete = method === 'DELETE' && (path.startsWith('/api/html-snippets') || dataCollectionSegment === 'html_snippets');
       return new Response(JSON.stringify({
         success: false,
         error: isHtmlDelete ? 'You are not authorized to delete this HTML code.' : 'Unauthorized administrator access required.'
       }), {
         status: 401,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+      });
+    }
+
+    if (isProtectedCopyrightRoute && workerAdminAuth && !workerAdminAuth.isSuperAdmin) {
+      return new Response(JSON.stringify({
+        success: false,
+        error: 'Forbidden: Super Admin access is strictly restricted to authorized administrators.',
+        code: 'UNAUTHORIZED_SUPER_ADMIN'
+      }), {
+        status: 403,
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
       });
     }
@@ -3342,7 +3341,7 @@ export default {
         const nowIso = new Date().toISOString();
 
         const isConfirmRoute = path === '/api/newsletter/resubscribe/confirm';
-        const isAdminOverride = !isConfirmRoute && isAuthorizedWorkerAdmin(request, env);
+        const isAdminOverride = !isConfirmRoute && (await isAuthorizedWorkerAdmin(request, env));
 
         if (env.DB && env.DB.prepare) {
           await ensureD1Tables(env.DB);
@@ -5568,7 +5567,8 @@ export default {
           }
           const body = await request.json().catch(() => ({}));
           const reason = String((body as any)?.reason || 'Revoked by authorized Super Admin');
-          const reqEmail = String(request.headers.get('x-admin-email') || (body as any)?.adminEmail || 'tonygists@gmail.com').trim().toLowerCase();
+          const { actor } = await getAuthorizedWorkerAdmin(request, env);
+          const reqEmail = String(actor || 'tonygists@gmail.com').trim().toLowerCase();
           const nowIso = new Date().toISOString();
           const updatedRecord = {
             ...existing,
@@ -5619,7 +5619,8 @@ export default {
             });
           }
           const body = await request.json().catch(() => ({}));
-          const reqEmail = String(request.headers.get('x-admin-email') || (body as any)?.adminEmail || 'tonygists@gmail.com').trim().toLowerCase();
+          const { actor } = await getAuthorizedWorkerAdmin(request, env);
+          const reqEmail = String(actor || 'tonygists@gmail.com').trim().toLowerCase();
           const nowIso = new Date().toISOString();
           const updatedRecord = {
             ...existing,
@@ -5707,7 +5708,8 @@ export default {
             });
           }
           await ensureD1Tables(env.DB);
-          const adminActor = String(request.headers.get('x-admin-email') || 'admin').trim().toLowerCase();
+          const { actor } = await getAuthorizedWorkerAdmin(request, env);
+          const adminActor = String(actor || 'admin').trim().toLowerCase();
           await deleteD1CopyrightRecord(env.DB, rawId, adminActor);
           return new Response(JSON.stringify({ success: true, message: `Record ${rawId} permanently deleted.` }), {
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -6160,7 +6162,7 @@ export default {
             return new Response(JSON.stringify({ success: false, error: 'HTML snippet not found for status toggle.' }), { status: 404, headers: noCacheHeaders });
           }
 
-          const { actor } = getAuthorizedWorkerAdmin(request, env);
+          const { actor } = await getAuthorizedWorkerAdmin(request, env);
           const validation = validateAndBuildHtmlSnippetSave({
             id: targetId,
             payload: body,
@@ -6339,7 +6341,7 @@ export default {
             if (existingRow?.data) {
               try { existingDoc = JSON.parse(existingRow.data); } catch {}
             }
-            const { actor } = getAuthorizedWorkerAdmin(request, env);
+            const { actor } = await getAuthorizedWorkerAdmin(request, env);
             const validation = validateAndBuildHtmlSnippetSave({
               id: targetId,
               payload: body,

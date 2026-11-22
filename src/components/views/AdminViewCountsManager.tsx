@@ -16,6 +16,7 @@ import {
   migratePostsViewCounts,
   MAX_ALLOWED_VIEWS
 } from '../../lib/viewCount';
+import { fetchAdminApi } from '../../lib/db';
 
 interface AdminViewCountsManagerProps {
   posts: BlogPost[];
@@ -53,7 +54,7 @@ export const AdminViewCountsManager: React.FC<AdminViewCountsManagerProps> = ({
 
   const loadViewAnalytics = async () => {
     try {
-      const res = await fetch('/api/admin/analytics/views');
+      const res = await fetchAdminApi('/api/admin/analytics/views');
       if (res.ok) {
         const data = await res.json();
         if (data?.success) {

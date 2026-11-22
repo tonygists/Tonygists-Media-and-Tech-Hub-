@@ -3,6 +3,7 @@ import { Settings, Save, Globe, Shield, Code, Activity, Search, RefreshCw, Uploa
 import { SiteSettings } from '../../../types';
 import { GlobalSocialLinksManager } from '../../admin/GlobalSocialLinksManager';
 import { compressImageFile } from '../../../lib/imageFallback';
+import { fetchAdminApi } from '../../../lib/db';
 
 interface GlobalSettingsAdminSectionProps {
   siteSettings: SiteSettings | null;
@@ -56,14 +57,10 @@ export const GlobalSettingsAdminSection: React.FC<GlobalSettingsAdminSectionProp
 
       let finalUrl = base64Content;
 
-      // 2. Upload to existing /api/upload endpoint if available
+      // 2. Upload to existing /api/upload endpoint with authenticated admin token
       try {
-        const uploadRes = await fetch('/api/upload', {
+        const uploadRes = await fetchAdminApi('/api/upload', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-AppStore-API-Key': 'tonygists_appstore_sync_secret_2026'
-          },
           body: JSON.stringify({
             name: file.name,
             type: file.type || 'image/jpeg',
