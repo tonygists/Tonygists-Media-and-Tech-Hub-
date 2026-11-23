@@ -2317,20 +2317,12 @@ export async function getAdminAuthHeaders(
     try {
       await Promise.race([
         (auth as any).authStateReady().catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 2000))
+        new Promise<void>((resolve) => setTimeout(resolve, 2500))
       ]);
     } catch {}
   }
 
-  let user = auth?.currentUser || null;
-  if (!user && auth) {
-    for (let i = 0; i < 15; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      user = auth.currentUser || null;
-      if (user) break;
-    }
-  }
-
+  const user = auth?.currentUser || null;
   if (user && typeof user.getIdToken === 'function') {
     try {
       const token = await Promise.race<string | null>([
