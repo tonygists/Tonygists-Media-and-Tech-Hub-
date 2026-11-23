@@ -67,17 +67,21 @@ app.use('/api/admin', async (req, res, next) => {
   if (!check.isAdmin) {
     return res.status(401).json({
       success: false,
-      error: 'Unauthorized administrator access required.'
+      error: 'Unauthorized administrator access required.',
+      reason: check.reason || undefined
     });
   }
   (req as any).adminAuth = check;
   return next();
 });
 
-// Permanent 301 Redirect for non-www domain to canonical www.tonygists.name.ng
+// Permanent 301 Redirect for non-www domain to canonical www.tonygists.name.ng (GET/HEAD page routes only; never redirect /api/* or POST/OPTIONS which strips Authorization headers)
 app.use((req, res, next) => {
   const host = (req.headers.host || '').toLowerCase().split(':')[0];
-  if (host === 'tonygists.name.ng') {
+  const isPageNav = req.method === 'GET' || req.method === 'HEAD';
+  const reqPath = req.path || req.originalUrl || '';
+  const isApiOrAsset = reqPath.startsWith('/api/') || reqPath.startsWith('/__/') || reqPath.startsWith('/uploads/') || reqPath.startsWith('/apps/');
+  if (host === 'tonygists.name.ng' && isPageNav && !isApiOrAsset) {
     const canonicalUrl = `https://www.tonygists.name.ng${req.originalUrl}`;
     return res.redirect(301, canonicalUrl);
   }
@@ -12081,7 +12085,10 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+      },
       appType: 'spa',
     });
     viteInstance = vite;

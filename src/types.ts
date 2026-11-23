@@ -1028,6 +1028,7 @@ export interface GenerationJobItem {
   postId?: string;
   postTitle?: string;
   postSlug?: string;
+  category?: string;
   error?: string;
   savedAt?: string;
   lastAttemptAt?: string;
@@ -1072,6 +1073,9 @@ export interface GenerationJob {
   updatedTime: string;
   endTime?: string;
   errorMessage?: string;
+  createdByUid?: string;
+  createdByEmail?: string;
+  createdByRole?: 'super_admin' | 'admin' | 'user' | string;
   settings?: GenerationJobSettings;
   saveAsDraft?: boolean;
   items: GenerationJobItem[];

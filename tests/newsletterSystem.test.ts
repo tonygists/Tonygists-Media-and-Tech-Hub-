@@ -330,6 +330,7 @@ async function runTests() {
       DB: db,
       R2_BUCKET: {} as any,
       APPSTORE_SYNC_API_KEY: ADMIN_KEY,
+      INTERNAL_CONTINUATION_SECRET: 'test_cont_' + Buffer.from(String(Date.now())).toString('hex') + '_' + Math.random().toString(36).slice(2),
       ADMIN_EMAIL: 'tonygists@gmail.com',
       RESEND_API_KEY: 're_test_mock_key',
       RESEND_WEBHOOK_SECRET: WEBHOOK_SECRET,

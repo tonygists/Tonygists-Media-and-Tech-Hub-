@@ -29,6 +29,15 @@ import {
 } from './blogDeduplicationCore';
 import { generateSeoSlug } from './postTitleGenerator';
 import { BlogCategory, Comment, CommentModerationSettings, GenerationJob, GenerationJobSettings } from '../types';
+import {
+  AdminAuthorizationResult,
+  authorizeAdminRequestWeb,
+  deriveContinuationSecret,
+  FIREBASE_PROJECT_ID,
+  logAdminAuthFailureSafe,
+  resolveAdminRoleForEmail,
+  signContinuationTokenWeb,
+} from './firebaseTokenVerifier';
 
 export interface WorkerAutomationEnv {
   DB?: any;
@@ -41,10 +50,15 @@ export interface WorkerAutomationEnv {
   };
   GEMINI_API_KEY?: string;
   ADMIN_EMAIL?: string;
+  FIREBASE_PROJECT_ID?: string;
+  APPSTORE_SYNC_API_KEY?: string;
+  INTERNAL_CONTINUATION_SECRET?: string;
+  RESEND_API_KEY?: string;
 }
 
 const VIEW_COOLDOWN_MS = 15 * 60 * 1000;
 const MAX_ALLOWED_VIEWS = 1_000_000_000;
+const WORKER_BATCH_CHUNK_SIZE = 3;
 const edgeViewCooldown = new Map<string, number>();
 
 export async function ensureAutomationTables(db: any): Promise<void> {
@@ -304,6 +318,124 @@ async function saveD1Job(db: any, job: GenerationJob): Promise<void> {
   }
 }
 
+function escapeXmlText(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function buildEditorialCoverSvg(category: string, title: string): string {
+  const safeCat = escapeXmlText(category || 'Technology').slice(0, 32).toUpperCase();
+  const words = String(title || 'TonyGists Editorial Brief').trim().split(/\s+/);
+  const lines: string[] = [];
+  let current = '';
+  for (const w of words) {
+    if ((current + ' ' + w).trim().length > 34 && current) {
+      lines.push(current.trim());
+      current = w;
+      if (lines.length >= 3) break;
+    } else {
+      current = `${current} ${w}`.trim();
+    }
+  }
+  if (current && lines.length < 3) lines.push(current.trim());
+  const titleTspans = lines
+    .map((line, idx) => `<tspan x="80" dy="${idx === 0 ? 0 : 54}">${escapeXmlText(line)}</tspan>`)
+    .join('');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#1e1b4b"/>
+      <stop offset="100%" stop-color="#312e81"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#f43f5e"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <circle cx="1040" cy="110" r="220" fill="#38bdf8" fill-opacity="0.09"/>
+  <circle cx="180" cy="540" r="190" fill="#f43f5e" fill-opacity="0.08"/>
+  <rect x="80" y="88" width="260" height="38" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.45"/>
+  <text x="100" y="113" fill="#38bdf8" font-family="system-ui, -apple-system, sans-serif" font-size="16" font-weight="700" letter-spacing="2">${safeCat}</text>
+  <text x="80" y="235" fill="#f8fafc" font-family="system-ui, -apple-system, sans-serif" font-size="44" font-weight="800">${titleTspans}</text>
+  <rect x="80" y="455" width="180" height="5" rx="2.5" fill="url(#accent)"/>
+  <text x="80" y="518" fill="#cbd5e1" font-family="system-ui, -apple-system, sans-serif" font-size="22" font-weight="600">TonyGists Media &amp; Tech Hub</text>
+  <text x="80" y="548" fill="#94a3b8" font-family="system-ui, -apple-system, sans-serif" font-size="16">https://tonygists.name.ng</text>
+</svg>`;
+}
+
+async function persistBlogCoverToR2(
+  env: WorkerAutomationEnv,
+  category: string,
+  title: string,
+  slug: string,
+  fallbackUrl: string
+): Promise<{ imageUrl: string; r2ObjectKey?: string }> {
+  if (!env.R2_BUCKET || typeof env.R2_BUCKET.put !== 'function') {
+    return { imageUrl: fallbackUrl };
+  }
+
+  const safeSlug = String(slug || 'article')
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 72) || 'article';
+
+  try {
+    if (fallbackUrl && /^https?:\/\//i.test(fallbackUrl)) {
+      const imgRes = await fetch(fallbackUrl, {
+        signal: typeof AbortSignal !== 'undefined' && (AbortSignal as any).timeout ? AbortSignal.timeout(3000) : undefined,
+      }).catch(() => null);
+
+      const contentType = imgRes?.headers?.get('content-type')?.toLowerCase() || '';
+      if (imgRes && imgRes.ok && contentType.startsWith('image/')) {
+        const bytes = await imgRes.arrayBuffer();
+        if (bytes.byteLength > 0 && bytes.byteLength <= 5 * 1024 * 1024) {
+          const ext = contentType.includes('png')
+            ? 'png'
+            : contentType.includes('webp')
+              ? 'webp'
+              : contentType.includes('svg')
+                ? 'svg'
+                : 'jpg';
+          const objectKey = `uploads/blog/${safeSlug}-${Date.now().toString(36)}.${ext}`;
+          await env.R2_BUCKET.put(objectKey, bytes, {
+            httpMetadata: {
+              contentType,
+              cacheControl: 'public, max-age=31536000',
+            },
+          });
+          return { imageUrl: `/${objectKey}`, r2ObjectKey: objectKey };
+        }
+      }
+    }
+  } catch {
+    // Fall back to deterministic editorial SVG stored in R2
+  }
+
+  try {
+    const svg = buildEditorialCoverSvg(category, title);
+    const objectKey = `uploads/blog/${safeSlug}-${Date.now().toString(36)}.svg`;
+    await env.R2_BUCKET.put(objectKey, svg, {
+      httpMetadata: {
+        contentType: 'image/svg+xml; charset=utf-8',
+        cacheControl: 'public, max-age=31536000',
+      },
+    });
+    return { imageUrl: `/${objectKey}`, r2ObjectKey: objectKey };
+  } catch (e) {
+    console.warn('[Worker R2 Blog Cover Fallback Warning]:', e);
+    return { imageUrl: fallbackUrl };
+  }
+}
+
 async function generateOneDraftInWorker(
   topic: string,
   settings: Partial<GenerationJobSettings>,
@@ -347,6 +479,8 @@ async function generateOneDraftInWorker(
   const id = `post_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const nowIso = new Date().toISOString();
   const isDraft = settings.saveAsDraft !== false;
+  const fallbackImg = article.featuredImage || getSmartCategoryFeaturedImage(article.category, article.title);
+  const r2Cover = await persistBlogCoverToR2(env, article.category, article.title, slug, fallbackImg);
 
   const fullPost = {
     id,
@@ -359,8 +493,9 @@ async function generateOneDraftInWorker(
     tags: article.tags,
     authorName: 'Tony Odijie',
     authorEmail: 'tonygiststv@tonygistsmail.name.ng',
-    imageUrl: article.featuredImage || getSmartCategoryFeaturedImage(article.category, article.title),
-    featuredImage: article.featuredImage || getSmartCategoryFeaturedImage(article.category, article.title),
+    imageUrl: r2Cover.imageUrl,
+    featuredImage: r2Cover.imageUrl,
+    ...(r2Cover.r2ObjectKey ? { r2ObjectKey: r2Cover.r2ObjectKey } : {}),
     publishedAt: nowIso,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -389,10 +524,16 @@ async function generateOneDraftInWorker(
   return fullPost;
 }
 
-async function runWorkerGenerationJob(job: GenerationJob, env: WorkerAutomationEnv): Promise<void> {
+async function processWorkerGenerationJobChunk(
+  job: GenerationJob,
+  env: WorkerAutomationEnv,
+  maxItemsPerChunk: number = WORKER_BATCH_CHUNK_SIZE,
+  origin?: string
+): Promise<void> {
   if (!env.DB) return;
   const existingPosts = await getAllD1Posts(env.DB);
   const categories = await seedDefaultCategoriesIfEmpty(env.DB);
+  let processedInChunk = 0;
 
   for (let i = 0; i < job.items.length; i++) {
     // Reload job status in case admin cancelled it
@@ -407,6 +548,10 @@ async function runWorkerGenerationJob(job: GenerationJob, env: WorkerAutomationE
     const item = job.items[i];
     if (item.status === 'completed' || item.status === 'skipped') continue;
 
+    if (processedInChunk >= maxItemsPerChunk) {
+      break;
+    }
+
     job.current = item.index;
     job.currentTitle = item.topic;
     job.currentStatus = 'generating';
@@ -416,12 +561,18 @@ async function runWorkerGenerationJob(job: GenerationJob, env: WorkerAutomationE
     await saveD1Job(env.DB, job);
 
     try {
-      const savedPost = await generateOneDraftInWorker(item.topic, job.settings || { count: job.total, saveAsDraft: true }, env, existingPosts, categories);
+      const savedPost = await generateOneDraftInWorker(
+        item.topic,
+        job.settings || { count: job.total, saveAsDraft: true },
+        env,
+        existingPosts,
+        categories
+      );
       item.status = 'completed';
       item.postId = savedPost.id;
       item.postTitle = savedPost.title;
       item.postSlug = savedPost.slug;
-      (item as any).category = savedPost.category;
+      item.category = savedPost.category;
       item.savedAt = new Date().toISOString();
       job.completed++;
       job.logs.push({
@@ -443,11 +594,53 @@ async function runWorkerGenerationJob(job: GenerationJob, env: WorkerAutomationE
         itemIndex: item.index,
       });
     }
+    processedInChunk++;
     job.updatedTime = new Date().toISOString();
     await saveD1Job(env.DB, job);
   }
 
-  if (job.status === 'running') {
+  const hasRemainingPending = job.items.some((it) => it.status === 'pending');
+
+  if (job.status === 'running' && hasRemainingPending) {
+    if (env.BLOG_QUEUE && typeof env.BLOG_QUEUE.send === 'function') {
+      try {
+        await env.BLOG_QUEUE.send({ type: 'blog_job_continue', jobId: job.jobId });
+        return;
+      } catch (qErr) {
+        console.warn('[Worker Queue Send Fallback]:', qErr);
+      }
+    }
+
+    const contSecret = deriveContinuationSecret(env);
+    if (contSecret && origin && /^https?:\/\//i.test(origin)) {
+      const continuePath = `/api/admin/blog/jobs/${encodeURIComponent(job.jobId)}/continue`;
+      try {
+        const contToken = await signContinuationTokenWeb(contSecret, continuePath);
+        const contRes = await fetch(`${origin}${continuePath}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-continuation': contToken,
+          },
+          body: JSON.stringify({ jobId: job.jobId }),
+        });
+        if (contRes.ok) {
+          return;
+        }
+        console.warn(`[Worker Continuation] ${continuePath} returned HTTP ${contRes.status}; falling back to inline chunk execution.`);
+      } catch {
+        // Fallback inline continuation when self-fetch isn't available (e.g. unit tests)
+      }
+    } else if (!contSecret && origin && /^https?:\/\//i.test(origin)) {
+      console.warn('[Worker Continuation] INTERNAL_CONTINUATION_SECRET is not configured; continuing remaining items inline.');
+    }
+
+    // Fallback: continue remaining items inline when queue/self-fetch isn't reachable
+    await processWorkerGenerationJobChunk(job, env, job.items.length, undefined);
+    return;
+  }
+
+  if (job.status === 'running' && !hasRemainingPending) {
     job.status = job.completed > 0 ? 'completed' : 'failed';
     job.currentStatus = 'completed';
     job.endTime = new Date().toISOString();
@@ -484,11 +677,44 @@ export async function runScheduledMaintenance(env: WorkerAutomationEnv): Promise
   }
 }
 
+async function resolveBlogAutomationAdmin(
+  request: Request,
+  env: WorkerAutomationEnv,
+  url: URL,
+  providedAuth?: AdminAuthorizationResult
+): Promise<AdminAuthorizationResult> {
+  if (providedAuth) return providedAuth;
+  return authorizeAdminRequestWeb((name) => request.headers.get(name), {
+    configuredApiKey: env.APPSTORE_SYNC_API_KEY,
+    extraAdminEmail: env.ADMIN_EMAIL,
+    projectId: env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID,
+    continuationSecret: deriveContinuationSecret(env),
+    requestPath: url.pathname,
+  });
+}
+
+function isJobAccessibleByAdmin(job: GenerationJob, auth: AdminAuthorizationResult): boolean {
+  if (auth.isSuperAdmin || auth.authMethod === 'api_key' || auth.authMethod === 'internal_continuation') {
+    return true;
+  }
+  if (!job.createdByEmail && !job.createdByUid) {
+    return true;
+  }
+  if (job.createdByUid && auth.uid && job.createdByUid === auth.uid) {
+    return true;
+  }
+  if (job.createdByEmail && auth.actor && job.createdByEmail.toLowerCase() === auth.actor.toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
 export async function handleWorkerBlogAutomationRoutes(
   request: Request,
   env: WorkerAutomationEnv,
   corsHeaders: Record<string, string>,
-  ctx?: { waitUntil?: (p: Promise<any>) => void }
+  ctx?: { waitUntil?: (p: Promise<any>) => void },
+  providedAuth?: AdminAuthorizationResult
 ): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -496,6 +722,55 @@ export async function handleWorkerBlogAutomationRoutes(
 
   if (!env.DB || !env.DB.prepare) {
     return null;
+  }
+
+  // Defense-in-depth authorization guard for all protected blog automation endpoints
+  const isProtectedAutomationRoute =
+    path.startsWith('/api/admin/') ||
+    path === '/api/blog/save-post' ||
+    ((path === '/api/blog/categories' || path.startsWith('/api/blog/categories/')) &&
+      method !== 'GET' &&
+      method !== 'HEAD');
+
+  let adminAuth: AdminAuthorizationResult | undefined = providedAuth;
+  if (isProtectedAutomationRoute) {
+    adminAuth = await resolveBlogAutomationAdmin(request, env, url, providedAuth);
+    if (!adminAuth.isAdmin) {
+      logAdminAuthFailureSafe('cloudflare-blog-automation', method, path, adminAuth, {
+        projectId: env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID,
+        hasAuthHeader: Boolean(request.headers.get('authorization')),
+      });
+      return jsonResp(
+        {
+          success: false,
+          error: 'Unauthorized administrator access required.',
+          code: adminAuth.code,
+          reason: adminAuth.reason,
+        },
+        corsHeaders,
+        401
+      );
+    }
+  }
+
+  // ===========================================================================
+  // 0. PUBLIC BLOG POSTS READ ENDPOINTS (D1 AUTHORITATIVE)
+  // ===========================================================================
+  if (path === '/api/blog/posts' && method === 'GET') {
+    const posts = (await getAllD1Posts(env.DB)).filter((p) => p && p.status !== 'deleted');
+    return jsonResp({ success: true, posts }, corsHeaders);
+  }
+
+  if (path.startsWith('/api/blog/posts/') && method === 'GET') {
+    const slugOrId = decodeURIComponent(path.replace(/^\/api\/blog\/posts\//, '').split('/')[0] || '').trim();
+    const posts = (await getAllD1Posts(env.DB)).filter((p) => p && p.status !== 'deleted');
+    const matched = posts.find(
+      (p) => p.slug === slugOrId || p.id === slugOrId || p.bloggerId === slugOrId
+    );
+    if (!matched) {
+      return jsonResp({ success: false, error: 'Post not found' }, corsHeaders, 404);
+    }
+    return jsonResp({ success: true, post: matched }, corsHeaders);
   }
 
   // ===========================================================================
@@ -698,6 +973,9 @@ export async function handleWorkerBlogAutomationRoutes(
       currentStatus: 'generating',
       startTime: nowIso,
       updatedTime: nowIso,
+      createdByUid: adminAuth?.uid,
+      createdByEmail: adminAuth?.actor || env.ADMIN_EMAIL || 'tonygists@gmail.com',
+      createdByRole: adminAuth?.role || 'admin',
       settings,
       saveAsDraft: settings.saveAsDraft,
       items: topicPool.map((t, idx) => ({
@@ -718,19 +996,26 @@ export async function handleWorkerBlogAutomationRoutes(
 
     await saveD1Job(env.DB, job);
     if (ctx && typeof ctx.waitUntil === 'function') {
-      ctx.waitUntil(runWorkerGenerationJob(job, env));
+      ctx.waitUntil(processWorkerGenerationJobChunk(job, env, WORKER_BATCH_CHUNK_SIZE, url.origin));
     } else {
-      // Fallback inline processing for smaller batches when waitUntil is absent
-      await runWorkerGenerationJob(job, env);
+      await processWorkerGenerationJobChunk(job, env, job.items.length, undefined);
     }
     return jsonResp({ success: true, job }, corsHeaders);
   }
 
   if (path === '/api/admin/blog/jobs/active' && method === 'GET') {
     await ensureAutomationTables(env.DB);
-    const res = await env.DB.prepare('SELECT data FROM blog_generation_jobs ORDER BY start_time DESC LIMIT 1').first().catch(() => null);
-    const job = res?.data ? safeJsonParse<GenerationJob | null>(res.data, null) : null;
-    return jsonResp({ success: true, job }, corsHeaders);
+    const res = await env.DB.prepare('SELECT data FROM blog_generation_jobs ORDER BY start_time DESC LIMIT 10').all().catch(() => ({ results: [] }));
+    const rows = res?.results || [];
+    let matchedJob: GenerationJob | null = null;
+    for (const r of rows) {
+      const candidate = r?.data ? safeJsonParse<GenerationJob | null>(r.data, null) : null;
+      if (candidate && (!adminAuth || isJobAccessibleByAdmin(candidate, adminAuth))) {
+        matchedJob = candidate;
+        break;
+      }
+    }
+    return jsonResp({ success: true, job: matchedJob }, corsHeaders);
   }
 
   if (path.startsWith('/api/admin/blog/jobs/')) {
@@ -742,6 +1027,18 @@ export async function handleWorkerBlogAutomationRoutes(
     const job = row?.data ? safeJsonParse<GenerationJob | null>(row.data, null) : null;
     if (!job) return jsonResp({ success: false, error: 'Job not found' }, corsHeaders, 404);
 
+    if (adminAuth && !isJobAccessibleByAdmin(job, adminAuth)) {
+      return jsonResp(
+        {
+          success: false,
+          error: 'Forbidden: you do not have permission to manage another administrator job.',
+          code: 'JOB_OWNERSHIP_REQUIRED',
+        },
+        corsHeaders,
+        403
+      );
+    }
+
     if (!action && method === 'GET') {
       return jsonResp({ success: true, job }, corsHeaders);
     }
@@ -751,6 +1048,30 @@ export async function handleWorkerBlogAutomationRoutes(
       job.updatedTime = new Date().toISOString();
       job.logs.push({ id: `log_cancel_${Date.now()}`, timestamp: job.updatedTime, message: 'Cancelled by administrator.', type: 'warn' });
       await saveD1Job(env.DB, job);
+      return jsonResp({ success: true, job }, corsHeaders);
+    }
+    if (action === 'continue' && method === 'POST') {
+      if (job.status !== 'running') {
+        return jsonResp({ success: true, job, skipped: true }, corsHeaders);
+      }
+      if (
+        adminAuth?.authMethod === 'internal_continuation' &&
+        job.createdByEmail &&
+        resolveAdminRoleForEmail(job.createdByEmail, env.ADMIN_EMAIL) === 'user' &&
+        job.createdByRole !== 'super_admin' &&
+        job.createdByRole !== 'admin'
+      ) {
+        return jsonResp(
+          { success: false, error: 'Job owner is no longer an authorized administrator.', code: 'AUTH_NOT_ALLOWLISTED' },
+          corsHeaders,
+          403
+        );
+      }
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(processWorkerGenerationJobChunk(job, env, WORKER_BATCH_CHUNK_SIZE, url.origin));
+      } else {
+        await processWorkerGenerationJobChunk(job, env, WORKER_BATCH_CHUNK_SIZE, undefined);
+      }
       return jsonResp({ success: true, job }, corsHeaders);
     }
     if ((action === 'resume' || action === 'retry-failed') && method === 'POST') {
@@ -764,9 +1085,9 @@ export async function handleWorkerBlogAutomationRoutes(
       job.updatedTime = new Date().toISOString();
       await saveD1Job(env.DB, job);
       if (ctx && typeof ctx.waitUntil === 'function') {
-        ctx.waitUntil(runWorkerGenerationJob(job, env));
+        ctx.waitUntil(processWorkerGenerationJobChunk(job, env, WORKER_BATCH_CHUNK_SIZE, url.origin));
       } else {
-        await runWorkerGenerationJob(job, env);
+        await processWorkerGenerationJobChunk(job, env, job.items.length, undefined);
       }
       return jsonResp({ success: true, job }, corsHeaders);
     }
@@ -1069,7 +1390,7 @@ export async function handleWorkerBlogAutomationRoutes(
       ? genuineViews
       : Math.min(MAX_ALLOWED_VIEWS, Math.max(0, Math.floor(Number(body.viewCount ?? 0))));
     const reason = String(body.reason || (isReset ? 'Reset displayed count to verified genuine analytics baseline' : 'Verified historical analytics correction')).trim();
-    const adminEmail = String(body.adminEmail || env.ADMIN_EMAIL || 'admin@tonygists.name.ng');
+    const adminEmail = String(adminAuth?.actor || env.ADMIN_EMAIL || 'tonygists@gmail.com');
     const nowIso = new Date().toISOString();
 
     if (matched) {
@@ -1269,7 +1590,7 @@ export async function handleWorkerBlogAutomationRoutes(
       commentId,
       postId: comment.postId || body.postId || '',
       authorName: String(body.authorName || 'Tony Odijie (Admin)'),
-      authorEmail: String(body.authorEmail || env.ADMIN_EMAIL || 'tonygists@gmail.com'),
+      authorEmail: String(adminAuth?.actor || env.ADMIN_EMAIL || 'tonygists@gmail.com'),
       isAdminReply: true,
       isAiDrafted: Boolean(body.isAiDrafted),
       content,

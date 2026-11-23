@@ -10,6 +10,9 @@ import { BACKUP_SUBSCRIBERS_SNAPSHOT, BACKUP_UNSUBSCRIBED_EMAILS } from '../../s
 import { validateAndBuildHtmlSnippetSave } from '../../src/lib/htmlSnippetStore';
 import {
   authorizeAdminRequestWeb,
+  deriveContinuationSecret,
+  FIREBASE_PROJECT_ID,
+  logAdminAuthFailureSafe,
   signContinuationTokenWeb,
   AdminAuthorizationResult
 } from '../../src/lib/firebaseTokenVerifier';
@@ -50,7 +53,8 @@ async function getAuthorizedPagesAdmin(request: Request, env: Env): Promise<Admi
     {
       configuredApiKey: env.APPSTORE_SYNC_API_KEY,
       extraAdminEmail: env.ADMIN_EMAIL,
-      continuationSecret: env.INTERNAL_CONTINUATION_SECRET || env.APPSTORE_SYNC_API_KEY || env.RESEND_API_KEY,
+      projectId: env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID,
+      continuationSecret: deriveContinuationSecret(env),
       requestPath: url.pathname,
     }
   );
@@ -66,6 +70,7 @@ interface Env {
   AI?: any;
   BLOG_QUEUE?: any;
   GEMINI_API_KEY?: string;
+  FIREBASE_PROJECT_ID?: string;
   APPSTORE_SYNC_API_KEY?: string;
   INTERNAL_CONTINUATION_SECRET?: string;
   ADMIN_EMAIL?: string;
@@ -1775,9 +1780,12 @@ async function sendEmailViaResendPages(
 }
 
 async function triggerContinuationPages(env: Env, origin: string, path: string): Promise<void> {
-  const configuredKey = (env.APPSTORE_SYNC_API_KEY || '').trim();
-  const contSecret = (env.INTERNAL_CONTINUATION_SECRET || configuredKey || env.RESEND_API_KEY || '').trim();
-  const contToken = contSecret ? await signContinuationTokenWeb(contSecret, path) : '';
+  const contSecret = deriveContinuationSecret(env);
+  if (!contSecret) {
+    console.warn(`[Continuation] INTERNAL_CONTINUATION_SECRET is not configured; skipping remote continuation for ${path}`);
+    return;
+  }
+  const contToken = await signContinuationTokenWeb(contSecret, path);
   const baseOrigin = (origin && origin.startsWith('http')) ? origin.replace(/\/$/, '') : PAGES_PUBLIC_ORIGIN;
   const candidateUrls = [
     `${baseOrigin}${path}`,
@@ -1786,9 +1794,8 @@ async function triggerContinuationPages(env: Env, origin: string, path: string):
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Internal-Continuation': contToken,
   };
-  if (configuredKey) headers['X-AppStore-API-Key'] = configuredKey;
-  if (contToken) headers['X-Internal-Continuation'] = contToken;
 
   for (const targetUrl of candidateUrls) {
     try {
@@ -1798,6 +1805,7 @@ async function triggerContinuationPages(env: Env, origin: string, path: string):
         body: '{}'
       });
       if (res.ok) return;
+      console.warn(`[Continuation] ${targetUrl} returned HTTP ${res.status}`);
     } catch {}
   }
 }
@@ -2429,7 +2437,16 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     : null;
 
   if (pagesAdminAuth && !pagesAdminAuth.isAdmin) {
-    return new Response(JSON.stringify({ success: false, error: 'Unauthorized administrator access required.' }), {
+    logAdminAuthFailureSafe('cloudflare-pages-functions', method, path, pagesAdminAuth, {
+      projectId: env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID,
+      hasAuthHeader: Boolean(request.headers.get('authorization')),
+    });
+    return new Response(JSON.stringify({
+      success: false,
+      error: 'Unauthorized administrator access required.',
+      code: pagesAdminAuth.code,
+      reason: pagesAdminAuth.reason,
+    }), {
       status: 401,
       headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
     });
@@ -2466,6 +2483,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       databaseId: 'c5266635-b0e9-47bf-b422-e3b1326e0eb9',
       d1Configured: Boolean(env.DB),
       r2Configured: Boolean(env.R2_BUCKET),
+      continuationSecretConfigured: Boolean(deriveContinuationSecret(env)),
       subscribersCount: liveSubsCount,
       copyrightCount: liveCopyrightCount,
       timestamp: new Date().toISOString()
@@ -2475,7 +2493,13 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
   }
 
   // AI Blog Automation, Category Management, Genuine View Analytics & Comment Moderation Routes
-  const automationResponse = await handleWorkerBlogAutomationRoutes(request, env as any, corsHeaders, context);
+  const automationResponse = await handleWorkerBlogAutomationRoutes(
+    request,
+    env as any,
+    corsHeaders,
+    context,
+    pagesAdminAuth || undefined
+  );
   if (automationResponse) {
     return automationResponse;
   }
@@ -2585,6 +2609,10 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           hydratedFromBackupCount: hydratedCr.hydratedCount,
           pdfFilesFound,
           authoritativeBackupCount: AUTHORITATIVE_COPYRIGHT_RECORDS.length
+        },
+        security: {
+          firebaseProjectId: env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID,
+          continuationSecretConfigured: Boolean(deriveContinuationSecret(env))
         },
         timestamp: new Date().toISOString()
       }), {

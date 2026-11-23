@@ -24,6 +24,7 @@ import fs from 'fs';
 export interface CloudflareConfig {
   accountId: string;
   apiToken: string;
+  d1ApiToken: string;
   d1DatabaseId: string;
   r2BucketName: string;
   r2AccessKeyId: string;
@@ -34,7 +35,8 @@ export interface CloudflareConfig {
 
 export function getCloudflareConfig(): CloudflareConfig {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.R2_ACCOUNT_ID || '819aea26e95319aae7d7a5599015350e';
-  const apiToken = process.env.CLOUDFLARES3_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN || process.env.CLOUDFLARE_D1_TOKEN || '';
+  const d1ApiToken = process.env.CLOUDFLARE_D1_TOKEN || process.env.CLOUDFLARE_API_TOKEN || '';
+  const apiToken = d1ApiToken || process.env.CLOUDFLARES3_API_TOKEN || '';
   const d1DatabaseId = process.env.CLOUDFLARE_D1_DATABASE_ID || process.env.D1_DATABASE_ID || 'c5266635-b0e9-47bf-b422-e3b1326e0eb9';
   const r2BucketName = process.env.R2_BUCKET_NAME || 'tonygists-copyright';
   const r2AccessKeyId = process.env.R2_ACCESS_KEY_ID || process.env.ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID || '';
@@ -45,6 +47,7 @@ export function getCloudflareConfig(): CloudflareConfig {
   return {
     accountId,
     apiToken,
+    d1ApiToken,
     d1DatabaseId,
     r2BucketName,
     r2AccessKeyId,
@@ -214,10 +217,19 @@ export class CloudflareD1Database {
   private memoryTables: Map<string, Map<string, any>> = new Map();
   private isInitialized = false;
   public d1RestDisabled = false;
+  private loggedLocalFallback = false;
 
   constructor() {
     this.config = getCloudflareConfig();
     this.initTables();
+  }
+
+  private disableD1RestOnce() {
+    this.d1RestDisabled = true;
+    if (!this.loggedLocalFallback) {
+      this.loggedLocalFallback = true;
+      console.info('[Cloudflare D1] Remote D1 REST sync inactive; operating in local authoritative store mode.');
+    }
   }
 
   private initTables() {
@@ -233,22 +245,21 @@ export class CloudflareD1Database {
    * Execute parameterized SQL query against Cloudflare D1
    */
   async executeSql<T = any>(sql: string, params: any[] = []): Promise<D1QueryResult<T>> {
-    // If Cloudflare API Token and D1 Database ID are configured, query Cloudflare D1 HTTP API directly
-    if (!this.d1RestDisabled && this.config.apiToken && this.config.d1DatabaseId && this.config.accountId) {
+    // If Cloudflare D1 API Token and D1 Database ID are configured, query Cloudflare D1 HTTP API directly
+    if (!this.d1RestDisabled && this.config.d1ApiToken && this.config.d1DatabaseId && this.config.accountId) {
       try {
         const url = `https://api.cloudflare.com/client/v4/accounts/${this.config.accountId}/d1/database/${this.config.d1DatabaseId}/query`;
         const res = await fetch(url, {
           method: 'POST',
           headers: {
-            'Authorization': `Bearer ${this.config.apiToken}`,
+            'Authorization': `Bearer ${this.config.d1ApiToken}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({ sql, params })
         });
         const data: any = await res.json().catch(() => ({}));
-        if (res.status === 401 || res.status === 403 || data?.errors?.[0]?.code === 10000 || /authentication error/i.test(data?.errors?.[0]?.message || '')) {
-          this.d1RestDisabled = true;
-          console.warn(`[Cloudflare D1 REST disabled due to authentication error, operating in local authoritative store mode]`);
+        if (res.status === 401 || res.status === 403 || data?.errors?.[0]?.code === 10000 || /authentication/i.test(data?.errors?.[0]?.message || '')) {
+          this.disableD1RestOnce();
         } else if (data.success && data.result && data.result[0]) {
           return {
             results: data.result[0].results || [],
@@ -258,9 +269,10 @@ export class CloudflareD1Database {
         }
       } catch (err: any) {
         if (/auth/i.test(err?.message || '')) {
-          this.d1RestDisabled = true;
+          this.disableD1RestOnce();
+        } else {
+          console.warn(`[Cloudflare D1 REST] Query warning:`, err?.message);
         }
-        console.warn(`[Cloudflare D1 REST] Query exception:`, err?.message);
       }
     }
 
@@ -516,13 +528,13 @@ export class CloudflareD1Database {
     const nowIso = new Date().toISOString();
     const payload = { ...data, id: docId, updatedAt: data?.updatedAt || nowIso };
 
-    if (!this.d1RestDisabled && this.config.apiToken && this.config.d1DatabaseId && this.config.accountId) {
+    if (!this.d1RestDisabled && this.config.d1ApiToken && this.config.d1DatabaseId && this.config.accountId) {
       try {
         const url = `https://api.cloudflare.com/client/v4/accounts/${this.config.accountId}/d1/database/${this.config.d1DatabaseId}/query`;
         const res = await fetch(url, {
           method: 'POST',
           headers: {
-            'Authorization': `Bearer ${this.config.apiToken}`,
+            'Authorization': `Bearer ${this.config.d1ApiToken}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
@@ -531,15 +543,14 @@ export class CloudflareD1Database {
           })
         });
         const apiRes: any = await res.json().catch(() => ({}));
-        if (res.status === 401 || res.status === 403 || apiRes?.errors?.[0]?.code === 10000 || /authentication error/i.test(apiRes?.errors?.[0]?.message || '')) {
-          this.d1RestDisabled = true;
-          console.warn(`[Cloudflare D1 REST disabled due to authentication error, operating in local authoritative store mode]`);
+        if (res.status === 401 || res.status === 403 || apiRes?.errors?.[0]?.code === 10000 || /authentication/i.test(apiRes?.errors?.[0]?.message || '')) {
+          this.disableD1RestOnce();
         } else if (!res.ok || !apiRes.success) {
           throw new Error(apiRes?.errors?.[0]?.message || apiRes?.error || `Cloudflare D1 saveDocument failed (${res.status})`);
         }
       } catch (err: any) {
         if (this.d1RestDisabled || /auth/i.test(err?.message || '')) {
-          this.d1RestDisabled = true;
+          this.disableD1RestOnce();
         } else {
           throw err;
         }
@@ -559,13 +570,13 @@ export class CloudflareD1Database {
     const docsMap = this.memoryTables.get('d1_documents')!;
     const key = `${collectionName}:${docId}`;
 
-    if (!this.d1RestDisabled && this.config.apiToken && this.config.d1DatabaseId && this.config.accountId) {
+    if (!this.d1RestDisabled && this.config.d1ApiToken && this.config.d1DatabaseId && this.config.accountId) {
       try {
         const url = `https://api.cloudflare.com/client/v4/accounts/${this.config.accountId}/d1/database/${this.config.d1DatabaseId}/query`;
         const res = await fetch(url, {
           method: 'POST',
           headers: {
-            'Authorization': `Bearer ${this.config.apiToken}`,
+            'Authorization': `Bearer ${this.config.d1ApiToken}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
@@ -574,15 +585,14 @@ export class CloudflareD1Database {
           })
         });
         const apiRes: any = await res.json().catch(() => ({}));
-        if (res.status === 401 || res.status === 403 || apiRes?.errors?.[0]?.code === 10000 || /authentication error/i.test(apiRes?.errors?.[0]?.message || '')) {
-          this.d1RestDisabled = true;
-          console.warn(`[Cloudflare D1 REST disabled due to authentication error, operating in local authoritative store mode]`);
+        if (res.status === 401 || res.status === 403 || apiRes?.errors?.[0]?.code === 10000 || /authentication/i.test(apiRes?.errors?.[0]?.message || '')) {
+          this.disableD1RestOnce();
         } else if (!res.ok || !apiRes.success) {
           throw new Error(apiRes?.errors?.[0]?.message || apiRes?.error || `Cloudflare D1 deleteDocument failed (${res.status})`);
         }
       } catch (err: any) {
         if (this.d1RestDisabled || /auth/i.test(err?.message || '')) {
-          this.d1RestDisabled = true;
+          this.disableD1RestOnce();
         } else {
           throw err;
         }

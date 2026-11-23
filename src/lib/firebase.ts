@@ -24,8 +24,20 @@ import firebaseConfig from '../../firebase-applet-config.json';
  */
 function getEffectiveFirebaseConfig() {
   const base = { ...firebaseConfig };
-  // Always use official Firebase project authDomain to prevent redirect_uri_mismatch errors
-  base.authDomain = 'tonygists-media-and-tech-aa176.firebaseapp.com';
+  const env = (typeof import.meta !== 'undefined' && (import.meta as any).env) || {};
+  if (env.VITE_FIREBASE_PROJECT_ID) {
+    base.projectId = String(env.VITE_FIREBASE_PROJECT_ID).trim();
+  }
+  if (env.VITE_FIREBASE_API_KEY) {
+    base.apiKey = String(env.VITE_FIREBASE_API_KEY).trim();
+  }
+  if (env.VITE_FIREBASE_APP_ID) {
+    base.appId = String(env.VITE_FIREBASE_APP_ID).trim();
+  }
+  // Always use official Firebase project authDomain unless explicitly overridden
+  base.authDomain = env.VITE_FIREBASE_AUTH_DOMAIN
+    ? String(env.VITE_FIREBASE_AUTH_DOMAIN).trim()
+    : `${base.projectId}.firebaseapp.com`;
   return base;
 }
 
@@ -77,6 +89,38 @@ export function getUserRole(user: User | null): 'super_admin' | 'admin' | 'user'
   if (isUserSuperAdmin(user)) return 'super_admin';
   if (isUserAdmin(user)) return 'admin';
   return 'user';
+}
+
+/**
+ * Inspects both email allowlist and Firebase Auth ID token custom claims
+ * (`super_admin`, `admin`, `role`) for frontend UI state consistency.
+ */
+export async function isUserAuthorizedAdminWithClaims(
+  user: User | null
+): Promise<{ isAdmin: boolean; isSuperAdmin: boolean; role: 'super_admin' | 'admin' | 'user' }> {
+  if (!user) return { isAdmin: false, isSuperAdmin: false, role: 'user' };
+  const baseRole = getUserRole(user);
+  if (baseRole === 'super_admin') {
+    return { isAdmin: true, isSuperAdmin: true, role: 'super_admin' };
+  }
+  try {
+    const tokenResult = await user.getIdTokenResult();
+    const claims = tokenResult?.claims || {};
+    const claimRole = typeof claims.role === 'string' ? claims.role.toLowerCase().trim() : '';
+    if (claims.super_admin === true || claimRole === 'super_admin') {
+      return { isAdmin: true, isSuperAdmin: true, role: 'super_admin' };
+    }
+    if (baseRole === 'admin' || claims.admin === true || claimRole === 'admin') {
+      return { isAdmin: true, isSuperAdmin: false, role: 'admin' };
+    }
+  } catch {
+    // Fallback to email allowlist role if token claims fetch fails
+  }
+  return {
+    isAdmin: baseRole === 'admin',
+    isSuperAdmin: false,
+    role: baseRole,
+  };
 }
 
 /**

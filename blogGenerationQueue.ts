@@ -205,48 +205,31 @@ export function generateSeoSlug(title: string, existingSlugs?: (string | undefin
   return slug;
 }
 
-// Read Firebase Firestore Config
-function getFirestoreConfig(): { projectId: string; dbId: string; apiKey: string } | null {
+// Fetch post template from Cloudflare D1 site_settings or local backup (Zero Firestore)
+async function fetchPostTemplateFromD1(): Promise<string> {
   try {
-    const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(configPath)) {
-      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      return {
-        projectId: config.projectId,
-        dbId: config.firestoreDatabaseId || '(default)',
-        apiKey: config.apiKey || ''
-      };
+    const doc = await d1Database.getDocument('site_settings', 'main').catch(() => null);
+    if (doc && typeof doc.postTemplate === 'string') {
+      return doc.postTemplate;
     }
-  } catch (e) {
-    console.warn('[Firestore Config] Error reading config:', e);
-  }
-  return null;
-}
-
-// Fetch post template from Firestore REST
-async function fetchPostTemplateREST(): Promise<string> {
-  try {
-    const config = getFirestoreConfig();
-    if (!config) return '';
-    const baseUrl = `https://firestore.googleapis.com/v1/projects/${config.projectId}/databases/${config.dbId}/documents/site_settings/main`;
-    const url = config.apiKey ? `${baseUrl}?key=${config.apiKey}` : baseUrl;
-    const res = await fetch(url, { signal: AbortSignal.timeout(5000) }).catch(() => null);
-    if (!res || !res.ok) {
-      return '';
-    }
-    const data: any = await res.json();
-    const fields = data.fields || {};
-    if (fields.postTemplate && 'stringValue' in fields.postTemplate) {
-      return fields.postTemplate.stringValue;
+    const localSettingsPath = path.join(DATA_DIR, 'backup', 'site_settings.json');
+    if (fs.existsSync(localSettingsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(localSettingsPath, 'utf8'));
+      const main = Array.isArray(parsed)
+        ? parsed.find((item: any) => item?.id === 'main') || parsed[0]
+        : parsed;
+      if (main && typeof main.postTemplate === 'string') {
+        return main.postTemplate;
+      }
     }
     return '';
   } catch (err) {
-    console.warn('[Queue REST] Error fetching post template:', err);
+    console.warn('[Queue D1] Error fetching post template:', err);
     return '';
   }
 }
 
-// Fetch existing posts across Firestore and local caches to prevent duplicate titles/slugs/fingerprints
+// Fetch existing posts across Cloudflare D1 and local caches to prevent duplicate titles/slugs/fingerprints
 export async function getExistingPostSlugsAndTitles(): Promise<{ 
   slugs: Set<string>; 
   titles: Set<string>; 
@@ -260,91 +243,62 @@ export async function getExistingPostSlugsAndTitles(): Promise<{
   const fingerprints = new Set<string>();
   const ids = new Set<string>();
 
+  const registerPost = (item: any) => {
+    if (!item || typeof item !== 'object') return;
+    if (item.slug) slugs.add(String(item.slug).toLowerCase());
+    if (item.title) {
+      const raw = String(item.title).trim();
+      titles.add(raw.toLowerCase());
+      const norm = getNormalizedTitleKey(raw);
+      if (norm) normalizedTitles.add(norm);
+    }
+    if (item.id) ids.add(String(item.id));
+    if (item.content) {
+      const fp = getContentFingerprint(String(item.content));
+      if (fp) fingerprints.add(fp);
+    }
+  };
+
   // 1. Check local cache file if exists
   try {
     if (fs.existsSync(BLOGGER_CACHE_FILE)) {
       const cached = JSON.parse(fs.readFileSync(BLOGGER_CACHE_FILE, 'utf8'));
       if (Array.isArray(cached)) {
-        for (const item of cached) {
-          if (item.slug) slugs.add(String(item.slug).toLowerCase());
-          if (item.title) {
-            const raw = String(item.title).trim();
-            titles.add(raw.toLowerCase());
-            const norm = getNormalizedTitleKey(raw);
-            if (norm) normalizedTitles.add(norm);
-          }
-          if (item.id) ids.add(String(item.id));
-          if (item.content) {
-            const fp = getContentFingerprint(String(item.content));
-            if (fp) fingerprints.add(fp);
-          }
-        }
+        cached.forEach(registerPost);
       }
     }
   } catch (e) {
-    console.warn('[Queue REST] Error reading local blogger cache:', e);
+    console.warn('[Queue Cache] Error reading local blogger cache:', e);
   }
 
-  // 2. Query Firestore collection
-  const config = getFirestoreConfig();
-  if (!config) return { slugs, titles, normalizedTitles, fingerprints, ids };
-
+  // 2. Check local backup/posts.json if exists
   try {
-    const baseUrl = `https://firestore.googleapis.com/v1/projects/${config.projectId}/databases/${config.dbId}/documents:runQuery`;
-    const url = config.apiKey ? `${baseUrl}?key=${config.apiKey}` : baseUrl;
-
-    const queryPayload = {
-      structuredQuery: {
-        from: [{ collectionId: 'posts' }],
-        select: {
-          fields: [
-            { fieldPath: 'title' },
-            { fieldPath: 'slug' },
-            { fieldPath: 'id' },
-            { fieldPath: 'content' }
-          ]
-        },
-        limit: 2500
-      }
-    };
-
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(queryPayload),
-      signal: AbortSignal.timeout(8000)
-    }).catch(() => null);
-
-    if (res && res.ok) {
-      const docs = await res.json();
-      if (Array.isArray(docs)) {
-        for (const item of docs) {
-          if (item.document && item.document.fields) {
-            const f = item.document.fields;
-            if (f.slug?.stringValue) slugs.add(f.slug.stringValue.toLowerCase());
-            if (f.title?.stringValue) {
-              const rawTitle = f.title.stringValue;
-              titles.add(rawTitle.toLowerCase().trim());
-              const normKey = getNormalizedTitleKey(rawTitle);
-              if (normKey) normalizedTitles.add(normKey);
-            }
-            if (f.id?.stringValue) ids.add(f.id.stringValue);
-            if (f.content?.stringValue) {
-              const fp = getContentFingerprint(f.content.stringValue);
-              if (fp) fingerprints.add(fp);
-            }
-          }
-        }
+    const backupPostsPath = path.join(DATA_DIR, 'backup', 'posts.json');
+    if (fs.existsSync(backupPostsPath)) {
+      const backupPosts = JSON.parse(fs.readFileSync(backupPostsPath, 'utf8'));
+      if (Array.isArray(backupPosts)) {
+        backupPosts.forEach(registerPost);
       }
     }
-  } catch (err) {
-    console.warn('[Queue REST] Error fetching existing posts:', err);
+  } catch (e) {
+    console.warn('[Queue Backup] Error reading local backup posts:', e);
   }
+
+  // 3. Query Cloudflare D1 posts collection
+  try {
+    const d1Posts = await d1Database.queryDocuments('posts').catch(() => []);
+    if (Array.isArray(d1Posts)) {
+      d1Posts.forEach(registerPost);
+    }
+  } catch (err) {
+    console.warn('[Queue D1] Error fetching existing posts from Cloudflare D1:', err);
+  }
+
   return { slugs, titles, normalizedTitles, fingerprints, ids };
 }
 
-// Save post directly to local cache, D1, and Firestore REST with verified write
-async function savePostToFirestoreREST(post: any, settings?: Partial<GenerationJobSettings>): Promise<boolean> {
+// Save post directly to Cloudflare D1 and local cache (Zero Firestore)
+async function savePostToD1AndCache(post: any, settings?: Partial<GenerationJobSettings>): Promise<boolean> {
   const targetId = post.id || `post_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const nowIso = new Date().toISOString();
   post.id = targetId;
@@ -401,7 +355,6 @@ async function savePostToFirestoreREST(post: any, settings?: Partial<GenerationJ
 
   let d1Saved = false;
   let diskSaved = false;
-  let firestoreSaved = false;
 
   // 1. Persist to Cloudflare D1 documents table
   try {
@@ -430,65 +383,7 @@ async function savePostToFirestoreREST(post: any, settings?: Partial<GenerationJ
     console.warn('[Queue Disk] Cache write warning:', diskErr);
   }
 
-  // 3. Persist to Firestore REST if configured
-  const config = getFirestoreConfig();
-  if (config) {
-    const payload = {
-      fields: {
-        id: { stringValue: targetId },
-        title: { stringValue: normalizedRecord.title },
-        slug: { stringValue: normalizedRecord.slug },
-        excerpt: { stringValue: normalizedRecord.excerpt },
-        summary: { stringValue: normalizedRecord.summary },
-        content: { stringValue: normalizedRecord.content },
-        imageUrl: { stringValue: finalImg },
-        category: { stringValue: normalizedRecord.category },
-        tags: { arrayValue: { values: normalizedRecord.tags.map((t: string) => ({ stringValue: t })) } },
-        authorName: { stringValue: normalizedRecord.authorName },
-        authorEmail: { stringValue: normalizedRecord.authorEmail },
-        status: { stringValue: targetStatus },
-        published: { booleanValue: isPublished },
-        publishedAt: { timestampValue: post.publishedAt },
-        createdAt: { timestampValue: nowIso },
-        updatedAt: { timestampValue: nowIso },
-        views: { integerValue: '0' },
-        viewCount: { integerValue: '0' },
-        genuineViews: { integerValue: '0' },
-        aiGenerated: { booleanValue: true },
-        language: { stringValue: normalizedRecord.language },
-        readingTime: { stringValue: normalizedRecord.readingTime },
-        metaTitle: { stringValue: normalizedRecord.metaTitle },
-        metaDescription: { stringValue: normalizedRecord.metaDescription },
-        seoKeywords: { stringValue: normalizedRecord.seoKeywords }
-      }
-    };
-
-    const baseUrl = `https://firestore.googleapis.com/v1/projects/${config.projectId}/databases/${config.dbId}/documents/posts/${targetId}`;
-    const url = config.apiKey ? `${baseUrl}?key=${config.apiKey}` : baseUrl;
-
-    for (let saveAttempt = 1; saveAttempt <= 2; saveAttempt++) {
-      try {
-        const res = await fetch(url, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(10000)
-        });
-
-        if (res.ok) {
-          firestoreSaved = true;
-          break;
-        }
-      } catch (e: any) {
-        console.warn(`[Queue Save] Firestore save attempt ${saveAttempt} failed:`, e?.message || e);
-      }
-      if (saveAttempt < 2) {
-        await new Promise(r => setTimeout(r, 600));
-      }
-    }
-  }
-
-  return firestoreSaved || d1Saved || diskSaved;
+  return d1Saved || diskSaved;
 }
 
 // Generate single article with adaptive prompt, gemini-4-hydrogen, and resilient fallback
@@ -585,7 +480,7 @@ async function generateArticleWithTimeout(
 
     // Append post template content if configured
     try {
-      const template = await fetchPostTemplateREST();
+      const template = await fetchPostTemplateFromD1();
       if (template && template.trim()) {
         const trimmedTemplate = template.trim();
         const currentContent = generated.content || '';
@@ -722,7 +617,7 @@ async function runJobQueue(jobId: string, aiClient: any) {
           // Save as Draft by default for human review/approval
           job.currentStatus = 'saving';
           saveJobsToDisk();
-          const savedOk = await savePostToFirestoreREST(article, {
+          const savedOk = await savePostToD1AndCache(article, {
             ...(job.settings || { count: job.total }),
             saveAsDraft: job.saveAsDraft !== false
           });
@@ -1036,7 +931,7 @@ export async function generateSinglePostSafe(
       }
 
       // Save post as draft by default
-      const saved = await savePostToFirestoreREST(article, normalizedSettings);
+      const saved = await savePostToD1AndCache(article, normalizedSettings);
       if (!saved) {
         throw new Error('Database write operation could not be confirmed.');
       }

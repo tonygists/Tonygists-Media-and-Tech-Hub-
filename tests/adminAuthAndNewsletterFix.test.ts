@@ -7,6 +7,8 @@
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import worker from '../worker';
 import { onRequest as pagesOnRequest } from '../functions/api/[[catchall]]';
 import {
@@ -14,9 +16,12 @@ import {
   clearFirebaseJwksCacheForTests,
   verifyFirebaseIdTokenWeb,
   authorizeAdminRequestWeb,
+  deriveContinuationSecret,
   resolveAdminRoleForEmail,
+  signContinuationTokenWeb,
 } from '../src/lib/firebaseTokenVerifier';
 import { parseSpecificEmailList } from '../src/lib/newsletterHelpers';
+import { getExistingPostSlugsAndTitles } from '../blogGenerationQueue';
 
 const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
@@ -84,6 +89,7 @@ function createInMemoryD1() {
   const copyrightRecords = new Map<string, any>();
   const copyrightAuditLogs = new Map<string, any>();
   const blogCategories = new Map<string, any>();
+  const blogGenerationJobs = new Map<string, any>();
 
   const docKey = (collection: string, id: string) => `${collection}::${id}`;
 
@@ -94,6 +100,7 @@ function createInMemoryD1() {
     newsletterLogs,
     copyrightRecords,
     blogCategories,
+    blogGenerationJobs,
     prepare(sql: string) {
       let args: any[] = [];
       const stmt = {
@@ -182,6 +189,22 @@ function createInMemoryD1() {
             });
             return { success: true };
           }
+          if (/^INSERT INTO blog_generation_jobs/i.test(norm)) {
+            const [job_id, status, total, completed, failed, settings, data, start_time, updated_time, end_time] = args;
+            blogGenerationJobs.set(String(job_id), {
+              job_id: String(job_id),
+              status: String(status),
+              total: Number(total || 0),
+              completed: Number(completed || 0),
+              failed: Number(failed || 0),
+              settings: String(settings || '{}'),
+              data: String(data || '{}'),
+              start_time: String(start_time || new Date().toISOString()),
+              updated_time: String(updated_time || new Date().toISOString()),
+              end_time: end_time ? String(end_time) : null,
+            });
+            return { success: true };
+          }
           return { success: true };
         },
         async first() {
@@ -206,6 +229,17 @@ function createInMemoryD1() {
             if (table === 'documents') return { count: docs.size };
             return { count: 0 };
           }
+          if (/^SELECT (status|data) FROM blog_generation_jobs WHERE job_id = \?/i.test(norm)) {
+            const row = blogGenerationJobs.get(String(args[0]));
+            if (!row) return null;
+            return { status: row.status, data: row.data };
+          }
+          if (/^SELECT data FROM blog_generation_jobs ORDER BY start_time DESC LIMIT 1/i.test(norm)) {
+            const sorted = Array.from(blogGenerationJobs.values()).sort((a, b) =>
+              b.start_time.localeCompare(a.start_time)
+            );
+            return sorted[0] ? { data: sorted[0].data } : null;
+          }
           return null;
         },
         async all() {
@@ -218,12 +252,18 @@ function createInMemoryD1() {
               .map((r) => ({ data: r.data }));
             return { results: matched };
           }
-          if (/^SELECT data FROM documents WHERE collection = \?/i.test(norm)) {
+          if (/^SELECT (id,\s*)?data FROM documents WHERE collection = \?/i.test(norm)) {
             const [collection] = args;
             const matched = Array.from(docs.values())
               .filter((r) => r.collection === String(collection))
-              .map((r) => ({ data: r.data }));
+              .map((r) => ({ id: r.id, data: r.data }));
             return { results: matched };
+          }
+          if (/^SELECT data FROM blog_generation_jobs ORDER BY start_time DESC/i.test(norm)) {
+            const sorted = Array.from(blogGenerationJobs.values())
+              .sort((a, b) => b.start_time.localeCompare(a.start_time))
+              .map((r) => ({ data: r.data }));
+            return { results: sorted };
           }
           if (/FROM subscribers/i.test(norm)) {
             const matched = Array.from(subscribers.values());
@@ -348,7 +388,7 @@ async function runSuite() {
   };
 
   let passed = 0;
-  const total = 9;
+  const total = 14;
 
   try {
     const superAdminToken = signFirebaseJwt({
@@ -856,6 +896,408 @@ async function runSuite() {
       assert.equal(dupRes.status, 200);
 
       console.log('✅ TEST 9 PASSED: Categories Manager & Blog Duplicate Detection remain intact.');
+      passed++;
+    }
+
+    // TEST 10: Firebase custom admin claims & safe diagnostic error codes (no token/secret leakage)
+    {
+      const customClaimAdminToken = signFirebaseJwt({
+        email: 'editor-claims@tonygists.name.ng',
+        email_verified: true,
+        sub: 'claims_admin_uid',
+        admin: true,
+      });
+      const customClaimSuperAdminToken = signFirebaseJwt({
+        email: 'chief-editor@tonygists.name.ng',
+        email_verified: true,
+        sub: 'claims_super_uid',
+        role: 'super_admin',
+      });
+      const wrongProjectToken = signFirebaseJwt({
+        email: SUPER_ADMIN_EMAIL,
+        email_verified: true,
+        aud: 'wrong-firebase-project',
+        iss: 'https://securetoken.google.com/wrong-firebase-project',
+      });
+
+      const claimAdminAuth = await authorizeAdminRequestWeb(
+        (name) => (name.toLowerCase() === 'authorization' ? `Bearer ${customClaimAdminToken}` : null),
+        { projectId: FIREBASE_PROJECT_ID }
+      );
+      assert.equal(claimAdminAuth.isAdmin, true);
+      assert.equal(claimAdminAuth.role, 'admin');
+
+      const claimSuperAuth = await authorizeAdminRequestWeb(
+        (name) => (name.toLowerCase() === 'authorization' ? `Bearer ${customClaimSuperAdminToken}` : null),
+        { projectId: FIREBASE_PROJECT_ID }
+      );
+      assert.equal(claimSuperAuth.isAdmin, true);
+      assert.equal(claimSuperAuth.isSuperAdmin, true);
+      assert.equal(claimSuperAuth.role, 'super_admin');
+
+      const missingAuth = await authorizeAdminRequestWeb(() => null, { projectId: FIREBASE_PROJECT_ID });
+      assert.equal(missingAuth.isAdmin, false);
+      assert.equal(missingAuth.code, 'AUTH_MISSING_TOKEN');
+
+      const projectMismatchAuth = await authorizeAdminRequestWeb(
+        (name) => (name.toLowerCase() === 'authorization' ? `Bearer ${wrongProjectToken}` : null),
+        { projectId: FIREBASE_PROJECT_ID }
+      );
+      assert.equal(projectMismatchAuth.isAdmin, false);
+      assert.equal(projectMismatchAuth.code, 'AUTH_PROJECT_MISMATCH');
+
+      // Ensure 401 response includes safe code without ever echoing the JWT
+      const db = createInMemoryD1();
+      const env = { DB: db, RESEND_API_KEY: 're_test_key', FIREBASE_PROJECT_ID };
+      const ctx = { waitUntil: () => undefined };
+      const errRes = await worker.fetch(
+        new Request('https://www.tonygists.name.ng/api/admin/blog/generate-single', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${wrongProjectToken}`,
+          },
+          body: JSON.stringify({ topic: 'Diagnostic check' }),
+        }),
+        env as any,
+        ctx as any
+      );
+      assert.equal(errRes.status, 401);
+      const errText = await errRes.text();
+      const errJson = JSON.parse(errText);
+      assert.equal(errJson.code, 'AUTH_PROJECT_MISMATCH');
+      assert.ok(!errText.includes(wrongProjectToken), 'Must never leak bearer token in 401 diagnostics');
+
+      console.log('✅ TEST 10 PASSED: Custom Firebase admin claims & safe diagnostic error codes verified.');
+      passed++;
+    }
+
+    // TEST 11: Generated blog images stored in Cloudflare R2 & served via /uploads/* + D1 /api/blog/posts
+    {
+      const db = createInMemoryD1();
+      const r2Objects = new Map<string, { body: any; httpMetadata?: any }>();
+      const r2Mock = {
+        async put(key: string, value: any, opts?: any) {
+          r2Objects.set(key, { body: value, httpMetadata: opts?.httpMetadata });
+          return { key };
+        },
+        async get(key: string) {
+          const hit = r2Objects.get(key);
+          if (!hit) return null;
+          return {
+            body: hit.body,
+            httpEtag: `"etag-${key}"`,
+            writeHttpMetadata(headers: Headers) {
+              if (hit.httpMetadata?.contentType) {
+                headers.set('Content-Type', hit.httpMetadata.contentType);
+              }
+            },
+          };
+        },
+      };
+      const env = { DB: db, R2_BUCKET: r2Mock, RESEND_API_KEY: 're_test_key', FIREBASE_PROJECT_ID };
+      const ctx = { waitUntil: (p: Promise<any>) => p.catch(() => undefined) };
+
+      const genRes = await worker.fetch(
+        new Request('https://www.tonygists.name.ng/api/admin/blog/generate-single', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${superAdminToken}`,
+          },
+          body: JSON.stringify({
+            topic: 'R2 Stored Editorial Architecture',
+            saveAsDraft: true,
+            length: 'short',
+          }),
+        }),
+        env as any,
+        ctx as any
+      );
+      const genData = (await genRes.json()) as any;
+      assert.equal(genRes.status, 200);
+      assert.ok(String(genData.post?.imageUrl || '').startsWith('/uploads/blog/'), 'Generated post imageUrl should point to R2 /uploads/blog/ path');
+      assert.ok(genData.post?.r2ObjectKey && r2Objects.has(genData.post.r2ObjectKey), 'R2 bucket must store generated post cover asset');
+
+      const uploadServeRes = await worker.fetch(
+        new Request(`https://www.tonygists.name.ng${genData.post.imageUrl}`),
+        env as any,
+        ctx as any
+      );
+      assert.equal(uploadServeRes.status, 200, 'R2 uploaded blog cover must be directly servable via /uploads/blog/*');
+
+      const postsRes = await worker.fetch(
+        new Request('https://www.tonygists.name.ng/api/blog/posts'),
+        env as any,
+        ctx as any
+      );
+      const postsData = (await postsRes.json()) as any;
+      assert.equal(postsRes.status, 200);
+      assert.ok(Array.isArray(postsData.posts) && postsData.posts.some((p: any) => p.id === genData.post.id));
+
+      console.log('✅ TEST 11 PASSED: Generated article cover images stored in R2 & /api/blog/posts backed by D1.');
+      passed++;
+    }
+
+    // TEST 12: Background job ownership enforcement & signed /continue chunked continuation without browser session
+    {
+      const db = createInMemoryD1();
+      const continuationSecret = crypto.randomBytes(48).toString('base64url');
+      const env = {
+        DB: db,
+        RESEND_API_KEY: 're_test_key',
+        INTERNAL_CONTINUATION_SECRET: continuationSecret,
+        FIREBASE_PROJECT_ID,
+      };
+      const waitPromises: Promise<any>[] = [];
+      const ctx = { waitUntil: (p: Promise<any>) => waitPromises.push(p) };
+
+      // Secondary admin starts a 4-article batch job (chunk size = 3, leaving item 4 pending if self-fetch returns 404/fallback)
+      const startRes = await pagesOnRequest({
+        request: new Request('https://www.tonygists.name.ng/api/admin/blog/jobs/start', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${secondaryAdminToken}`,
+          },
+          body: JSON.stringify({
+            count: 4,
+            saveAsDraft: true,
+            length: 'short',
+            topics: ['Topic One', 'Topic Two', 'Topic Three', 'Topic Four'],
+          }),
+        }),
+        env: env as any,
+        waitUntil: ctx.waitUntil,
+      });
+      await Promise.allSettled(waitPromises);
+      const startData = (await startRes.json()) as any;
+      assert.equal(startRes.status, 200);
+      assert.ok(startData.job?.jobId);
+      assert.equal(startData.job.createdByEmail, 'tonygiststv@gmail.com');
+
+      const jobId = startData.job.jobId;
+
+      // Another non-super admin must be blocked (403) from controlling secondary admin's job
+      const thirdAdminToken = signFirebaseJwt({
+        email: 'tonygists@tonygists.name.ng',
+        email_verified: true,
+        sub: 'third_admin_uid',
+      });
+      const forbiddenRes = await pagesOnRequest({
+        request: new Request(`https://www.tonygists.name.ng/api/admin/blog/jobs/${encodeURIComponent(jobId)}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${thirdAdminToken}` },
+        }),
+        env: env as any,
+        waitUntil: ctx.waitUntil,
+      });
+      assert.equal(forbiddenRes.status, 403, 'Non-owner admin must get 403 when trying to cancel another admin job');
+
+      // Unauthenticated/invalid /continue call must be rejected with 401
+      const badContRes = await pagesOnRequest({
+        request: new Request(`https://www.tonygists.name.ng/api/admin/blog/jobs/${encodeURIComponent(jobId)}/continue`, {
+          method: 'POST',
+          headers: { 'x-internal-continuation': '12345.forged_sig' },
+        }),
+        env: env as any,
+        waitUntil: ctx.waitUntil,
+      });
+      assert.equal(badContRes.status, 401);
+
+      // Seed a paused-mid-run job state to verify signed /continue resumes & completes without browser Bearer token
+      const storedRow = db.blogGenerationJobs.get(jobId);
+      const parsedJob = JSON.parse(storedRow.data);
+      parsedJob.status = 'running';
+      parsedJob.items[3].status = 'pending';
+      db.blogGenerationJobs.set(jobId, { ...storedRow, status: 'running', data: JSON.stringify(parsedJob) });
+
+      const contPath = `/api/admin/blog/jobs/${encodeURIComponent(jobId)}/continue`;
+      const validContToken = await signContinuationTokenWeb(continuationSecret, contPath);
+      const waitCont: Promise<any>[] = [];
+      const contRes = await worker.fetch(
+        new Request(`https://www.tonygists.name.ng${contPath}`, {
+          method: 'POST',
+          headers: { 'x-internal-continuation': validContToken },
+        }),
+        env as any,
+        { waitUntil: (p: Promise<any>) => waitCont.push(p) } as any
+      );
+      await Promise.allSettled(waitCont);
+      assert.equal(contRes.status, 200, 'Signed continuation token must execute background chunk even without browser session');
+
+      // Super admin can always inspect the job
+      const superInspectRes = await worker.fetch(
+        new Request(`https://www.tonygists.name.ng/api/admin/blog/jobs/${encodeURIComponent(jobId)}`, {
+          headers: { Authorization: `Bearer ${superAdminToken}` },
+        }),
+        env as any,
+        ctx as any
+      );
+      const superInspectData = (await superInspectRes.json()) as any;
+      assert.equal(superInspectRes.status, 200);
+      assert.equal(superInspectData.job.status, 'completed');
+
+      console.log('✅ TEST 12 PASSED: Job ownership (403 cross-admin) & signed background continuation work without browser session.');
+      passed++;
+    }
+
+    // TEST 13: blogGenerationQueue.ts has zero Firestore REST calls
+    {
+      const firestoreUrls: string[] = [];
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = async (input: any, init?: RequestInit): Promise<Response> => {
+        const url = typeof input === 'string' ? input : input?.url || '';
+        if (url.includes('firestore.googleapis.com')) {
+          firestoreUrls.push(url);
+        }
+        return prevFetch(input, init);
+      };
+      try {
+        const existing = await getExistingPostSlugsAndTitles();
+        assert.ok(existing.slugs instanceof Set);
+        assert.equal(firestoreUrls.length, 0, 'blogGenerationQueue must never call firestore.googleapis.com');
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+
+      console.log('✅ TEST 13 PASSED: blogGenerationQueue operates with zero Firestore calls.');
+      passed++;
+    }
+
+    // TEST 14: Strict INTERNAL_CONTINUATION_SECRET isolation, no RESEND_API_KEY/API key fallbacks, & zero exposure
+    {
+      assert.equal(
+        deriveContinuationSecret({
+          RESEND_API_KEY: 're_fake_resend_key',
+          GEMINI_API_KEY: 'AIzaFakeGeminiKey',
+          APPSTORE_SYNC_API_KEY: 'appstore_sync_secret',
+        } as any),
+        '',
+        'deriveContinuationSecret must NOT fall back to RESEND_API_KEY, GEMINI_API_KEY, or APPSTORE_SYNC_API_KEY'
+      );
+
+      const csprngSecret = crypto.randomBytes(48).toString('base64url');
+      assert.equal(deriveContinuationSecret({ INTERNAL_CONTINUATION_SECRET: csprngSecret }), csprngSecret);
+
+      const db = createInMemoryD1();
+      const jobId = 'job_strict_cont_test';
+      const nowIso = new Date().toISOString();
+      const seededJob = {
+        jobId,
+        status: 'running',
+        total: 4,
+        completed: 2,
+        failed: 0,
+        retrying: 0,
+        skipped: 0,
+        current: 3,
+        currentTitle: 'Topic 3',
+        currentAttempt: 1,
+        currentStatus: 'generating',
+        startTime: nowIso,
+        updatedTime: nowIso,
+        createdByEmail: SUPER_ADMIN_EMAIL,
+        createdByRole: 'super_admin',
+        settings: { count: 4, category: 'auto', saveAsDraft: true, length: 'short' },
+        saveAsDraft: true,
+        items: [
+          { index: 1, topic: 'Topic 1', status: 'completed', attempts: 1 },
+          { index: 2, topic: 'Topic 2', status: 'completed', attempts: 1 },
+          { index: 3, topic: 'Topic 3', status: 'pending', attempts: 0 },
+          { index: 4, topic: 'Topic 4', status: 'pending', attempts: 0 },
+        ],
+        logs: [],
+      };
+      db.blogGenerationJobs.set(jobId, {
+        job_id: jobId,
+        status: 'running',
+        start_time: nowIso,
+        updated_time: nowIso,
+        data: JSON.stringify(seededJob),
+      });
+
+      const contPath = `/api/admin/blog/jobs/${encodeURIComponent(jobId)}/continue`;
+      const resendSignedToken = await signContinuationTokenWeb('re_secret_should_never_work', contPath);
+      const appStoreSignedToken = await signContinuationTokenWeb('appstore_key_should_never_work', contPath);
+
+      const envWithoutSecret = {
+        DB: db,
+        RESEND_API_KEY: 're_secret_should_never_work',
+        APPSTORE_SYNC_API_KEY: 'appstore_key_should_never_work',
+        FIREBASE_PROJECT_ID,
+      };
+      for (const badToken of [resendSignedToken, appStoreSignedToken]) {
+        const wRes = await worker.fetch(
+          new Request(`https://www.tonygists.name.ng${contPath}`, {
+            method: 'POST',
+            headers: { 'x-internal-continuation': badToken },
+          }),
+          envWithoutSecret as any,
+          { waitUntil: (p: Promise<any>) => p.catch(() => undefined) } as any
+        );
+        assert.equal(wRes.status, 401, 'Worker /continue must reject tokens signed with RESEND_API_KEY or APPSTORE_SYNC_API_KEY');
+
+        const pRes = await pagesOnRequest({
+          request: new Request(`https://www.tonygists.name.ng${contPath}`, {
+            method: 'POST',
+            headers: { 'x-internal-continuation': badToken },
+          }),
+          env: envWithoutSecret as any,
+          waitUntil: (p: Promise<any>) => p.catch(() => undefined),
+        });
+        assert.equal(pRes.status, 401, 'Pages /continue must reject tokens signed with RESEND_API_KEY or APPSTORE_SYNC_API_KEY');
+      }
+
+      const envWithSecret = {
+        ...envWithoutSecret,
+        INTERNAL_CONTINUATION_SECRET: csprngSecret,
+      };
+
+      const rejectedWithSecret = await worker.fetch(
+        new Request(`https://www.tonygists.name.ng${contPath}`, {
+          method: 'POST',
+          headers: { 'x-internal-continuation': resendSignedToken },
+        }),
+        envWithSecret as any,
+        { waitUntil: (p: Promise<any>) => p.catch(() => undefined) } as any
+      );
+      assert.equal(rejectedWithSecret.status, 401);
+
+      const validContToken = await signContinuationTokenWeb(csprngSecret, contPath);
+      const waitPages: Promise<any>[] = [];
+      const pagesContinueRes = await pagesOnRequest({
+        request: new Request(`https://www.tonygists.name.ng${contPath}`, {
+          method: 'POST',
+          headers: { 'x-internal-continuation': validContToken },
+        }),
+        env: envWithSecret as any,
+        waitUntil: (p: Promise<any>) => waitPages.push(p),
+      });
+      await Promise.allSettled(waitPages);
+      assert.equal(pagesContinueRes.status, 200, 'Pages Functions /continue must verify shared INTERNAL_CONTINUATION_SECRET');
+
+      const statusRes = await worker.fetch(
+        new Request('https://www.tonygists.name.ng/api/admin/cloudflare/status', {
+          headers: { Authorization: `Bearer ${superAdminToken}` },
+        }),
+        envWithSecret as any,
+        { waitUntil: (p: Promise<any>) => p.catch(() => undefined) } as any
+      );
+      const statusText = await statusRes.text();
+      const statusJson = JSON.parse(statusText);
+      assert.equal(statusRes.status, 200);
+      assert.equal(statusJson.continuationSecretConfigured, true);
+      assert.equal(statusText.includes(csprngSecret), false, 'Status response must NEVER leak INTERNAL_CONTINUATION_SECRET');
+
+      const wranglerPages = fs.readFileSync(path.join(process.cwd(), 'wrangler.jsonc'), 'utf8');
+      const wranglerWorker = fs.readFileSync(path.join(process.cwd(), 'wrangler.worker.jsonc'), 'utf8');
+      const firebaseClient = fs.readFileSync(path.join(process.cwd(), 'src/lib/firebase.ts'), 'utf8');
+      assert.equal(wranglerPages.includes('INTERNAL_CONTINUATION_SECRET'), false, 'Secrets must NOT be placed in wrangler.jsonc vars');
+      assert.equal(wranglerWorker.includes('INTERNAL_CONTINUATION_SECRET'), false, 'Secrets must NOT be placed in wrangler.worker.jsonc vars');
+      assert.equal(firebaseClient.includes('INTERNAL_CONTINUATION_SECRET'), false, 'Frontend firebase.ts must never reference INTERNAL_CONTINUATION_SECRET');
+
+      console.log('✅ TEST 14 PASSED: Strict INTERNAL_CONTINUATION_SECRET isolation, no API-key fallbacks, cross-runtime verification & zero secret exposure.');
       passed++;
     }
   } finally {

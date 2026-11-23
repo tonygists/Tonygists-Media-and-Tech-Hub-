@@ -19,5 +19,8 @@
   ],
   "ai": {
     "binding": "AI"
+  },
+  "vars": {
+    "FIREBASE_PROJECT_ID": "tonygists-media-and-tech-aa176"
   }
 }

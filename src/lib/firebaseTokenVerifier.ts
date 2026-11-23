@@ -115,10 +115,19 @@ async function fetchFirebasePublicKey(kid: string, forceRefresh: boolean = false
     if (existing) return existing;
   }
 
-  const res = await fetch(FIREBASE_JWKS_URL, {
-    headers: { Accept: 'application/json' },
-  });
+  let res: Response;
+  try {
+    res = await fetch(FIREBASE_JWKS_URL, {
+      headers: { Accept: 'application/json' },
+    });
+  } catch (err) {
+    const staleKey = cachedJwks?.keys.get(kid) || null;
+    if (staleKey) return staleKey;
+    throw err;
+  }
   if (!res.ok) {
+    const staleKey = cachedJwks?.keys.get(kid) || null;
+    if (staleKey) return staleKey;
     throw new Error(`Unable to fetch Firebase public keys (HTTP ${res.status})`);
   }
   const body = (await res.json()) as { keys?: Array<JsonWebKey & { kid?: string; alg?: string }> };
@@ -203,7 +212,7 @@ export async function verifyFirebaseIdTokenWeb(
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const skewSec = 30;
+  const skewSec = 300;
   const expectedIssuer = `https://securetoken.google.com/${expectedProjectId}`;
 
   if (payload.aud !== expectedProjectId) {
@@ -374,8 +383,9 @@ export async function authorizeAdminRequestWeb(
   }
 
   const authHeader = String(getHeader('authorization') || '').trim();
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
+  const bearerMatch = /^bearer\s+(.+)$/i.exec(authHeader);
+  if (bearerMatch) {
+    const token = bearerMatch[1].trim();
     if (!token) {
       return {
         isAdmin: false,

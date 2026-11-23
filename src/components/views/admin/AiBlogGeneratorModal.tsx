@@ -38,7 +38,8 @@ async function readJsonSafe(res: Response): Promise<any> {
 
 function formatStudioErrorMessage(res: Response, data: any, fallback: string): string {
   if (res.status === 401 || res.status === 403) {
-    return data?.error || 'Unauthorized administrator access required. Please confirm you are signed in with tonygists@gmail.com.';
+    const base = data?.error || 'Unauthorized administrator access required. Please confirm you are signed in with tonygists@gmail.com.';
+    return data?.reason ? `${base} (${data.reason})` : base;
   }
   return data?.error || data?.message || fallback;
 }

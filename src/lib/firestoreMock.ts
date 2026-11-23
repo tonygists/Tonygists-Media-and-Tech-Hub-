@@ -141,36 +141,56 @@ export function collection(db: any, ...segments: string[]): MockCollectionRef {
 }
 
 async function fetchApi(method: string, path: string, body?: any): Promise<any> {
-  const adminEmail = auth.currentUser?.email || '';
-  const userId = auth.currentUser?.uid || '';
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'Cache-Control': 'no-cache, no-store, must-revalidate',
-    'Pragma': 'no-cache'
+  const buildHeaders = async (forceRefresh: boolean): Promise<Record<string, string>> => {
+    if (auth && typeof (auth as any).authStateReady === 'function') {
+      try {
+        await Promise.race([
+          (auth as any).authStateReady().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 4000))
+        ]);
+      } catch {}
+    }
+
+    const userId = auth.currentUser?.uid || '';
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      'Pragma': 'no-cache'
+    };
+    if (userId) {
+      headers['x-user-id'] = userId;
+    }
+    if (auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
+      try {
+        const token = await Promise.race<string | null>([
+          auth.currentUser.getIdToken(forceRefresh).catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000))
+        ]);
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+      } catch {}
+    }
+    return headers;
   };
-  if (adminEmail) {
-    headers['x-admin-email'] = adminEmail;
-  }
-  if (userId) {
-    headers['x-user-id'] = userId;
-  }
-  if (auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
-    try {
-      const token = await auth.currentUser.getIdToken();
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-    } catch {}
-  }
 
   const requestPath = method === 'GET'
     ? `${path}${path.includes('?') ? '&' : '?'}_t=${Date.now()}`
     : path;
 
-  const res = await fetch(requestPath, {
+  let res = await fetch(requestPath, {
     method,
-    headers,
+    headers: await buildHeaders(false),
     cache: 'no-store',
     body: body !== undefined ? JSON.stringify(body) : undefined
   });
+
+  if (res.status === 401 && auth?.currentUser) {
+    res = await fetch(requestPath, {
+      method,
+      headers: await buildHeaders(true),
+      cache: 'no-store',
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+  }
 
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {

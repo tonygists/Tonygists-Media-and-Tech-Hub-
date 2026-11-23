@@ -10,6 +10,7 @@
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "cf:set-continuation-secret": "node scripts/provision-continuation-secret.mjs",
     "test": "tsx tests/suppression.test.ts && tsx tests/aiBlogAutomation.test.ts && tsx tests/newsletterSystem.test.ts && tsx tests/editorialSeoIntegrity.test.ts && tsx tests/htmlEditorSave.test.ts && tsx tests/restoreAndAuth.test.ts && tsx tests/adminAuthAndNewsletterFix.test.ts"
   },
   "dependencies": {

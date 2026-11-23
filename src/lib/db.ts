@@ -2312,12 +2312,12 @@ export async function getAdminAuthHeaders(
     headers['Content-Type'] = 'application/json';
   }
 
-  // Wait briefly for Firebase Auth persistence initialization on cold load
+  // Wait for Firebase Auth persistence initialization on cold load or slow mobile connections
   if (auth && typeof (auth as any).authStateReady === 'function') {
     try {
       await Promise.race([
         (auth as any).authStateReady().catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 2500))
+        new Promise<void>((resolve) => setTimeout(resolve, 6000))
       ]);
     } catch {}
   }
@@ -2325,10 +2325,17 @@ export async function getAdminAuthHeaders(
   const user = auth?.currentUser || null;
   if (user && typeof user.getIdToken === 'function') {
     try {
-      const token = await Promise.race<string | null>([
+      let token = await Promise.race<string | null>([
         user.getIdToken(forceRefreshToken).catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 12000))
       ]);
+      // If a forced network refresh timed out or failed, fall back to cached token if available
+      if (!token && forceRefreshToken) {
+        token = await Promise.race<string | null>([
+          user.getIdToken(false).catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000))
+        ]);
+      }
       if (token) {
         headers['Authorization'] = `Bearer ${token}`;
       }
@@ -2378,15 +2385,23 @@ export async function fetchAdminApi(
   );
 
   // If cached token just expired or Auth was settling, force-refresh once and retry
-  if (res.status === 401 && auth?.currentUser) {
-    res = await fetchApiWithWorkerFallback(
-      path,
-      {
-        ...init,
-        headers: await buildHeaders(true),
-      },
-      timeoutMs
-    );
+  if (res.status === 401) {
+    if (auth && typeof (auth as any).authStateReady === 'function') {
+      await Promise.race([
+        (auth as any).authStateReady().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 4000))
+      ]);
+    }
+    if (auth?.currentUser) {
+      res = await fetchApiWithWorkerFallback(
+        path,
+        {
+          ...init,
+          headers: await buildHeaders(true),
+        },
+        timeoutMs
+      );
+    }
   }
 
   return res;
