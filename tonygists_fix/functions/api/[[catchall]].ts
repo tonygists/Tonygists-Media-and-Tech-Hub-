@@ -355,7 +355,7 @@ async function sendEmailViaResendPages(
   }
 
   const fromAddress = resolveSenderAddressPages(env, options.from);
-  const replyTo = (env.REPLY_TO || 'tonygists@gmail.com').trim();
+  const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
 
   const payload: any = {
     from: fromAddress,

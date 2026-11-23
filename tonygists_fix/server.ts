@@ -2443,7 +2443,7 @@ async function sendEmailViaProvider(options: {
   }
 
   const fromAddress = resolveSenderAddress(from);
-  const replyTo = process.env.REPLY_TO || 'tonygists@gmail.com';
+  const replyTo = process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng';
 
   const bodyPayload: any = {
     from: fromAddress,

@@ -1603,7 +1603,7 @@ async function sendEmailViaResendWorker(
   }
 
   const fromAddress = resolveSenderAddressWorker(env, options.from);
-  const replyTo = (env.REPLY_TO || 'tonygists@gmail.com').trim();
+  const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
 
   const payload: any = {
     from: fromAddress,
@@ -2167,19 +2167,14 @@ export default {
     const url = new URL(request.url);
     const host = url.hostname.toLowerCase();
 
-    const path = url.pathname;
-    const method = request.method;
-
-    // Permanent 301 Redirect for non-www domain to canonical www.tonygists.name.ng (GET/HEAD page navigations only)
-    const isApiOrAuthOrAsset =
-      path.startsWith('/api/') ||
-      path.startsWith('/__/') ||
-      path.startsWith('/uploads/') ||
-      path.startsWith('/apps/');
-    if (host === 'tonygists.name.ng' && (method === 'GET' || method === 'HEAD') && !isApiOrAuthOrAsset) {
+    // Permanent 301 Redirect for non-www domain to canonical www.tonygists.name.ng
+    if (host === 'tonygists.name.ng') {
       const canonicalUrl = `https://www.tonygists.name.ng${url.pathname}${url.search}`;
       return Response.redirect(canonicalUrl, 301);
     }
+
+    const path = url.pathname;
+    const method = request.method;
 
     // CORS Headers
     const corsHeaders: Record<string, string> = {
@@ -2310,8 +2305,7 @@ export default {
       const isHtmlDelete = method === 'DELETE' && (path.startsWith('/api/html-snippets') || dataCollectionSegment === 'html_snippets');
       return new Response(JSON.stringify({
         success: false,
-        error: isHtmlDelete ? 'You are not authorized to delete this HTML code.' : 'Unauthorized administrator access required.',
-        reason: workerAdminAuth.reason || undefined
+        error: isHtmlDelete ? 'You are not authorized to delete this HTML code.' : 'Unauthorized administrator access required.'
       }), {
         status: 401,
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }

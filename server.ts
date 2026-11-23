@@ -67,21 +67,17 @@ app.use('/api/admin', async (req, res, next) => {
   if (!check.isAdmin) {
     return res.status(401).json({
       success: false,
-      error: 'Unauthorized administrator access required.',
-      reason: check.reason || undefined
+      error: 'Unauthorized administrator access required.'
     });
   }
   (req as any).adminAuth = check;
   return next();
 });
 
-// Permanent 301 Redirect for non-www domain to canonical www.tonygists.name.ng (GET/HEAD page routes only; never redirect /api/* or POST/OPTIONS which strips Authorization headers)
+// Permanent 301 Redirect for non-www domain to canonical www.tonygists.name.ng
 app.use((req, res, next) => {
   const host = (req.headers.host || '').toLowerCase().split(':')[0];
-  const isPageNav = req.method === 'GET' || req.method === 'HEAD';
-  const reqPath = req.path || req.originalUrl || '';
-  const isApiOrAsset = reqPath.startsWith('/api/') || reqPath.startsWith('/__/') || reqPath.startsWith('/uploads/') || reqPath.startsWith('/apps/');
-  if (host === 'tonygists.name.ng' && isPageNav && !isApiOrAsset) {
+  if (host === 'tonygists.name.ng') {
     const canonicalUrl = `https://www.tonygists.name.ng${req.originalUrl}`;
     return res.redirect(301, canonicalUrl);
   }
@@ -1997,6 +1993,7 @@ app.post('/api/copyright/send-email', async (req, res) => {
           });
           await transporter.sendMail({
             from: `"Tonygists Copyright Desk" <${smtpUser}>`,
+            replyTo: process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng',
             to: recipientEmail,
             subject: emailSubject,
             html: emailHtml
@@ -2779,7 +2776,7 @@ async function sendEmailViaProvider(options: {
   }
 
   const fromAddress = resolveSenderAddress(from);
-  const replyTo = process.env.REPLY_TO || 'tonygists@gmail.com';
+  const replyTo = process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng';
 
   const bodyPayload: any = {
     from: fromAddress,
@@ -3444,6 +3441,7 @@ app.post('/api/newsletter/test', async (req, res) => {
           });
           const info = await transporter.sendMail({
             from: `"Tonygists Media & Tech Hub" <${smtpUser}>`,
+            replyTo: process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng',
             to: testEmail,
             subject: `[TEST] ${subject}`,
             html: htmlContent,
@@ -12085,10 +12083,7 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
-      },
+      server: { middlewareMode: true },
       appType: 'spa',
     });
     viteInstance = vite;
