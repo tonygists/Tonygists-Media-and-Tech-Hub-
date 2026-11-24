@@ -21,9 +21,24 @@ import {
 } from './src/lib/newsletterHelpers';
 import {
   authorizeAdminRequestWeb,
+  deriveContinuationSecret,
+  logAdminAuthFailureSafe,
   signContinuationTokenWeb,
   AdminAuthorizationResult
 } from './src/lib/firebaseTokenVerifier';
+import {
+  DEFAULT_NEWSLETTER_TIMEZONE,
+  normalizeTimezone,
+  zonedDateTimeToUtcIso,
+  utcIsoToZonedParts,
+  computeNextRecurrenceRunUtc,
+  formatNewsletterBodyForEmail,
+  sanitizeNewsletterRichHtml,
+  stripHtmlToPlainText,
+  computeNewsletterAnalyticsSummary,
+  isRichHtmlContent,
+  type NewsletterRecurrence,
+} from './src/lib/newsletterScheduling';
 
 const WORKER_ADMIN_EMAILS = new Set([
   'tonygists@gmail.com',
@@ -59,7 +74,8 @@ async function getAuthorizedWorkerAdmin(request: Request, env: Env): Promise<Adm
     {
       configuredApiKey: env.APPSTORE_SYNC_API_KEY,
       extraAdminEmail: env.ADMIN_EMAIL,
-      continuationSecret: env.INTERNAL_CONTINUATION_SECRET || env.APPSTORE_SYNC_API_KEY || env.RESEND_API_KEY,
+      projectId: env.FIREBASE_PROJECT_ID,
+      continuationSecret: deriveContinuationSecret(env),
       requestPath: url.pathname,
     }
   );
@@ -90,6 +106,7 @@ export interface Env {
   };
   APPSTORE_SYNC_API_KEY?: string;
   INTERNAL_CONTINUATION_SECRET?: string;
+  FIREBASE_PROJECT_ID?: string;
   ADMIN_EMAIL?: string;
   R2_CUSTOM_DOMAIN?: string;
   RESEND_API_KEY?: string;
@@ -1427,6 +1444,58 @@ export function buildEmailAttachmentsWorker(
   return attachments;
 }
 
+async function resolveGeneralAttachmentsWorker(
+  env: Env,
+  rawAttachments: any[]
+): Promise<ResendAttachmentPayload[]> {
+  const out: ResendAttachmentPayload[] = [];
+  if (!Array.isArray(rawAttachments)) return out;
+
+  for (let i = 0; i < rawAttachments.length; i++) {
+    const att = rawAttachments[i];
+    if (!att) continue;
+    const filename = String(att.filename || `attachment_${i + 1}`).trim();
+    let contentType = String(att.contentType || att.mimeType || att.type || 'application/octet-stream').trim();
+    let base64 = '';
+
+    const rawDirect = String(att.contentBase64 || att.content || '').trim();
+    if (rawDirect) {
+      const m = rawDirect.match(/^data:([^;]+);base64,(.+)$/);
+      if (m) {
+        contentType = m[1] || contentType;
+        base64 = m[2];
+      } else {
+        base64 = rawDirect;
+      }
+    } else if (att.r2Key && env.R2_BUCKET) {
+      try {
+        const obj = await env.R2_BUCKET.get(String(att.r2Key));
+        if (obj) {
+          base64 = uint8ArrayToBase64Worker(new Uint8Array(await obj.arrayBuffer()));
+        }
+      } catch {}
+    } else if (att.url && typeof att.url === 'string' && att.url.startsWith('http')) {
+      try {
+        const res = await fetch(att.url);
+        if (res.ok) {
+          base64 = uint8ArrayToBase64Worker(new Uint8Array(await res.arrayBuffer()));
+          const ct = res.headers.get('content-type');
+          if (ct) contentType = ct;
+        }
+      } catch {}
+    }
+
+    if (base64) {
+      out.push({
+        filename,
+        content: base64,
+        content_type: contentType,
+      });
+    }
+  }
+  return out;
+}
+
 function generateNewsletterHtmlWorker(options: {
   subject: string;
   heading?: string;
@@ -1476,27 +1545,40 @@ function generateNewsletterHtmlWorker(options: {
       .join('');
   }
 
-  const rawParagraphs = String(body || '').split('\n\n').filter(p => p.trim().length > 0);
-  const formatParagraphs = (ps: string[]) =>
-    ps.map(p => `<p style="margin: 0 0 16px 0; line-height: 1.6; color: #334155;">${p.replace(/\n/g, '<br/>')}</p>`).join('');
+  const richContentDetected = isRichHtmlContent(String(body || ''));
+  const bodyHtml = formatNewsletterBodyForEmail(String(body || ''));
 
   let formattedBody = '';
-  const paragraphsList = rawParagraphs.length > 0 ? rawParagraphs : [body];
-
   if (imagesHtml) {
     if (imagePosition === 'bottom') {
-      formattedBody = formatParagraphs(paragraphsList) + imagesHtml;
-    } else if (imagePosition === 'middle' && paragraphsList.length > 1) {
-      const midIndex = Math.ceil(paragraphsList.length / 2);
-      formattedBody =
-        formatParagraphs(paragraphsList.slice(0, midIndex)) +
-        imagesHtml +
-        formatParagraphs(paragraphsList.slice(midIndex));
+      formattedBody = bodyHtml + imagesHtml;
+    } else if (imagePosition === 'middle') {
+      if (richContentDetected) {
+        const closingParagraphMatches = Array.from(bodyHtml.matchAll(/<\/p>/gi));
+        if (closingParagraphMatches.length > 1) {
+          const midMatch = closingParagraphMatches[Math.floor((closingParagraphMatches.length - 1) / 2)];
+          const splitAt = (midMatch.index ?? 0) + midMatch[0].length;
+          formattedBody = bodyHtml.slice(0, splitAt) + imagesHtml + bodyHtml.slice(splitAt);
+        } else {
+          formattedBody = bodyHtml + imagesHtml;
+        }
+      } else {
+        const rawParagraphs = String(body || '').split(/\n\s*\n/).filter(p => p.trim().length > 0);
+        if (rawParagraphs.length > 1) {
+          const midIndex = Math.ceil(rawParagraphs.length / 2);
+          formattedBody =
+            formatNewsletterBodyForEmail(rawParagraphs.slice(0, midIndex).join('\n\n')) +
+            imagesHtml +
+            formatNewsletterBodyForEmail(rawParagraphs.slice(midIndex).join('\n\n'));
+        } else {
+          formattedBody = bodyHtml + imagesHtml;
+        }
+      }
     } else {
-      formattedBody = imagesHtml + formatParagraphs(paragraphsList);
+      formattedBody = imagesHtml + bodyHtml;
     }
   } else {
-    formattedBody = formatParagraphs(paragraphsList);
+    formattedBody = bodyHtml;
   }
 
   return `<!DOCTYPE html>
@@ -1723,6 +1805,10 @@ async function runWorkerBroadcastTask(
 
   const { hydrated: hydratedImages } = await hydrateEmailImagesWorker(env, job.emailImages || [], deliveryMethod);
   const emailAttachments = buildEmailAttachmentsWorker(hydratedImages, deliveryMethod);
+  if (Array.isArray(job.attachments) && job.attachments.length > 0) {
+    const extraAtts = await resolveGeneralAttachmentsWorker(env, job.attachments);
+    for (const att of extraAtts) emailAttachments.push(att);
+  }
   const normalizedBanner = normalizePublicAssetUrlWorker(job.bannerUrl || '', options?.origin);
 
   job.status = 'Sending';
@@ -1802,7 +1888,7 @@ async function runWorkerBroadcastTask(
       to: recipientEmail,
       subject: job.subject,
       html: htmlContent,
-      text: job.body,
+      text: stripHtmlToPlainText(job.body) || job.subject,
       attachments: emailAttachments
     });
 
@@ -1908,6 +1994,327 @@ async function runWorkerBroadcastTask(
     sentAt: new Date().toISOString(),
     createdAt: job.startTime || new Date().toISOString()
   });
+
+  if (job.scheduledNewsletterId) {
+    await syncScheduledCampaignWithBroadcastWorker(env, job.scheduledNewsletterId, job);
+  }
+}
+
+async function syncScheduledCampaignWithBroadcastWorker(env: Env, campaignId: string, broadcastJob: any): Promise<void> {
+  const campaign = await getD1Doc(env.DB, 'scheduledNewsletters', campaignId);
+  if (!campaign) return;
+  recomputeBroadcastCountersWorker(broadcastJob);
+  const recs = Array.isArray(broadcastJob.recipients) ? broadcastJob.recipients : [];
+  const totalFailed = (broadcastJob.failedCount || 0) + (broadcastJob.bouncedCount || 0);
+  const nowIso = new Date().toISOString();
+
+  campaign.stats = {
+    totalSent: broadcastJob.acceptedCount || 0,
+    delivered: broadcastJob.deliveredCount || 0,
+    failed: totalFailed,
+    opened: broadcastJob.openedCount || 0,
+    clicked: broadcastJob.clickedCount || 0,
+    unsubscribed: broadcastJob.complainedCount || 0,
+  };
+
+  if (Array.isArray(campaign.history)) {
+    const hIdx = campaign.history.findIndex((h: any) => h.broadcastId === broadcastJob.id);
+    if (hIdx >= 0) {
+      campaign.history[hIdx] = {
+        ...campaign.history[hIdx],
+        completedAt: broadcastJob.completionTime || campaign.history[hIdx].completedAt,
+        status:
+          broadcastJob.status === 'Completed'
+            ? 'sent'
+            : broadcastJob.status === 'Completed with Errors'
+            ? 'partially_sent'
+            : broadcastJob.status === 'Failed'
+            ? 'failed'
+            : 'sending',
+        recipientCount: recs.length,
+        sentCount: broadcastJob.acceptedCount || 0,
+        deliveredCount: broadcastJob.deliveredCount || 0,
+        failedCount: totalFailed,
+        error: broadcastJob.errorMessage,
+      };
+    }
+  }
+
+  const isFinished =
+    broadcastJob.status === 'Completed' ||
+    broadcastJob.status === 'Completed with Errors' ||
+    broadcastJob.status === 'Failed';
+
+  if (isFinished && campaign.status === 'sending') {
+    const allFailed = (broadcastJob.acceptedCount || 0) === 0 && (broadcastJob.deliveredCount || 0) === 0;
+    const retryCount = Number(campaign.retryCount || 0);
+    const maxRetries = Number(campaign.maxRetries ?? 3);
+
+    if (allFailed && retryCount < maxRetries) {
+      const backoffMinutes = [2, 5, 10][retryCount] || 10;
+      const nextRetryIso = new Date(Date.now() + backoffMinutes * 60_000).toISOString();
+      campaign.retryCount = retryCount + 1;
+      campaign.nextRetryAtUtc = nextRetryIso;
+      campaign.nextRunAtUtc = nextRetryIso;
+      campaign.status = 'scheduled';
+      campaign.lastRunStatus = 'failed';
+      campaign.lastError =
+        broadcastJob.errorMessage ||
+        recs.find((r: any) => r.lastError)?.lastError ||
+        `Delivery failed. Scheduled retry #${campaign.retryCount} in ${backoffMinutes}m.`;
+    } else if (campaign.recurrence && campaign.recurrence !== 'none' && !allFailed) {
+      const nextRec = computeNextRecurrenceRunUtc({
+        scheduledDate: campaign.scheduledDate,
+        scheduledTime: campaign.scheduledTime,
+        timezone: campaign.timezone,
+        recurrence: campaign.recurrence,
+        fromUtcIso: campaign.lastRunAt || nowIso,
+      });
+      campaign.retryCount = 0;
+      campaign.nextRetryAtUtc = null;
+      campaign.lastError = null;
+      campaign.lastRunStatus = broadcastJob.status === 'Completed' ? 'sent' : 'partially_sent';
+      if (nextRec.nextRunAtUtc) {
+        campaign.scheduledDate = nextRec.nextDateStr;
+        campaign.scheduledTime = nextRec.nextTimeStr;
+        campaign.scheduledForUtc = nextRec.nextRunAtUtc;
+        campaign.nextRunAtUtc = nextRec.nextRunAtUtc;
+        campaign.status = 'scheduled';
+      } else {
+        campaign.nextRunAtUtc = null;
+        campaign.status = 'sent';
+      }
+    } else {
+      campaign.retryCount = 0;
+      campaign.nextRetryAtUtc = null;
+      campaign.nextRunAtUtc = null;
+      campaign.status = allFailed || broadcastJob.status === 'Failed' ? 'failed' : 'sent';
+      campaign.lastRunStatus = allFailed || broadcastJob.status === 'Failed' ? 'failed' : (broadcastJob.status === 'Completed' ? 'sent' : 'partially_sent');
+      campaign.lastError = allFailed
+        ? (broadcastJob.errorMessage || recs.find((r: any) => r.lastError)?.lastError || 'All recipient deliveries failed.')
+        : null;
+    }
+  }
+
+  campaign.updatedAt = nowIso;
+  await saveD1Doc(env.DB, 'scheduledNewsletters', campaign.id, campaign);
+}
+
+async function launchScheduledCampaignWorker(
+  env: Env,
+  campaign: any,
+  options?: { origin?: string; runKey?: string; ctx?: any }
+): Promise<{ started: boolean; broadcast?: any; error?: string }> {
+  const nowIso = new Date().toISOString();
+  const suppressionMap = await getD1SuppressionMap(env.DB);
+  let subscribers: any[] = [];
+
+  if (campaign.sendToMode === 'specificEmail') {
+    const parsed = parseSpecificEmailList(campaign.specificRecipientEmail || '', suppressionMap);
+    if (parsed.eligible.length === 0) {
+      const errMsg = parsed.suppressed.length > 0 && parsed.invalid.length === 0
+        ? `Recipient(s) are unsubscribed or suppressed (${parsed.suppressed.join(', ')}).`
+        : 'Please enter at least one valid, non-suppressed recipient email address.';
+      campaign.status = 'failed';
+      campaign.lastError = errMsg;
+      campaign.lastRunAt = nowIso;
+      campaign.lastRunStatus = 'failed';
+      campaign.nextRunAtUtc = null;
+      campaign.updatedAt = nowIso;
+      await saveD1Doc(env.DB, 'scheduledNewsletters', campaign.id, campaign);
+      return { started: false, error: errMsg };
+    }
+    subscribers = parsed.eligible.map((email) => ({
+      id: `single_${email.replace(/[^a-z0-9]/g, '_')}`,
+      email,
+      status: 'active',
+      subscribed: true,
+    }));
+  } else {
+    const { eligible } = await getEligibleSubscribersWorker(env.DB, campaign.category || 'allUpdates');
+    subscribers = eligible;
+  }
+
+  if (subscribers.length === 0) {
+    const errMsg = 'No active eligible subscribers matched audience criteria at scheduled send time.';
+    campaign.status = 'failed';
+    campaign.lastError = errMsg;
+    campaign.lastRunAt = nowIso;
+    campaign.lastRunStatus = 'failed';
+    campaign.nextRunAtUtc = null;
+    campaign.updatedAt = nowIso;
+    await saveD1Doc(env.DB, 'scheduledNewsletters', campaign.id, campaign);
+    return { started: false, error: errMsg };
+  }
+
+  if (!(env.RESEND_API_KEY || '').trim()) {
+    const errMsg = 'RESEND_API_KEY is not configured in Cloudflare environment secrets.';
+    campaign.status = 'failed';
+    campaign.lastError = errMsg;
+    campaign.lastRunAt = nowIso;
+    campaign.lastRunStatus = 'failed';
+    campaign.updatedAt = nowIso;
+    await saveD1Doc(env.DB, 'scheduledNewsletters', campaign.id, campaign);
+    return { started: false, error: errMsg };
+  }
+
+  const preparedAssets = await prepareAndPersistEmailAssetsWorker(env, {
+    bannerUrl: campaign.bannerUrl || '',
+    emailImages: Array.isArray(campaign.emailImages) ? campaign.emailImages : [],
+    origin: options?.origin || WORKER_PUBLIC_ORIGIN,
+  });
+
+  const broadcastId = `sched_bcast_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+  const initialLeaseId = `bcast_sched_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+  const recipients = subscribers.map((sub: any) => ({
+    id: sub.id || `sub_${String(sub.email || '').replace(/[^a-z0-9]/g, '_')}`,
+    email: String(sub.email || '').trim().toLowerCase(),
+    status: 'Queued',
+    attempts: 0,
+    updatedAt: nowIso,
+  }));
+
+  const broadcastRecord: any = {
+    id: broadcastId,
+    broadcastId,
+    campaignId: campaign.id,
+    scheduledNewsletterId: campaign.id,
+    subject: campaign.subject,
+    heading: campaign.heading || campaign.subject,
+    body: campaign.body,
+    bannerUrl: preparedAssets.bannerUrl,
+    emailImages: preparedAssets.emailImages,
+    attachments: Array.isArray(campaign.attachments) ? campaign.attachments : [],
+    imageDeliveryMethod: campaign.imageDeliveryMethod || 'embed',
+    imagePosition: campaign.imagePosition || 'top',
+    buttonLabel: campaign.buttonLabel || '',
+    buttonUrl: campaign.buttonUrl || '',
+    category: campaign.category || 'allUpdates',
+    sendToMode: campaign.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
+    status: 'Sending',
+    chunkState: 'running',
+    chunkLeaseId: initialLeaseId,
+    chunkStartedAt: nowIso,
+    chunkNumber: 0,
+    totalRecipients: recipients.length,
+    queuedCount: recipients.length,
+    processingCount: 0,
+    processedCount: 0,
+    remainingCount: recipients.length,
+    completionPct: 0,
+    acceptedCount: 0,
+    deliveredCount: 0,
+    delayedCount: 0,
+    bouncedCount: 0,
+    complainedCount: 0,
+    failedCount: 0,
+    suppressedCount: 0,
+    pendingCount: recipients.length,
+    startTime: nowIso,
+    lastUpdatedAt: nowIso,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    recipients,
+  };
+
+  await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, broadcastRecord);
+
+  const runKeys = Array.isArray(campaign.dispatchedRunKeys) ? [...campaign.dispatchedRunKeys] : [];
+  if (options?.runKey && !runKeys.includes(options.runKey)) {
+    runKeys.push(options.runKey);
+    if (runKeys.length > 50) runKeys.splice(0, runKeys.length - 50);
+  }
+  campaign.dispatchedRunKeys = runKeys;
+  campaign.status = 'sending';
+  campaign.lastRunAt = nowIso;
+  campaign.lastRunBroadcastId = broadcastId;
+  campaign.lastRunStatus = 'sending';
+  campaign.lastError = null;
+  campaign.runCount = Number(campaign.runCount || 0) + 1;
+  campaign.updatedAt = nowIso;
+  campaign.history = [
+    {
+      runId: `run_${Date.now()}`,
+      broadcastId,
+      executedAt: nowIso,
+      status: 'sending',
+      recipientCount: recipients.length,
+      sentCount: 0,
+      deliveredCount: 0,
+      failedCount: 0,
+    },
+    ...(Array.isArray(campaign.history) ? campaign.history.slice(0, 24) : []),
+  ];
+  await saveD1Doc(env.DB, 'scheduledNewsletters', campaign.id, campaign);
+
+  const task = runWorkerBroadcastTask(
+    env,
+    broadcastId,
+    { expectedLeaseId: initialLeaseId, origin: options?.origin || WORKER_PUBLIC_ORIGIN },
+    options?.ctx
+  );
+  if (options?.ctx && typeof options.ctx.waitUntil === 'function') {
+    options.ctx.waitUntil(task);
+  } else {
+    task.catch((e: any) => console.error('[Scheduled Broadcast dispatch error]:', e));
+  }
+
+  return { started: true, broadcast: broadcastRecord };
+}
+
+async function processDueScheduledNewslettersWorker(env: Env, ctx?: any): Promise<{ checked: number; dispatched: string[]; synced: string[] }> {
+  if (!env.DB || !env.DB.prepare) return { checked: 0, dispatched: [], synced: [] };
+  await ensureD1Tables(env.DB);
+  const items = await getAllD1CollectionDocs(env.DB, 'scheduledNewsletters');
+  const nowMs = Date.now();
+  const dispatched: string[] = [];
+  const synced: string[] = [];
+
+  for (const c of items) {
+    if (c && c.status === 'sending' && c.lastRunBroadcastId) {
+      const bJob = await getD1Doc(env.DB, 'newsletterBroadcasts', c.lastRunBroadcastId);
+      if (bJob) {
+        const isFinished =
+          bJob.status === 'Completed' ||
+          bJob.status === 'Completed with Errors' ||
+          bJob.status === 'Failed';
+        if (isFinished) {
+          await syncScheduledCampaignWithBroadcastWorker(env, c.id, bJob);
+          synced.push(c.id);
+        }
+      }
+    }
+  }
+
+  const existingBroadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
+  const hasActiveSend = existingBroadcasts.some((b: any) => b && (b.status === 'Sending' || b.status === 'sending'));
+  if (hasActiveSend) {
+    return { checked: items.length, dispatched, synced };
+  }
+
+  const due = items
+    .filter((c: any) => {
+      if (!c || c.status !== 'scheduled' || !c.nextRunAtUtc) return false;
+      const dueMs = Date.parse(c.nextRunAtUtc);
+      return Number.isFinite(dueMs) && dueMs <= nowMs;
+    })
+    .sort((a: any, b: any) => Date.parse(a.nextRunAtUtc) - Date.parse(b.nextRunAtUtc));
+
+  for (const campaign of due) {
+    const runKey = `${campaign.id}::${campaign.nextRunAtUtc}::r${campaign.retryCount || 0}`;
+    if (Array.isArray(campaign.dispatchedRunKeys) && campaign.dispatchedRunKeys.includes(runKey)) {
+      continue;
+    }
+    const res = await launchScheduledCampaignWorker(env, campaign, {
+      origin: WORKER_PUBLIC_ORIGIN,
+      runKey,
+      ctx,
+    });
+    if (res.started) dispatched.push(campaign.id);
+    break;
+  }
+
+  return { checked: items.length, dispatched, synced };
 }
 
 function recomputeBatchCountersWorker(batchRecord: any) {
@@ -2302,10 +2709,13 @@ export default {
       : null;
 
     if (workerAdminAuth && !workerAdminAuth.isAdmin) {
+      logAdminAuthFailureSafe('cloudflare-worker', method, path, workerAdminAuth);
       const isHtmlDelete = method === 'DELETE' && (path.startsWith('/api/html-snippets') || dataCollectionSegment === 'html_snippets');
       return new Response(JSON.stringify({
         success: false,
-        error: isHtmlDelete ? 'You are not authorized to delete this HTML code.' : 'Unauthorized administrator access required.'
+        error: isHtmlDelete ? 'You are not authorized to delete this HTML code.' : 'Unauthorized administrator access required.',
+        code: workerAdminAuth.code || 'AUTH_UNAUTHORIZED',
+        reason: workerAdminAuth.reason || 'Unauthorized',
       }), {
         status: 401,
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
@@ -2344,6 +2754,7 @@ export default {
         d1Configured: Boolean(env.DB),
         r2Configured: Boolean(env.R2_BUCKET),
         aiConfigured: Boolean(env.AI || env.GEMINI_API_KEY),
+        continuationSecretConfigured: Boolean(deriveContinuationSecret(env)),
         bucketName: 'tonygists-copyright',
         databaseName: 'tonygists_db',
         subscribersCount: liveSubsCount,
@@ -3712,12 +4123,15 @@ export default {
           useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
         });
 
+        const extraAtts = await resolveGeneralAttachmentsWorker(env, Array.isArray((body as any)?.attachments) ? (body as any).attachments : []);
+        const combinedTestAttachments = [...emailAttachments, ...extraAtts];
+
         const sendResult = await sendEmailViaResendWorker(env, {
           to: testEmail,
           subject: `[TEST] ${subject}`,
           html: htmlContent,
-          text: emailBody,
-          attachments: emailAttachments
+          text: stripHtmlToPlainText(emailBody) || subject,
+          attachments: combinedTestAttachments
         });
 
         const logId = `test_log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -3822,11 +4236,17 @@ export default {
           useCidForEmail: false
         });
 
+        const rawAttachments = Array.isArray((body as any)?.attachments) ? (body as any).attachments : [];
         return new Response(JSON.stringify({
           success: true,
           html: htmlContent,
           bannerUrl: preparedAssets.bannerUrl,
-          emailImages: preparedAssets.emailImages
+          emailImages: preparedAssets.emailImages,
+          attachmentsCount: rawAttachments.length,
+          attachments: rawAttachments.filter(Boolean).map((a: any, i: number) => ({
+            filename: String(a.filename || `attachment_${i + 1}`),
+            contentType: String(a.contentType || a.mimeType || 'application/octet-stream'),
+          })),
         }), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
@@ -3885,7 +4305,8 @@ export default {
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
           });
         }
-        const emailAttachments = buildEmailAttachmentsWorker(hydratedImages, deliveryMethod);
+        const extraAtts = await resolveGeneralAttachmentsWorker(env, Array.isArray((body as any)?.attachments) ? (body as any).attachments : []);
+        const emailAttachments = [...buildEmailAttachmentsWorker(hydratedImages, deliveryMethod), ...extraAtts];
 
         let recipients: string[] = [];
         const suppressionMap = await getD1SuppressionMap(env.DB);
@@ -3968,7 +4389,7 @@ export default {
             to: recipient,
             subject,
             html: htmlContent,
-            text: emailBody,
+            text: stripHtmlToPlainText(emailBody) || subject,
             attachments: emailAttachments
           });
 
@@ -4111,6 +4532,611 @@ export default {
     }
 
     // ------------------------------------------------------------------------
+    // SCHEDULED NEWSLETTERS, ANALYTICS & SUBSCRIBER IMPORT ENDPOINTS
+    // ------------------------------------------------------------------------
+    if (path === '/api/newsletter/scheduled' && method === 'GET') {
+      try {
+        const [campaigns, drafts, sentNewsletters, logs, { allReconciled: subscribers }, broadcasts] = await Promise.all([
+          getAllD1CollectionDocs(env.DB, 'scheduledNewsletters'),
+          getAllD1CollectionDocs(env.DB, 'newsletter_drafts'),
+          getAllD1CollectionDocs(env.DB, 'sentNewsletters'),
+          getAllD1CollectionDocs(env.DB, 'newsletterLogs'),
+          getEligibleSubscribersWorker(env.DB, 'allUpdates'),
+          getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts'),
+        ]);
+        campaigns.sort((a: any, b: any) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime());
+        broadcasts.forEach((b: any) => recomputeBroadcastCountersWorker(b));
+        const analytics = computeNewsletterAnalyticsSummary({
+          scheduledNewsletters: campaigns,
+          broadcasts,
+          sentNewsletters,
+          logs,
+          subscribers,
+        });
+        return new Response(JSON.stringify({
+          success: true,
+          campaigns,
+          drafts,
+          analytics,
+          timezoneDefault: DEFAULT_NEWSLETTER_TIMEZONE,
+        }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/scheduled' && method === 'POST') {
+      try {
+        const bodyData: any = await request.json().catch(() => ({}));
+        const cleanSubject = String(bodyData.subject || '').trim();
+        const cleanBody = sanitizeNewsletterRichHtml(String(bodyData.body || '').trim());
+        const saveAsDraft = Boolean(bodyData.saveAsDraft);
+        const scheduleMode = bodyData.scheduleMode === 'immediate' ? 'immediate' : 'scheduled';
+
+        if (!saveAsDraft && (!cleanSubject || !cleanBody)) {
+          return new Response(JSON.stringify({ success: false, error: 'Subject and newsletter content are required.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const tz = normalizeTimezone(bodyData.timezone);
+        const recurrence: NewsletterRecurrence =
+          bodyData.recurrence === 'daily' || bodyData.recurrence === 'weekly' || bodyData.recurrence === 'monthly'
+            ? bodyData.recurrence
+            : 'none';
+        const nowIso = new Date().toISOString();
+        let scheduledForUtc: string | null = null;
+        let nextRunAtUtc: string | null = null;
+        let status = 'draft';
+
+        if (!saveAsDraft && scheduleMode === 'scheduled') {
+          if (!bodyData.scheduledDate || !bodyData.scheduledTime) {
+            return new Response(JSON.stringify({ success: false, error: 'Scheduled date and time are required.' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const utcIso = zonedDateTimeToUtcIso(String(bodyData.scheduledDate), String(bodyData.scheduledTime), tz);
+          if (!utcIso) {
+            return new Response(JSON.stringify({ success: false, error: 'Invalid date, time, or timezone selection.' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          if (Date.parse(utcIso) <= Date.now() - 30_000) {
+            return new Response(JSON.stringify({ success: false, error: 'Scheduled delivery time must be in the future.' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          scheduledForUtc = utcIso;
+          nextRunAtUtc = utcIso;
+          status = 'scheduled';
+        } else if (!saveAsDraft && scheduleMode === 'immediate') {
+          scheduledForUtc = nowIso;
+          nextRunAtUtc = nowIso;
+          status = 'scheduled';
+        }
+
+        const category = String(bodyData.category || 'allUpdates');
+        const sendToMode = bodyData.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience';
+        const specificRecipientEmail = String(bodyData.specificRecipientEmail || '');
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        let recipientEstimate = 0;
+
+        if (sendToMode === 'specificEmail') {
+          const parsed = parseSpecificEmailList(specificRecipientEmail, suppressionMap);
+          recipientEstimate = parsed.eligible.length;
+          if (!saveAsDraft && recipientEstimate === 0) {
+            return new Response(JSON.stringify({ success: false, error: 'Please enter at least one valid, non-suppressed recipient email address.' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+        } else {
+          const { eligible } = await getEligibleSubscribersWorker(env.DB, category);
+          recipientEstimate = eligible.length;
+          if (!saveAsDraft && recipientEstimate === 0) {
+            return new Response(JSON.stringify({ success: false, error: 'No active eligible subscribers match the selected audience group.' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+        }
+
+        const id = `nlcamp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const record: any = {
+          id,
+          title: String(bodyData.title || cleanSubject || 'Untitled Newsletter').trim(),
+          subject: cleanSubject,
+          heading: String(bodyData.heading || '').trim() || undefined,
+          body: cleanBody,
+          sender: 'Tonygists Digest',
+          fromEmail: 'Digest@tonygists.name.ng',
+          replyTo: (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim(),
+          category,
+          sendToMode,
+          specificRecipientEmail,
+          bannerUrl: bodyData.bannerUrl || null,
+          buttonLabel: bodyData.buttonLabel || null,
+          buttonUrl: bodyData.buttonUrl || null,
+          emailImages: Array.isArray(bodyData.emailImages) ? bodyData.emailImages : [],
+          attachments: Array.isArray(bodyData.attachments) ? bodyData.attachments : [],
+          imageDeliveryMethod: bodyData.imageDeliveryMethod || 'embed',
+          imagePosition: bodyData.imagePosition || 'top',
+          scheduleMode,
+          scheduledDate: String(bodyData.scheduledDate || ''),
+          scheduledTime: String(bodyData.scheduledTime || ''),
+          timezone: tz,
+          scheduledForUtc,
+          nextRunAtUtc,
+          recurrence,
+          status,
+          retryCount: 0,
+          maxRetries: 3,
+          dispatchedRunKeys: [],
+          recipientCountEstimate: recipientEstimate,
+          stats: { totalSent: 0, delivered: 0, failed: 0, opened: 0, clicked: 0, unsubscribed: 0 },
+          history: [],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          createdBy: workerAdminAuth?.actor || 'admin',
+        };
+
+        await saveD1Doc(env.DB, 'scheduledNewsletters', id, record);
+
+        if (!saveAsDraft && scheduleMode === 'immediate') {
+          const launch = await launchScheduledCampaignWorker(env, record, {
+            origin: url.origin,
+            runKey: `${id}::immediate::${nowIso}`,
+            ctx,
+          });
+          return new Response(JSON.stringify({
+            success: launch.started,
+            campaign: record,
+            broadcast: launch.broadcast,
+            message: launch.started
+              ? `Newsletter queued for immediate delivery to ${recipientEstimate} recipients.`
+              : (launch.error || 'Failed to initiate immediate newsletter broadcast.'),
+          }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+        }
+
+        return new Response(JSON.stringify({
+          success: true,
+          campaign: record,
+          message: saveAsDraft
+            ? 'Newsletter saved as draft.'
+            : `Newsletter scheduled for ${record.scheduledDate} ${record.scheduledTime} (${tz}).`,
+        }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/scheduled/tick' && method === 'POST') {
+      try {
+        const result = await processDueScheduledNewslettersWorker(env, ctx);
+        return new Response(JSON.stringify({ success: true, ...result }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.startsWith('/api/newsletter/scheduled/') && method === 'PUT') {
+      try {
+        const id = decodeURIComponent(path.replace('/api/newsletter/scheduled/', '').trim());
+        const existing = await getD1Doc(env.DB, 'scheduledNewsletters', id);
+        if (!existing) {
+          return new Response(JSON.stringify({ success: false, error: 'Newsletter campaign not found.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        if (existing.status === 'sending') {
+          return new Response(JSON.stringify({ success: false, error: 'Cannot edit while newsletter is actively sending.' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const bodyData: any = await request.json().catch(() => ({}));
+        const tz = normalizeTimezone(bodyData.timezone ?? existing.timezone);
+        const nextDate = bodyData.scheduledDate !== undefined ? String(bodyData.scheduledDate) : existing.scheduledDate;
+        const nextTime = bodyData.scheduledTime !== undefined ? String(bodyData.scheduledTime) : existing.scheduledTime;
+        const nextMode = bodyData.scheduleMode || existing.scheduleMode || 'scheduled';
+        const nextRecurrence: NewsletterRecurrence =
+          bodyData.recurrence === 'daily' || bodyData.recurrence === 'weekly' || bodyData.recurrence === 'monthly' || bodyData.recurrence === 'none'
+            ? bodyData.recurrence
+            : (existing.recurrence || 'none');
+
+        let scheduledForUtc = existing.scheduledForUtc || null;
+        let nextRunAtUtc = existing.nextRunAtUtc || null;
+        let status = bodyData.saveAsDraft ? 'draft' : (bodyData.status || existing.status);
+
+        if (!bodyData.saveAsDraft && nextMode === 'scheduled' && nextDate && nextTime) {
+          const utcIso = zonedDateTimeToUtcIso(nextDate, nextTime, tz);
+          if (!utcIso) {
+            return new Response(JSON.stringify({ success: false, error: 'Invalid rescheduled date, time, or timezone.' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          if ((status === 'scheduled' || bodyData.reschedule) && Date.parse(utcIso) <= Date.now() - 30_000) {
+            return new Response(JSON.stringify({ success: false, error: 'Rescheduled delivery time must be in the future.' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          scheduledForUtc = utcIso;
+          nextRunAtUtc = utcIso;
+          if (bodyData.reschedule || status === 'draft' || status === 'cancelled' || status === 'failed' || status === 'paused') {
+            if (!bodyData.keepStatus) status = 'scheduled';
+          }
+        }
+
+        const updated = {
+          ...existing,
+          title: bodyData.title !== undefined ? String(bodyData.title).trim() : (existing.title || existing.subject),
+          subject: bodyData.subject !== undefined ? String(bodyData.subject).trim() : existing.subject,
+          heading: bodyData.heading !== undefined ? String(bodyData.heading).trim() : existing.heading,
+          body: bodyData.body !== undefined ? sanitizeNewsletterRichHtml(String(bodyData.body).trim()) : existing.body,
+          category: bodyData.category ?? existing.category ?? 'allUpdates',
+          sendToMode: (bodyData.sendToMode ?? existing.sendToMode) === 'specificEmail' ? 'specificEmail' : 'entireAudience',
+          specificRecipientEmail: bodyData.specificRecipientEmail ?? existing.specificRecipientEmail ?? '',
+          bannerUrl: bodyData.bannerUrl !== undefined ? bodyData.bannerUrl : existing.bannerUrl,
+          buttonLabel: bodyData.buttonLabel !== undefined ? bodyData.buttonLabel : existing.buttonLabel,
+          buttonUrl: bodyData.buttonUrl !== undefined ? bodyData.buttonUrl : existing.buttonUrl,
+          emailImages: Array.isArray(bodyData.emailImages) ? bodyData.emailImages : (existing.emailImages || []),
+          attachments: Array.isArray(bodyData.attachments) ? bodyData.attachments : (existing.attachments || []),
+          imageDeliveryMethod: bodyData.imageDeliveryMethod || existing.imageDeliveryMethod || 'embed',
+          imagePosition: bodyData.imagePosition || existing.imagePosition || 'top',
+          scheduleMode: nextMode,
+          scheduledDate: nextDate,
+          scheduledTime: nextTime,
+          timezone: tz,
+          scheduledForUtc,
+          nextRunAtUtc: status === 'draft' || status === 'cancelled' ? null : nextRunAtUtc,
+          recurrence: nextRecurrence,
+          status,
+          retryCount: 0,
+          nextRetryAtUtc: null,
+          lastError: null,
+          updatedAt: new Date().toISOString(),
+        };
+        await saveD1Doc(env.DB, 'scheduledNewsletters', id, updated);
+        return new Response(JSON.stringify({ success: true, campaign: updated, message: 'Scheduled newsletter updated.' }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.startsWith('/api/newsletter/scheduled/') && method === 'POST') {
+      try {
+        const rest = path.replace('/api/newsletter/scheduled/', '');
+        const [rawId, action] = rest.split('/');
+        const id = decodeURIComponent(rawId || '');
+        const campaign = await getD1Doc(env.DB, 'scheduledNewsletters', id);
+        if (!campaign) {
+          return new Response(JSON.stringify({ success: false, error: 'Campaign not found.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (action === 'pause') {
+          if (campaign.status === 'sending' && campaign.lastRunBroadcastId) {
+            const bJob = await getD1Doc(env.DB, 'newsletterBroadcasts', campaign.lastRunBroadcastId);
+            if (bJob) {
+              bJob.status = 'Paused';
+              bJob.chunkState = 'paused';
+              await saveD1Doc(env.DB, 'newsletterBroadcasts', bJob.id, bJob);
+            }
+          }
+          campaign.status = 'paused';
+          campaign.updatedAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'scheduledNewsletters', id, campaign);
+          return new Response(JSON.stringify({ success: true, campaign, message: 'Scheduled campaign paused.' }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (action === 'resume') {
+          const nowMs = Date.now();
+          let nextUtc = campaign.nextRunAtUtc || campaign.scheduledForUtc || null;
+          if (!nextUtc && campaign.scheduledDate && campaign.scheduledTime) {
+            nextUtc = zonedDateTimeToUtcIso(campaign.scheduledDate, campaign.scheduledTime, campaign.timezone);
+          }
+          if (nextUtc && Date.parse(nextUtc) <= nowMs && campaign.recurrence && campaign.recurrence !== 'none') {
+            const adv = computeNextRecurrenceRunUtc({
+              scheduledDate: campaign.scheduledDate,
+              scheduledTime: campaign.scheduledTime,
+              timezone: campaign.timezone,
+              recurrence: campaign.recurrence,
+              nowMs,
+            });
+            if (adv.nextRunAtUtc) {
+              nextUtc = adv.nextRunAtUtc;
+              campaign.scheduledDate = adv.nextDateStr;
+              campaign.scheduledTime = adv.nextTimeStr;
+            }
+          }
+          if (!nextUtc || Date.parse(nextUtc) <= nowMs) {
+            const soonUtc = new Date(nowMs + 60_000).toISOString();
+            const parts = utcIsoToZonedParts(soonUtc, campaign.timezone);
+            nextUtc = soonUtc;
+            campaign.scheduledDate = parts.dateStr;
+            campaign.scheduledTime = parts.timeStr;
+          }
+          campaign.scheduledForUtc = nextUtc;
+          campaign.nextRunAtUtc = nextUtc;
+          campaign.status = 'scheduled';
+          campaign.updatedAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'scheduledNewsletters', id, campaign);
+          return new Response(JSON.stringify({ success: true, campaign, message: 'Scheduled campaign resumed.' }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (action === 'cancel') {
+          campaign.status = 'cancelled';
+          campaign.nextRunAtUtc = null;
+          campaign.updatedAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'scheduledNewsletters', id, campaign);
+          return new Response(JSON.stringify({ success: true, campaign, message: 'Scheduled campaign cancelled.' }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (action === 'duplicate') {
+          const nowIso = new Date().toISOString();
+          const cloneId = `nlcamp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const clone = {
+            ...campaign,
+            id: cloneId,
+            title: `${campaign.title || campaign.subject || 'Newsletter'} (Copy)`,
+            subject: campaign.subject ? `${campaign.subject} (Copy)` : '',
+            status: 'draft',
+            nextRunAtUtc: null,
+            lastRunAt: null,
+            lastRunBroadcastId: null,
+            lastRunStatus: null,
+            lastError: null,
+            runCount: 0,
+            retryCount: 0,
+            nextRetryAtUtc: null,
+            dispatchedRunKeys: [],
+            stats: { totalSent: 0, delivered: 0, failed: 0, opened: 0, clicked: 0, unsubscribed: 0 },
+            history: [],
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          await saveD1Doc(env.DB, 'scheduledNewsletters', cloneId, clone);
+          return new Response(JSON.stringify({ success: true, campaign: clone, message: 'Newsletter duplicated as draft.' }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (action === 'send-now') {
+          if (campaign.status === 'sending') {
+            return new Response(JSON.stringify({ success: false, error: 'Campaign is already sending.' }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const launch = await launchScheduledCampaignWorker(env, campaign, {
+            origin: url.origin,
+            runKey: `${campaign.id}::manual_${Date.now()}`,
+            ctx,
+          });
+          if (!launch.started) {
+            return new Response(JSON.stringify({ success: false, error: launch.error || 'Failed to launch campaign.', campaign }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          return new Response(JSON.stringify({
+            success: true,
+            campaign,
+            broadcast: launch.broadcast,
+            message: `Newsletter dispatch started for ${launch.broadcast?.totalRecipients || 0} recipients.`,
+          }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+        }
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path.startsWith('/api/newsletter/scheduled/') && method === 'DELETE') {
+      try {
+        const id = decodeURIComponent(path.replace('/api/newsletter/scheduled/', '').trim());
+        await env.DB.prepare(`DELETE FROM documents WHERE collection = 'scheduledNewsletters' AND id = ?`).bind(id).run();
+        return new Response(JSON.stringify({ success: true, message: 'Newsletter deleted.' }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/analytics' && method === 'GET') {
+      try {
+        const [campaigns, sentNewsletters, logs, { allReconciled: subscribers }, broadcasts] = await Promise.all([
+          getAllD1CollectionDocs(env.DB, 'scheduledNewsletters'),
+          getAllD1CollectionDocs(env.DB, 'sentNewsletters'),
+          getAllD1CollectionDocs(env.DB, 'newsletterLogs'),
+          getEligibleSubscribersWorker(env.DB, 'allUpdates'),
+          getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts'),
+        ]);
+        broadcasts.forEach((b: any) => recomputeBroadcastCountersWorker(b));
+        const summary = computeNewsletterAnalyticsSummary({
+          scheduledNewsletters: campaigns,
+          broadcasts,
+          sentNewsletters,
+          logs,
+          subscribers,
+        });
+        return new Response(JSON.stringify({
+          success: true,
+          summary,
+          campaigns: campaigns.map((c: any) => ({
+            id: c.id,
+            title: c.title,
+            subject: c.subject,
+            status: c.status,
+            recurrence: c.recurrence,
+            scheduledForUtc: c.scheduledForUtc,
+            lastRunAt: c.lastRunAt,
+            stats: c.stats || { totalSent: 0, delivered: 0, failed: 0, opened: 0, clicked: 0, unsubscribed: 0 },
+          })),
+        }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    if (path === '/api/newsletter/subscribers/import' && method === 'POST') {
+      try {
+        const bodyData: any = await request.json().catch(() => ({}));
+        const rawEntries: any[] = Array.isArray(bodyData?.subscribers) ? bodyData.subscribers : [];
+        const rawCsvText: string = typeof bodyData?.csvText === 'string' ? bodyData.csvText : '';
+        const defaultCategory: string = String(bodyData?.category || 'allUpdates');
+
+        const candidateList: Array<{ email: string; name?: string; preferences?: Record<string, boolean> }> = [];
+        for (const item of rawEntries) {
+          if (typeof item === 'string') {
+            candidateList.push({ email: item.trim().toLowerCase() });
+          } else if (item && item.email) {
+            candidateList.push({
+              email: String(item.email).trim().toLowerCase(),
+              name: item.name ? String(item.name).trim() : undefined,
+              preferences: item.preferences,
+            });
+          }
+        }
+        if (rawCsvText.trim()) {
+          const lines = rawCsvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          for (const line of lines) {
+            const cols = line.split(/[,\t;]/).map((c) => c.replace(/^["']|["']$/g, '').trim());
+            const emailCol = cols.find((c) => isValidEmailStrict(c));
+            if (emailCol) {
+              const nameCol = cols.find((c) => c !== emailCol && !c.includes('@') && !/^active|subscribed|unsubscribed|email$/i.test(c));
+              candidateList.push({ email: emailCol.toLowerCase(), name: nameCol || undefined });
+            } else if (!cols.every((c) => /^(email|e-mail|address|name|full\s*name|status|category|subscribed)$/i.test(c))) {
+              candidateList.push({ email: cols[0] || line });
+            }
+          }
+        }
+
+        if (candidateList.length === 0) {
+          return new Response(JSON.stringify({ success: false, error: 'No valid email addresses found in import payload.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        const { suppressionMap, allReconciled: existingList } = await getEligibleSubscribersWorker(env.DB, 'allUpdates');
+        const existingEmails = new Set(existingList.map((s: any) => String(s.email || '').toLowerCase()));
+        const seen = new Set<string>();
+        let importedCount = 0;
+        let skippedDuplicate = 0;
+        let skippedSuppressed = 0;
+        let skippedInvalid = 0;
+        const nowIso = new Date().toISOString();
+
+        for (const cand of candidateList) {
+          const cleanEmail = String(cand.email || '').trim().toLowerCase();
+          if (!isValidEmailStrict(cleanEmail)) {
+            skippedInvalid++;
+            continue;
+          }
+          if (seen.has(cleanEmail) || existingEmails.has(cleanEmail)) {
+            skippedDuplicate++;
+            continue;
+          }
+          seen.add(cleanEmail);
+          if (suppressionMap.has(cleanEmail)) {
+            skippedSuppressed++;
+            continue;
+          }
+          const subId = cleanEmail.replace(/[^a-z0-9]+/g, '_');
+          const prefs = cand.preferences || {
+            allUpdates: true,
+            blogPosts: defaultCategory === 'allUpdates' || defaultCategory === 'blogPosts',
+            newPages: defaultCategory === 'allUpdates' || defaultCategory === 'newPages',
+            newContent: defaultCategory === 'allUpdates' || defaultCategory === 'newContent',
+            portfolio: defaultCategory === 'allUpdates' || defaultCategory === 'portfolio',
+            announcements: defaultCategory === 'allUpdates' || defaultCategory === 'announcements',
+            specialUpdates: defaultCategory === 'allUpdates' || defaultCategory === 'specialUpdates',
+          };
+          const doc = {
+            id: subId,
+            email: cleanEmail,
+            name: cand.name || cleanEmail.split('@')[0],
+            subscribed: true,
+            status: 'active',
+            preferences: prefs,
+            source: 'admin_import',
+            subscribedAt: nowIso,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          await saveD1Doc(env.DB, 'subscribers', subId, doc);
+          if (env.DB && env.DB.prepare) {
+            try {
+              await env.DB.prepare(`
+                INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status, updated_at = excluded.updated_at
+              `).bind(subId, cleanEmail, doc.name, JSON.stringify(doc), 'active', nowIso, nowIso).run();
+            } catch {}
+          }
+          importedCount++;
+        }
+
+        const { allReconciled: updatedList } = await getEligibleSubscribersWorker(env.DB, 'allUpdates');
+        return new Response(JSON.stringify({
+          success: true,
+          importedCount,
+          skippedDuplicate,
+          skippedSuppressed,
+          skippedInvalid,
+          totalCount: updatedList.length,
+          message: `Imported ${importedCount} subscribers (${skippedDuplicate} duplicates, ${skippedSuppressed} suppressed, ${skippedInvalid} invalid).`,
+        }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
     // BATCH, BROADCAST & WEBHOOK ENDPOINTS (Cloudflare edge support)
     // ------------------------------------------------------------------------
     if (path === '/api/newsletter/broadcast/history' && method === 'GET') {
@@ -4184,6 +5210,7 @@ export default {
         const rawSpecificInput = body.specificRecipientEmails ?? body.specificRecipientEmail ?? '';
         const allowDuplicate = Boolean(body.allowDuplicate);
         const rawImages = Array.isArray(body.emailImages) ? body.emailImages : [];
+        const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
         const imageDeliveryMethod = String(body.imageDeliveryMethod || 'embed');
         const imagePosition = String(body.imagePosition || 'top');
 
@@ -4309,6 +5336,7 @@ export default {
           body: emailBody,
           bannerUrl: preparedAssets.bannerUrl,
           emailImages: preparedAssets.emailImages,
+          attachments: rawAttachments,
           imageDeliveryMethod,
           imagePosition,
           buttonLabel,
@@ -4655,7 +5683,7 @@ export default {
         }
 
         // Update matching broadcast jobs in D1 (strict messageId match first, fallback to email only when no conflicting messageId)
-        if (mapped.broadcastStatus) {
+        if (mapped.broadcastStatus || mapped.engagementEvent) {
           const broadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
           for (const job of broadcasts) {
             if (!Array.isArray(job.recipients)) continue;
@@ -4666,19 +5694,32 @@ export default {
                 (!messageId || !r.resendMessageId)
               );
             }
-            if (rec && !(rec.status === 'Delivered' && mapped.broadcastStatus !== 'Delivered')) {
-              rec.status = mapped.broadcastStatus;
-              if (messageId) rec.resendMessageId = messageId;
-              if (eventType === 'email.delivered') rec.deliveredAt = nowIso;
-              if (data.error || data.bounce?.message) {
-                rec.lastError = typeof data.error === 'string'
-                  ? data.error
-                  : (data.bounce?.message || JSON.stringify(data.error));
+            if (rec) {
+              if (mapped.broadcastStatus && !(rec.status === 'Delivered' && mapped.broadcastStatus !== 'Delivered')) {
+                rec.status = mapped.broadcastStatus;
+                if (eventType === 'email.delivered') rec.deliveredAt = nowIso;
+                if (data.error || data.bounce?.message) {
+                  rec.lastError = typeof data.error === 'string'
+                    ? data.error
+                    : (data.bounce?.message || JSON.stringify(data.error));
+                }
               }
+              if (mapped.engagementEvent === 'opened') {
+                rec.openedAt = rec.openedAt || nowIso;
+                rec.openCount = Number(rec.openCount || 0) + 1;
+              }
+              if (mapped.engagementEvent === 'clicked') {
+                rec.clickedAt = rec.clickedAt || nowIso;
+                rec.clickCount = Number(rec.clickCount || 0) + 1;
+              }
+              if (messageId) rec.resendMessageId = messageId;
               rec.updatedAt = nowIso;
               recomputeBroadcastCountersWorker(job);
               job.lastUpdatedAt = nowIso;
               await saveD1Doc(env.DB, 'newsletterBroadcasts', job.id, job);
+              if (job.scheduledNewsletterId) {
+                await syncScheduledCampaignWithBroadcastWorker(env, job.scheduledNewsletterId, job);
+              }
               break;
             }
           }
@@ -4719,12 +5760,21 @@ export default {
           const logs = await getAllD1CollectionDocs(env.DB, 'newsletterLogs');
           const matchedLog = logs.find((l: any) => l.resendMessageId === messageId);
           if (matchedLog) {
-            await saveD1Doc(env.DB, 'newsletterLogs', matchedLog.id, {
+            const nextLog: any = {
               ...matchedLog,
-              status: mapped.logStatus || eventType,
+              status: mapped.engagementEvent ? matchedLog.status : (mapped.logStatus || eventType),
               deliveredAt: eventType === 'email.delivered' ? nowIso : matchedLog.deliveredAt,
               updatedAt: nowIso
-            });
+            };
+            if (mapped.engagementEvent === 'opened') {
+              nextLog.openedAt = matchedLog.openedAt || nowIso;
+              nextLog.openCount = Number(matchedLog.openCount || 0) + 1;
+            }
+            if (mapped.engagementEvent === 'clicked') {
+              nextLog.clickedAt = matchedLog.clickedAt || nowIso;
+              nextLog.clickCount = Number(matchedLog.clickCount || 0) + 1;
+            }
+            await saveD1Doc(env.DB, 'newsletterLogs', matchedLog.id, nextLog);
           }
         }
 
@@ -6576,9 +7626,17 @@ export default {
     };
 
     if (ctx && typeof ctx.waitUntil === 'function') {
-      ctx.waitUntil(Promise.allSettled([runScheduledMaintenance(env), resumeStalledNewsletterJobs()]));
+      ctx.waitUntil(Promise.allSettled([
+        runScheduledMaintenance(env),
+        resumeStalledNewsletterJobs(),
+        processDueScheduledNewslettersWorker(env, ctx)
+      ]));
     } else {
-      await Promise.allSettled([runScheduledMaintenance(env), resumeStalledNewsletterJobs()]);
+      await Promise.allSettled([
+        runScheduledMaintenance(env),
+        resumeStalledNewsletterJobs(),
+        processDueScheduledNewslettersWorker(env, ctx)
+      ]);
     }
   }
 };

@@ -24,7 +24,7 @@
     "FIREBASE_PROJECT_ID": "tonygists-media-and-tech-aa176"
   },
   "triggers": {
-    "crons": ["0 */6 * * *"]
+    "crons": ["* * * * *"]
   },
   "assets": {
     "directory": "./dist",

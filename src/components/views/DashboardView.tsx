@@ -8,7 +8,7 @@ import {
   Facebook, Instagram, Twitter, Linkedin, Youtube, Share2, Search, Smartphone,
   RotateCcw, Terminal, ChevronDown, ChevronUp, Loader2, StopCircle, Clock,
   HeartHandshake, Heart, CheckCircle2, CheckSquare, Square, MinusSquare, FileEdit, UserCheck, Layout, Monitor,
-  Database, FolderKanban, Bot, Reply, ShieldAlert, Wand2
+  Database, FolderKanban, Bot, Reply, ShieldAlert, Wand2, CalendarClock
 } from 'lucide-react';
 import { User as FirebaseUser } from 'firebase/auth';
 import { CommunityGuidelineSection } from '../../types';
@@ -67,6 +67,7 @@ import { LiveChatAdminSection } from '../LiveChatAdminSection';
 import { GlobalSocialLinksManager } from '../admin/GlobalSocialLinksManager';
 import { BrandCardSocialLinksEditor } from '../admin/BrandCardSocialLinksEditor';
 import { NewsletterSubscribersSection } from '../admin/NewsletterSubscribersSection';
+import { NewsletterSchedulingSection } from '../admin/NewsletterSchedulingSection';
 import { NewsletterBatchSection } from './admin/NewsletterBatchSection';
 import { BroadcastProgressPanel, BroadcastJob } from '../admin/BroadcastProgressPanel';
 
@@ -237,7 +238,7 @@ type AdminSection =
   | 'overview' | 'd1_diagnostic' | 'copyright_registration' | 'newsletter_sent' | 'page_management' | 'users' | 'advert_bookings' | 'live_chat' | 'blogger_import' | 'blogs' | 'blog_posts'
   | 'sidebar_manager'
   | 'services' | 'products' | 'portfolio' | 'specialists'
-  | 'comments' | 'inquiries' | 'subscribers' | 'newsletter_batch' 
+  | 'comments' | 'inquiries' | 'subscribers' | 'newsletter_batch' | 'newsletter_scheduling'
   | 'ads' | 'settings' | 'about_us_manager' | 'global_traffic_marketing' | 'post_template'
   | 'html_snippets' | 'google_analytics' | 'certifications' | 'contact_hubs' | 'testimonials' | 'downloads' | 'seo_resources' | 'info_hub' | 'community_guidelines' | 'apps' | 'gallery_pictures' | 'donations_payment';
 
@@ -525,6 +526,8 @@ const AdminDashboard: React.FC<{
         setActiveAdminSection('info_hub');
       } else if (path.includes('/blog-posts') || path.includes('/blogger-posts') || path.includes('/blog_posts')) {
         setActiveAdminSection('blog_posts');
+      } else if (path.includes('/newsletter-scheduling') || path.includes('/newsletter_scheduling') || path.includes('/newsletter-scheduler')) {
+        setActiveAdminSection('newsletter_scheduling');
       } else if (path.includes('/newsletter-sent') || path.includes('/newsletter_sent') || path.includes('/sent-newsletters')) {
         setActiveAdminSection('newsletter_sent');
       } else if (path.includes('/copyright') || path.includes('/copyright-registration')) {
@@ -533,7 +536,7 @@ const AdminDashboard: React.FC<{
         const seg = path.split('/')[2];
         if (seg) {
           const knownSections: AdminSection[] = [
-            'overview', 'copyright_registration', 'newsletter_sent', 'page_management', 'users', 'advert_bookings', 'live_chat', 'blogger_import', 'blog_posts', 'blogs', 
+            'overview', 'copyright_registration', 'newsletter_sent', 'newsletter_scheduling', 'newsletter_batch', 'page_management', 'users', 'advert_bookings', 'live_chat', 'blogger_import', 'blog_posts', 'blogs', 
             'sidebar_manager',
             'services', 'products', 'portfolio', 'specialists', 'comments', 'inquiries', 
             'subscribers', 'ads', 'settings', 'about_us_manager', 'global_traffic_marketing',
@@ -559,6 +562,7 @@ const AdminDashboard: React.FC<{
     if (sec === 'specialists') url = '/admin/specialists';
     if (sec === 'info_hub') url = '/admin/policies';
     if (sec === 'newsletter_sent') url = '/admin/newsletter-sent';
+    if (sec === 'newsletter_scheduling') url = '/admin/newsletter-scheduling';
     if (sec === 'copyright_registration') url = '/admin/copyright';
     window.history.pushState(null, '', url);
   };
@@ -4605,6 +4609,7 @@ const AdminDashboard: React.FC<{
             },
             { id: 'inquiries', label: 'Customer Inquiries', icon: Mail },
             { id: 'subscribers', label: 'Newsletter List', icon: Users },
+            { id: 'newsletter_scheduling', label: 'Newsletter Scheduler', icon: CalendarClock },
             { id: 'newsletter_batch', label: 'Newsletter Batch Send', icon: Layers },
             { id: 'ads', label: 'Banners & Adverts', icon: Megaphone },
             { id: 'html_snippets', label: 'HTML / JS Gadget Manager', icon: Code },
@@ -7769,11 +7774,31 @@ const AdminDashboard: React.FC<{
             )}
 
             {/* ==========================================
+                B-8A: NEWSLETTER SCHEDULING STUDIO
+                ========================================== */}
+            {activeAdminSection === 'newsletter_scheduling' && (
+              <NewsletterSchedulingSection
+                subscribers={subscribers}
+                onRefreshSubscribers={handleRefreshSubscribers}
+                isRefreshingSubscribers={isRefreshingSubs}
+                isLoadingSubscribers={isLoadingSubscribers}
+                subscribersError={subscribersError}
+                onResubscribeSubscriber={handleResubscribeSubscriber}
+                isResubscribingEmail={resubscribingEmail}
+                resubscribedSuccessEmail={resubscribedSuccessEmail}
+                onUnsubscribeSubscriber={handleUnsubscribeSubscriber}
+                isUnsubscribingEmail={unsubscribingEmail}
+                onDeleteSubscriber={handleDeleteSubscriber}
+                adminEmail={user?.email || undefined}
+              />
+            )}
+
+            {/* ==========================================
                 B-8: NEWSLETTER SUBSCRIBERS & BROADCAST
                 ========================================== */}
             {(activeAdminSection === 'subscribers' || activeAdminSection === 'newsletter_batch') && (
               <div className="space-y-8 text-left">
-                {/* Header Navigation Tabs between Subscriber List & Batch Sending */}
+                {/* Header Navigation Tabs between Subscriber List, Scheduler & Batch Sending */}
                 <div className="flex flex-wrap items-center gap-2 bg-slate-950 p-2 border border-slate-800 rounded-2xl">
                   <button
                     type="button"
@@ -7786,6 +7811,15 @@ const AdminDashboard: React.FC<{
                   >
                     <Users className="w-4 h-4" />
                     <span>Subscriber List ({subscribers.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectAdminSection('newsletter_scheduling')}
+                    className="px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center space-x-2 cursor-pointer text-sky-300 hover:text-white hover:bg-slate-900 bg-sky-500/10 border border-sky-500/20"
+                  >
+                    <CalendarClock className="w-4 h-4 text-sky-400" />
+                    <span>Newsletter Scheduler &amp; Analytics</span>
                   </button>
 
                   <button

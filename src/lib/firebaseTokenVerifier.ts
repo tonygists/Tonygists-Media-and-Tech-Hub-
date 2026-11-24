@@ -30,6 +30,7 @@ export interface VerifiedFirebaseToken {
   signInProvider?: string;
   claims?: Record<string, any>;
   error?: string;
+  code?: string;
 }
 
 export interface AdminAuthorizationResult {
@@ -40,6 +41,7 @@ export interface AdminAuthorizationResult {
   uid?: string;
   authMethod?: 'firebase_jwt' | 'api_key' | 'internal_continuation';
   reason?: string;
+  code?: string;
 }
 
 interface JwkCacheEntry {
@@ -191,12 +193,12 @@ export async function verifyFirebaseIdTokenWeb(
   expectedProjectId: string = FIREBASE_PROJECT_ID
 ): Promise<VerifiedFirebaseToken> {
   if (!idToken || typeof idToken !== 'string') {
-    return { valid: false, error: 'Missing bearer token' };
+    return { valid: false, error: 'Missing bearer token', code: 'AUTH_MISSING_TOKEN' };
   }
 
   const parts = idToken.trim().split('.');
   if (parts.length !== 3) {
-    return { valid: false, error: 'Malformed JWT token' };
+    return { valid: false, error: 'Malformed JWT token', code: 'AUTH_INVALID_TOKEN' };
   }
 
   const [headerB64, payloadB64, sigB64] = parts;
@@ -204,11 +206,11 @@ export async function verifyFirebaseIdTokenWeb(
   const payload = decodeBase64UrlJson<Record<string, any>>(payloadB64);
 
   if (!header || !payload) {
-    return { valid: false, error: 'Invalid JWT encoding' };
+    return { valid: false, error: 'Invalid JWT encoding', code: 'AUTH_INVALID_TOKEN' };
   }
 
   if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid.trim()) {
-    return { valid: false, error: 'Unsupported JWT algorithm or missing key id' };
+    return { valid: false, error: 'Unsupported JWT algorithm or missing key id', code: 'AUTH_INVALID_TOKEN' };
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -216,22 +218,22 @@ export async function verifyFirebaseIdTokenWeb(
   const expectedIssuer = `https://securetoken.google.com/${expectedProjectId}`;
 
   if (payload.aud !== expectedProjectId) {
-    return { valid: false, error: 'Invalid token audience' };
+    return { valid: false, error: 'Invalid token audience', code: 'AUTH_PROJECT_MISMATCH' };
   }
   if (payload.iss !== expectedIssuer) {
-    return { valid: false, error: 'Invalid token issuer' };
+    return { valid: false, error: 'Invalid token issuer', code: 'AUTH_PROJECT_MISMATCH' };
   }
   if (typeof payload.sub !== 'string' || !payload.sub.trim() || payload.sub.length > 128) {
-    return { valid: false, error: 'Invalid token subject' };
+    return { valid: false, error: 'Invalid token subject', code: 'AUTH_INVALID_TOKEN' };
   }
   if (typeof payload.exp !== 'number' || payload.exp <= nowSec - skewSec) {
-    return { valid: false, error: 'Token expired' };
+    return { valid: false, error: 'Token expired', code: 'AUTH_TOKEN_EXPIRED' };
   }
   if (typeof payload.iat !== 'number' || payload.iat > nowSec + skewSec) {
-    return { valid: false, error: 'Token issued in the future' };
+    return { valid: false, error: 'Token issued in the future', code: 'AUTH_INVALID_TOKEN' };
   }
   if (typeof payload.auth_time === 'number' && payload.auth_time > nowSec + skewSec) {
-    return { valid: false, error: 'Invalid token auth_time' };
+    return { valid: false, error: 'Invalid token auth_time', code: 'AUTH_INVALID_TOKEN' };
   }
 
   try {
@@ -240,7 +242,7 @@ export async function verifyFirebaseIdTokenWeb(
       publicKey = await fetchFirebasePublicKey(header.kid, true);
     }
     if (!publicKey) {
-      return { valid: false, error: 'Signing key not found in Firebase JWKS' };
+      return { valid: false, error: 'Signing key not found in Firebase JWKS', code: 'AUTH_INVALID_TOKEN' };
     }
 
     const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
@@ -254,7 +256,7 @@ export async function verifyFirebaseIdTokenWeb(
     );
 
     if (!verified) {
-      return { valid: false, error: 'Invalid Firebase token signature' };
+      return { valid: false, error: 'Invalid Firebase token signature', code: 'AUTH_INVALID_TOKEN' };
     }
 
     const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
@@ -272,8 +274,27 @@ export async function verifyFirebaseIdTokenWeb(
       claims: payload,
     };
   } catch (err: any) {
-    return { valid: false, error: err?.message || 'Token cryptographic verification failed' };
+    return { valid: false, error: err?.message || 'Token cryptographic verification failed', code: 'AUTH_INVALID_TOKEN' };
   }
+}
+
+export function deriveContinuationSecret(env?: { INTERNAL_CONTINUATION_SECRET?: string } | null): string {
+  if (!env || typeof env !== 'object') return '';
+  return String(env.INTERNAL_CONTINUATION_SECRET || '').trim();
+}
+
+export function logAdminAuthFailureSafe(
+  runtime: string,
+  method: string,
+  path: string,
+  authResult: AdminAuthorizationResult,
+  extra: Record<string, unknown> = {}
+): void {
+  const safeActor = authResult.actor ? authResult.actor : 'anonymous';
+  console.warn(
+    `[Admin Auth Denied] [${runtime}] ${method} ${path} | actor=${safeActor} | role=${authResult.role} | reason=${authResult.reason || 'Unauthorized'}`,
+    extra
+  );
 }
 
 export async function signContinuationTokenWeb(
@@ -359,7 +380,7 @@ export async function authorizeAdminRequestWeb(
   }
 
   const continuationHeader = String(getHeader('x-internal-continuation') || '').trim();
-  const continuationSecret = String(config.continuationSecret || configuredKey || '').trim();
+  const continuationSecret = String(config.continuationSecret || '').trim();
   if (
     continuationHeader &&
     continuationSecret &&
@@ -393,6 +414,7 @@ export async function authorizeAdminRequestWeb(
         role: 'anonymous',
         actor: '',
         reason: 'Empty Bearer token',
+        code: 'AUTH_MISSING_TOKEN',
       };
     }
 
@@ -417,6 +439,7 @@ export async function authorizeAdminRequestWeb(
         role: 'anonymous',
         actor: '',
         reason: verification.error || 'Invalid authentication token',
+        code: verification.code || 'AUTH_INVALID_TOKEN',
       };
     }
 
@@ -429,15 +452,27 @@ export async function authorizeAdminRequestWeb(
         actor: verifiedEmail,
         uid: verification.uid,
         reason: 'Verified email required for administrator access',
+        code: 'AUTH_EMAIL_UNVERIFIED',
       };
     }
 
-    const role = resolveAdminRoleForEmail(verifiedEmail, config.extraAdminEmail);
-    if (role === 'super_admin' || role === 'admin') {
+    const claims = verification.claims || {};
+    const allowlistRole = resolveAdminRoleForEmail(verifiedEmail, config.extraAdminEmail);
+    const claimRole: 'super_admin' | 'admin' | 'user' =
+      claims.role === 'super_admin' || claims.superAdmin === true || claims.super_admin === true
+        ? 'super_admin'
+        : (claims.admin === true || claims.role === 'admin' ? 'admin' : 'user');
+
+    const effectiveRole: 'super_admin' | 'admin' | 'user' =
+      allowlistRole === 'super_admin' || claimRole === 'super_admin'
+        ? 'super_admin'
+        : (allowlistRole === 'admin' || claimRole === 'admin' ? 'admin' : 'user');
+
+    if (effectiveRole === 'super_admin' || effectiveRole === 'admin') {
       return {
         isAdmin: true,
-        isSuperAdmin: role === 'super_admin',
-        role,
+        isSuperAdmin: effectiveRole === 'super_admin',
+        role: effectiveRole,
         actor: verifiedEmail,
         uid: verification.uid,
         authMethod: 'firebase_jwt',
@@ -451,6 +486,7 @@ export async function authorizeAdminRequestWeb(
       actor: verifiedEmail,
       uid: verification.uid,
       reason: 'Authenticated account is not an authorized administrator',
+      code: 'AUTH_NOT_ADMIN',
     };
   }
 
@@ -460,5 +496,6 @@ export async function authorizeAdminRequestWeb(
     role: 'anonymous',
     actor: '',
     reason: 'Missing authentication token',
+    code: 'AUTH_MISSING_TOKEN',
   };
 }

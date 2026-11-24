@@ -1589,6 +1589,113 @@ export interface NewsletterBatchState {
   activeBatch?: NewsletterBatch | null;
 }
 
+export type NewsletterScheduleRecurrence = 'none' | 'daily' | 'weekly' | 'monthly';
+
+export type NewsletterScheduleStatus =
+  | 'draft'
+  | 'scheduled'
+  | 'paused'
+  | 'sending'
+  | 'sent'
+  | 'failed'
+  | 'cancelled';
+
+export interface NewsletterAttachment {
+  id: string;
+  filename: string;
+  contentType: string;
+  sizeBytes?: number;
+  sizeLabel?: string;
+  url?: string;
+  contentBase64?: string;
+  r2Key?: string;
+}
+
+export interface ScheduledNewsletterRunHistoryItem {
+  runId: string;
+  broadcastId?: string;
+  executedAt: string;
+  completedAt?: string;
+  status: 'sending' | 'sent' | 'partially_sent' | 'failed' | 'cancelled';
+  recipientCount: number;
+  sentCount: number;
+  deliveredCount: number;
+  failedCount: number;
+  error?: string;
+}
+
+export interface ScheduledNewsletter {
+  id: string;
+  title: string;
+  subject: string;
+  heading?: string;
+  body: string;
+  sender?: string;
+  fromEmail?: string;
+  replyTo?: string;
+  category: string;
+  sendToMode: 'entireAudience' | 'specificEmail';
+  specificRecipientEmail?: string;
+  bannerUrl?: string | null;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+  emailImages?: Array<{ id: string; filename: string; size?: string; url?: string; publicUrl?: string; mimeType?: string; r2Key?: string }>;
+  imageDeliveryMethod?: 'embed' | 'attach' | 'both';
+  imagePosition?: 'top' | 'middle' | 'bottom';
+  attachments?: NewsletterAttachment[];
+  scheduleMode: 'immediate' | 'scheduled';
+  scheduledDate?: string; // YYYY-MM-DD in selected timezone
+  scheduledTime?: string; // HH:mm in selected timezone
+  timezone: string; // Default: Africa/Lagos
+  scheduledForUtc?: string | null;
+  nextRunAtUtc?: string | null;
+  recurrence: NewsletterScheduleRecurrence;
+  status: NewsletterScheduleStatus;
+  lastRunAt?: string | null;
+  lastRunBroadcastId?: string | null;
+  lastRunStatus?: string | null;
+  lastError?: string | null;
+  runCount?: number;
+  retryCount?: number;
+  maxRetries?: number;
+  nextRetryAtUtc?: string | null;
+  dispatchedRunKeys?: string[];
+  recipientCountEstimate?: number;
+  stats?: {
+    totalSent: number;
+    delivered: number;
+    failed: number;
+    opened: number;
+    clicked: number;
+    unsubscribed: number;
+  };
+  history?: ScheduledNewsletterRunHistoryItem[];
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+}
+
+export interface NewsletterAnalyticsSummary {
+  totalCampaigns: number;
+  scheduledCount: number;
+  draftCount: number;
+  sendingCount: number;
+  sentCampaignsCount: number;
+  failedCampaignsCount: number;
+  totalSent: number;
+  totalDelivered: number;
+  totalFailed: number;
+  totalOpened: number;
+  totalClicked: number;
+  totalUnsubscribes: number;
+  deliveryRatePct: number;
+  openRatePct: number;
+  clickRatePct: number;
+  unsubscribeRatePct: number;
+  activeSubscribers: number;
+  unsubscribedSubscribers: number;
+}
+
 // ------------------------------------------------------------------
 // AI Blog Automation, Category Registry & Analytics Types
 // ------------------------------------------------------------------

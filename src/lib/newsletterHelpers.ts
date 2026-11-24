@@ -109,6 +109,8 @@ export interface RecomputedBroadcastCounters {
   processedCount: number;
   remainingCount: number;
   completionPct: number;
+  openedCount: number;
+  clickedCount: number;
 }
 
 /**
@@ -130,6 +132,8 @@ export function recomputeBroadcastCounters(job: any): RecomputedBroadcastCounter
   const complainedCount = recs.filter((r) => r?.status === 'Complained').length;
   const failedCount = recs.filter((r) => r?.status === 'Failed').length;
   const suppressedCount = recs.filter((r) => r?.status === 'Suppressed').length;
+  const openedCount = recs.filter((r) => Boolean(r?.openedAt) || Number(r?.openCount || 0) > 0).length;
+  const clickedCount = recs.filter((r) => Boolean(r?.clickedAt) || Number(r?.clickCount || 0) > 0).length;
 
   const pendingCount = queuedCount + processingCount;
   const processedCount = recs.length - pendingCount;
@@ -152,6 +156,8 @@ export function recomputeBroadcastCounters(job: any): RecomputedBroadcastCounter
     job.processedCount = processedCount;
     job.remainingCount = remainingCount;
     job.completionPct = completionPct;
+    job.openedCount = Math.max(Number(job.openedCount || 0), openedCount);
+    job.clickedCount = Math.max(Number(job.clickedCount || 0), clickedCount);
   }
 
   return {
@@ -168,7 +174,9 @@ export function recomputeBroadcastCounters(job: any): RecomputedBroadcastCounter
     pendingCount,
     processedCount,
     remainingCount,
-    completionPct
+    completionPct,
+    openedCount: Math.max(Number(job?.openedCount || 0), openedCount),
+    clickedCount: Math.max(Number(job?.clickedCount || 0), clickedCount),
   };
 }
 
@@ -244,6 +252,7 @@ export interface MappedWebhookEvent {
   logStatus: string | null;
   shouldSuppress: boolean;
   suppressionReason?: string;
+  engagementEvent?: 'opened' | 'clicked';
 }
 
 export function mapResendWebhookEvent(eventType: string): MappedWebhookEvent {
@@ -299,6 +308,22 @@ export function mapResendWebhookEvent(eventType: string): MappedWebhookEvent {
         logStatus: 'suppressed',
         shouldSuppress: true,
         suppressionReason: 'suppressed'
+      };
+    case 'email.opened':
+      return {
+        broadcastStatus: null,
+        batchStatus: null,
+        logStatus: 'opened',
+        shouldSuppress: false,
+        engagementEvent: 'opened'
+      };
+    case 'email.clicked':
+      return {
+        broadcastStatus: null,
+        batchStatus: null,
+        logStatus: 'clicked',
+        shouldSuppress: false,
+        engagementEvent: 'clicked'
       };
     default:
       return {

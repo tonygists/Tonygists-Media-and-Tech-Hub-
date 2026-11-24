@@ -71,7 +71,12 @@ import {
   NewsletterBatch,
   NewsletterBatchRecipient,
   NewsletterBatchJobProgress,
-  NewsletterBatchState
+  NewsletterBatchState,
+  NewsletterScheduleRecurrence,
+  NewsletterScheduleStatus,
+  NewsletterAttachment,
+  ScheduledNewsletter,
+  NewsletterAnalyticsSummary
 } from '../types';
 import { getSampleCommentsForPost, generateSampleCommentsForPosts } from './sampleDiscussions';
 import { analyzeCommentSpam } from './blogAutomation';
@@ -8761,6 +8766,220 @@ export async function resetNewsletterBatchState(category: string = 'allUpdates',
   localStorage.setItem(lastProcessedKey, String(serial));
   localStorage.setItem(`tonygists_newsletter_batch_last_${category}`, String(serial));
 }
+
+// ============================================================================
+// 21. NEWSLETTER SCHEDULING & ANALYTICS API CLIENTS
+// ============================================================================
+
+export interface ScheduledNewsletterInput {
+  title: string;
+  subject: string;
+  heading?: string;
+  body: string;
+  category?: string;
+  sendToMode?: 'entireAudience' | 'specificEmail';
+  specificRecipientEmail?: string;
+  bannerUrl?: string | null;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+  emailImages?: any[];
+  attachments?: NewsletterAttachment[];
+  imageDeliveryMethod?: 'embed' | 'attach' | 'both';
+  imagePosition?: 'top' | 'middle' | 'bottom';
+  scheduleMode?: 'immediate' | 'scheduled';
+  scheduledDate?: string;
+  scheduledTime?: string;
+  timezone?: string;
+  recurrence?: NewsletterScheduleRecurrence;
+  saveAsDraft?: boolean;
+  reschedule?: boolean;
+  status?: NewsletterScheduleStatus;
+  keepStatus?: boolean;
+}
+
+export async function fetchScheduledNewsletters(): Promise<{
+  campaigns: ScheduledNewsletter[];
+  drafts: any[];
+  analytics: NewsletterAnalyticsSummary | null;
+  timezoneDefault: string;
+}> {
+  const res = await fetchAdminApi('/api/newsletter/scheduled');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to load scheduled newsletters (HTTP ${res.status})`);
+  }
+  return {
+    campaigns: Array.isArray(data.campaigns) ? data.campaigns : [],
+    drafts: Array.isArray(data.drafts) ? data.drafts : [],
+    analytics: data.analytics || null,
+    timezoneDefault: data.timezoneDefault || 'Africa/Lagos',
+  };
+}
+
+export async function createScheduledNewsletter(payload: ScheduledNewsletterInput): Promise<{
+  campaign: ScheduledNewsletter;
+  broadcast?: any;
+  message?: string;
+}> {
+  const res = await fetchAdminApi('/api/newsletter/scheduled', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || data?.message || `Failed to save newsletter (HTTP ${res.status})`);
+  }
+  return {
+    campaign: data.campaign,
+    broadcast: data.broadcast,
+    message: data.message,
+  };
+}
+
+export async function updateScheduledNewsletter(
+  id: string,
+  payload: Partial<ScheduledNewsletterInput>
+): Promise<{ campaign: ScheduledNewsletter; message?: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/scheduled/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to update scheduled newsletter (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, message: data.message };
+}
+
+export async function pauseScheduledNewsletter(id: string): Promise<{ campaign: ScheduledNewsletter; message?: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/scheduled/${encodeURIComponent(id)}/pause`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to pause campaign (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, message: data.message };
+}
+
+export async function resumeScheduledNewsletter(id: string): Promise<{ campaign: ScheduledNewsletter; message?: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/scheduled/${encodeURIComponent(id)}/resume`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to resume campaign (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, message: data.message };
+}
+
+export async function cancelScheduledNewsletter(id: string): Promise<{ campaign: ScheduledNewsletter; message?: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/scheduled/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to cancel campaign (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, message: data.message };
+}
+
+export async function duplicateScheduledNewsletter(id: string): Promise<{ campaign: ScheduledNewsletter; message?: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/scheduled/${encodeURIComponent(id)}/duplicate`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to duplicate campaign (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, message: data.message };
+}
+
+export async function sendScheduledNewsletterNow(id: string): Promise<{
+  campaign: ScheduledNewsletter;
+  broadcast?: any;
+  message?: string;
+}> {
+  const res = await fetchAdminApi(`/api/newsletter/scheduled/${encodeURIComponent(id)}/send-now`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to dispatch campaign immediately (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, broadcast: data.broadcast, message: data.message };
+}
+
+export async function deleteScheduledNewsletter(id: string): Promise<void> {
+  const res = await fetchAdminApi(`/api/newsletter/scheduled/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to delete campaign (HTTP ${res.status})`);
+  }
+}
+
+export async function runScheduledNewsletterTick(): Promise<{ checked: number; dispatched: string[]; synced: string[] }> {
+  const res = await fetchAdminApi('/api/newsletter/scheduled/tick', {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Scheduler tick failed (HTTP ${res.status})`);
+  }
+  return {
+    checked: Number(data.checked || 0),
+    dispatched: Array.isArray(data.dispatched) ? data.dispatched : [],
+    synced: Array.isArray(data.synced) ? data.synced : [],
+  };
+}
+
+export async function fetchNewsletterAnalytics(): Promise<{
+  summary: NewsletterAnalyticsSummary;
+  campaigns: Array<Partial<ScheduledNewsletter>>;
+}> {
+  const res = await fetchAdminApi('/api/newsletter/analytics');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to load newsletter analytics (HTTP ${res.status})`);
+  }
+  return {
+    summary: data.summary,
+    campaigns: Array.isArray(data.campaigns) ? data.campaigns : [],
+  };
+}
+
+export async function importNewsletterSubscribers(payload: {
+  csvText?: string;
+  subscribers?: Array<string | { email: string; name?: string; preferences?: Record<string, boolean> }>;
+  category?: string;
+}): Promise<{
+  importedCount: number;
+  skippedDuplicate: number;
+  skippedSuppressed: number;
+  skippedInvalid: number;
+  totalCount: number;
+  message: string;
+}> {
+  const res = await fetchAdminApi('/api/newsletter/subscribers/import', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Subscriber import failed (HTTP ${res.status})`);
+  }
+  return {
+    importedCount: Number(data.importedCount || 0),
+    skippedDuplicate: Number(data.skippedDuplicate || 0),
+    skippedSuppressed: Number(data.skippedSuppressed || 0),
+    skippedInvalid: Number(data.skippedInvalid || 0),
+    totalCount: Number(data.totalCount || 0),
+    message: data.message || '',
+  };
+}
+
 
 
 

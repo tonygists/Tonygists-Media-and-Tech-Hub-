@@ -21,6 +21,19 @@ import {
   mapResendWebhookEvent
 } from './src/lib/newsletterHelpers';
 import {
+  DEFAULT_NEWSLETTER_TIMEZONE,
+  normalizeTimezone,
+  zonedDateTimeToUtcIso,
+  utcIsoToZonedParts,
+  computeNextRecurrenceRunUtc,
+  formatNewsletterBodyForEmail,
+  sanitizeNewsletterRichHtml,
+  stripHtmlToPlainText,
+  computeNewsletterAnalyticsSummary,
+  isRichHtmlContent,
+  type NewsletterRecurrence,
+} from './src/lib/newsletterScheduling';
+import {
   analyzeCommentSpam,
   buildAiReplyDraft,
   buildLabelledSampleComments,
@@ -2484,31 +2497,41 @@ function generateNewsletterHtml(options: {
     }).join('');
   }
 
-  // Format paragraphs
-  const rawParagraphs = body.split('\n\n').filter(p => p.trim().length > 0);
-  const formatParagraphs = (ps: string[]) => ps.map(p => `<p style="margin: 0 0 16px 0; line-height: 1.6; color: #334155;">${p.replace(/\n/g, '<br/>')}</p>`).join('');
+  // Format body cleanly for both rich HTML and plain text
+  const richContentDetected = isRichHtmlContent(body);
+  const bodyHtml = formatNewsletterBodyForEmail(body);
 
   let formattedBody = '';
-
   if (imagesHtml) {
-    if (imagePosition === 'top') {
-      formattedBody = imagesHtml + formatParagraphs(rawParagraphs.length > 0 ? rawParagraphs : [body]);
-    } else if (imagePosition === 'bottom') {
-      formattedBody = formatParagraphs(rawParagraphs.length > 0 ? rawParagraphs : [body]) + imagesHtml;
+    if (imagePosition === 'bottom') {
+      formattedBody = bodyHtml + imagesHtml;
     } else if (imagePosition === 'middle') {
-      if (rawParagraphs.length > 1) {
-        const midIndex = Math.ceil(rawParagraphs.length / 2);
-        const firstHalf = rawParagraphs.slice(0, midIndex);
-        const secondHalf = rawParagraphs.slice(midIndex);
-        formattedBody = formatParagraphs(firstHalf) + imagesHtml + formatParagraphs(secondHalf);
+      if (richContentDetected) {
+        const closingParagraphMatches = Array.from(bodyHtml.matchAll(/<\/p>/gi));
+        if (closingParagraphMatches.length > 1) {
+          const midMatch = closingParagraphMatches[Math.floor((closingParagraphMatches.length - 1) / 2)];
+          const splitAt = (midMatch.index ?? 0) + midMatch[0].length;
+          formattedBody = bodyHtml.slice(0, splitAt) + imagesHtml + bodyHtml.slice(splitAt);
+        } else {
+          formattedBody = bodyHtml + imagesHtml;
+        }
       } else {
-        formattedBody = formatParagraphs(rawParagraphs.length > 0 ? rawParagraphs : [body]) + imagesHtml;
+        const rawParagraphs = body.split(/\n\s*\n/).filter(p => p.trim().length > 0);
+        if (rawParagraphs.length > 1) {
+          const midIndex = Math.ceil(rawParagraphs.length / 2);
+          formattedBody =
+            formatNewsletterBodyForEmail(rawParagraphs.slice(0, midIndex).join('\n\n')) +
+            imagesHtml +
+            formatNewsletterBodyForEmail(rawParagraphs.slice(midIndex).join('\n\n'));
+        } else {
+          formattedBody = bodyHtml + imagesHtml;
+        }
       }
     } else {
-      formattedBody = imagesHtml + formatParagraphs(rawParagraphs.length > 0 ? rawParagraphs : [body]);
+      formattedBody = imagesHtml + bodyHtml;
     }
   } else {
-    formattedBody = body.includes('<p>') ? body : formatParagraphs(rawParagraphs.length > 0 ? rawParagraphs : [body]);
+    formattedBody = bodyHtml;
   }
 
   return `<!DOCTYPE html>
@@ -2690,6 +2713,66 @@ async function processEmailImages(
   }
 
   return processed;
+}
+
+async function resolveGeneralAttachments(
+  rawAttachments: any[],
+  req?: express.Request
+): Promise<Array<{ filename: string; content: string; type?: string; disposition?: string }>> {
+  const result: Array<{ filename: string; content: string; type?: string; disposition?: string }> = [];
+  if (!Array.isArray(rawAttachments)) return result;
+
+  for (let i = 0; i < rawAttachments.length; i++) {
+    const att = rawAttachments[i];
+    if (!att) continue;
+    const filename = String(att.filename || `attachment_${i + 1}`).trim();
+    let contentType = String(att.contentType || att.mimeType || att.type || 'application/octet-stream').trim();
+    let base64 = '';
+
+    const rawDirect = String(att.contentBase64 || att.content || '').trim();
+    if (rawDirect) {
+      const dataMatch = rawDirect.match(/^data:([^;]+);base64,(.+)$/);
+      if (dataMatch) {
+        contentType = dataMatch[1] || contentType;
+        base64 = dataMatch[2];
+      } else {
+        base64 = rawDirect;
+      }
+    } else if (att.url) {
+      const rawUrl = String(att.url).trim();
+      const cleanPath = rawUrl.split('?')[0];
+      if (cleanPath.startsWith('/uploads/')) {
+        const localFilePath = path.join(uploadsDir, path.basename(cleanPath));
+        try {
+          if (fs.existsSync(localFilePath)) {
+            base64 = (await fs.promises.readFile(localFilePath)).toString('base64');
+          }
+        } catch {}
+      } else if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+        try {
+          const r = await resolvePublicImageUrl(rawUrl, req);
+          const fetchUrl = r.resolvedUrl || rawUrl;
+          const fetched = await fetch(fetchUrl, { signal: AbortSignal.timeout(8000) });
+          if (fetched.ok) {
+            base64 = Buffer.from(await fetched.arrayBuffer()).toString('base64');
+            const cType = fetched.headers.get('content-type');
+            if (cType) contentType = cType;
+          }
+        } catch {}
+      }
+    }
+
+    if (base64) {
+      result.push({
+        filename,
+        content: base64,
+        type: contentType,
+        disposition: 'attachment',
+      });
+    }
+  }
+
+  return result;
 }
 
 // Helper function to resolve the Resend API Key securely from environment variables / secrets
@@ -2895,7 +2978,7 @@ app.post('/api/newsletter/preview', async (req, res) => {
       return res.status(401).json({ success: false, error: "Unauthorized administrator access required." });
     }
 
-    const { subject, heading, body, bannerUrl, buttonLabel, buttonUrl, emailImages = [], imageDeliveryMethod = 'embed', imagePosition = 'top' } = req.body;
+    const { subject, heading, body, bannerUrl, buttonLabel, buttonUrl, emailImages = [], attachments = [], imageDeliveryMethod = 'embed', imagePosition = 'top' } = req.body;
 
     let resolvedBannerUrl: string | undefined = undefined;
     let bannerHostname: string | null = null;
@@ -2939,11 +3022,21 @@ app.post('/api/newsletter/preview', async (req, res) => {
       useCidForEmail: false
     });
 
+    const normalizedAttachments = Array.isArray(attachments)
+      ? attachments.filter(Boolean).map((a: any, i: number) => ({
+          filename: String(a.filename || `attachment_${i + 1}`),
+          contentType: String(a.contentType || a.mimeType || 'application/octet-stream'),
+          sizeLabel: a.sizeLabel || (a.sizeBytes ? `${Math.max(1, Math.round(Number(a.sizeBytes) / 1024))} KB` : undefined),
+        }))
+      : [];
+
     return res.json({
       success: true,
       html: htmlContent,
       resolvedBannerUrl: resolvedBannerUrl || null,
       bannerHostname: bannerHostname || null,
+      attachmentsCount: normalizedAttachments.length,
+      attachments: normalizedAttachments,
       processedImages: processedImages.map(img => ({
         filename: img.filename,
         publicUrl: img.publicUrl
@@ -2974,6 +3067,7 @@ app.post('/api/newsletter/send', async (req, res) => {
       specificRecipientEmail,
       subscribers: providedSubscribers,
       emailImages = [],
+      attachments: rawAttachments = [],
       imageDeliveryMethod = 'embed',
       imagePosition = 'top'
     } = req.body;
@@ -3006,8 +3100,9 @@ app.post('/api/newsletter/send', async (req, res) => {
       bannerHostname = bannerRes.hostname;
     }
 
-    // Process recipient email images
+    // Process recipient email images & file attachments
     const processedImages = await processEmailImages(emailImages, req);
+    const extraAttachments = await resolveGeneralAttachments(rawAttachments, req);
 
     const embeddedImagesForHtml = processedImages.map(img => ({
       url: img.publicUrl || '',
@@ -3046,6 +3141,10 @@ app.post('/api/newsletter/send', async (req, res) => {
           });
         }
       });
+    }
+
+    for (const att of extraAttachments) {
+      emailAttachments.push(att);
     }
 
     const appBaseUrl = getPublicAppOrigin(req);
@@ -3165,7 +3264,7 @@ app.post('/api/newsletter/send', async (req, res) => {
           to: email,
           subject,
           html: htmlContent,
-          text: body,
+          text: stripHtmlToPlainText(body) || subject,
           attachments: emailAttachments
         });
 
@@ -3321,7 +3420,7 @@ app.post('/api/newsletter/test', async (req, res) => {
       return res.status(401).json({ success: false, error: "Unauthorized. Administrator authorization required." });
     }
 
-    const { testEmail = 'tonygists@gmail.com', subject, heading, body, bannerUrl, buttonLabel, buttonUrl, emailImages = [], imageDeliveryMethod = 'embed', imagePosition = 'top' } = req.body;
+    const { testEmail = 'tonygists@gmail.com', subject, heading, body, bannerUrl, buttonLabel, buttonUrl, emailImages = [], attachments: rawAttachments = [], imageDeliveryMethod = 'embed', imagePosition = 'top' } = req.body;
 
     if (!subject || !body) {
       return res.status(400).json({ success: false, error: "Missing required fields: subject and body." });
@@ -3349,8 +3448,9 @@ app.post('/api/newsletter/test', async (req, res) => {
       bannerHostname = bannerRes.hostname;
     }
 
-    // Process recipient email images
+    // Process recipient email images & file attachments
     const processedImages = await processEmailImages(emailImages, req);
+    const extraAttachments = await resolveGeneralAttachments(rawAttachments, req);
 
     const embeddedImagesForHtml = processedImages.map(img => ({
       url: img.publicUrl || '',
@@ -3391,10 +3491,14 @@ app.post('/api/newsletter/test', async (req, res) => {
       });
     }
 
+    for (const att of extraAttachments) {
+      emailAttachments.push(att);
+    }
+
     const appBaseUrl = getPublicAppOrigin(req);
     const unsubscribeUrl = `${appBaseUrl}/unsubscribe?email=${encodeURIComponent(testEmail)}&token=test_token`;
 
-    console.log(`[Newsletter Test Init] Recipient: ${testEmail} | BannerSelected: ${Boolean(bannerUrl)} | ImageDelivery: ${imageDeliveryMethod} | Position: ${imagePosition} | ImagesCount: ${processedImages.length}`);
+    console.log(`[Newsletter Test Init] Recipient: ${testEmail} | BannerSelected: ${Boolean(bannerUrl)} | ImageDelivery: ${imageDeliveryMethod} | Position: ${imagePosition} | ImagesCount: ${processedImages.length} | AttachmentsCount: ${extraAttachments.length}`);
 
     const htmlContent = generateNewsletterHtml({
       subject: `[TEST] ${subject}`,
@@ -3417,7 +3521,7 @@ app.post('/api/newsletter/test', async (req, res) => {
         to: testEmail,
         subject: `[TEST] ${subject}`,
         html: htmlContent,
-        text: body,
+        text: stripHtmlToPlainText(body) || subject,
         attachments: emailAttachments
       });
       if (resendRes.success) {
@@ -3689,8 +3793,13 @@ export interface BroadcastJob {
   errorMessage?: string;
   recipients: BroadcastRecipient[];
   emailImages?: any[];
+  attachments?: any[];
+  scheduledNewsletterId?: string;
   imageDeliveryMethod?: 'embed' | 'attach' | 'both';
   imagePosition?: 'top' | 'middle' | 'bottom';
+  openedCount?: number;
+  clickedCount?: number;
+  complainedCount?: number;
 }
 
 function readBroadcastsFromFile(): BroadcastJob[] {
@@ -3838,6 +3947,13 @@ async function runDurableBroadcastRunner(
         });
       }
 
+      if (Array.isArray(job.attachments) && job.attachments.length > 0) {
+        const extraAtts = await resolveGeneralAttachments(job.attachments, { headers: { host: 'tonygists.name.ng' } } as any);
+        for (const att of extraAtts) {
+          emailAttachments.push(att);
+        }
+      }
+
       // Read unsubscribed suppression list
       const unsubscribedMap = readUnsubscribedEmails();
 
@@ -3932,7 +4048,7 @@ async function runDurableBroadcastRunner(
             to: email,
             subject: job.subject,
             html: htmlContent,
-            text: job.body,
+            text: stripHtmlToPlainText(job.body) || job.subject,
             attachments: emailAttachments
           });
 
@@ -4042,6 +4158,10 @@ async function runDurableBroadcastRunner(
       };
       saveCloudflareD1Doc('sentNewsletters', sentNewsletterRecord.id, sentNewsletterRecord).catch(() => {});
 
+      if (job.scheduledNewsletterId) {
+        syncScheduledCampaignWithBroadcast(job.scheduledNewsletterId, job).catch(() => {});
+      }
+
       console.log(`[Broadcast Worker COMPLETE] Broadcast: ${broadcastId} | Status: ${job.status} | Accepted: ${job.acceptedCount} | Failed: ${job.failedCount}`);
     } catch (workerErr: any) {
       console.error(`[Broadcast Worker Fatal Error in ${broadcastId}]:`, workerErr);
@@ -4051,6 +4171,9 @@ async function runDurableBroadcastRunner(
         job.errorMessage = workerErr?.message || 'Fatal background runner exception.';
         job.lastUpdatedAt = new Date().toISOString();
         await saveBroadcastDurable(job);
+        if (job.scheduledNewsletterId) {
+          syncScheduledCampaignWithBroadcast(job.scheduledNewsletterId, job).catch(() => {});
+        }
       }
     } finally {
       activeBroadcastWorkers.delete(broadcastId);
@@ -4080,6 +4203,7 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
       sendToMode = 'entireAudience',
       specificRecipientEmail,
       emailImages = [],
+      attachments = [],
       imageDeliveryMethod = 'embed',
       imagePosition = 'top'
     } = req.body;
@@ -4232,6 +4356,7 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
       lastUpdatedAt: new Date().toISOString(),
       recipients: initialRecipients,
       emailImages,
+      attachments: Array.isArray(attachments) ? attachments : [],
       imageDeliveryMethod,
       imagePosition
     };
@@ -4582,19 +4707,29 @@ app.post('/api/newsletter/webhook', async (req, res) => {
         );
       }
 
-      if (rec && mapped.broadcastStatus) {
-        if (rec.status === 'Delivered' && mapped.broadcastStatus !== 'Delivered') {
-          continue;
+      if (rec && (mapped.broadcastStatus || mapped.engagementEvent)) {
+        if (mapped.broadcastStatus) {
+          if (rec.status === 'Delivered' && mapped.broadcastStatus !== 'Delivered') {
+            // Preserve confirmed Delivered status
+          } else {
+            rec.status = mapped.broadcastStatus as any;
+          }
+          if (type === 'email.delivered') rec.deliveredAt = nowIso;
+          if (data.error || data.bounce?.message) {
+            rec.lastError = typeof data.error === 'string'
+              ? data.error
+              : (data.bounce?.message || JSON.stringify(data.error));
+          }
         }
-
-        rec.status = mapped.broadcastStatus as any;
+        if (mapped.engagementEvent === 'opened') {
+          (rec as any).openedAt = (rec as any).openedAt || nowIso;
+          (rec as any).openCount = Number((rec as any).openCount || 0) + 1;
+        }
+        if (mapped.engagementEvent === 'clicked') {
+          (rec as any).clickedAt = (rec as any).clickedAt || nowIso;
+          (rec as any).clickCount = Number((rec as any).clickCount || 0) + 1;
+        }
         if (messageId) rec.resendMessageId = messageId;
-        if (type === 'email.delivered') rec.deliveredAt = nowIso;
-        if (data.error || data.bounce?.message) {
-          rec.lastError = typeof data.error === 'string'
-            ? data.error
-            : (data.bounce?.message || JSON.stringify(data.error));
-        }
         rec.updatedAt = nowIso;
 
         recomputeBroadcastCounters(job);
@@ -4602,6 +4737,9 @@ app.post('/api/newsletter/webhook', async (req, res) => {
 
         jobUpdated = true;
         await saveBroadcastDurable(job);
+        if (job.scheduledNewsletterId) {
+          syncScheduledCampaignWithBroadcast(job.scheduledNewsletterId, job).catch(() => {});
+        }
         break;
       }
     }
@@ -4647,12 +4785,20 @@ app.post('/api/newsletter/webhook', async (req, res) => {
         const logs = await queryCloudflareD1Docs('newsletterLogs');
         const matchedLog = logs.find((l: any) => l.resendMessageId === messageId);
         if (matchedLog) {
-          const updatedLog = {
+          const updatedLog: any = {
             ...matchedLog,
-            status: mapped.logStatus || type,
+            status: mapped.engagementEvent ? matchedLog.status : (mapped.logStatus || type),
             deliveredAt: type === 'email.delivered' ? nowIso : matchedLog.deliveredAt,
             updatedAt: nowIso
           };
+          if (mapped.engagementEvent === 'opened') {
+            updatedLog.openedAt = matchedLog.openedAt || nowIso;
+            updatedLog.openCount = Number(matchedLog.openCount || 0) + 1;
+          }
+          if (mapped.engagementEvent === 'clicked') {
+            updatedLog.clickedAt = matchedLog.clickedAt || nowIso;
+            updatedLog.clickCount = Number(matchedLog.clickCount || 0) + 1;
+          }
           await saveCloudflareD1Doc('newsletterLogs', matchedLog.id, updatedLog);
         }
       } catch (logErr) {}
@@ -5394,6 +5540,1079 @@ app.delete('/api/newsletter/drafts/:id', async (req, res) => {
     return res.json({ success: true, message: `Draft ${id} deleted successfully.` });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || err });
+  }
+});
+
+// ==================== NEWSLETTER SCHEDULING SYSTEM & AUTONOMOUS SCHEDULER ====================
+const SCHEDULED_NEWSLETTERS_FILE = path.join(process.cwd(), 'data', 'backup', 'scheduled_newsletters.json');
+
+function readScheduledNewslettersFromFile(): any[] {
+  try {
+    if (fs.existsSync(SCHEDULED_NEWSLETTERS_FILE)) {
+      const content = fs.readFileSync(SCHEDULED_NEWSLETTERS_FILE, 'utf8');
+      const parsed = JSON.parse(content);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (e) {
+    console.warn('[Scheduled Newsletters] File read warning:', e);
+  }
+  return [];
+}
+
+function writeScheduledNewslettersToFile(items: any[]): void {
+  try {
+    const dir = path.dirname(SCHEDULED_NEWSLETTERS_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(SCHEDULED_NEWSLETTERS_FILE, JSON.stringify(items, null, 2), 'utf8');
+    uploadJsonToR2('newsletter/scheduled_newsletters.json', items).catch(() => {});
+  } catch (e) {
+    console.error('[Scheduled Newsletters] File write error:', e);
+  }
+}
+
+async function getAllScheduledNewslettersReconciled(): Promise<any[]> {
+  const local = readScheduledNewslettersFromFile();
+  let remote: any[] = [];
+  try {
+    remote = await queryCloudflareD1Docs('scheduledNewsletters');
+  } catch {}
+  const map = new Map<string, any>();
+  for (const item of remote || []) {
+    if (item && item.id) map.set(item.id, item);
+  }
+  for (const item of local) {
+    if (item && item.id) {
+      const prev = map.get(item.id);
+      if (!prev || Date.parse(item.updatedAt || 0) >= Date.parse(prev.updatedAt || 0)) {
+        map.set(item.id, item);
+      }
+    }
+  }
+  const merged = Array.from(map.values()).sort((a: any, b: any) => {
+    const tA = new Date(a.updatedAt || a.createdAt || 0).getTime();
+    const tB = new Date(b.updatedAt || b.createdAt || 0).getTime();
+    return tB - tA;
+  });
+  return merged;
+}
+
+async function saveScheduledNewsletterDurable(item: any): Promise<void> {
+  const items = readScheduledNewslettersFromFile();
+  const idx = items.findIndex((n: any) => n.id === item.id);
+  if (idx >= 0) {
+    items[idx] = item;
+  } else {
+    items.unshift(item);
+  }
+  writeScheduledNewslettersToFile(items);
+  try {
+    await saveCloudflareD1Doc('scheduledNewsletters', item.id, item);
+  } catch {}
+}
+
+async function deleteScheduledNewsletterDurable(id: string): Promise<void> {
+  const items = readScheduledNewslettersFromFile().filter((n: any) => n.id !== id);
+  writeScheduledNewslettersToFile(items);
+  try {
+    await deleteCloudflareD1Doc('scheduledNewsletters', id);
+  } catch {}
+}
+
+async function resolveEligibleAudienceForCampaign(params: {
+  category?: string;
+  sendToMode?: string;
+  specificRecipientEmail?: string;
+}): Promise<{ subscribers: any[]; error?: string }> {
+  const category = params.category || 'allUpdates';
+  const sendToMode = params.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience';
+  const unsubscribedMap = readUnsubscribedEmails();
+  const suppressionSet = new Set(Object.keys(unsubscribedMap).map((k) => k.toLowerCase()));
+
+  if (sendToMode === 'specificEmail') {
+    const parsed = parseSpecificEmailList(params.specificRecipientEmail || '', suppressionSet);
+    if (parsed.eligible.length === 0) {
+      return {
+        subscribers: [],
+        error: parsed.suppressed.length > 0 && parsed.invalid.length === 0
+          ? `Recipient(s) are unsubscribed or suppressed (${parsed.suppressed.join(', ')}).`
+          : 'Please enter at least one valid, non-suppressed recipient email address.',
+      };
+    }
+    return {
+      subscribers: parsed.eligible.map((cleanEmail) => ({
+        id: 'single_' + cleanEmail.replace(/[^a-z0-9]/g, '_'),
+        email: cleanEmail,
+        status: 'active',
+      })),
+    };
+  }
+
+  const targetSubscribers = await getAllSubscribersReconciled();
+  const seen = new Set<string>();
+  const eligible = targetSubscribers.filter((sub: any) => {
+    if (!sub || sub.subscribed === false || sub.status === 'unsubscribed' || sub.status === 'deleted') return false;
+    const cleanEmail = String(sub.email || '').trim().toLowerCase();
+    if (!cleanEmail || suppressionSet.has(cleanEmail) || seen.has(cleanEmail)) return false;
+    seen.add(cleanEmail);
+    if (category === 'allUpdates') return true;
+    if (!sub.preferences) return true;
+    return Boolean(sub.preferences[category]);
+  });
+  return { subscribers: eligible };
+}
+
+async function syncScheduledCampaignWithBroadcast(campaignId: string, broadcastJob: BroadcastJob): Promise<void> {
+  const items = await getAllScheduledNewslettersReconciled();
+  const campaign = items.find((c: any) => c.id === campaignId);
+  if (!campaign) return;
+
+  recomputeBroadcastCounters(broadcastJob);
+  const recs = Array.isArray(broadcastJob.recipients) ? broadcastJob.recipients : [];
+  const totalFailed = (broadcastJob.failedCount || 0) + (broadcastJob.bouncedCount || 0);
+  const nowIso = new Date().toISOString();
+
+  campaign.stats = {
+    totalSent: broadcastJob.acceptedCount || 0,
+    delivered: broadcastJob.deliveredCount || 0,
+    failed: totalFailed,
+    opened: broadcastJob.openedCount || 0,
+    clicked: broadcastJob.clickedCount || 0,
+    unsubscribed: broadcastJob.complainedCount || 0,
+  };
+
+  if (Array.isArray(campaign.history)) {
+    const hIdx = campaign.history.findIndex((h: any) => h.broadcastId === broadcastJob.id);
+    if (hIdx >= 0) {
+      campaign.history[hIdx] = {
+        ...campaign.history[hIdx],
+        completedAt: broadcastJob.completionTime || campaign.history[hIdx].completedAt,
+        status:
+          broadcastJob.status === 'Completed'
+            ? 'sent'
+            : broadcastJob.status === 'Completed with Errors'
+            ? 'partially_sent'
+            : broadcastJob.status === 'Failed'
+            ? 'failed'
+            : 'sending',
+        recipientCount: recs.length,
+        sentCount: broadcastJob.acceptedCount || 0,
+        deliveredCount: broadcastJob.deliveredCount || 0,
+        failedCount: totalFailed,
+        error: broadcastJob.errorMessage,
+      };
+    }
+  }
+
+  const isFinished =
+    broadcastJob.status === 'Completed' ||
+    broadcastJob.status === 'Completed with Errors' ||
+    broadcastJob.status === 'Failed';
+
+  if (isFinished && campaign.status === 'sending') {
+    const allFailed = (broadcastJob.acceptedCount || 0) === 0 && (broadcastJob.deliveredCount || 0) === 0;
+    const retryCount = Number(campaign.retryCount || 0);
+    const maxRetries = Number(campaign.maxRetries ?? 3);
+
+    if (allFailed && retryCount < maxRetries) {
+      const backoffMinutes = [2, 5, 10][retryCount] || 10;
+      const nextRetryIso = new Date(Date.now() + backoffMinutes * 60_000).toISOString();
+      campaign.retryCount = retryCount + 1;
+      campaign.nextRetryAtUtc = nextRetryIso;
+      campaign.nextRunAtUtc = nextRetryIso;
+      campaign.status = 'scheduled';
+      campaign.lastRunStatus = 'failed';
+      campaign.lastError =
+        broadcastJob.errorMessage ||
+        recs.find((r) => r.lastError)?.lastError ||
+        `Delivery failed. Scheduled retry #${campaign.retryCount} in ${backoffMinutes}m.`;
+    } else if (campaign.recurrence && campaign.recurrence !== 'none' && !allFailed) {
+      const nextRec = computeNextRecurrenceRunUtc({
+        scheduledDate: campaign.scheduledDate,
+        scheduledTime: campaign.scheduledTime,
+        timezone: campaign.timezone,
+        recurrence: campaign.recurrence,
+        fromUtcIso: campaign.lastRunAt || nowIso,
+      });
+      campaign.retryCount = 0;
+      campaign.nextRetryAtUtc = null;
+      campaign.lastError = allFailed ? (broadcastJob.errorMessage || 'Delivery failed.') : null;
+      campaign.lastRunStatus = broadcastJob.status === 'Completed' ? 'sent' : 'partially_sent';
+      if (nextRec.nextRunAtUtc) {
+        campaign.scheduledDate = nextRec.nextDateStr;
+        campaign.scheduledTime = nextRec.nextTimeStr;
+        campaign.scheduledForUtc = nextRec.nextRunAtUtc;
+        campaign.nextRunAtUtc = nextRec.nextRunAtUtc;
+        campaign.status = 'scheduled';
+      } else {
+        campaign.nextRunAtUtc = null;
+        campaign.status = 'sent';
+      }
+    } else {
+      campaign.retryCount = 0;
+      campaign.nextRetryAtUtc = null;
+      campaign.nextRunAtUtc = null;
+      campaign.status = allFailed || broadcastJob.status === 'Failed' ? 'failed' : 'sent';
+      campaign.lastRunStatus = allFailed || broadcastJob.status === 'Failed' ? 'failed' : (broadcastJob.status === 'Completed' ? 'sent' : 'partially_sent');
+      if (allFailed) {
+        campaign.lastError =
+          broadcastJob.errorMessage ||
+          recs.find((r) => r.lastError)?.lastError ||
+          'All recipient deliveries failed.';
+      } else {
+        campaign.lastError = null;
+      }
+    }
+  }
+
+  campaign.updatedAt = nowIso;
+  await saveScheduledNewsletterDurable(campaign);
+}
+
+async function launchBroadcastForScheduledCampaign(campaign: any, options?: { appBaseUrl?: string; runKey?: string }): Promise<{ started: boolean; broadcast?: BroadcastJob; error?: string }> {
+  const nowIso = new Date().toISOString();
+  const appBaseUrl = options?.appBaseUrl || getPublicAppOrigin();
+  const { subscribers, error: audienceError } = await resolveEligibleAudienceForCampaign({
+    category: campaign.category,
+    sendToMode: campaign.sendToMode,
+    specificRecipientEmail: campaign.specificRecipientEmail,
+  });
+
+  if (audienceError || subscribers.length === 0) {
+    const errMsg = audienceError || 'No eligible active subscribers found matching audience criteria.';
+    campaign.status = 'failed';
+    campaign.lastError = errMsg;
+    campaign.lastRunAt = nowIso;
+    campaign.lastRunStatus = 'failed';
+    campaign.nextRunAtUtc = null;
+    campaign.updatedAt = nowIso;
+    campaign.history = [
+      {
+        runId: `run_${Date.now()}`,
+        executedAt: nowIso,
+        completedAt: nowIso,
+        status: 'failed',
+        recipientCount: 0,
+        sentCount: 0,
+        deliveredCount: 0,
+        failedCount: 0,
+        error: errMsg,
+      },
+      ...(Array.isArray(campaign.history) ? campaign.history.slice(0, 24) : []),
+    ];
+    await saveScheduledNewsletterDurable(campaign);
+    return { started: false, error: errMsg };
+  }
+
+  const resendKey = getResendApiKey();
+  if (!resendKey) {
+    const errMsg = 'RESEND_API_KEY is not configured for newsletter delivery.';
+    campaign.status = 'failed';
+    campaign.lastError = errMsg;
+    campaign.lastRunAt = nowIso;
+    campaign.lastRunStatus = 'failed';
+    campaign.updatedAt = nowIso;
+    await saveScheduledNewsletterDurable(campaign);
+    return { started: false, error: errMsg };
+  }
+
+  let resolvedBannerUrl: string | undefined = undefined;
+  let bannerHostname: string | null = null;
+  if (campaign.bannerUrl && String(campaign.bannerUrl).trim().length > 0) {
+    const bannerRes = await resolvePublicImageUrl(campaign.bannerUrl);
+    resolvedBannerUrl = bannerRes.resolvedUrl || String(campaign.bannerUrl);
+    bannerHostname = bannerRes.hostname || null;
+  }
+
+  const broadcastId = `sched_bcast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  latestBroadcastJobId = broadcastId;
+
+  const initialRecipients: BroadcastRecipient[] = subscribers.map((sub: any) => ({
+    id: sub.id || ('sub_' + String(sub.email || '').replace(/[^a-z0-9]/g, '_')),
+    email: String(sub.email || '').trim().toLowerCase(),
+    status: 'Queued',
+    attempts: 0,
+    updatedAt: nowIso,
+  }));
+
+  const newJob: BroadcastJob = {
+    id: broadcastId,
+    campaignId: campaign.id,
+    scheduledNewsletterId: campaign.id,
+    subject: campaign.subject,
+    heading: campaign.heading || campaign.subject,
+    body: campaign.body,
+    bannerUrl: resolvedBannerUrl,
+    bannerHostname,
+    buttonLabel: campaign.buttonLabel || undefined,
+    buttonUrl: campaign.buttonUrl || undefined,
+    category: campaign.category || 'allUpdates',
+    sendToMode: campaign.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
+    status: 'Queued',
+    totalRecipients: initialRecipients.length,
+    processedCount: 0,
+    acceptedCount: 0,
+    deliveredCount: 0,
+    delayedCount: 0,
+    bouncedCount: 0,
+    failedCount: 0,
+    suppressedCount: 0,
+    pendingCount: initialRecipients.length,
+    startTime: nowIso,
+    lastUpdatedAt: nowIso,
+    recipients: initialRecipients,
+    emailImages: Array.isArray(campaign.emailImages) ? campaign.emailImages : [],
+    attachments: Array.isArray(campaign.attachments) ? campaign.attachments : [],
+    imageDeliveryMethod: campaign.imageDeliveryMethod || 'embed',
+    imagePosition: campaign.imagePosition || 'top',
+  };
+
+  await saveBroadcastDurable(newJob);
+
+  const runKeys = Array.isArray(campaign.dispatchedRunKeys) ? [...campaign.dispatchedRunKeys] : [];
+  if (options?.runKey && !runKeys.includes(options.runKey)) {
+    runKeys.push(options.runKey);
+    if (runKeys.length > 50) runKeys.splice(0, runKeys.length - 50);
+  }
+
+  campaign.dispatchedRunKeys = runKeys;
+  campaign.status = 'sending';
+  campaign.lastRunAt = nowIso;
+  campaign.lastRunBroadcastId = broadcastId;
+  campaign.lastRunStatus = 'sending';
+  campaign.lastError = null;
+  campaign.runCount = Number(campaign.runCount || 0) + 1;
+  campaign.updatedAt = nowIso;
+  campaign.history = [
+    {
+      runId: `run_${Date.now()}`,
+      broadcastId,
+      executedAt: nowIso,
+      status: 'sending',
+      recipientCount: initialRecipients.length,
+      sentCount: 0,
+      deliveredCount: 0,
+      failedCount: 0,
+    },
+    ...(Array.isArray(campaign.history) ? campaign.history.slice(0, 24) : []),
+  ];
+
+  await saveScheduledNewsletterDurable(campaign);
+
+  runDurableBroadcastRunner(broadcastId, { appBaseUrl });
+  return { started: true, broadcast: newJob };
+}
+
+let isNewsletterSchedulerTickRunning = false;
+const claimingScheduledCampaignIds = new Set<string>();
+let newsletterSchedulerInterval: ReturnType<typeof setInterval> | null = null;
+
+export async function tickNewsletterScheduler(): Promise<{ checked: number; dispatched: string[]; synced: string[] }> {
+  if (isNewsletterSchedulerTickRunning) {
+    return { checked: 0, dispatched: [], synced: [] };
+  }
+  isNewsletterSchedulerTickRunning = true;
+  const dispatched: string[] = [];
+  const synced: string[] = [];
+
+  try {
+    const items = await getAllScheduledNewslettersReconciled();
+    const nowMs = Date.now();
+
+    // 1. Reconcile any campaigns currently in 'sending' state whose broadcast finished or was orphaned on restart
+    for (const c of items) {
+      if (c && c.status === 'sending' && c.lastRunBroadcastId) {
+        const bJob = getBroadcastById(c.lastRunBroadcastId);
+        if (bJob) {
+          const isFinished =
+            bJob.status === 'Completed' ||
+            bJob.status === 'Completed with Errors' ||
+            bJob.status === 'Failed';
+          if (isFinished) {
+            await syncScheduledCampaignWithBroadcast(c.id, bJob);
+            synced.push(c.id);
+          } else if (
+            (bJob.status === 'Sending' || bJob.status === 'Queued') &&
+            !activeBroadcastWorkers.has(bJob.id)
+          ) {
+            // Auto-resume interrupted broadcast after server restart without losing cursor
+            runDurableBroadcastRunner(bJob.id, { appBaseUrl: 'https://www.tonygists.name.ng' });
+          }
+        }
+      }
+    }
+
+    // 2. Dispatch due scheduled campaigns sequentially with idempotent run keys
+    const refreshed = synced.length > 0 ? await getAllScheduledNewslettersReconciled() : items;
+    const dueCampaigns = refreshed
+      .filter((c: any) => {
+        if (!c || c.status !== 'scheduled' || !c.nextRunAtUtc) return false;
+        const dueMs = Date.parse(c.nextRunAtUtc);
+        return Number.isFinite(dueMs) && dueMs <= nowMs;
+      })
+      .sort((a: any, b: any) => Date.parse(a.nextRunAtUtc) - Date.parse(b.nextRunAtUtc));
+
+    for (const campaign of dueCampaigns) {
+      if (activeBroadcastWorkers.size > 0) {
+        // Avoid concurrent Resend rate-limit contention; remaining due campaigns run next tick
+        break;
+      }
+      if (claimingScheduledCampaignIds.has(campaign.id)) continue;
+      const runKey = `${campaign.id}::${campaign.nextRunAtUtc}::r${campaign.retryCount || 0}`;
+      if (Array.isArray(campaign.dispatchedRunKeys) && campaign.dispatchedRunKeys.includes(runKey)) {
+        continue;
+      }
+
+      claimingScheduledCampaignIds.add(campaign.id);
+      try {
+        console.log(`[Newsletter Scheduler] Dispatching due scheduled newsletter: ${campaign.id} (${campaign.subject}) due at ${campaign.nextRunAtUtc}`);
+        const res = await launchBroadcastForScheduledCampaign(campaign, { runKey });
+        if (res.started) dispatched.push(campaign.id);
+      } finally {
+        claimingScheduledCampaignIds.delete(campaign.id);
+      }
+    }
+
+    return { checked: refreshed.length, dispatched, synced };
+  } catch (err) {
+    console.error('[Newsletter Scheduler Tick Error]:', err);
+    return { checked: 0, dispatched, synced };
+  } finally {
+    isNewsletterSchedulerTickRunning = false;
+  }
+}
+
+function startNewsletterScheduler() {
+  if (newsletterSchedulerInterval) return;
+  setTimeout(() => {
+    tickNewsletterScheduler().catch(() => {});
+  }, 4000);
+  newsletterSchedulerInterval = setInterval(() => {
+    tickNewsletterScheduler().catch(() => {});
+  }, 15000);
+  console.log('[Newsletter Scheduler] Autonomous background scheduler started (15s interval).');
+}
+
+// List Scheduled Newsletters & Summary Analytics
+app.get('/api/newsletter/scheduled', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+    }
+    const [campaigns, drafts, sentNewsletters, logs, subscribers] = await Promise.all([
+      getAllScheduledNewslettersReconciled(),
+      queryCloudflareD1Docs('newsletter_drafts').catch(() => []),
+      queryCloudflareD1Docs('sentNewsletters').catch(() => []),
+      queryCloudflareD1Docs('newsletterLogs').catch(() => []),
+      getAllSubscribersReconciled().catch(() => []),
+    ]);
+    const broadcasts = readBroadcastsFromFile().map((b) => {
+      recomputeBroadcastCounters(b);
+      return b;
+    });
+    const analytics = computeNewsletterAnalyticsSummary({
+      scheduledNewsletters: campaigns,
+      broadcasts,
+      sentNewsletters,
+      logs,
+      subscribers,
+    });
+    return res.json({
+      success: true,
+      campaigns,
+      drafts,
+      analytics,
+      timezoneDefault: DEFAULT_NEWSLETTER_TIMEZONE,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to fetch scheduled newsletters.' });
+  }
+});
+
+// Create Newsletter (Draft, Scheduled Future, Recurring, or Immediate Send)
+app.post('/api/newsletter/scheduled', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+    }
+    const adminCheck = await getExpressAdminCheck(req);
+    const {
+      title,
+      subject,
+      heading,
+      body,
+      category = 'allUpdates',
+      sendToMode = 'entireAudience',
+      specificRecipientEmail = '',
+      bannerUrl = null,
+      buttonLabel = null,
+      buttonUrl = null,
+      emailImages = [],
+      attachments = [],
+      imageDeliveryMethod = 'embed',
+      imagePosition = 'top',
+      scheduleMode = 'scheduled',
+      saveAsDraft = false,
+      scheduledDate = '',
+      scheduledTime = '',
+      timezone = DEFAULT_NEWSLETTER_TIMEZONE,
+      recurrence = 'none',
+    } = req.body || {};
+
+    const cleanSubject = String(subject || '').trim();
+    const cleanBody = sanitizeNewsletterRichHtml(String(body || '').trim());
+    if (!saveAsDraft && (!cleanSubject || !cleanBody)) {
+      return res.status(400).json({ success: false, error: 'Subject and newsletter content are required.' });
+    }
+
+    const tz = normalizeTimezone(timezone);
+    const validRecurrence: NewsletterRecurrence =
+      recurrence === 'daily' || recurrence === 'weekly' || recurrence === 'monthly' ? recurrence : 'none';
+    const nowIso = new Date().toISOString();
+
+    let scheduledForUtc: string | null = null;
+    let nextRunAtUtc: string | null = null;
+    let status: string = 'draft';
+
+    if (!saveAsDraft && scheduleMode === 'scheduled') {
+      if (!scheduledDate || !scheduledTime) {
+        return res.status(400).json({ success: false, error: 'Scheduled date and time are required.' });
+      }
+      const utcIso = zonedDateTimeToUtcIso(String(scheduledDate), String(scheduledTime), tz);
+      if (!utcIso) {
+        return res.status(400).json({ success: false, error: 'Invalid date, time, or timezone selection.' });
+      }
+      if (Date.parse(utcIso) <= Date.now() - 30_000) {
+        return res.status(400).json({
+          success: false,
+          error: 'Scheduled delivery time must be in the future. Choose "Send Immediately" to send right away.',
+        });
+      }
+      scheduledForUtc = utcIso;
+      nextRunAtUtc = utcIso;
+      status = 'scheduled';
+    } else if (!saveAsDraft && scheduleMode === 'immediate') {
+      status = 'scheduled';
+      scheduledForUtc = nowIso;
+      nextRunAtUtc = nowIso;
+    }
+
+    const audience = await resolveEligibleAudienceForCampaign({
+      category,
+      sendToMode,
+      specificRecipientEmail,
+    });
+
+    if (!saveAsDraft && audience.error) {
+      return res.status(400).json({ success: false, error: audience.error });
+    }
+    if (!saveAsDraft && audience.subscribers.length === 0) {
+      return res.status(400).json({ success: false, error: 'No active eligible subscribers match the selected audience group.' });
+    }
+
+    const id = `nlcamp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const record: any = {
+      id,
+      title: String(title || cleanSubject || 'Untitled Newsletter').trim(),
+      subject: cleanSubject,
+      heading: String(heading || '').trim() || undefined,
+      body: cleanBody,
+      sender: 'Tonygists Digest',
+      fromEmail: 'Digest@tonygists.name.ng',
+      replyTo: process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng',
+      category: String(category || 'allUpdates'),
+      sendToMode: sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
+      specificRecipientEmail: String(specificRecipientEmail || ''),
+      bannerUrl: bannerUrl || null,
+      buttonLabel: buttonLabel || null,
+      buttonUrl: buttonUrl || null,
+      emailImages: Array.isArray(emailImages) ? emailImages : [],
+      attachments: Array.isArray(attachments) ? attachments : [],
+      imageDeliveryMethod,
+      imagePosition,
+      scheduleMode: scheduleMode === 'immediate' ? 'immediate' : 'scheduled',
+      scheduledDate: String(scheduledDate || ''),
+      scheduledTime: String(scheduledTime || ''),
+      timezone: tz,
+      scheduledForUtc,
+      nextRunAtUtc,
+      recurrence: validRecurrence,
+      status,
+      retryCount: 0,
+      maxRetries: 3,
+      dispatchedRunKeys: [],
+      recipientCountEstimate: audience.subscribers.length,
+      stats: { totalSent: 0, delivered: 0, failed: 0, opened: 0, clicked: 0, unsubscribed: 0 },
+      history: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      createdBy: adminCheck?.actor || 'admin',
+    };
+
+    await saveScheduledNewsletterDurable(record);
+
+    if (!saveAsDraft && scheduleMode === 'immediate') {
+      const runKey = `${record.id}::immediate::${nowIso}`;
+      const launch = await launchBroadcastForScheduledCampaign(record, {
+        appBaseUrl: getPublicAppOrigin(req),
+        runKey,
+      });
+      return res.json({
+        success: launch.started,
+        campaign: record,
+        broadcast: launch.broadcast,
+        message: launch.started
+          ? `Newsletter queued for immediate delivery to ${audience.subscribers.length} recipients.`
+          : (launch.error || 'Failed to initiate immediate newsletter broadcast.'),
+      });
+    }
+
+    return res.json({
+      success: true,
+      campaign: record,
+      message: saveAsDraft
+        ? 'Newsletter saved as draft.'
+        : `Newsletter scheduled for ${scheduledDate} ${scheduledTime} (${tz}).`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to save scheduled newsletter.' });
+  }
+});
+
+// Edit or Reschedule Scheduled Newsletter / Draft
+app.put('/api/newsletter/scheduled/:id', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+    }
+    const items = await getAllScheduledNewslettersReconciled();
+    const existing = items.find((c: any) => c.id === req.params.id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Newsletter campaign not found.' });
+    }
+    if (existing.status === 'sending') {
+      return res.status(409).json({ success: false, error: 'Cannot edit while newsletter is actively sending.' });
+    }
+
+    const bodyData = req.body || {};
+    const tz = normalizeTimezone(bodyData.timezone ?? existing.timezone);
+    const nextDate = bodyData.scheduledDate !== undefined ? String(bodyData.scheduledDate) : existing.scheduledDate;
+    const nextTime = bodyData.scheduledTime !== undefined ? String(bodyData.scheduledTime) : existing.scheduledTime;
+    const nextMode = bodyData.scheduleMode || existing.scheduleMode || 'scheduled';
+    const nextRecurrence: NewsletterRecurrence =
+      bodyData.recurrence === 'daily' || bodyData.recurrence === 'weekly' || bodyData.recurrence === 'monthly' || bodyData.recurrence === 'none'
+        ? bodyData.recurrence
+        : (existing.recurrence || 'none');
+
+    let scheduledForUtc = existing.scheduledForUtc || null;
+    let nextRunAtUtc = existing.nextRunAtUtc || null;
+    let status = bodyData.saveAsDraft ? 'draft' : (bodyData.status || existing.status);
+
+    if (!bodyData.saveAsDraft && nextMode === 'scheduled' && (nextDate && nextTime)) {
+      const utcIso = zonedDateTimeToUtcIso(nextDate, nextTime, tz);
+      if (!utcIso) {
+        return res.status(400).json({ success: false, error: 'Invalid rescheduled date, time, or timezone.' });
+      }
+      if ((status === 'scheduled' || bodyData.reschedule) && Date.parse(utcIso) <= Date.now() - 30_000) {
+        return res.status(400).json({ success: false, error: 'Rescheduled delivery time must be in the future.' });
+      }
+      scheduledForUtc = utcIso;
+      nextRunAtUtc = utcIso;
+      if (bodyData.reschedule || status === 'draft' || status === 'cancelled' || status === 'failed' || status === 'paused') {
+        if (!bodyData.keepStatus) status = 'scheduled';
+      }
+    }
+
+    const cleanSubject = bodyData.subject !== undefined ? String(bodyData.subject).trim() : existing.subject;
+    const cleanBody = bodyData.body !== undefined ? sanitizeNewsletterRichHtml(String(bodyData.body).trim()) : existing.body;
+    const nextCategory = bodyData.category ?? existing.category ?? 'allUpdates';
+    const nextSendToMode = (bodyData.sendToMode ?? existing.sendToMode) === 'specificEmail' ? 'specificEmail' : 'entireAudience';
+    const nextSpecific = bodyData.specificRecipientEmail ?? existing.specificRecipientEmail ?? '';
+
+    const audience = await resolveEligibleAudienceForCampaign({
+      category: nextCategory,
+      sendToMode: nextSendToMode,
+      specificRecipientEmail: nextSpecific,
+    });
+
+    const updated = {
+      ...existing,
+      title: bodyData.title !== undefined ? String(bodyData.title).trim() : (existing.title || cleanSubject),
+      subject: cleanSubject,
+      heading: bodyData.heading !== undefined ? String(bodyData.heading).trim() : existing.heading,
+      body: cleanBody,
+      category: nextCategory,
+      sendToMode: nextSendToMode,
+      specificRecipientEmail: nextSpecific,
+      bannerUrl: bodyData.bannerUrl !== undefined ? bodyData.bannerUrl : existing.bannerUrl,
+      buttonLabel: bodyData.buttonLabel !== undefined ? bodyData.buttonLabel : existing.buttonLabel,
+      buttonUrl: bodyData.buttonUrl !== undefined ? bodyData.buttonUrl : existing.buttonUrl,
+      emailImages: Array.isArray(bodyData.emailImages) ? bodyData.emailImages : (existing.emailImages || []),
+      attachments: Array.isArray(bodyData.attachments) ? bodyData.attachments : (existing.attachments || []),
+      imageDeliveryMethod: bodyData.imageDeliveryMethod || existing.imageDeliveryMethod || 'embed',
+      imagePosition: bodyData.imagePosition || existing.imagePosition || 'top',
+      scheduleMode: nextMode,
+      scheduledDate: nextDate,
+      scheduledTime: nextTime,
+      timezone: tz,
+      scheduledForUtc,
+      nextRunAtUtc: status === 'draft' || status === 'cancelled' ? null : nextRunAtUtc,
+      recurrence: nextRecurrence,
+      status,
+      retryCount: 0,
+      nextRetryAtUtc: null,
+      lastError: null,
+      recipientCountEstimate: audience.subscribers.length,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await saveScheduledNewsletterDurable(updated);
+    return res.json({ success: true, campaign: updated, message: 'Scheduled newsletter updated.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update scheduled newsletter.' });
+  }
+});
+
+// Pause Scheduled Campaign
+app.post('/api/newsletter/scheduled/:id/pause', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+    const items = await getAllScheduledNewslettersReconciled();
+    const campaign = items.find((c: any) => c.id === req.params.id);
+    if (!campaign) return res.status(404).json({ success: false, error: 'Campaign not found.' });
+    if (campaign.status === 'sending' && campaign.lastRunBroadcastId) {
+      activeBroadcastAbortControllers.set(campaign.lastRunBroadcastId, true);
+    }
+    campaign.status = 'paused';
+    campaign.updatedAt = new Date().toISOString();
+    await saveScheduledNewsletterDurable(campaign);
+    return res.json({ success: true, campaign, message: 'Scheduled campaign paused.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to pause campaign.' });
+  }
+});
+
+// Resume Paused Scheduled Campaign
+app.post('/api/newsletter/scheduled/:id/resume', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+    const items = await getAllScheduledNewslettersReconciled();
+    const campaign = items.find((c: any) => c.id === req.params.id);
+    if (!campaign) return res.status(404).json({ success: false, error: 'Campaign not found.' });
+
+    const nowMs = Date.now();
+    let nextUtc = campaign.nextRunAtUtc || campaign.scheduledForUtc || null;
+    if (!nextUtc && campaign.scheduledDate && campaign.scheduledTime) {
+      nextUtc = zonedDateTimeToUtcIso(campaign.scheduledDate, campaign.scheduledTime, campaign.timezone);
+    }
+    if (nextUtc && Date.parse(nextUtc) <= nowMs && campaign.recurrence && campaign.recurrence !== 'none') {
+      const adv = computeNextRecurrenceRunUtc({
+        scheduledDate: campaign.scheduledDate,
+        scheduledTime: campaign.scheduledTime,
+        timezone: campaign.timezone,
+        recurrence: campaign.recurrence,
+        nowMs,
+      });
+      if (adv.nextRunAtUtc) {
+        nextUtc = adv.nextRunAtUtc;
+        campaign.scheduledDate = adv.nextDateStr;
+        campaign.scheduledTime = adv.nextTimeStr;
+      }
+    }
+    if (!nextUtc || Date.parse(nextUtc) <= nowMs) {
+      // If scheduled window passed while paused without recurrence, resume next minute or require reschedule
+      const soonUtc = new Date(nowMs + 60_000).toISOString();
+      const parts = utcIsoToZonedParts(soonUtc, campaign.timezone);
+      nextUtc = soonUtc;
+      campaign.scheduledDate = parts.dateStr;
+      campaign.scheduledTime = parts.timeStr;
+    }
+
+    campaign.scheduledForUtc = nextUtc;
+    campaign.nextRunAtUtc = nextUtc;
+    campaign.status = 'scheduled';
+    campaign.updatedAt = new Date().toISOString();
+    await saveScheduledNewsletterDurable(campaign);
+    return res.json({ success: true, campaign, message: 'Scheduled campaign resumed.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to resume campaign.' });
+  }
+});
+
+// Cancel Scheduled Campaign
+app.post('/api/newsletter/scheduled/:id/cancel', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+    const items = await getAllScheduledNewslettersReconciled();
+    const campaign = items.find((c: any) => c.id === req.params.id);
+    if (!campaign) return res.status(404).json({ success: false, error: 'Campaign not found.' });
+    if (campaign.status === 'sending' && campaign.lastRunBroadcastId) {
+      activeBroadcastCancelControllers.set(campaign.lastRunBroadcastId, true);
+      activeBroadcastAbortControllers.set(campaign.lastRunBroadcastId, true);
+    }
+    campaign.status = 'cancelled';
+    campaign.nextRunAtUtc = null;
+    campaign.updatedAt = new Date().toISOString();
+    await saveScheduledNewsletterDurable(campaign);
+    return res.json({ success: true, campaign, message: 'Scheduled campaign cancelled.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to cancel campaign.' });
+  }
+});
+
+// Duplicate Existing Newsletter Campaign
+app.post('/api/newsletter/scheduled/:id/duplicate', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+    const items = await getAllScheduledNewslettersReconciled();
+    const source = items.find((c: any) => c.id === req.params.id);
+    if (!source) return res.status(404).json({ success: false, error: 'Campaign not found.' });
+
+    const nowIso = new Date().toISOString();
+    const clone = {
+      ...source,
+      id: `nlcamp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      title: `${source.title || source.subject || 'Newsletter'} (Copy)`,
+      subject: source.subject ? `${source.subject} (Copy)` : '',
+      status: 'draft',
+      nextRunAtUtc: null,
+      lastRunAt: null,
+      lastRunBroadcastId: null,
+      lastRunStatus: null,
+      lastError: null,
+      runCount: 0,
+      retryCount: 0,
+      nextRetryAtUtc: null,
+      dispatchedRunKeys: [],
+      stats: { totalSent: 0, delivered: 0, failed: 0, opened: 0, clicked: 0, unsubscribed: 0 },
+      history: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    await saveScheduledNewsletterDurable(clone);
+    return res.json({ success: true, campaign: clone, message: 'Newsletter duplicated as draft.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to duplicate newsletter.' });
+  }
+});
+
+// Trigger Immediate Send of a Draft / Scheduled / Failed Campaign
+app.post('/api/newsletter/scheduled/:id/send-now', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+    const items = await getAllScheduledNewslettersReconciled();
+    const campaign = items.find((c: any) => c.id === req.params.id);
+    if (!campaign) return res.status(404).json({ success: false, error: 'Campaign not found.' });
+    if (campaign.status === 'sending') {
+      return res.status(409).json({ success: false, error: 'Campaign is already sending.' });
+    }
+    if (!campaign.subject || !campaign.body) {
+      return res.status(400).json({ success: false, error: 'Subject and content are required before sending.' });
+    }
+    const runKey = `${campaign.id}::manual_${Date.now()}`;
+    const launch = await launchBroadcastForScheduledCampaign(campaign, {
+      appBaseUrl: getPublicAppOrigin(req),
+      runKey,
+    });
+    if (!launch.started) {
+      return res.status(400).json({ success: false, error: launch.error || 'Failed to launch campaign.', campaign });
+    }
+    return res.json({
+      success: true,
+      campaign,
+      broadcast: launch.broadcast,
+      message: `Newsletter dispatch started for ${launch.broadcast?.totalRecipients || 0} recipients.`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to send newsletter.' });
+  }
+});
+
+// Delete Scheduled Newsletter / Campaign
+app.delete('/api/newsletter/scheduled/:id', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+    const items = await getAllScheduledNewslettersReconciled();
+    const existing = items.find((c: any) => c.id === req.params.id);
+    if (existing?.status === 'sending' && existing?.lastRunBroadcastId) {
+      activeBroadcastCancelControllers.set(existing.lastRunBroadcastId, true);
+      activeBroadcastAbortControllers.set(existing.lastRunBroadcastId, true);
+    }
+    await deleteScheduledNewsletterDurable(req.params.id);
+    return res.json({ success: true, message: 'Newsletter deleted.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete newsletter.' });
+  }
+});
+
+// Admin Manual Scheduler Tick Endpoint (also triggered automatically by background interval)
+app.post('/api/newsletter/scheduled/tick', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+    const result = await tickNewsletterScheduler();
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Scheduler tick failed.' });
+  }
+});
+
+// Newsletter Analytics Endpoint
+app.get('/api/newsletter/analytics', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+    const [campaigns, sentNewsletters, logs, subscribers] = await Promise.all([
+      getAllScheduledNewslettersReconciled(),
+      queryCloudflareD1Docs('sentNewsletters').catch(() => []),
+      queryCloudflareD1Docs('newsletterLogs').catch(() => []),
+      getAllSubscribersReconciled().catch(() => []),
+    ]);
+    const broadcasts = readBroadcastsFromFile().map((b) => {
+      recomputeBroadcastCounters(b);
+      return b;
+    });
+    const summary = computeNewsletterAnalyticsSummary({
+      scheduledNewsletters: campaigns,
+      broadcasts,
+      sentNewsletters,
+      logs,
+      subscribers,
+    });
+    return res.json({
+      success: true,
+      summary,
+      campaigns: campaigns.map((c: any) => ({
+        id: c.id,
+        title: c.title,
+        subject: c.subject,
+        status: c.status,
+        recurrence: c.recurrence,
+        scheduledForUtc: c.scheduledForUtc,
+        lastRunAt: c.lastRunAt,
+        stats: c.stats || { totalSent: 0, delivered: 0, failed: 0, opened: 0, clicked: 0, unsubscribed: 0 },
+      })),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to compute newsletter analytics.' });
+  }
+});
+
+// Bulk Import Newsletter Subscribers (CSV / Email list respecting suppression registry)
+app.post('/api/newsletter/subscribers/import', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized.' });
+    }
+    const rawEntries: any[] = Array.isArray(req.body?.subscribers) ? req.body.subscribers : [];
+    const rawCsvText: string = typeof req.body?.csvText === 'string' ? req.body.csvText : '';
+    const defaultCategory: string = String(req.body?.category || 'allUpdates');
+
+    const candidateList: Array<{ email: string; name?: string; preferences?: Record<string, boolean> }> = [];
+    for (const item of rawEntries) {
+      if (typeof item === 'string') {
+        candidateList.push({ email: item.trim().toLowerCase() });
+      } else if (item && item.email) {
+        candidateList.push({
+          email: String(item.email).trim().toLowerCase(),
+          name: item.name ? String(item.name).trim() : undefined,
+          preferences: item.preferences,
+        });
+      }
+    }
+
+    if (rawCsvText.trim()) {
+      const lines = rawCsvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      for (const line of lines) {
+        const cols = line.split(/[,\t;]/).map((c) => c.replace(/^["']|["']$/g, '').trim());
+        const emailCol = cols.find((c) => isValidEmailStrictServer(c));
+        if (emailCol) {
+          const nameCol = cols.find((c) => c !== emailCol && !c.includes('@') && !/^active|subscribed|unsubscribed|email$/i.test(c));
+          candidateList.push({ email: emailCol.toLowerCase(), name: nameCol || undefined });
+        } else if (!cols.every((c) => /^(email|e-mail|address|name|full\s*name|status|category|subscribed)$/i.test(c))) {
+          candidateList.push({ email: cols[0] || line });
+        }
+      }
+    }
+
+    if (candidateList.length === 0) {
+      return res.status(400).json({ success: false, error: 'No valid email addresses found in import payload.' });
+    }
+
+    const unsubRegistry = readUnsubscribedEmails();
+    const existingList = await getAllSubscribersReconciled();
+    const existingEmails = new Set(existingList.map((s: any) => String(s.email || '').toLowerCase()));
+    const seen = new Set<string>();
+    let importedCount = 0;
+    let skippedDuplicate = 0;
+    let skippedSuppressed = 0;
+    let skippedInvalid = 0;
+    const nowIso = new Date().toISOString();
+
+    for (const cand of candidateList) {
+      const cleanEmail = String(cand.email || '').trim().toLowerCase();
+      if (!isValidEmailStrictServer(cleanEmail)) {
+        skippedInvalid++;
+        continue;
+      }
+      if (seen.has(cleanEmail) || existingEmails.has(cleanEmail)) {
+        skippedDuplicate++;
+        continue;
+      }
+      seen.add(cleanEmail);
+      if (unsubRegistry[cleanEmail]) {
+        skippedSuppressed++;
+        continue;
+      }
+      const prefs: Record<string, boolean> = cand.preferences || {
+        allUpdates: true,
+        blogPosts: defaultCategory === 'allUpdates' || defaultCategory === 'blogPosts',
+        newPages: defaultCategory === 'allUpdates' || defaultCategory === 'newPages',
+        newContent: defaultCategory === 'allUpdates' || defaultCategory === 'newContent',
+        portfolio: defaultCategory === 'allUpdates' || defaultCategory === 'portfolio',
+        announcements: defaultCategory === 'allUpdates' || defaultCategory === 'announcements',
+        specialUpdates: defaultCategory === 'allUpdates' || defaultCategory === 'specialUpdates',
+      };
+      await saveSubscriberToStore({
+        id: cleanEmail.replace(/[^a-z0-9]+/g, '_'),
+        email: cleanEmail,
+        name: cand.name || cleanEmail.split('@')[0],
+        subscribed: true,
+        status: 'active',
+        preferences: prefs,
+        source: 'admin_import',
+        subscribedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      importedCount++;
+    }
+
+    const updatedList = await getAllSubscribersReconciled();
+    return res.json({
+      success: true,
+      importedCount,
+      skippedDuplicate,
+      skippedSuppressed,
+      skippedInvalid,
+      totalCount: updatedList.length,
+      message: `Imported ${importedCount} subscribers (${skippedDuplicate} duplicates, ${skippedSuppressed} suppressed, ${skippedInvalid} invalid).`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Subscriber import failed.' });
   }
 });
 
@@ -12158,6 +13377,8 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] TonyGists Fullstack listening at http://localhost:${PORT}`);
   });
+
+  startNewsletterScheduler();
 }
 
 startServer();
