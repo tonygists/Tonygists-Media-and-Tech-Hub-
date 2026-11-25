@@ -1701,7 +1701,7 @@ export interface ScheduledNewsletter {
   fromEmail?: string;
   replyTo?: string;
   category: string;
-  sendToMode: 'entireAudience' | 'specificEmail';
+  sendToMode: 'entireAudience' | 'specificEmail' | 'batch';
   specificRecipientEmail?: string;
   bannerUrl?: string | null;
   buttonLabel?: string | null;

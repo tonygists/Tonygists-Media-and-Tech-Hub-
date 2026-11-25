@@ -8074,22 +8074,59 @@ const AdminDashboard: React.FC<{
                   <form onSubmit={handleSendNewsletter} className="space-y-4 text-xs">
                     {/* RECIPIENT MODE & CATEGORY SELECTOR */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-slate-400 font-mono text-[10px] uppercase mb-1 font-bold">
-                          SEND TO (RECIPIENT TYPE)
+                      <div className="col-span-full">
+                        <label className="block text-slate-400 font-mono text-[10px] uppercase mb-2 font-bold">
+                          RECIPIENT DELIVERY OPTIONS *
                         </label>
-                        <select
-                          value={sendToMode}
-                          onChange={(e: any) => {
-                            setSendToMode(e.target.value);
-                            setNewsletterErrorMsg('');
-                          }}
-                          className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-rose-500 font-medium"
-                        >
-                          <option value="entireAudience">Entire Audience</option>
-                          <option value="batch">Batch Sending (Sequential Range)</option>
-                          <option value="specificEmail">Specific Email Address</option>
-                        </select>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => { setSendToMode('entireAudience'); setNewsletterErrorMsg(''); }}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                              sendToMode === 'entireAudience'
+                                ? 'bg-rose-600/20 border-rose-500 text-white shadow-sm'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="font-bold text-xs flex items-center gap-1.5 mb-0.5">
+                              <Users className="w-3.5 h-3.5 text-rose-400" />
+                              <span>1. Send to All</span>
+                            </div>
+                            <p className="text-[10px] text-slate-400">All eligible subscribers</p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => { setSendToMode('batch'); setNewsletterErrorMsg(''); }}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                              sendToMode === 'batch'
+                                ? 'bg-sky-600/20 border-sky-500 text-white shadow-sm'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="font-bold text-xs flex items-center gap-1.5 mb-0.5">
+                              <Layers className="w-3.5 h-3.5 text-sky-400" />
+                              <span>2. Batch Sending</span>
+                            </div>
+                            <p className="text-[10px] text-slate-400">Sequential &amp; timed batches</p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => { setSendToMode('specificEmail'); setNewsletterErrorMsg(''); }}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                              sendToMode === 'specificEmail'
+                                ? 'bg-amber-600/20 border-amber-500 text-white shadow-sm'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="font-bold text-xs flex items-center gap-1.5 mb-0.5">
+                              <Send className="w-3.5 h-3.5 text-amber-400" />
+                              <span>3. Specific Email</span>
+                            </div>
+                            <p className="text-[10px] text-slate-400">Individual or custom addresses</p>
+                          </button>
+                        </div>
                       </div>
 
                       {(sendToMode === 'entireAudience' || sendToMode === 'batch') && (

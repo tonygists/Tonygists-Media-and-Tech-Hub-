@@ -472,12 +472,6 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
         if (data.isCompleted || data.remainingSubscribers <= 0) {
           setPrepareError("All newsletter recipients have been processed for this heading.");
         }
-        setTimeout(() => {
-          const element = document.getElementById('prepared-batch-preview-anchor');
-          if (element) {
-            element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }
-        }, 150);
       } else {
         setPrepareError(data?.error || "Failed to prepare newsletter batch.");
       }

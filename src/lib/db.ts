@@ -8908,7 +8908,7 @@ export interface ScheduledNewsletterInput {
   heading?: string;
   body: string;
   category?: string;
-  sendToMode?: 'entireAudience' | 'specificEmail';
+  sendToMode?: 'entireAudience' | 'specificEmail' | 'batch';
   specificRecipientEmail?: string;
   bannerUrl?: string | null;
   buttonLabel?: string | null;

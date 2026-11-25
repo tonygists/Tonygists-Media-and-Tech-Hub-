@@ -218,7 +218,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   const [buttonLabel, setButtonLabel] = useState('');
   const [buttonUrl, setButtonUrl] = useState('');
   const [category, setCategory] = useState('allUpdates');
-  const [sendToMode, setSendToMode] = useState<'entireAudience' | 'specificEmail'>('entireAudience');
+  const [sendToMode, setSendToMode] = useState<'entireAudience' | 'batch' | 'specificEmail'>('entireAudience');
   const [specificRecipientEmail, setSpecificRecipientEmail] = useState('');
   const [emailImages, setEmailImages] = useState<NewsletterEmailImageItem[]>([]);
   const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
@@ -783,7 +783,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setButtonLabel(c.buttonLabel || '');
     setButtonUrl(c.buttonUrl || '');
     setCategory(c.category || 'allUpdates');
-    setSendToMode(c.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience');
+    setSendToMode(c.sendToMode === 'specificEmail' ? 'specificEmail' : c.sendToMode === 'batch' ? 'batch' : 'entireAudience');
     setSpecificRecipientEmail(c.specificRecipientEmail || '');
     setBrokenImageIds({});
     setEmailImages(normalizePersistedEmailImages(c.emailImages));
@@ -1889,23 +1889,74 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               </div>
 
               <div>
-                <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-1.5">
-                  Targeting Mode
+                <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-2">
+                  Recipient Delivery Options *
                 </label>
-                <select
-                  value={sendToMode}
-                  onChange={(e) => setSendToMode(e.target.value as any)}
-                  className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:border-rose-500"
-                >
-                  <option value="entireAudience">Subscriber Group</option>
-                  <option value="specificEmail">Specific Email Addresses</option>
-                </select>
+                <div className="grid grid-cols-1 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSendToMode('entireAudience')}
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between ${
+                      sendToMode === 'entireAudience'
+                        ? 'bg-rose-600/20 border-rose-500 text-white shadow-sm'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold text-xs flex items-center gap-1.5">
+                        <Users className="w-3.5 h-3.5 text-rose-400" />
+                        <span>1. Send to All Subscribers</span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 mt-0.5">Send immediately or on schedule to all eligible subscribers.</p>
+                    </div>
+                    <span className="font-mono text-xs font-bold text-emerald-300">{formatSubscriberCount(estimatedRecipients)}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSendToMode('batch')}
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between ${
+                      sendToMode === 'batch'
+                        ? 'bg-sky-600/20 border-sky-500 text-white shadow-sm'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold text-xs flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-sky-400" />
+                        <span>2. Batch Sending (Sequential Multi-Batch)</span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 mt-0.5">Automated batch delivery with custom sizes &amp; timed intervals.</p>
+                    </div>
+                    <span className="font-mono text-[10px] bg-sky-950 text-sky-300 px-2 py-0.5 rounded border border-sky-800">
+                      {scheduleBatchPlan.totalBatches} batches
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSendToMode('specificEmail')}
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between ${
+                      sendToMode === 'specificEmail'
+                        ? 'bg-amber-600/20 border-amber-500 text-white shadow-sm'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold text-xs flex items-center gap-1.5">
+                        <Send className="w-3.5 h-3.5 text-amber-400" />
+                        <span>3. Specific Email Addresses</span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 mt-0.5">Send directly to individual or comma-separated email addresses.</p>
+                    </div>
+                  </button>
+                </div>
               </div>
 
-              {sendToMode === 'entireAudience' ? (
+              {(sendToMode === 'entireAudience' || sendToMode === 'batch') && (
                 <div>
                   <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-1.5">
-                    Subscriber Group
+                    Target Subscriber Group / Category
                   </label>
                   <select
                     value={category}
@@ -1919,7 +1970,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                     ))}
                   </select>
                 </div>
-              ) : (
+              )}
+
+              {sendToMode === 'specificEmail' && (
                 <div>
                   <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-1.5">
                     Recipient Emails (Comma or Newline)
