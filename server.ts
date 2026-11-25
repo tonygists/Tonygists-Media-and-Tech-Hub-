@@ -220,7 +220,9 @@ const COLLECTION_FILE_MAP: Record<string, string> = {
   post_views_daily: 'post_views_daily.json',
   view_audit_logs: 'view_audit_logs.json',
   comment_moderation_rules: 'comment_moderation_rules.json',
-  comment_replies: 'comment_replies.json'
+  comment_replies: 'comment_replies.json',
+  newsletterBatchCampaigns: 'newsletter_batch_campaigns.json',
+  scheduledNewsletters: 'scheduledNewsletters.json'
 };
 
 function getLocalCollectionPath(collectionName: string): string {
