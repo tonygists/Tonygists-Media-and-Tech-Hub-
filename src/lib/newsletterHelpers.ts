@@ -199,7 +199,7 @@ export function recomputeBatchCounters(batchRecord: any): RecomputedBatchCounter
   const bouncedCount = recs.filter((r) => r?.status === 'bounced').length;
   const complainedCount = recs.filter((r) => r?.status === 'complained').length;
   const failedCount = recs.filter((r) => r?.status === 'failed' || r?.status === 'bounced' || r?.status === 'complained').length;
-  const skippedCount = recs.filter((r) => r?.status === 'skipped').length;
+  const skippedCount = recs.filter((r) => r?.status === 'skipped' || r?.status === 'cancelled').length;
   const processingCount = recs.filter((r) => r?.status === 'processing').length;
   const pendingCount = recs.filter((r) => r?.status === 'pending' || r?.status === 'retrying' || r?.status === 'processing').length;
 
@@ -243,6 +243,52 @@ export function recomputeBatchCounters(batchRecord: any): RecomputedBatchCounter
     pendingCount,
     processingCount,
     highestContiguousSerial
+  };
+}
+
+export interface MultiBatchDashboardMetrics {
+  totalSubscribers: number;
+  totalBatches: number;
+  currentBatch: number;
+  sentCount: number;
+  deliveredCount: number;
+  failedCount: number;
+  pendingCount: number;
+  deliveryPercentage: number;
+  nextBatchAtUtc: string | null;
+  status: string;
+}
+
+export function computeMultiBatchDashboardMetrics(plan: any): MultiBatchDashboardMetrics {
+  const totalSubscribers = Math.max(0, Number(plan?.totalSubscribers || 0));
+  const batches: any[] = Array.isArray(plan?.batches) ? plan.batches : [];
+  const totalBatches = Math.max(batches.length, Number(plan?.totalBatches || 0));
+  const currentBatch = Math.max(0, Number(plan?.currentBatch || 0));
+  const sentCount = Math.max(0, Number(plan?.sentCount || 0));
+  const deliveredCount = Math.max(0, Number(plan?.deliveredCount || 0));
+  const failedCount = Math.max(0, Number(plan?.failedCount || 0));
+  const pendingCount = Math.max(
+    0,
+    plan?.pendingCount !== undefined
+      ? Number(plan.pendingCount)
+      : totalSubscribers - sentCount - failedCount
+  );
+  const completedTotal = Math.min(totalSubscribers, sentCount + failedCount);
+  const deliveryPercentage = totalSubscribers > 0
+    ? Math.min(100, Math.round((completedTotal / totalSubscribers) * 100))
+    : 0;
+
+  return {
+    totalSubscribers,
+    totalBatches,
+    currentBatch,
+    sentCount,
+    deliveredCount,
+    failedCount,
+    pendingCount,
+    deliveryPercentage,
+    nextBatchAtUtc: plan?.nextBatchAtUtc || null,
+    status: String(plan?.status || 'draft'),
   };
 }
 

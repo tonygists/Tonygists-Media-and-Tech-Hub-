@@ -1490,7 +1490,7 @@ export interface NewsletterDraft {
 export interface NewsletterBatchRecipient {
   email: string;
   serialNumber: number;
-  status: 'pending' | 'processing' | 'sent' | 'delivered' | 'bounced' | 'complained' | 'failed' | 'retrying' | 'skipped';
+  status: 'pending' | 'processing' | 'sent' | 'delivered' | 'bounced' | 'complained' | 'failed' | 'retrying' | 'skipped' | 'cancelled';
   sentAt?: string;
   deliveredAt?: string;
   updatedAt?: string;
@@ -1499,23 +1499,78 @@ export interface NewsletterBatchRecipient {
   resendMessageId?: string;
   name?: string;
   attempts?: number;
+  maxAttempts?: number;
   lastAttemptAt?: string;
   deliveryEvent?: string;
+}
+
+export interface BatchPlanSlice {
+  batchNumber: number;
+  batchId?: string;
+  startSerial: number;
+  endSerial: number;
+  recipientCount: number;
+  status: 'pending' | 'scheduled' | 'sending' | 'paused' | 'completed' | 'partially_failed' | 'failed' | 'cancelled';
+  scheduledForUtc?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  sentCount?: number;
+  deliveredCount?: number;
+  failedCount?: number;
+}
+
+export interface MultiBatchCampaignPlan {
+  id: string;
+  campaignKey: string;
+  subject: string;
+  heading?: string;
+  body: string;
+  category: string;
+  batchSize: number;
+  batchIntervalMinutes: number;
+  maxRetries: number;
+  startSerial: number;
+  endSerial: number;
+  totalSubscribers: number;
+  totalBatches: number;
+  currentBatch: number;
+  sentCount: number;
+  deliveredCount: number;
+  failedCount: number;
+  pendingCount: number;
+  status: 'draft' | 'scheduled' | 'sending' | 'paused' | 'completed' | 'partially_failed' | 'failed' | 'cancelled';
+  nextBatchAtUtc?: string | null;
+  activeBatchId?: string | null;
+  batches: BatchPlanSlice[];
+  bannerUrl?: string | null;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+  emailImages?: any[];
+  imageDeliveryMethod?: 'embed' | 'attach' | 'both' | string;
+  imagePosition?: 'top' | 'middle' | 'bottom' | string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface NewsletterBatch {
   id: string;
   campaignId: string;
+  batchCampaignId?: string;
   batchNumber: number;
+  totalBatches?: number;
   startPosition: number;
   endPosition: number;
   requestedCount: number;
   actualRecipientCount: number;
-  status: 'prepared' | 'sending' | 'paused' | 'retrying' | 'completed' | 'completed_with_errors' | 'failed' | 'cancelled' | 'partially_completed';
+  status: 'prepared' | 'scheduled' | 'sending' | 'paused' | 'retrying' | 'completed' | 'completed_with_errors' | 'failed' | 'cancelled' | 'partially_completed' | 'partially_failed';
   createdAt: string;
   startedAt?: string;
   lastActivityAt?: string;
   completedAt?: string;
+  scheduledForUtc?: string | null;
+  nextBatchAtUtc?: string | null;
+  batchIntervalMinutes?: number;
+  maxRetries?: number;
   successfulCount: number;
   deliveredCount?: number;
   bouncedCount?: number;
@@ -1549,13 +1604,19 @@ export interface NewsletterBatch {
   bannerUrl?: string | null;
   buttonLabel?: string | null;
   buttonUrl?: string | null;
+  emailImages?: any[];
+  attachments?: any[];
+  imageDeliveryMethod?: 'embed' | 'attach' | 'both' | string;
+  imagePosition?: 'top' | 'middle' | 'bottom' | string;
 }
 
 export interface NewsletterBatchJobProgress {
   id: string;
   batchId?: string;
   campaignId?: string;
+  batchCampaignId?: string;
   batchNumber?: number;
+  totalBatches?: number;
   startPosition: number;
   endPosition: number;
   sentCount: number;
@@ -1568,12 +1629,15 @@ export interface NewsletterBatchJobProgress {
   totalRequested: number;
   remaining: number;
   isCompleted: boolean;
-  status?: 'prepared' | 'sending' | 'paused' | 'retrying' | 'completed' | 'completed_with_errors' | 'failed' | 'cancelled' | 'partially_completed';
+  status?: 'prepared' | 'scheduled' | 'sending' | 'paused' | 'retrying' | 'completed' | 'completed_with_errors' | 'failed' | 'cancelled' | 'partially_completed' | 'partially_failed';
   currentEmail?: string;
   currentSerial?: number;
   startedAt?: string;
   lastActivityAt?: string;
   completedAt?: string;
+  nextBatchAtUtc?: string | null;
+  batchIntervalMinutes?: number;
+  maxRetries?: number;
   errorSummary?: string;
 }
 
@@ -1587,6 +1651,7 @@ export interface NewsletterBatchState {
   remainingSubscribers: number;
   isCompleted: boolean;
   activeBatch?: NewsletterBatch | null;
+  activeCampaignPlan?: MultiBatchCampaignPlan | null;
 }
 
 export type NewsletterScheduleRecurrence = 'none' | 'daily' | 'weekly' | 'monthly';
@@ -1597,6 +1662,8 @@ export type NewsletterScheduleStatus =
   | 'paused'
   | 'sending'
   | 'sent'
+  | 'completed'
+  | 'partially_failed'
   | 'failed'
   | 'cancelled';
 
@@ -1616,7 +1683,7 @@ export interface ScheduledNewsletterRunHistoryItem {
   broadcastId?: string;
   executedAt: string;
   completedAt?: string;
-  status: 'sending' | 'sent' | 'partially_sent' | 'failed' | 'cancelled';
+  status: 'sending' | 'sent' | 'completed' | 'partially_sent' | 'partially_failed' | 'failed' | 'cancelled';
   recipientCount: number;
   sentCount: number;
   deliveredCount: number;
@@ -1651,6 +1718,14 @@ export interface ScheduledNewsletter {
   nextRunAtUtc?: string | null;
   recurrence: NewsletterScheduleRecurrence;
   status: NewsletterScheduleStatus;
+  batchSize?: number; // 0 or undefined = all at once; >0 = chunked batch size (e.g. 100, 200, 300, 500, custom)
+  batchIntervalMinutes?: number; // 0 = immediate next batch, or 5/10/15/30/custom minutes
+  totalBatches?: number;
+  currentBatch?: number;
+  startSerial?: number;
+  endSerial?: number;
+  nextBatchAtUtc?: string | null;
+  batchPlan?: BatchPlanSlice[];
   lastRunAt?: string | null;
   lastRunBroadcastId?: string | null;
   lastRunStatus?: string | null;

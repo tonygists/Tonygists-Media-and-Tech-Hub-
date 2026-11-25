@@ -76,7 +76,9 @@ import {
   NewsletterScheduleStatus,
   NewsletterAttachment,
   ScheduledNewsletter,
-  NewsletterAnalyticsSummary
+  NewsletterAnalyticsSummary,
+  BatchPlanSlice,
+  MultiBatchCampaignPlan
 } from '../types';
 import { getSampleCommentsForPost, generateSampleCommentsForPosts } from './sampleDiscussions';
 import { analyzeCommentSpam } from './blogAutomation';
@@ -7975,15 +7977,17 @@ export function normalizeBatchRecord(raw: any, defaultIndex: number = 1): Newsle
   const actualRecipientCount = Number(raw.actualRecipientCount ?? recipients.length ?? (endPosition - startPosition + 1));
   const pendingCount = recipients.filter(r => r.status === 'pending').length;
   const retryingCount = recipients.filter(r => r.status === 'retrying').length;
+  const deliveredCount = Number(raw.deliveredCount ?? recipients.filter(r => r.status === 'delivered').length);
 
   let rawStatus = String(raw.status || '').toLowerCase();
-  let status: 'prepared' | 'sending' | 'completed' | 'partially_completed' | 'failed' | 'cancelled' | 'paused' | 'retrying' = 'completed';
+  let status: NewsletterBatch['status'] = 'completed';
   if (rawStatus === 'paused') status = 'paused';
   else if (rawStatus === 'retrying') status = 'retrying';
   else if (rawStatus === 'sending' || rawStatus === 'in_progress') status = 'sending';
   else if (rawStatus === 'prepared' || rawStatus === 'pending') status = 'prepared';
   else if (rawStatus === 'cancelled') status = 'cancelled';
   else if (rawStatus === 'failed') status = 'failed';
+  else if (rawStatus === 'partially_failed') status = 'partially_failed';
   else if (pendingCount > 0 || retryingCount > 0) status = 'paused';
   else if (rawStatus === 'partial' || rawStatus === 'partially_completed' || (failedCount > 0 && successfulCount > 0)) status = 'partially_completed';
   else if (successfulCount > 0 && failedCount === 0) status = 'completed';
@@ -7991,7 +7995,9 @@ export function normalizeBatchRecord(raw: any, defaultIndex: number = 1): Newsle
   return {
     id,
     campaignId,
+    batchCampaignId: raw.batchCampaignId || undefined,
     batchNumber,
+    totalBatches: typeof raw.totalBatches === 'number' ? raw.totalBatches : undefined,
     startPosition,
     endPosition,
     requestedCount,
@@ -8000,9 +8006,14 @@ export function normalizeBatchRecord(raw: any, defaultIndex: number = 1): Newsle
     createdAt: raw.createdAt || raw.date || new Date().toISOString(),
     startedAt: raw.startedAt || raw.createdAt || undefined,
     completedAt: raw.completedAt || raw.date || raw.createdAt || undefined,
+    nextBatchAtUtc: raw.nextBatchAtUtc || null,
+    batchIntervalMinutes: typeof raw.batchIntervalMinutes === 'number' ? raw.batchIntervalMinutes : undefined,
+    maxRetries: typeof raw.maxRetries === 'number' ? raw.maxRetries : undefined,
     successfulCount,
+    deliveredCount,
     failedCount,
     skippedCount,
+    pendingCount,
     recipients,
     failedRecipients,
     errorSummary: raw.errorSummary || undefined,
@@ -8013,6 +8024,10 @@ export function normalizeBatchRecord(raw: any, defaultIndex: number = 1): Newsle
     bannerUrl: raw.bannerUrl || null,
     buttonLabel: raw.buttonLabel || null,
     buttonUrl: raw.buttonUrl || null,
+    emailImages: Array.isArray(raw.emailImages) ? raw.emailImages : undefined,
+    attachments: Array.isArray(raw.attachments) ? raw.attachments : undefined,
+    imageDeliveryMethod: raw.imageDeliveryMethod || undefined,
+    imagePosition: raw.imagePosition || undefined,
     // Compatibility aliases
     startSerial: startPosition,
     endSerial: endPosition,
@@ -8187,7 +8202,8 @@ export async function fetchNewsletterBatchState(
           highestCompletedPosition: highest,
           nextStartingSerial: data.nextStartingSerial || (highest + 1),
           remainingSubscribers: remaining,
-          isCompleted: data.isCompleted !== undefined ? data.isCompleted : (total > 0 && remaining <= 0)
+          isCompleted: data.isCompleted !== undefined ? data.isCompleted : (total > 0 && remaining <= 0),
+          activeCampaignPlan: data.activeCampaignPlan || null
         };
       }
     }
@@ -8771,6 +8787,121 @@ export async function resetNewsletterBatchState(category: string = 'allUpdates',
 // 21. NEWSLETTER SCHEDULING & ANALYTICS API CLIENTS
 // ============================================================================
 
+export async function cancelNewsletterBatch(batchId: string): Promise<{ success: boolean; message?: string; error?: string }> {
+  try {
+    const headers = await getAdminAuthHeaders(true);
+    const res = await fetchApiWithWorkerFallback(`/api/newsletter/batches/${encodeURIComponent(batchId)}/cancel`, {
+      method: 'POST',
+      headers
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success) {
+      return { success: true, message: data.message };
+    }
+    return { success: false, error: data?.error || 'Failed to cancel batch' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+export async function startMultiBatchCampaignPlan(payload: {
+  subject: string;
+  heading?: string;
+  body: string;
+  bannerUrl?: string | null;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+  category?: string;
+  campaignId?: string;
+  emailImages?: any[];
+  attachments?: NewsletterAttachment[];
+  imageDeliveryMethod?: string;
+  imagePosition?: string;
+  batchSize: number;
+  batchIntervalMinutes?: number;
+  startSerial?: number;
+  endSerial?: number;
+  maxRetries?: number;
+}): Promise<{
+  success: boolean;
+  plan?: MultiBatchCampaignPlan;
+  firstBatchId?: string;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const headers = await getAdminAuthHeaders(true);
+    const res = await fetchApiWithWorkerFallback('/api/newsletter/batches/start-plan', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success) {
+      return {
+        success: true,
+        plan: data.plan,
+        firstBatchId: data.firstBatchId || data.jobId,
+        message: data.message
+      };
+    }
+    return { success: false, error: data?.error || `Server responded with status ${res.status}` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+export async function fetchMultiBatchCampaignPlans(): Promise<MultiBatchCampaignPlan[]> {
+  try {
+    const headers = await getAdminAuthHeaders(false);
+    const res = await fetchApiWithWorkerFallback('/api/newsletter/batches/campaigns', { headers });
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (data?.success && Array.isArray(data.campaigns)) {
+        return data.campaigns;
+      }
+    }
+  } catch (err) {
+    console.warn('fetchMultiBatchCampaignPlans warning:', err);
+  }
+  return [];
+}
+
+export async function controlMultiBatchCampaignPlan(
+  planId: string,
+  action: 'pause' | 'resume' | 'cancel' | 'retry-failed'
+): Promise<{ success: boolean; plan?: MultiBatchCampaignPlan; message?: string; error?: string }> {
+  try {
+    const headers = await getAdminAuthHeaders(true);
+    const res = await fetchApiWithWorkerFallback(
+      `/api/newsletter/batches/campaigns/${encodeURIComponent(planId)}/${action}`,
+      { method: 'POST', headers }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success) {
+      return { success: true, plan: data.plan, message: data.message };
+    }
+    return { success: false, error: data?.error || `Action ${action} failed (HTTP ${res.status})` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+export async function retryScheduledCampaignFailed(id: string): Promise<{
+  campaign: ScheduledNewsletter;
+  broadcast?: any;
+  message?: string;
+}> {
+  const res = await fetchAdminApi(`/api/newsletter/scheduled/${encodeURIComponent(id)}/retry-failed`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to retry failed recipients (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, broadcast: data.broadcast, message: data.message };
+}
+
 export interface ScheduledNewsletterInput {
   title: string;
   subject: string;
@@ -8791,6 +8922,11 @@ export interface ScheduledNewsletterInput {
   scheduledTime?: string;
   timezone?: string;
   recurrence?: NewsletterScheduleRecurrence;
+  batchSize?: number;
+  batchIntervalMinutes?: number;
+  maxRetries?: number;
+  startSerial?: number;
+  endSerial?: number;
   saveAsDraft?: boolean;
   reschedule?: boolean;
   status?: NewsletterScheduleStatus;

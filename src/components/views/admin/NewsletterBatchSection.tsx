@@ -25,16 +25,32 @@ import {
   Sparkles,
   Pause,
   Play,
-  Download
+  Download,
+  Monitor,
+  Smartphone,
+  Sun,
+  Moon,
+  SlidersHorizontal
 } from 'lucide-react';
-import { buildNewsletterReportCsv } from '../../../lib/newsletterHelpers';
 import {
+  buildNewsletterReportCsv,
+  computeMultiBatchDashboardMetrics
+} from '../../../lib/newsletterHelpers';
+import {
+  computeBatchDistributionPlan,
+  formatNewsletterBodyForEmail,
+  formatScheduledDateTime,
+  DEFAULT_NEWSLETTER_TIMEZONE
+} from '../../../lib/newsletterScheduling';
+import {
+  MultiBatchCampaignPlan,
   NewsletterBatch,
   NewsletterBatchRecipient,
   NewsletterBatchJobProgress,
   NewsletterBatchState
 } from '../../../types';
 import {
+  fetchAdminApi,
   fetchNewsletterBatchState,
   prepareNewsletterBatch,
   startNewsletterBatchJob,
@@ -44,7 +60,11 @@ import {
   retryFailedBatchRecipients,
   pauseNewsletterBatch,
   resumeNewsletterBatch,
+  cancelNewsletterBatch,
   resetNewsletterBatchState,
+  startMultiBatchCampaignPlan,
+  fetchMultiBatchCampaignPlans,
+  controlMultiBatchCampaignPlan,
   normalizeBatchRecord,
   deriveCampaignKey,
   parseRangeInput
@@ -169,6 +189,29 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
   // Modals
   const [showRecipientsPreviewModal, setShowRecipientsPreviewModal] = useState<boolean>(false);
   const [showConfirmSendModal, setShowConfirmSendModal] = useState<boolean>(false);
+  const [inlinePreviewTheme, setInlinePreviewTheme] = useState<'light' | 'dark'>('light');
+  const [fullPreviewOpen, setFullPreviewOpen] = useState<boolean>(false);
+  const [fullPreviewHtml, setFullPreviewHtml] = useState<string>('');
+  const [fullPreviewTheme, setFullPreviewTheme] = useState<'light' | 'dark'>('light');
+  const [fullPreviewDevice, setFullPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
+  const [isLoadingFullPreview, setIsLoadingFullPreview] = useState<boolean>(false);
+
+  // Delivery Strategy & Multi-Batch Campaign Plan State
+  const [deliveryStrategy, setDeliveryStrategy] = useState<'multi_plan' | 'single_batch'>('multi_plan');
+  const [planBatchSizeMode, setPlanBatchSizeMode] = useState<'100' | '200' | '300' | '500' | 'custom'>('200');
+  const [planCustomBatchSize, setPlanCustomBatchSize] = useState<string>('250');
+  const [planRangeMode, setPlanRangeMode] = useState<'all' | 'custom'>('all');
+  const [planStartSerialInput, setPlanStartSerialInput] = useState<string>('1');
+  const [planEndSerialInput, setPlanEndSerialInput] = useState<string>('');
+  const [planIntervalMode, setPlanIntervalMode] = useState<'0' | '5' | '10' | '15' | '30' | 'custom'>('10');
+  const [planCustomIntervalInput, setPlanCustomIntervalInput] = useState<string>('20');
+  const [planMaxRetries, setPlanMaxRetries] = useState<number>(3);
+  const [campaignPlans, setCampaignPlans] = useState<MultiBatchCampaignPlan[]>([]);
+  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
+  const [isLaunchingPlan, setIsLaunchingPlan] = useState<boolean>(false);
+  const [planActionBusyId, setPlanActionBusyId] = useState<string | null>(null);
+  const [showAllSlices, setShowAllSlices] = useState<boolean>(false);
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
   
   // Job Execution & Live Progress
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -214,6 +257,58 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
   const parsedRange = useMemo(() => {
     return parseRangeInput(requestedQuantityInput, batchState.highestCompletedPosition, batchState.totalSubscribers);
   }, [requestedQuantityInput, batchState.highestCompletedPosition, batchState.totalSubscribers]);
+
+  const effectivePlanBatchSize = useMemo(() => {
+    if (planBatchSizeMode === 'custom') {
+      return Math.max(1, Math.min(5000, parseInt(planCustomBatchSize || '200', 10) || 200));
+    }
+    return parseInt(planBatchSizeMode, 10) || 200;
+  }, [planBatchSizeMode, planCustomBatchSize]);
+
+  const effectivePlanIntervalMinutes = useMemo(() => {
+    if (planIntervalMode === 'custom') {
+      return Math.max(0, Math.min(1440, parseInt(planCustomIntervalInput || '10', 10) || 0));
+    }
+    return parseInt(planIntervalMode, 10) || 0;
+  }, [planIntervalMode, planCustomIntervalInput]);
+
+  const liveDistributionPlan = useMemo(() => {
+    const startVal = planRangeMode === 'custom' ? parseInt(planStartSerialInput || '1', 10) || 1 : 1;
+    const endVal =
+      planRangeMode === 'custom' && planEndSerialInput.trim()
+        ? parseInt(planEndSerialInput, 10) || undefined
+        : undefined;
+    return computeBatchDistributionPlan(
+      batchState.totalSubscribers,
+      effectivePlanBatchSize,
+      startVal,
+      endVal
+    );
+  }, [
+    batchState.totalSubscribers,
+    effectivePlanBatchSize,
+    planRangeMode,
+    planStartSerialInput,
+    planEndSerialInput
+  ]);
+
+  const activeCampaignPlan = useMemo(() => {
+    if (selectedPlanId) {
+      const matched = campaignPlans.find((p) => p.id === selectedPlanId);
+      if (matched) return matched;
+    }
+    return campaignPlans[0] || batchState.activeCampaignPlan || null;
+  }, [campaignPlans, selectedPlanId, batchState.activeCampaignPlan]);
+
+  const activePlanMetrics = useMemo(() => {
+    return activeCampaignPlan ? computeMultiBatchDashboardMetrics(activeCampaignPlan) : null;
+  }, [activeCampaignPlan]);
+
+  const sanitizedInlinePreviewHtml = useMemo(() => {
+    return formatNewsletterBodyForEmail(body || 'Your newsletter body content is currently blank.', {
+      theme: inlinePreviewTheme
+    });
+  }, [body, inlinePreviewTheme]);
 
   // Safe date formatter helper
   const safeFormatDate = (val: any): string => {
@@ -278,10 +373,40 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
     }
   };
 
+  // 2b. Load persisted Multi-Batch Campaign Plans
+  const loadCampaignPlans = async () => {
+    try {
+      const list = await fetchMultiBatchCampaignPlans();
+      setCampaignPlans(list);
+      if (!selectedPlanId && list.length > 0) {
+        setSelectedPlanId(list[0].id);
+      }
+    } catch (err) {
+      console.warn('[Batch Section] Campaign plans fetch warning:', err);
+    }
+  };
+
   useEffect(() => {
     loadState();
     loadHistory();
+    loadCampaignPlans();
   }, [category, effectiveCampaignKey, heading, subject]);
+
+  // Countdown tick & background sync when any multi-batch plan is sending or waiting for next scheduled batch
+  useEffect(() => {
+    const hasRunningPlan = campaignPlans.some((p) => p.status === 'sending' || p.status === 'scheduled');
+    if (!hasRunningPlan) return;
+    const tickTimer = setInterval(() => setNowTickMs(Date.now()), 1000);
+    const pollTimer = setInterval(() => {
+      loadCampaignPlans();
+      loadHistory();
+      loadState();
+    }, 6000);
+    return () => {
+      clearInterval(tickTimer);
+      clearInterval(pollTimer);
+    };
+  }, [campaignPlans]);
 
   // Check for any ongoing or paused-with-pending job to display on load / refresh
   useEffect(() => {
@@ -613,6 +738,187 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
     }
   };
 
+  // Handle Cancel Single Batch
+  const handleCancelSingleBatch = async (batchId: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    setActiveActionBatchId(batchId);
+    try {
+      const res = await cancelNewsletterBatch(batchId);
+      if (!res.success) {
+        setBatchNotice({ text: res.error || 'Failed to cancel batch.', isError: true });
+      } else {
+        setBatchNotice({ text: res.message || 'Batch cancelled. Sent deliveries preserved.' });
+      }
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+      setIsSending(false);
+      await loadHistory();
+      await loadState();
+      await loadCampaignPlans();
+      if (selectedDetailBatch && selectedDetailBatch.id === batchId) {
+        const refreshed = await fetchNewsletterBatchDetail(batchId);
+        if (refreshed) setSelectedDetailBatch(refreshed);
+      }
+    } catch (err: any) {
+      setBatchNotice({ text: err?.message || 'Error cancelling batch.', isError: true });
+    } finally {
+      setActiveActionBatchId(null);
+    }
+  };
+
+  // Launch Multi-Batch Automated Campaign Plan
+  const handleLaunchMultiBatchPlan = async () => {
+    if (!subject.trim() || !body.trim()) {
+      setBatchNotice({ text: 'Please enter a newsletter subject and body in the composer above before starting.', isError: true });
+      return;
+    }
+    if (liveDistributionPlan.totalBatches === 0 || liveDistributionPlan.targetRecipientCount === 0) {
+      setBatchNotice({ text: 'No eligible subscribers match the selected range.', isError: true });
+      return;
+    }
+
+    setIsLaunchingPlan(true);
+    setBatchNotice(null);
+    setSendError('');
+    try {
+      const res = await startMultiBatchCampaignPlan({
+        subject,
+        heading: heading || subject,
+        body,
+        bannerUrl: bannerUrl || null,
+        buttonLabel: buttonLabel || null,
+        buttonUrl: buttonUrl || null,
+        category,
+        campaignId: effectiveCampaignKey,
+        emailImages,
+        imageDeliveryMethod,
+        imagePosition,
+        batchSize: liveDistributionPlan.batchSize,
+        batchIntervalMinutes: effectivePlanIntervalMinutes,
+        startSerial: liveDistributionPlan.startSerial,
+        endSerial: liveDistributionPlan.endSerial,
+        maxRetries: planMaxRetries
+      });
+
+      if (res.success && res.plan) {
+        setSelectedPlanId(res.plan.id);
+        setBatchNotice({ text: res.message || `Started ${res.plan.totalBatches} batches cleanly.` });
+        await loadCampaignPlans();
+        await loadHistory();
+        await loadState();
+        if (onSendComplete) onSendComplete();
+      } else {
+        setSendError(res.error || 'Failed to launch automated multi-batch delivery plan.');
+      }
+    } catch (err: any) {
+      setSendError(err?.message || 'Failed to start batch newsletter delivery.');
+    } finally {
+      setIsLaunchingPlan(false);
+    }
+  };
+
+  // Control Multi-Batch Plan (pause / resume / cancel / retry-failed)
+  const handleControlMultiBatchPlan = async (
+    planId: string,
+    action: 'pause' | 'resume' | 'cancel' | 'retry-failed'
+  ) => {
+    setPlanActionBusyId(planId);
+    setBatchNotice(null);
+    try {
+      const res = await controlMultiBatchCampaignPlan(planId, action);
+      if (res.success) {
+        setBatchNotice({ text: res.message || `Plan action (${action}) completed.` });
+        await loadCampaignPlans();
+        await loadHistory();
+        await loadState();
+      } else {
+        setBatchNotice({ text: res.error || `Unable to ${action} campaign plan.`, isError: true });
+      }
+    } catch (err: any) {
+      setBatchNotice({ text: err?.message || `Error during ${action}`, isError: true });
+    } finally {
+      setPlanActionBusyId(null);
+    }
+  };
+
+  // Open High-Contrast Light / Dark + Desktop / Mobile Full Email Preview Modal
+  const handleOpenFullPreview = async (themeOverride?: 'light' | 'dark') => {
+    const targetTheme = themeOverride || fullPreviewTheme;
+    setFullPreviewTheme(targetTheme);
+    setFullPreviewOpen(true);
+    setIsLoadingFullPreview(true);
+    try {
+      const res = await fetchAdminApi('/api/newsletter/preview', {
+        method: 'POST',
+        body: JSON.stringify({
+          subject: subject.trim() || 'Newsletter Preview',
+          heading: heading.trim() || subject.trim() || 'TonyGists Briefing',
+          body: body || 'No newsletter body entered yet.',
+          bannerUrl: bannerUrl || '',
+          buttonLabel: buttonLabel || '',
+          buttonUrl: buttonUrl || '',
+          emailImages,
+          imageDeliveryMethod,
+          imagePosition,
+          theme: targetTheme
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.html) {
+        setFullPreviewHtml(data.html);
+      } else {
+        setFullPreviewHtml(sanitizedInlinePreviewHtml);
+      }
+    } catch {
+      setFullPreviewHtml(sanitizedInlinePreviewHtml);
+    } finally {
+      setIsLoadingFullPreview(false);
+    }
+  };
+
+  // Export Multi-Batch Plan Progress & Slice CSV
+  const handleExportPlanCsv = (plan: MultiBatchCampaignPlan) => {
+    const rows = (plan.batches || []).map((slice, idx) => ({
+      serialNumber: slice.batchNumber || idx + 1,
+      email: `Batch #${slice.batchNumber}: #${(slice as any).startPosition ?? slice.startSerial}–#${(slice as any).endPosition ?? slice.endSerial} (${slice.recipientCount} subscribers)`,
+      status: slice.status,
+      resendMessageId: slice.batchId || '',
+      sentAt: slice.startedAt || '',
+      deliveredAt: slice.completedAt || '',
+      updatedAt: plan.updatedAt || '',
+      lastError: slice.failedCount ? `${slice.failedCount} failed` : ''
+    }));
+    const csv = buildNewsletterReportCsv(rows, {
+      campaignId: plan.id,
+      subject: plan.subject || 'Batch Plan Summary',
+      serialOffset: 1
+    });
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `tonygists-batch-plan-${plan.id}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const formatCountdownText = (iso?: string | null): string => {
+    if (!iso) return 'Not scheduled';
+    const targetMs = Date.parse(iso);
+    if (!Number.isFinite(targetMs)) return 'Not scheduled';
+    const diffSec = Math.max(0, Math.floor((targetMs - nowTickMs) / 1000));
+    if (diffSec === 0) return 'Due now';
+    const hrs = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    const secs = diffSec % 60;
+    if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+    return `${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+  };
+
   // Handle Manual Job Status Refresh
   const handleManualRefreshJob = async (batchId: string) => {
     setActiveActionBatchId(batchId);
@@ -629,6 +935,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
       }
       await loadHistory();
       await loadState();
+      await loadCampaignPlans();
     } catch (err) {
       console.warn('[Batch Manual Refresh Warning]:', err);
     } finally {
@@ -674,35 +981,42 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
   return (
     <div className="p-6 bg-slate-950 border border-slate-800 rounded-2xl space-y-6 text-left shadow-xl">
       {/* 1. HEADER */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-850 pb-4 gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-4 gap-3">
         <div className="space-y-1">
-          <div className="flex items-center space-x-2.5">
-            <div className="p-2 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-400">
+          <div className="flex items-start space-x-3">
+            <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-400 shrink-0">
               <Layers className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-white text-base font-bold font-display flex flex-wrap items-center gap-2">
-                Newsletter Batch System
-                <span className="px-2 py-0.5 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 rounded-md text-[10px] font-mono font-bold uppercase">
-                  Persistent Sequential Cursor
-                </span>
+              <h3 className="text-white text-base sm:text-lg font-bold font-display tracking-tight">
+                BATCH NEWSLETTER DELIVERY
               </h3>
-              <p className="text-xs text-slate-400">
-                Process recipient lists sequentially with automatic cursor advancement based on verified delivery responses.
+              <p className="text-xs text-slate-400 mt-0.5">
+                Split large subscriber audiences into automated timed batches or custom serial ranges with full duplicate protection.
               </p>
             </div>
           </div>
         </div>
 
-        <div className="flex items-center space-x-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => handleOpenFullPreview()}
+            className="min-h-[44px] px-3.5 py-2 bg-slate-900 hover:bg-slate-850 border border-slate-700 text-sky-300 rounded-xl font-mono text-xs font-bold transition-colors cursor-pointer inline-flex items-center space-x-1.5 whitespace-nowrap"
+          >
+            <Eye className="w-3.5 h-3.5" />
+            <span>Preview Content</span>
+          </button>
+
           <button
             type="button"
             onClick={() => {
               loadState();
               loadHistory();
+              loadCampaignPlans();
             }}
             disabled={isLoadingState || isLoadingHistory}
-            className="px-3 py-1.5 bg-slate-900 hover:bg-slate-850 border border-slate-750 text-slate-300 rounded-xl font-mono text-xs font-bold transition-all cursor-pointer flex items-center space-x-1.5"
+            className="min-h-[44px] px-3.5 py-2 bg-slate-900 hover:bg-slate-850 border border-slate-700 text-slate-300 rounded-xl font-mono text-xs font-bold transition-colors cursor-pointer inline-flex items-center space-x-1.5 whitespace-nowrap"
             title="Refresh current batch state from backend storage"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isLoadingState ? 'animate-spin text-rose-400' : ''}`} />
@@ -715,7 +1029,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               setResetSerialInput(String(batchState.highestCompletedPosition || 0));
               setShowResetModal(true);
             }}
-            className="px-3 py-1.5 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-slate-400 hover:text-amber-400 rounded-xl font-mono text-xs transition-all cursor-pointer flex items-center space-x-1"
+            className="min-h-[44px] px-3.5 py-2 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-slate-400 hover:text-amber-400 rounded-xl font-mono text-xs transition-colors cursor-pointer inline-flex items-center space-x-1.5 whitespace-nowrap"
             title="Protected campaign reset controls"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -780,8 +1094,302 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
         </div>
       )}
 
-      {/* 4. NUMBER OF EMAILS TO SEND IN BATCH & CONTROLS */}
-      {!batchState.isCompleted && (
+      {/* 4. DELIVERY MODE SWITCHER: AUTOMATED MULTI-BATCH PLAN VS SINGLE SEQUENTIAL BATCH */}
+      <div className="flex flex-wrap items-center gap-2 p-1.5 bg-slate-900 border border-slate-800 rounded-xl">
+        <button
+          type="button"
+          onClick={() => setDeliveryStrategy('multi_plan')}
+          className={`flex-1 min-h-[44px] px-4 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap ${
+            deliveryStrategy === 'multi_plan'
+              ? 'bg-rose-600 text-white'
+              : 'text-slate-300 hover:text-white hover:bg-slate-850'
+          }`}
+        >
+          <Layers className="w-4 h-4" />
+          <span>Automated Multi-Batch Plan</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setDeliveryStrategy('single_batch')}
+          className={`flex-1 min-h-[44px] px-4 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap ${
+            deliveryStrategy === 'single_batch'
+              ? 'bg-rose-600 text-white'
+              : 'text-slate-300 hover:text-white hover:bg-slate-850'
+          }`}
+        >
+          <SlidersHorizontal className="w-4 h-4" />
+          <span>Single Batch / Sequential Cursor</span>
+        </button>
+      </div>
+
+      {/* 4A. AUTOMATED MULTI-BATCH DELIVERY PLANNER */}
+      {deliveryStrategy === 'multi_plan' && (
+        <div className="p-5 bg-slate-900/90 border border-slate-800 rounded-xl space-y-5">
+          {/* Batch Size Presets */}
+          <div className="space-y-2.5">
+            <label className="block text-slate-300 font-mono text-xs uppercase font-bold">
+              Preset Batch Sizes (Subscribers Per Batch)
+            </label>
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+              {(['100', '200', '300', '500', 'custom'] as const).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setPlanBatchSizeMode(preset)}
+                  className={`min-h-[44px] px-3 py-2 rounded-xl font-mono text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                    planBatchSizeMode === preset
+                      ? 'bg-rose-600 text-white border-rose-500'
+                      : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  {preset === 'custom' ? 'Custom Size' : `${preset} / batch`}
+                </button>
+              ))}
+            </div>
+            {planBatchSizeMode === 'custom' && (
+              <div className="pt-1 flex items-center gap-3">
+                <label className="text-xs font-mono text-slate-400">Custom batch size:</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={5000}
+                  value={planCustomBatchSize}
+                  onChange={(e) => setPlanCustomBatchSize(e.target.value)}
+                  className="w-36 min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm font-bold tabular-nums focus:outline-none focus:border-rose-500"
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Custom Subscriber Serial Range */}
+          <div className="space-y-2.5 pt-2 border-t border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-slate-300 font-mono text-xs uppercase font-bold">
+                Target Subscriber Scope
+              </label>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPlanRangeMode('all')}
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                    planRangeMode === 'all'
+                      ? 'bg-sky-600/20 border-sky-500 text-sky-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  All Active ({batchState.totalSubscribers.toLocaleString()})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPlanRangeMode('custom')}
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                    planRangeMode === 'custom'
+                      ? 'bg-sky-600/20 border-sky-500 text-sky-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  Custom Range
+                </button>
+              </div>
+            </div>
+
+            {planRangeMode === 'custom' && (
+              <div className="space-y-3 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-mono text-slate-400 mb-1">Start Serial #</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, batchState.totalSubscribers)}
+                      value={planStartSerialInput}
+                      onChange={(e) => setPlanStartSerialInput(e.target.value)}
+                      className="w-full min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm font-bold tabular-nums focus:outline-none focus:border-rose-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-mono text-slate-400 mb-1">End Serial #</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, batchState.totalSubscribers)}
+                      placeholder={String(batchState.totalSubscribers || 1361)}
+                      value={planEndSerialInput}
+                      onChange={(e) => setPlanEndSerialInput(e.target.value)}
+                      className="w-full min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm font-bold tabular-nums focus:outline-none focus:border-rose-500"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                  <span className="text-slate-500">Range Examples:</span>
+                  {[
+                    [1, 100],
+                    [101, 200],
+                    [109, 200],
+                    [201, 500]
+                  ].map(([s, e]) => (
+                    <button
+                      key={`${s}-${e}`}
+                      type="button"
+                      onClick={() => {
+                        setPlanStartSerialInput(String(s));
+                        setPlanEndSerialInput(String(e));
+                      }}
+                      className="min-h-[36px] px-2.5 py-1 bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300 rounded-lg cursor-pointer tabular-nums"
+                    >
+                      {s}–{e}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Delivery Interval & Retry Settings */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
+            <div className="space-y-2">
+              <label className="block text-slate-300 font-mono text-xs uppercase font-bold">
+                Batch Delivery Interval
+              </label>
+              <div className="flex flex-wrap gap-2">
+                {([
+                  { id: '0', label: 'Immediate (0m)' },
+                  { id: '5', label: '5 min' },
+                  { id: '10', label: '10 min' },
+                  { id: '15', label: '15 min' },
+                  { id: '30', label: '30 min' },
+                  { id: 'custom', label: 'Custom' }
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setPlanIntervalMode(opt.id)}
+                    className={`min-h-[40px] px-3 py-1.5 rounded-lg font-mono text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                      planIntervalMode === opt.id
+                        ? 'bg-rose-600 text-white border-rose-500'
+                        : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {planIntervalMode === 'custom' && (
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    type="number"
+                    min={0}
+                    max={1440}
+                    value={planCustomIntervalInput}
+                    onChange={(e) => setPlanCustomIntervalInput(e.target.value)}
+                    className="w-28 min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm tabular-nums"
+                  />
+                  <span className="text-xs text-slate-400 font-mono">minutes between batches</span>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-slate-300 font-mono text-xs uppercase font-bold">
+                Automatic Retry Limit (On Provider Errors)
+              </label>
+              <select
+                value={planMaxRetries}
+                onChange={(e) => setPlanMaxRetries(Number(e.target.value))}
+                className="w-full min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs font-bold focus:outline-none focus:border-rose-500"
+              >
+                <option value={1}>Up to 1 retry per failed recipient</option>
+                <option value={2}>Up to 2 retries per failed recipient</option>
+                <option value={3}>Up to 3 retries per failed recipient (Recommended)</option>
+                <option value={4}>Up to 4 retries per failed recipient</option>
+                <option value={5}>Up to 5 retries per failed recipient</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Live Automatic Batch Distribution Breakdown */}
+          <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <h4 className="text-xs font-mono uppercase font-bold text-slate-300">
+                  Automatic Batch Distribution Plan
+                </h4>
+                <p className="text-xs text-slate-400 font-mono tabular-nums">
+                  {liveDistributionPlan.targetRecipientCount.toLocaleString()} subscribers (#{liveDistributionPlan.startSerial}–#{liveDistributionPlan.endSerial}) ÷ {liveDistributionPlan.batchSize.toLocaleString()} per batch ={' '}
+                  <strong className="text-white">{liveDistributionPlan.totalBatches} {liveDistributionPlan.totalBatches === 1 ? 'batch' : 'batches'}</strong>
+                </p>
+              </div>
+              {liveDistributionPlan.batches.length > 4 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllSlices((v) => !v)}
+                  className="text-xs font-mono text-sky-400 hover:text-sky-300 underline cursor-pointer"
+                >
+                  {showAllSlices ? 'Show summary' : `View all ${liveDistributionPlan.batches.length} batches`}
+                </button>
+              )}
+            </div>
+
+            {liveDistributionPlan.batches.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs font-mono tabular-nums">
+                {(showAllSlices
+                  ? liveDistributionPlan.batches
+                  : liveDistributionPlan.batches.slice(0, 6)
+                ).map((b) => (
+                  <div
+                    key={b.batchNumber}
+                    className="px-3 py-2 bg-slate-900/70 border border-slate-800 rounded-lg flex items-center justify-between"
+                  >
+                    <span className="text-slate-200 font-bold">
+                      Batch {b.batchNumber}
+                    </span>
+                    <span className="text-slate-400">
+                      #{b.startSerial}–#{b.endSerial} ({b.recipientCount.toLocaleString()})
+                    </span>
+                  </div>
+                ))}
+                {!showAllSlices && liveDistributionPlan.batches.length > 6 && (
+                  <div className="px-3 py-2 bg-slate-900/40 border border-slate-800 rounded-lg text-slate-400">
+                    +{liveDistributionPlan.batches.length - 6} more batch(es) queued automatically
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-amber-400 font-mono">
+                No eligible subscribers available in the selected range.
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
+            <button
+              type="button"
+              onClick={handleLaunchMultiBatchPlan}
+              disabled={isLaunchingPlan || liveDistributionPlan.totalBatches === 0}
+              className="min-h-[44px] px-6 py-3 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-xl transition-colors cursor-pointer flex items-center justify-center space-x-2 disabled:opacity-50"
+            >
+              <Send className="w-4 h-4" />
+              <span>
+                {isLaunchingPlan
+                  ? 'Starting Batch Delivery...'
+                  : `Start Batch Newsletter Delivery (${liveDistributionPlan.totalBatches} ${liveDistributionPlan.totalBatches === 1 ? 'Batch' : 'Batches'})`}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleOpenFullPreview()}
+              className="min-h-[44px] px-4 py-2.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-xl text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-2"
+            >
+              <Eye className="w-4 h-4 text-sky-400" />
+              <span>Preview Email Readability</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 4B. LEGACY SINGLE BATCH / SEQUENTIAL CURSOR CONTROLS */}
+      {deliveryStrategy === 'single_batch' && !batchState.isCompleted && (
         <div className="p-5 bg-slate-900/90 border border-slate-800 rounded-xl space-y-4">
           <div className="flex flex-col md:flex-row md:items-end gap-4">
             <div className="flex-1 space-y-2">
@@ -798,15 +1406,15 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                     setRequestedQuantityInput(e.target.value);
                     setPrepareError('');
                   }}
-                  placeholder="e.g. 200 or 101-200 or 1-100"
-                  className="w-full bg-slate-950 border border-slate-750 rounded-xl px-4 py-2.5 text-white font-mono text-sm font-bold focus:outline-none focus:border-rose-500"
+                  placeholder="e.g. 200 or 101-200 or 109-200"
+                  className="w-full min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white font-mono text-sm font-bold tabular-nums focus:outline-none focus:border-rose-500"
                 />
               </div>
 
               {/* Quick Presets */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <span className="text-[10px] font-mono text-slate-500 font-bold uppercase">Quick Presets:</span>
-                {['10', '15', '25', '50', '100', '1-15', '16-30', '31-45'].map((preset) => (
+                {['100', '200', '300', '500', '1-100', '101-200', '109-200', '201-500'].map((preset) => (
                   <button
                     key={preset}
                     type="button"
@@ -814,7 +1422,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                       setRequestedQuantityInput(preset);
                       setPrepareError('');
                     }}
-                    className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold transition-all cursor-pointer border ${
+                    className={`min-h-[36px] px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold transition-colors cursor-pointer border tabular-nums ${
                       requestedQuantityInput === preset
                         ? 'bg-rose-600 text-white border-rose-500'
                         : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700'
@@ -840,34 +1448,21 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               type="button"
               onClick={() => handlePrepareBatch()}
               disabled={isPreparing || !requestedQuantityInput.trim()}
-              className="px-6 py-2.5 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-xl transition-all cursor-pointer flex items-center justify-center space-x-2 shadow-lg shadow-rose-950/40 disabled:opacity-50 shrink-0"
+              className="min-h-[44px] px-6 py-2.5 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-xl transition-colors cursor-pointer flex items-center justify-center space-x-2 disabled:opacity-50 shrink-0"
             >
               <Send className="w-4 h-4" />
               <span>{isPreparing ? 'Calculating Range...' : 'Continue / Prepare Batch'}</span>
             </button>
           </div>
 
-          {batchNotice && (
-            <div className={`p-3 rounded-lg border text-xs font-semibold flex items-center justify-between ${
-              batchNotice.isError
-                ? 'text-rose-300 bg-rose-500/10 border-rose-500/30'
-                : 'text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
-            }`}>
-              <span>{batchNotice.text}</span>
-              <button type="button" onClick={() => setBatchNotice(null)} className="ml-2 text-slate-400 hover:text-white cursor-pointer">
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
           {/* Live Dynamic Range Projection Info */}
           {parsedRange && parsedRange.isValid && (
             <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
               <div className="flex items-center space-x-2 text-amber-400 font-mono font-bold text-xs">
-                <Sparkles className="w-4 h-4 shrink-0 text-amber-400 animate-pulse" />
+                <Sparkles className="w-4 h-4 shrink-0 text-amber-400" />
                 <span>{parsedRange.displayText}</span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono border-t border-slate-900 pt-2 text-slate-400">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono border-t border-slate-900 pt-2 text-slate-400 tabular-nums">
                 <div>
                   <span className="text-slate-500 uppercase block">Target Serial Range</span>
                   <strong className="text-white font-bold">#{parsedRange.startSerial} – #{parsedRange.endSerial}</strong>
@@ -896,40 +1491,214 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
         </div>
       )}
 
+      {batchNotice && (
+        <div className={`p-3 rounded-xl border text-xs font-semibold flex items-center justify-between ${
+          batchNotice.isError
+            ? 'text-rose-300 bg-rose-500/10 border-rose-500/30'
+            : 'text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
+        }`}>
+          <span>{batchNotice.text}</span>
+          <button type="button" onClick={() => setBatchNotice(null)} className="ml-2 text-slate-400 hover:text-white cursor-pointer p-1">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* 4C. PERSISTED MULTI-BATCH CAMPAIGN PROGRESS DASHBOARD */}
+      {activeCampaignPlan && activePlanMetrics && (
+        <div className="p-5 bg-slate-900 border border-slate-700 rounded-2xl space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                <span className="text-slate-400 font-bold uppercase">Batch Progress Dashboard</span>
+                <span className="text-slate-600">·</span>
+                <span className="font-bold text-white truncate max-w-md">{activeCampaignPlan.subject}</span>
+                <span className="text-slate-600">·</span>
+                <span className="font-bold text-amber-300">
+                  {activePlanMetrics.status === 'completed'
+                    ? 'Completed'
+                    : activePlanMetrics.status === 'partially_failed'
+                    ? 'Partially failed'
+                    : activePlanMetrics.status === 'paused'
+                    ? 'Paused'
+                    : activePlanMetrics.status === 'cancelled'
+                    ? 'Cancelled'
+                    : activePlanMetrics.status === 'sending'
+                    ? 'Sending'
+                    : 'Scheduled'}
+                </span>
+              </div>
+              {campaignPlans.length > 1 && (
+                <select
+                  value={activeCampaignPlan.id}
+                  onChange={(e) => setSelectedPlanId(e.target.value)}
+                  className="bg-slate-950 border border-slate-800 text-slate-200 text-xs font-mono rounded-lg px-2.5 py-1.5"
+                >
+                  {campaignPlans.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.subject} ({p.totalBatches} batches · {p.status})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {activeCampaignPlan.status === 'sending' || activeCampaignPlan.status === 'scheduled' ? (
+                <button
+                  type="button"
+                  disabled={planActionBusyId === activeCampaignPlan.id}
+                  onClick={() => handleControlMultiBatchPlan(activeCampaignPlan.id, 'pause')}
+                  className="min-h-[44px] px-3.5 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Pause className="w-3.5 h-3.5" />
+                  <span>Pause</span>
+                </button>
+              ) : null}
+
+              {activeCampaignPlan.status === 'paused' ? (
+                <button
+                  type="button"
+                  disabled={planActionBusyId === activeCampaignPlan.id}
+                  onClick={() => handleControlMultiBatchPlan(activeCampaignPlan.id, 'resume')}
+                  className="min-h-[44px] px-3.5 py-2 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Resume</span>
+                </button>
+              ) : null}
+
+              {activeCampaignPlan.status !== 'completed' && activeCampaignPlan.status !== 'cancelled' ? (
+                <button
+                  type="button"
+                  disabled={planActionBusyId === activeCampaignPlan.id}
+                  onClick={() => handleControlMultiBatchPlan(activeCampaignPlan.id, 'cancel')}
+                  className="min-h-[44px] px-3.5 py-2 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                  <span>Cancel</span>
+                </button>
+              ) : null}
+
+              {activePlanMetrics.failedCount > 0 && (
+                <button
+                  type="button"
+                  disabled={planActionBusyId === activeCampaignPlan.id}
+                  onClick={() => handleControlMultiBatchPlan(activeCampaignPlan.id, 'retry-failed')}
+                  className="min-h-[44px] px-3.5 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Retry Failed Only ({activePlanMetrics.failedCount})</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => handleExportPlanCsv(activeCampaignPlan)}
+                className="min-h-[44px] px-3.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-emerald-300 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Metrics Summary Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 font-mono tabular-nums">
+            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
+              <span className="text-[10px] text-slate-400 uppercase block">Total Subscribers</span>
+              <strong className="text-base text-white font-bold">{activePlanMetrics.totalSubscribers.toLocaleString()}</strong>
+            </div>
+            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
+              <span className="text-[10px] text-slate-400 uppercase block">Current Batch</span>
+              <strong className="text-base text-sky-400 font-bold">Batch {activePlanMetrics.currentBatch} of {activePlanMetrics.totalBatches}</strong>
+            </div>
+            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
+              <span className="text-[10px] text-slate-400 uppercase block">Sent / Delivered</span>
+              <strong className="text-base text-emerald-400 font-bold">
+                {activePlanMetrics.sentCount.toLocaleString()} / {activePlanMetrics.deliveredCount.toLocaleString()}
+              </strong>
+            </div>
+            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
+              <span className="text-[10px] text-slate-400 uppercase block">Pending</span>
+              <strong className="text-base text-amber-300 font-bold">{activePlanMetrics.pendingCount.toLocaleString()}</strong>
+            </div>
+            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
+              <span className="text-[10px] text-slate-400 uppercase block">Failed</span>
+              <strong className={`text-base font-bold ${activePlanMetrics.failedCount > 0 ? 'text-rose-400' : 'text-slate-400'}`}>
+                {activePlanMetrics.failedCount.toLocaleString()}
+              </strong>
+            </div>
+            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
+              <span className="text-[10px] text-slate-400 uppercase block">Delivery %</span>
+              <strong className="text-base text-rose-400 font-bold">{activePlanMetrics.deliveryPercentage}%</strong>
+            </div>
+            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
+              <span className="text-[10px] text-slate-400 uppercase block">Next Batch Time</span>
+              <strong className="text-xs text-slate-200 font-bold block mt-0.5">
+                {activePlanMetrics.nextBatchAtUtc
+                  ? `${formatCountdownText(activePlanMetrics.nextBatchAtUtc)} · ${formatScheduledDateTime(activePlanMetrics.nextBatchAtUtc, DEFAULT_NEWSLETTER_TIMEZONE)}`
+                  : activePlanMetrics.status === 'completed'
+                  ? 'All sent'
+                  : 'Active'}
+              </strong>
+            </div>
+          </div>
+
+          {/* Overall Progress Bar */}
+          <div className="space-y-1">
+            <div className="w-full bg-slate-950 rounded-full h-2.5 p-0.5 border border-slate-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${
+                  activePlanMetrics.status === 'completed'
+                    ? 'bg-emerald-500'
+                    : activePlanMetrics.status === 'paused'
+                    ? 'bg-amber-500'
+                    : activePlanMetrics.status === 'cancelled' || activePlanMetrics.status === 'failed'
+                    ? 'bg-rose-500'
+                    : 'bg-sky-500'
+                }`}
+                style={{ width: `${Math.max(activePlanMetrics.deliveryPercentage > 0 ? 3 : 0, activePlanMetrics.deliveryPercentage)}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 5. PREPARED BATCH PREVIEW CARD */}
       {preparedBatch && !preparedBatch.isCompleted && (
-        <div id="prepared-batch-preview-anchor" className="p-5 bg-slate-900 border border-rose-500/30 rounded-2xl space-y-4 shadow-xl animate-fadeIn mb-8">
+        <div id="prepared-batch-preview-anchor" className="p-5 bg-slate-900 border border-rose-500/30 rounded-2xl space-y-4 shadow-xl mb-8">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-3 gap-2">
             <div className="flex items-center space-x-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse" />
+              <Layers className="w-4 h-4 text-rose-400 shrink-0" />
               <h4 className="text-white font-bold text-sm font-display">
                 PREPARE NEWSLETTER BATCH #{preparedBatch.batchNumber || 1}
               </h4>
             </div>
-            <span className="text-[10px] font-mono text-slate-500">
-              Database Tracking Code: <strong className="text-slate-400 uppercase font-bold">{campaignId}</strong>
+            <span className="text-[10px] font-mono text-slate-400">
+              Database Tracking Code: <strong className="text-slate-300 uppercase font-bold">{campaignId}</strong>
             </span>
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-slate-950 p-4 rounded-xl border border-slate-850 text-xs font-mono">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-slate-950 p-4 rounded-xl border border-slate-800 text-xs font-mono tabular-nums">
             <div>
-              <p className="text-[10px] text-slate-500 uppercase font-bold">Batch Number</p>
+              <p className="text-[10px] text-slate-400 uppercase font-bold">Batch Number</p>
               <p className="text-base font-extrabold text-white">Batch #{preparedBatch.batchNumber || 1}</p>
             </div>
             <div>
-              <p className="text-[10px] text-slate-500 uppercase font-bold">Recipient Range</p>
+              <p className="text-[10px] text-slate-400 uppercase font-bold">Recipient Range</p>
               <p className="text-base font-extrabold text-amber-400">
                 #{preparedBatch.startSerial} – #{preparedBatch.endSerial}
               </p>
             </div>
             <div>
-              <p className="text-[10px] text-slate-500 uppercase font-bold">Emails in This Batch</p>
+              <p className="text-[10px] text-slate-400 uppercase font-bold">Emails in This Batch</p>
               <p className="text-base font-extrabold text-white">
                 {preparedBatch.cappedQuantity?.toLocaleString() || 0}
               </p>
             </div>
             <div>
-              <p className="text-[10px] text-slate-500 uppercase font-bold">Remaining After Batch</p>
+              <p className="text-[10px] text-slate-400 uppercase font-bold">Remaining After Batch</p>
               <p className="text-base font-extrabold text-rose-400">
                 {preparedBatch.remainingAfterThisBatch?.toLocaleString() || 0}
               </p>
@@ -945,40 +1714,82 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
             </div>
           )}
 
-          {/* Active Newsletter Content Preview Box */}
-          <div className="p-4 bg-slate-950 border border-slate-850 rounded-xl space-y-3 text-xs text-left">
-            <h5 className="text-[10px] font-mono text-slate-400 uppercase font-bold tracking-wider pb-1.5 border-b border-slate-900 flex items-center gap-1.5">
-              <span>📬</span>
-              <span>Your Composed Email Content (Subscribers will receive this)</span>
-            </h5>
-            <div className="space-y-2">
-              <p className="text-slate-300">
-                <span className="font-mono text-slate-500 font-bold">Email Subject:</span>{" "}
-                <strong className="text-white font-sans">{subject || "No Subject Provided"}</strong>
-              </p>
-              {heading && (
-                <p className="text-slate-300">
-                  <span className="font-mono text-slate-500 font-bold">Email Headline:</span>{" "}
-                  <strong className="text-slate-200 font-sans">{heading}</strong>
-                </p>
-              )}
-              <div className="text-slate-400 bg-slate-900/40 p-2.5 rounded-lg border border-slate-900 font-sans leading-relaxed text-[11px] line-clamp-3 whitespace-pre-line">
-                {body || "Your message body is currently blank."}
-              </div>
-              <div className="flex flex-wrap gap-2 pt-1 text-[11px] font-mono">
-                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
-                  Banner: {bannerUrl ? 'Included' : 'None'}
-                </span>
-                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
-                  Recipient Images: {Array.isArray(emailImages) && emailImages.length > 0
-                    ? `${emailImages.length} file(s) · ${imageDeliveryMethod === 'both' ? 'Embed + Attach' : imageDeliveryMethod === 'attach' ? 'Attach' : 'Embed'} (${imagePosition})`
-                    : 'None'}
-                </span>
+          {/* Active Newsletter Content Preview Box (High-Contrast Readability + Light/Dark Switch) */}
+          <div className="p-4 bg-slate-950 border border-slate-800 rounded-xl space-y-3 text-left">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+              <h5 className="text-xs font-mono text-slate-200 uppercase font-bold tracking-wider">
+                Newsletter Content Preview (Subscribers Will Receive This)
+              </h5>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setInlinePreviewTheme('light')}
+                  className={`min-h-[36px] px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer border ${
+                    inlinePreviewTheme === 'light'
+                      ? 'bg-white text-slate-900 border-white'
+                      : 'bg-slate-900 text-slate-300 border-slate-700'
+                  }`}
+                >
+                  <Sun className="w-3.5 h-3.5" />
+                  <span>Light</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInlinePreviewTheme('dark')}
+                  className={`min-h-[36px] px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1 cursor-pointer border ${
+                    inlinePreviewTheme === 'dark'
+                      ? 'bg-slate-800 text-white border-slate-500'
+                      : 'bg-slate-900 text-slate-300 border-slate-700'
+                  }`}
+                >
+                  <Moon className="w-3.5 h-3.5" />
+                  <span>Dark</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenFullPreview(inlinePreviewTheme)}
+                  className="min-h-[36px] px-2.5 py-1 rounded-lg text-xs font-bold bg-sky-600/20 text-sky-300 border border-sky-500/40 hover:bg-sky-600/30 cursor-pointer inline-flex items-center gap-1"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Full Preview</span>
+                </button>
               </div>
             </div>
-            <p className="p-2 bg-slate-900/60 border border-slate-900 text-amber-400 text-[10px] font-medium font-mono rounded">
-              💡 Note: The folder ID "{campaignId}" is used strictly inside our database logs for range cursor matching and will never be seen by any subscribers in their email inboxes.
-            </p>
+
+            <div
+              className={`p-5 rounded-xl border transition-colors ${
+                inlinePreviewTheme === 'dark'
+                  ? 'bg-slate-900 text-slate-100 border-slate-700'
+                  : 'bg-white text-slate-900 border-slate-200'
+              }`}
+            >
+              <div className={`space-y-1.5 pb-3 mb-3 border-b ${inlinePreviewTheme === 'dark' ? 'border-slate-700' : 'border-slate-200'}`}>
+                <p className={`text-xs font-mono ${inlinePreviewTheme === 'dark' ? 'text-slate-400' : 'text-slate-500'}`}>
+                  Subject: <strong className={inlinePreviewTheme === 'dark' ? 'text-white' : 'text-slate-900'}>{subject || 'No Subject Provided'}</strong>
+                </p>
+                {heading && (
+                  <h6 className={`text-lg font-bold font-display ${inlinePreviewTheme === 'dark' ? 'text-white' : 'text-slate-900'}`}>
+                    {heading}
+                  </h6>
+                )}
+              </div>
+
+              <div
+                className="max-h-72 overflow-y-auto text-base leading-[1.7] [&_a]:underline [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5"
+                dangerouslySetInnerHTML={{ __html: sanitizedInlinePreviewHtml }}
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-3 pt-1 text-xs font-mono text-slate-300">
+              <span>Banner: {bannerUrl ? 'Included' : 'None'}</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Recipient Images:{' '}
+                {Array.isArray(emailImages) && emailImages.length > 0
+                  ? `${emailImages.length} file(s) · ${imageDeliveryMethod === 'both' ? 'Embed + Attach' : imageDeliveryMethod === 'attach' ? 'Attach' : 'Embed'} (${imagePosition})`
+                  : 'None'}
+              </span>
+            </div>
           </div>
 
           {/* Action Buttons with high-visibility stacked layout on mobile to prevent overlapping */}
@@ -986,7 +1797,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
             <button
               type="button"
               onClick={() => setShowConfirmSendModal(true)}
-              className="px-6 py-3 bg-rose-600 hover:bg-rose-500 text-white font-extrabold rounded-xl transition-all cursor-pointer flex items-center justify-center space-x-2 shadow-lg shadow-rose-950/50 order-first sm:order-none"
+              className="min-h-[44px] px-6 py-3 bg-rose-600 hover:bg-rose-500 text-white font-extrabold rounded-xl transition-colors cursor-pointer flex items-center justify-center space-x-2 order-first sm:order-none"
             >
               <Send className="w-4 h-4" />
               <span>Confirm &amp; Start Sending</span>
@@ -995,7 +1806,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
             <button
               type="button"
               onClick={() => setShowRecipientsPreviewModal(true)}
-              className="px-4 py-2.5 bg-slate-800 hover:bg-slate-755 border border-slate-700 text-sky-300 rounded-xl font-bold text-xs transition-all cursor-pointer flex items-center justify-center space-x-2"
+              className="min-h-[44px] px-4 py-2.5 bg-slate-800 hover:bg-slate-750 border border-slate-700 text-sky-300 rounded-xl font-bold text-xs transition-colors cursor-pointer flex items-center justify-center space-x-2"
             >
               <List className="w-4 h-4 text-sky-400" />
               <span>Review Batch Recipients ({preparedBatch.recipientsPreview?.length || preparedBatch.recipients?.length || 0})</span>
@@ -1354,18 +2165,20 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                       </td>
                       <td className="p-3">
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          className={`text-xs font-bold ${
                             item.status === 'completed'
-                              ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-400'
+                              ? 'text-emerald-400'
                               : item.status === 'sending'
-                              ? 'bg-sky-500/10 border border-sky-500/30 text-sky-400 animate-pulse'
+                              ? 'text-sky-400'
                               : item.status === 'paused'
-                              ? 'bg-amber-500/10 border border-amber-500/30 text-amber-300'
+                              ? 'text-amber-300'
                               : item.status === 'retrying'
-                              ? 'bg-purple-500/10 border border-purple-500/30 text-purple-300'
-                              : item.status === 'partially_completed'
-                              ? 'bg-indigo-500/10 border border-indigo-500/30 text-indigo-300'
-                              : 'bg-rose-500/10 border border-rose-500/30 text-rose-400'
+                              ? 'text-purple-300'
+                              : item.status === 'partially_completed' || item.status === 'partially_failed'
+                              ? 'text-amber-400'
+                              : item.status === 'cancelled'
+                              ? 'text-slate-400'
+                              : 'text-rose-400'
                           }`}
                         >
                           {item.status === 'completed'
@@ -1376,8 +2189,10 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                             ? 'Paused'
                             : item.status === 'retrying'
                             ? 'Retrying'
-                            : item.status === 'partially_completed'
-                            ? 'Partially Sent'
+                            : item.status === 'partially_completed' || item.status === 'partially_failed'
+                            ? 'Partially failed'
+                            : item.status === 'cancelled'
+                            ? 'Cancelled'
                             : 'Failed'}
                         </span>
                       </td>
@@ -1385,18 +2200,18 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                         <button
                           type="button"
                           onClick={() => setSelectedDetailBatch(item)}
-                          className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-750 text-slate-300 rounded-lg text-[10px] cursor-pointer inline-flex items-center space-x-1"
+                          className="min-h-[36px] px-2.5 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 rounded-lg text-[10px] cursor-pointer inline-flex items-center space-x-1"
                         >
                           <Eye className="w-3 h-3 text-sky-400" />
                           <span>View Details</span>
                         </button>
 
-                        {(item.status === 'paused' || hasPending) && (
+                        {(item.status === 'paused' || (hasPending && item.status !== 'cancelled' && item.status !== 'sending')) && (
                           <button
                             type="button"
                             onClick={(e) => handleResumeBatch(item.id, e)}
                             disabled={activeActionBatchId === item.id}
-                            className="px-2.5 py-1 bg-emerald-500/20 border border-emerald-500/40 hover:bg-emerald-500/30 text-emerald-300 rounded-lg text-[10px] font-bold cursor-pointer transition-colors inline-flex items-center space-x-1"
+                            className="min-h-[36px] px-2.5 py-1 bg-emerald-500/20 border border-emerald-500/40 hover:bg-emerald-500/30 text-emerald-300 rounded-lg text-[10px] font-bold cursor-pointer transition-colors inline-flex items-center space-x-1"
                           >
                             <Play className="w-3 h-3 text-emerald-400" />
                             <span>{activeActionBatchId === item.id ? 'Resuming...' : 'Resume Batch'}</span>
@@ -1408,10 +2223,22 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                             type="button"
                             onClick={(e) => handlePauseBatch(item.id, e)}
                             disabled={activeActionBatchId === item.id}
-                            className="px-2.5 py-1 bg-amber-500/20 border border-amber-500/40 hover:bg-amber-500/30 text-amber-300 rounded-lg text-[10px] font-bold cursor-pointer transition-colors inline-flex items-center space-x-1"
+                            className="min-h-[36px] px-2.5 py-1 bg-amber-500/20 border border-amber-500/40 hover:bg-amber-500/30 text-amber-300 rounded-lg text-[10px] font-bold cursor-pointer transition-colors inline-flex items-center space-x-1"
                           >
                             <Pause className="w-3 h-3 text-amber-400" />
                             <span>{activeActionBatchId === item.id ? 'Pausing...' : 'Pause'}</span>
+                          </button>
+                        )}
+
+                        {(item.status === 'sending' || item.status === 'paused' || item.status === 'retrying') && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleCancelSingleBatch(item.id, e)}
+                            disabled={activeActionBatchId === item.id}
+                            className="min-h-[36px] px-2.5 py-1 bg-rose-500/15 border border-rose-500/40 hover:bg-rose-500/25 text-rose-300 rounded-lg text-[10px] font-bold cursor-pointer transition-colors inline-flex items-center space-x-1"
+                          >
+                            <XCircle className="w-3 h-3 text-rose-400" />
+                            <span>Cancel</span>
                           </button>
                         )}
 
@@ -1420,7 +2247,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                             type="button"
                             onClick={(e) => handleRetryFailed(item.id, e)}
                             disabled={retryingBatchId === item.id}
-                            className="px-2.5 py-1 bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20 text-amber-300 rounded-lg text-[10px] font-bold cursor-pointer transition-colors"
+                            className="min-h-[36px] px-2.5 py-1 bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20 text-amber-300 rounded-lg text-[10px] font-bold cursor-pointer transition-colors"
                           >
                             {retryingBatchId === item.id ? 'Retrying...' : 'Retry Failed'}
                           </button>
@@ -1554,10 +2381,23 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                     className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold ${
                       selectedDetailBatch.status === 'completed'
                         ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-400'
+                        : selectedDetailBatch.status === 'cancelled'
+                        ? 'bg-slate-800 border border-slate-700 text-slate-300'
                         : 'bg-amber-500/10 border border-amber-500/30 text-amber-400'
                     }`}
                   >
-                    Status: {selectedDetailBatch.status === 'completed' ? 'Completed' : 'Partially Sent'}
+                    Status:{' '}
+                    {selectedDetailBatch.status === 'completed'
+                      ? 'Completed'
+                      : selectedDetailBatch.status === 'paused'
+                      ? 'Paused'
+                      : selectedDetailBatch.status === 'cancelled'
+                      ? 'Cancelled'
+                      : selectedDetailBatch.status === 'sending'
+                      ? 'Sending'
+                      : selectedDetailBatch.status === 'failed'
+                      ? 'Failed'
+                      : 'Partially failed'}
                   </span>
                   <span className="px-2.5 py-1 bg-slate-800 border border-slate-700 text-slate-300 font-mono text-xs rounded-lg">
                     ID: {selectedDetailBatch.id}
@@ -1619,43 +2459,43 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
             </div>
 
             {/* Metrics Grid */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5 text-xs font-mono">
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5 text-xs font-mono tabular-nums">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800">
                 <p className="text-[10px] text-slate-500 uppercase font-bold">Requested</p>
                 <p className="text-base font-bold text-white mt-1">
                   {selectedDetailBatch.requestedCount ?? 'Not available'}
                 </p>
               </div>
 
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800">
                 <p className="text-[10px] text-slate-500 uppercase font-bold">Actual</p>
                 <p className="text-base font-bold text-white mt-1">
                   {selectedDetailBatch.actualRecipientCount ?? 'Not available'}
                 </p>
               </div>
 
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800">
                 <p className="text-[10px] text-slate-500 uppercase font-bold">Successfully Sent</p>
                 <p className="text-base font-bold text-emerald-400 mt-1">
                   {selectedDetailBatch.successfulCount ?? '0'}
                 </p>
               </div>
 
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800">
                 <p className="text-[10px] text-slate-500 uppercase font-bold">Failed</p>
                 <p className={`text-base font-bold mt-1 ${(selectedDetailBatch.failedCount || 0) > 0 ? 'text-rose-400' : 'text-slate-400'}`}>
                   {selectedDetailBatch.failedCount ?? '0'}
                 </p>
               </div>
 
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800">
                 <p className="text-[10px] text-slate-500 uppercase font-bold">Skipped</p>
                 <p className="text-base font-bold text-slate-400 mt-1">
                   {selectedDetailBatch.skippedCount ?? '0'}
                 </p>
               </div>
 
-              <div className="p-3 bg-slate-950 rounded-xl border border-slate-850">
+              <div className="p-3 bg-slate-950 rounded-xl border border-slate-800">
                 <p className="text-[10px] text-slate-500 uppercase font-bold">Created Date</p>
                 <p className="text-[11px] font-bold text-slate-300 mt-1">
                   {safeFormatDate(selectedDetailBatch.createdAt)}
@@ -1664,7 +2504,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
             </div>
 
             {/* Timestamps Row */}
-            <div className="flex flex-wrap items-center gap-4 text-xs font-mono text-slate-400 bg-slate-950/60 p-3 rounded-xl border border-slate-850">
+            <div className="flex flex-wrap items-center gap-4 text-xs font-mono text-slate-400 bg-slate-950/60 p-3 rounded-xl border border-slate-800">
               <div>
                 <span className="text-slate-500">Started: </span>
                 <span className="text-slate-200">
@@ -1684,7 +2524,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                 <span className="text-amber-400 font-bold">{selectedDetailBatch.campaignId || 'TG-NEWSLETTER-2026'}</span>
               </div>
 
-              {Array.isArray(selectedDetailBatch.recipients) && selectedDetailBatch.recipients.some(r => r.status === 'pending' || r.status === 'retrying') && (
+              {Array.isArray(selectedDetailBatch.recipients) && selectedDetailBatch.recipients.some(r => r.status === 'pending' || r.status === 'retrying') && selectedDetailBatch.status !== 'cancelled' && (
                 <button
                   type="button"
                   onClick={() => handleResumeBatch(selectedDetailBatch.id)}
@@ -1708,15 +2548,40 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                 </button>
               )}
 
-              {((selectedDetailBatch.failedCount || 0) > 0 || (selectedDetailBatch.failedRecipients && selectedDetailBatch.failedRecipients.length > 0)) && (
+              {(selectedDetailBatch.status === 'sending' || selectedDetailBatch.status === 'paused' || selectedDetailBatch.status === 'retrying') && (
                 <button
                   type="button"
-                  onClick={() => handleRetryFailed(selectedDetailBatch.id)}
-                  disabled={retryingBatchId === selectedDetailBatch.id}
-                  className="ml-2 px-3 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 rounded-lg text-xs font-bold transition-all cursor-pointer"
+                  onClick={() => handleCancelSingleBatch(selectedDetailBatch.id)}
+                  disabled={activeActionBatchId === selectedDetailBatch.id}
+                  className="px-3 py-1 bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/40 rounded-lg text-xs font-bold transition-all cursor-pointer inline-flex items-center space-x-1"
                 >
-                  {retryingBatchId === selectedDetailBatch.id ? 'Retrying Failed...' : 'Retry Failed Emails'}
+                  <XCircle className="w-3.5 h-3.5" />
+                  <span>Cancel Batch</span>
                 </button>
+              )}
+
+              {((selectedDetailBatch.failedCount || 0) > 0 || (selectedDetailBatch.failedRecipients && selectedDetailBatch.failedRecipients.length > 0)) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setDetailStatusFilter(detailStatusFilter === 'failed' ? 'all' : 'failed')}
+                    className={`px-3 py-1 rounded-lg text-xs font-bold border cursor-pointer ${
+                      detailStatusFilter === 'failed'
+                        ? 'bg-rose-600 text-white border-rose-500'
+                        : 'bg-slate-900 text-rose-300 border-slate-700'
+                    }`}
+                  >
+                    {detailStatusFilter === 'failed' ? 'Showing Failed Report' : 'Failed Delivery Report'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRetryFailed(selectedDetailBatch.id)}
+                    disabled={retryingBatchId === selectedDetailBatch.id}
+                    className="px-3 py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 rounded-lg text-xs font-bold transition-all cursor-pointer"
+                  >
+                    {retryingBatchId === selectedDetailBatch.id ? 'Retrying Failed...' : 'Retry Failed Emails'}
+                  </button>
+                </>
               )}
             </div>
 
@@ -1892,6 +2757,104 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               >
                 {isResetting ? 'Saving...' : 'Confirm Reset'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 12. FULL HIGH-CONTRAST NEWSLETTER PREVIEW MODAL (LIGHT/DARK + DESKTOP/MOBILE) */}
+      {fullPreviewOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
+          onClick={() => setFullPreviewOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-4 sm:p-5 space-y-4 shadow-2xl max-h-[92vh] flex flex-col"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+              <div>
+                <h4 className="text-white font-display font-bold text-sm">
+                  Newsletter Content Preview — {subject || 'Untitled Newsletter'}
+                </h4>
+                <p className="text-[11px] text-slate-400 font-mono">
+                  High-contrast subscriber email preview ({fullPreviewTheme === 'dark' ? 'Dark Background' : 'Light Background'})
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleOpenFullPreview('light')}
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer border ${
+                    fullPreviewTheme === 'light'
+                      ? 'bg-white text-slate-900 border-white'
+                      : 'bg-slate-950 text-slate-300 border-slate-800'
+                  }`}
+                >
+                  <Sun className="w-3.5 h-3.5" />
+                  <span>Light Background</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenFullPreview('dark')}
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer border ${
+                    fullPreviewTheme === 'dark'
+                      ? 'bg-slate-800 text-white border-slate-500'
+                      : 'bg-slate-950 text-slate-300 border-slate-800'
+                  }`}
+                >
+                  <Moon className="w-3.5 h-3.5" />
+                  <span>Dark Background</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFullPreviewDevice('desktop')}
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                    fullPreviewDevice === 'desktop' ? 'bg-rose-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800'
+                  }`}
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span>Desktop</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFullPreviewDevice('mobile')}
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                    fullPreviewDevice === 'mobile' ? 'bg-rose-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800'
+                  }`}
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>Mobile</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFullPreviewOpen(false)}
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div
+              className={`flex-1 overflow-auto rounded-xl p-4 flex justify-center ${
+                fullPreviewTheme === 'dark' ? 'bg-slate-950' : 'bg-slate-200'
+              }`}
+            >
+              {isLoadingFullPreview ? (
+                <div className="py-20 text-slate-400 text-xs flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 animate-spin text-rose-400" />
+                  <span>Rendering email template preview...</span>
+                </div>
+              ) : (
+                <iframe
+                  title="Batch Newsletter Full Preview"
+                  srcDoc={fullPreviewHtml}
+                  className={`rounded-xl border transition-all ${
+                    fullPreviewTheme === 'dark' ? 'bg-slate-950 border-slate-700' : 'bg-white border-slate-300'
+                  } ${fullPreviewDevice === 'mobile' ? 'w-[375px] h-[640px]' : 'w-full max-w-[660px] h-[640px]'}`}
+                />
+              )}
             </div>
           </div>
         </div>

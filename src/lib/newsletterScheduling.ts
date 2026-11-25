@@ -282,25 +282,87 @@ export function isRichHtmlContent(body: string): boolean {
 }
 
 /**
- * Formats either rich-text HTML or plain text into email-client-compatible HTML body fragments.
+ * Formats either rich-text HTML or plain text into email-client-compatible, high-contrast HTML body fragments.
+ * Supports explicit light and dark preview themes while neutralizing unreadable pasted inline text colors.
  */
-export function formatNewsletterBodyForEmail(body: string): string {
+export function formatNewsletterBodyForEmail(
+  body: string,
+  options?: { theme?: 'light' | 'dark' }
+): string {
+  const theme = options?.theme === 'dark' ? 'dark' : 'light';
+  const palette = theme === 'dark'
+    ? {
+        bodyText: '#e2e8f0',
+        headingText: '#f8fafc',
+        subHeadingText: '#f1f5f9',
+        quoteBg: '#1e293b',
+        quoteText: '#cbd5e1',
+        linkText: '#fb7185',
+        border: '#334155',
+      }
+    : {
+        bodyText: '#1e293b',
+        headingText: '#0f172a',
+        subHeadingText: '#0f172a',
+        quoteBg: '#f8fafc',
+        quoteText: '#334155',
+        linkText: '#be123c',
+        border: '#cbd5e1',
+      };
+
   const raw = String(body || '').trim();
-  if (!raw) return '<p style="margin: 0 0 16px 0; line-height: 1.6; color: #334155;"></p>';
+  if (!raw) {
+    return `<p class="nl-p" style="margin: 0 0 16px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText};"></p>`;
+  }
 
   if (isRichHtmlContent(raw)) {
     let clean = sanitizeNewsletterRichHtml(raw);
-    // Add email-safe inline spacing to common rich tags that lack style attributes
+    // Normalize pasted inline color/background-color declarations that ruin legibility in dark or light containers
     clean = clean
-      .replace(/<p(?![^>]*style=)/gi, '<p style="margin: 0 0 14px 0; line-height: 1.65; color: #334155;"')
-      .replace(/<h2(?![^>]*style=)/gi, '<h2 style="margin: 20px 0 10px 0; font-size: 19px; font-weight: 700; color: #0f172a; line-height: 1.3;"')
-      .replace(/<h3(?![^>]*style=)/gi, '<h3 style="margin: 16px 0 8px 0; font-size: 16px; font-weight: 700; color: #1e293b; line-height: 1.35;"')
-      .replace(/<ul(?![^>]*style=)/gi, '<ul style="margin: 0 0 14px 20px; padding-left: 16px; color: #334155; line-height: 1.6;"')
-      .replace(/<ol(?![^>]*style=)/gi, '<ol style="margin: 0 0 14px 20px; padding-left: 16px; color: #334155; line-height: 1.6;"')
-      .replace(/<li(?![^>]*style=)/gi, '<li style="margin: 0 0 6px 0;"')
-      .replace(/<blockquote(?![^>]*style=)/gi, '<blockquote style="margin: 14px 0; padding: 10px 14px; border-left: 3px solid #e11d48; background-color: #f8fafc; color: #475569; font-style: italic;"')
-      .replace(/<a(?![^>]*style=)/gi, '<a style="color: #e11d48; text-decoration: underline; font-weight: 600;"')
-      .replace(/<img(?![^>]*style=)/gi, '<img style="max-width: 100%; height: auto; border-radius: 8px; display: block; margin: 12px auto;"');
+      .replace(/style\s*=\s*"([^"]*)"/gi, (_m, styleContent: string) => {
+        const cleanedDecl = styleContent
+          .split(';')
+          .map((d) => d.trim())
+          .filter((d) => {
+            if (!d) return false;
+            const lower = d.toLowerCase();
+            if (lower.startsWith('background-color:') || lower.startsWith('background:')) return false;
+            if (lower.startsWith('color:')) return false;
+            return true;
+          })
+          .join('; ');
+        return cleanedDecl ? `style="${cleanedDecl}; color: ${palette.bodyText};"` : '';
+      })
+      .replace(/style\s*=\s*'([^']*)'/gi, (_m, styleContent: string) => {
+        const cleanedDecl = styleContent
+          .split(';')
+          .map((d) => d.trim())
+          .filter((d) => {
+            if (!d) return false;
+            const lower = d.toLowerCase();
+            if (lower.startsWith('background-color:') || lower.startsWith('background:')) return false;
+            if (lower.startsWith('color:')) return false;
+            return true;
+          })
+          .join('; ');
+        return cleanedDecl ? `style="${cleanedDecl}; color: ${palette.bodyText};"` : '';
+      })
+      .replace(/<font\b[^>]*color\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)[^>]*>/gi, '<span>')
+      .replace(/<\/font>/gi, '</span>');
+
+    clean = clean
+      .replace(/<p(?![^>]*style=)/gi, `<p class="nl-p" style="margin: 0 0 16px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText};"`)
+      .replace(/<div(?![^>]*style=)/gi, `<div class="nl-div" style="margin: 0 0 12px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText};"`)
+      .replace(/<h1(?![^>]*style=)/gi, `<h1 class="nl-h2" style="margin: 24px 0 12px 0; font-size: 22px; font-weight: 800; color: ${palette.headingText}; line-height: 1.3;"`)
+      .replace(/<h2(?![^>]*style=)/gi, `<h2 style="margin: 22px 0 10px 0; font-size: 20px; font-weight: 700; color: ${palette.headingText}; line-height: 1.3;" class="nl-h2"`)
+      .replace(/<h3(?![^>]*style=)/gi, `<h3 class="nl-h3" style="margin: 18px 0 8px 0; font-size: 17px; font-weight: 700; color: ${palette.subHeadingText}; line-height: 1.35;"`)
+      .replace(/<ul(?![^>]*style=)/gi, `<ul class="nl-list" style="margin: 0 0 16px 20px; padding-left: 18px; color: ${palette.bodyText}; line-height: 1.7; font-size: 16px;"`)
+      .replace(/<ol(?![^>]*style=)/gi, `<ol class="nl-list" style="margin: 0 0 16px 20px; padding-left: 18px; color: ${palette.bodyText}; line-height: 1.7; font-size: 16px;"`)
+      .replace(/<li(?![^>]*style=)/gi, `<li class="nl-li" style="margin: 0 0 8px 0; color: ${palette.bodyText};"`)
+      .replace(/<blockquote(?![^>]*style=)/gi, `<blockquote class="nl-quote" style="margin: 16px 0; padding: 12px 16px; border-left: 3px solid #e11d48; background-color: ${palette.quoteBg}; color: ${palette.quoteText}; font-style: italic; border-radius: 6px;"`)
+      .replace(/<a(?![^>]*style=)/gi, `<a class="nl-link" style="color: ${palette.linkText}; text-decoration: underline; font-weight: 600;"`)
+      .replace(/<hr(?![^>]*style=)/gi, `<hr style="border: 0; border-top: 1px solid ${palette.border}; margin: 20px 0;"`)
+      .replace(/<img(?![^>]*style=)/gi, '<img style="max-width: 100%; height: auto; border-radius: 8px; display: block; margin: 14px auto;"');
     return clean;
   }
 
@@ -312,8 +374,84 @@ export function formatNewsletterBodyForEmail(body: string): string {
       .replace(/>/g, '&gt;');
   const paragraphs = rawParagraphs.length > 0 ? rawParagraphs : [raw];
   return paragraphs
-    .map((p) => `<p style="margin: 0 0 16px 0; line-height: 1.6; color: #334155;">${escapeBasic(p).replace(/\n/g, '<br/>')}</p>`)
+    .map((p) => `<p class="nl-p" style="margin: 0 0 16px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText};">${escapeBasic(p).replace(/\n/g, '<br/>')}</p>`)
     .join('');
+}
+
+export interface BatchDistributionEntry {
+  batchNumber: number;
+  startSerial: number;
+  endSerial: number;
+  recipientCount: number;
+}
+
+export interface BatchDistributionPlan {
+  totalEligible: number;
+  startSerial: number;
+  endSerial: number;
+  targetRecipientCount: number;
+  batchSize: number;
+  totalBatches: number;
+  batches: BatchDistributionEntry[];
+}
+
+/**
+ * Splits active subscribers (either full list or a custom [startSerial..endSerial] slice)
+ * into deterministic sequential batches. For example:
+ * 1,361 subscribers @ 200 per batch => 7 batches (Batches 1-6 = 200, Batch 7 = 161).
+ */
+export function computeBatchDistributionPlan(
+  totalEligible: number,
+  batchSizeInput: number,
+  startSerialInput?: number,
+  endSerialInput?: number
+): BatchDistributionPlan {
+  const safeTotal = Math.max(0, Math.floor(Number(totalEligible) || 0));
+  if (safeTotal === 0) {
+    return {
+      totalEligible: 0,
+      startSerial: 1,
+      endSerial: 0,
+      targetRecipientCount: 0,
+      batchSize: Math.max(1, Math.floor(Number(batchSizeInput) || 200)),
+      totalBatches: 0,
+      batches: [],
+    };
+  }
+
+  const startSerial = Math.max(1, Math.min(safeTotal, Math.floor(Number(startSerialInput) || 1)));
+  const endSerial = endSerialInput !== undefined && Number(endSerialInput) > 0
+    ? Math.max(startSerial, Math.min(safeTotal, Math.floor(Number(endSerialInput))))
+    : safeTotal;
+
+  const targetRecipientCount = endSerial - startSerial + 1;
+  const rawBatchSize = Math.floor(Number(batchSizeInput) || 0);
+  const batchSize = rawBatchSize > 0 ? Math.min(rawBatchSize, Math.max(1, targetRecipientCount)) : targetRecipientCount;
+
+  const batches: BatchDistributionEntry[] = [];
+  let cursor = startSerial;
+  let batchNumber = 1;
+  while (cursor <= endSerial) {
+    const batchEnd = Math.min(endSerial, cursor + batchSize - 1);
+    batches.push({
+      batchNumber,
+      startSerial: cursor,
+      endSerial: batchEnd,
+      recipientCount: batchEnd - cursor + 1,
+    });
+    cursor = batchEnd + 1;
+    batchNumber++;
+  }
+
+  return {
+    totalEligible: safeTotal,
+    startSerial,
+    endSerial,
+    targetRecipientCount,
+    batchSize,
+    totalBatches: batches.length,
+    batches,
+  };
 }
 
 export function stripHtmlToPlainText(html: string): string {
@@ -431,8 +569,8 @@ export function computeNewsletterAnalyticsSummary(input: {
     scheduledCount: scheduled.filter((n) => n?.status === 'scheduled').length,
     draftCount: scheduled.filter((n) => n?.status === 'draft').length,
     sendingCount: scheduled.filter((n) => n?.status === 'sending').length,
-    sentCampaignsCount: scheduled.filter((n) => n?.status === 'sent').length + sent.length,
-    failedCampaignsCount: scheduled.filter((n) => n?.status === 'failed').length,
+    sentCampaignsCount: scheduled.filter((n) => n?.status === 'sent' || n?.status === 'completed').length + sent.length,
+    failedCampaignsCount: scheduled.filter((n) => n?.status === 'failed' || n?.status === 'partially_failed').length,
     totalSent,
     totalDelivered,
     totalFailed,

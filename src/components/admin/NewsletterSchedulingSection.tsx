@@ -12,6 +12,7 @@ import {
   Clock,
   Code2,
   Copy,
+  Download,
   Edit3,
   Eye,
   FilePlus2,
@@ -29,6 +30,7 @@ import {
   Loader2,
   Mail,
   Monitor,
+  Moon,
   MousePointerClick,
   Paperclip,
   Pause,
@@ -41,8 +43,10 @@ import {
   Save,
   Search,
   Send,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
+  Sun,
   Trash2,
   Underline,
   Upload,
@@ -72,19 +76,30 @@ import {
   importNewsletterSubscribers,
   pauseScheduledNewsletter,
   resumeScheduledNewsletter,
+  retryScheduledCampaignFailed,
   runScheduledNewsletterTick,
   sendScheduledNewsletterNow,
   updateScheduledNewsletter,
 } from '../../lib/db';
-import { parseSpecificEmailList } from '../../lib/newsletterHelpers';
+import { buildNewsletterReportCsv, parseSpecificEmailList } from '../../lib/newsletterHelpers';
 import {
   DEFAULT_NEWSLETTER_TIMEZONE,
   NEWSLETTER_TIMEZONES,
+  computeBatchDistributionPlan,
   formatScheduledDateTime,
   sanitizeNewsletterRichHtml,
   utcIsoToZonedParts,
   zonedDateTimeToUtcIso,
 } from '../../lib/newsletterScheduling';
+import {
+  NewsletterEmailImageItem,
+  validateNewsletterImageFile,
+  uploadNewsletterImageAsset,
+  normalizePersistedEmailImages,
+  serializeEmailImagesForPayload,
+  removeEmailImageReferencesFromHtml,
+  formatNewsletterImageSize,
+} from '../../lib/newsletterImageHelper';
 import { NewsletterSubscribersSection } from './NewsletterSubscribersSection';
 
 interface NewsletterSchedulingSectionProps {
@@ -138,23 +153,26 @@ function getDefaultFutureSchedule(tz: string = DEFAULT_NEWSLETTER_TIMEZONE): { d
   };
 }
 
-function getStatusDisplay(status: NewsletterScheduleStatus): { label: string; colorClass: string; dotClass: string } {
+function getStatusDisplay(status: NewsletterScheduleStatus): { label: string; colorClass: string } {
   switch (status) {
     case 'scheduled':
-      return { label: 'Scheduled', colorClass: 'text-sky-300', dotClass: 'bg-sky-400' };
+      return { label: 'Scheduled', colorClass: 'text-sky-300' };
     case 'sending':
-      return { label: 'Sending', colorClass: 'text-amber-300', dotClass: 'bg-amber-400 animate-pulse' };
+      return { label: 'Sending', colorClass: 'text-amber-300' };
     case 'sent':
-      return { label: 'Sent', colorClass: 'text-emerald-300', dotClass: 'bg-emerald-400' };
+    case 'completed':
+      return { label: 'Completed', colorClass: 'text-emerald-300' };
+    case 'partially_failed':
+      return { label: 'Partially failed', colorClass: 'text-amber-300' };
     case 'failed':
-      return { label: 'Failed', colorClass: 'text-rose-300', dotClass: 'bg-rose-500' };
+      return { label: 'Failed', colorClass: 'text-rose-300' };
     case 'paused':
-      return { label: 'Paused', colorClass: 'text-orange-300', dotClass: 'bg-orange-400' };
+      return { label: 'Paused', colorClass: 'text-orange-300' };
     case 'cancelled':
-      return { label: 'Cancelled', colorClass: 'text-slate-400', dotClass: 'bg-slate-500' };
+      return { label: 'Cancelled', colorClass: 'text-slate-400' };
     case 'draft':
     default:
-      return { label: 'Draft', colorClass: 'text-slate-300', dotClass: 'bg-slate-400' };
+      return { label: 'Draft', colorClass: 'text-slate-300' };
   }
 }
 
@@ -202,17 +220,24 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   const [category, setCategory] = useState('allUpdates');
   const [sendToMode, setSendToMode] = useState<'entireAudience' | 'specificEmail'>('entireAudience');
   const [specificRecipientEmail, setSpecificRecipientEmail] = useState('');
-  const [emailImages, setEmailImages] = useState<any[]>([]);
+  const [emailImages, setEmailImages] = useState<NewsletterEmailImageItem[]>([]);
+  const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
+  const [imageRefreshNonce, setImageRefreshNonce] = useState<Record<string, number>>({});
   const [imageDeliveryMethod, setImageDeliveryMethod] = useState<'embed' | 'attach' | 'both'>('embed');
   const [imagePosition, setImagePosition] = useState<'top' | 'middle' | 'bottom'>('top');
   const [attachments, setAttachments] = useState<NewsletterAttachment[]>([]);
 
-  // Scheduling State
+  // Scheduling & Batch Delivery State
   const [scheduleMode, setScheduleMode] = useState<'scheduled' | 'immediate'>('scheduled');
   const [scheduledDate, setScheduledDate] = useState(initialSlot.date);
   const [scheduledTime, setScheduledTime] = useState(initialSlot.time);
   const [timezone, setTimezone] = useState(DEFAULT_NEWSLETTER_TIMEZONE);
   const [recurrence, setRecurrence] = useState<NewsletterScheduleRecurrence>('none');
+  const [batchSizeMode, setBatchSizeMode] = useState<'all' | '100' | '200' | '300' | '500' | 'custom'>('all');
+  const [customBatchSize, setCustomBatchSize] = useState<string>('200');
+  const [batchIntervalMode, setBatchIntervalMode] = useState<'0' | '5' | '10' | '15' | '30' | 'custom'>('5');
+  const [customBatchInterval, setCustomBatchInterval] = useState<string>('20');
+  const [maxRetries, setMaxRetries] = useState<number>(3);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Upload & Editor Popovers
@@ -220,6 +245,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   const bannerInputRef = useRef<HTMLInputElement | null>(null);
   const inlineImageInputRef = useRef<HTMLInputElement | null>(null);
   const emailImageInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceEmailImageInputRef = useRef<HTMLInputElement | null>(null);
+  const replacingImageIdRef = useRef<string | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const [isUploadingAsset, setIsUploadingAsset] = useState(false);
   const [showLinkInput, setShowLinkInput] = useState(false);
@@ -231,6 +258,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   const [previewHtml, setPreviewHtml] = useState('');
   const [previewTitle, setPreviewTitle] = useState('');
   const [previewDevice, setPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
+  const [previewTheme, setPreviewTheme] = useState<'light' | 'dark'>('light');
+  const [previewSourceCampaign, setPreviewSourceCampaign] = useState<ScheduledNewsletter | null>(null);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
 
   const [testModalOpen, setTestModalOpen] = useState(false);
@@ -306,13 +335,37 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     return () => clearInterval(timer);
   }, [campaigns, loadData]);
 
-  // Live recipient calculation
+  // Live recipient & batch plan calculation
   const estimatedRecipients = useMemo(() => {
     if (sendToMode === 'specificEmail') {
       return parseSpecificEmailList(specificRecipientEmail).eligible.length;
     }
     return getNewsletterSubscriberCount(subscribers, category);
   }, [sendToMode, specificRecipientEmail, subscribers, category]);
+
+  const resolvedBatchSize = useMemo(() => {
+    if (batchSizeMode === 'all') return 0;
+    if (batchSizeMode === 'custom') {
+      return Math.max(1, Math.min(5000, parseInt(customBatchSize, 10) || 200));
+    }
+    return parseInt(batchSizeMode, 10);
+  }, [batchSizeMode, customBatchSize]);
+
+  const resolvedBatchInterval = useMemo(() => {
+    if (resolvedBatchSize <= 0) return 0;
+    if (batchIntervalMode === 'custom') {
+      return Math.max(0, Math.min(1440, parseInt(customBatchInterval, 10) || 5));
+    }
+    return parseInt(batchIntervalMode, 10);
+  }, [resolvedBatchSize, batchIntervalMode, customBatchInterval]);
+
+  const scheduleBatchPlan = useMemo(() => {
+    if (estimatedRecipients <= 0) {
+      return computeBatchDistributionPlan(0, resolvedBatchSize || 200);
+    }
+    const effectiveBatchSize = resolvedBatchSize > 0 ? resolvedBatchSize : estimatedRecipients;
+    return computeBatchDistributionPlan(estimatedRecipients, effectiveBatchSize);
+  }, [estimatedRecipients, resolvedBatchSize]);
 
   // Computed scheduled UTC time
   const computedScheduledUtc = useMemo(() => {
@@ -332,8 +385,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
       if (c.status === 'draft') counts.draft++;
       else if (c.status === 'scheduled' || c.status === 'paused') counts.scheduled++;
       else if (c.status === 'sending') counts.sending++;
-      else if (c.status === 'sent') counts.sent++;
-      else if (c.status === 'failed' || c.status === 'cancelled') counts.failed++;
+      else if (c.status === 'sent' || c.status === 'completed') counts.sent++;
+      else if (c.status === 'failed' || c.status === 'partially_failed' || c.status === 'cancelled') counts.failed++;
     }
     return counts;
   }, [campaigns]);
@@ -346,8 +399,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         (campaignFilter === 'draft' && c.status === 'draft') ||
         (campaignFilter === 'scheduled' && (c.status === 'scheduled' || c.status === 'paused')) ||
         (campaignFilter === 'sending' && c.status === 'sending') ||
-        (campaignFilter === 'sent' && c.status === 'sent') ||
-        (campaignFilter === 'failed' && (c.status === 'failed' || c.status === 'cancelled'));
+        (campaignFilter === 'sent' && (c.status === 'sent' || c.status === 'completed')) ||
+        (campaignFilter === 'failed' && (c.status === 'failed' || c.status === 'partially_failed' || c.status === 'cancelled'));
 
       if (!matchTab) return false;
       if (!q) return true;
@@ -395,56 +448,86 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setLinkTextInput('');
   };
 
-  const uploadImageToR2 = async (file: File): Promise<string> => {
-    const base64Content = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('Failed to read image file.'));
-      reader.readAsDataURL(file);
-    });
-
-    const res = await fetchAdminApi('/api/upload', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: file.name,
-        type: file.type,
-        folder: 'uploads',
-        content: base64Content,
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.url) {
-      throw new Error(data?.error || 'Failed to upload image.');
+  const validateImagesReady = (): string | null => {
+    if (emailImages.some((img) => img.status === 'uploading')) {
+      return 'Please wait for all selected images to finish uploading.';
     }
-    return String(data.url).startsWith('/')
-      ? `https://tonygists-media-tech-hub.tonygiststv.workers.dev${data.url}`
-      : String(data.url);
+    if (emailImages.some((img) => img.status === 'failed') || Object.values(brokenImageIds).some(Boolean)) {
+      return 'One or more photos failed to upload or load. Please click Retry or remove the failed photo(s).';
+    }
+    return null;
+  };
+
+  const uploadSinglePhotoItem = async (id: string, file: File) => {
+    try {
+      const uploaded = await uploadNewsletterImageAsset(file);
+      setBrokenImageIds((prev) => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setEmailImages((prev) =>
+        prev.map((img) =>
+          img.id === id
+            ? {
+                ...img,
+                url: uploaded.url,
+                publicUrl: uploaded.url,
+                relativeUrl: uploaded.relativeUrl,
+                r2Key: uploaded.r2Key,
+                mimeType: uploaded.mimeType,
+                status: 'uploaded',
+                error: undefined,
+              }
+            : img
+        )
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Image upload failed.';
+      setEmailImages((prev) =>
+        prev.map((img) => (img.id === id ? { ...img, status: 'failed', error: msg } : img))
+      );
+      setFeedbackError(msg);
+    }
   };
 
   const handleBannerUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    if (e.target) e.target.value = '';
     if (!file) return;
+    const validation = validateNewsletterImageFile(file);
+    if (!validation.valid) {
+      setFeedbackError(validation.error || 'Unsupported banner image format.');
+      return;
+    }
     try {
       setIsUploadingAsset(true);
       setFeedbackError(null);
-      const url = await uploadImageToR2(file);
-      setBannerUrl(url);
+      const uploaded = await uploadNewsletterImageAsset(file);
+      setBannerUrl(uploaded.url);
       setFeedbackSuccess('Banner image uploaded.');
     } catch (err: any) {
       setFeedbackError(err?.message || 'Banner upload failed.');
     } finally {
       setIsUploadingAsset(false);
-      if (e.target) e.target.value = '';
     }
   };
 
   const handleInlineBodyImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    if (e.target) e.target.value = '';
     if (!file) return;
+    const validation = validateNewsletterImageFile(file);
+    if (!validation.valid) {
+      setFeedbackError(validation.error || 'Unsupported inline image format.');
+      return;
+    }
     try {
       setIsUploadingAsset(true);
       setFeedbackError(null);
-      const url = await uploadImageToR2(file);
+      const uploaded = await uploadNewsletterImageAsset(file);
+      const url = uploaded.url;
       const imgHtml = `<p style="text-align:center;"><img src="${url}" alt="${file.name.replace(/"/g, '')}" style="max-width:100%;height:auto;border-radius:10px;" /></p>`;
       if (editorMode === 'visual' && editorRef.current) {
         editorRef.current.focus();
@@ -458,33 +541,166 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
       setFeedbackError(err?.message || 'Inline image upload failed.');
     } finally {
       setIsUploadingAsset(false);
-      if (e.target) e.target.value = '';
     }
   };
 
   const handleAddEmailImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    try {
-      setIsUploadingAsset(true);
-      setFeedbackError(null);
-      const added: any[] = [];
-      for (const file of Array.from(files) as File[]) {
-        const url = await uploadImageToR2(file);
-        added.push({
-          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          filename: file.name,
-          mimeType: file.type || 'image/jpeg',
-          url,
-          size: formatFileSize(file.size),
-        });
+
+    setFeedbackError(null);
+    const queued: Array<{ id: string; file: File }> = [];
+    const newItems: NewsletterEmailImageItem[] = [];
+
+    for (const file of Array.from(files) as File[]) {
+      const validation = validateNewsletterImageFile(file);
+      if (!validation.valid) {
+        setFeedbackError(validation.error || `Unsupported image "${file.name}".`);
+        continue;
       }
-      setEmailImages((prev) => [...prev, ...added]);
-    } catch (err: any) {
-      setFeedbackError(err?.message || 'Image upload failed.');
+      const id = `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const localPreviewUrl = URL.createObjectURL(file);
+      newItems.push({
+        id,
+        filename: file.name,
+        mimeType: validation.mimeType,
+        url: localPreviewUrl,
+        localPreviewUrl,
+        size: formatNewsletterImageSize(file.size),
+        status: 'uploading',
+        _retryFile: file,
+      });
+      queued.push({ id, file });
+    }
+
+    if (e.target) e.target.value = '';
+    if (queued.length === 0) return;
+
+    setEmailImages((prev) => [...prev, ...newItems]);
+    setIsUploadingAsset(true);
+    try {
+      for (const job of queued) {
+        await uploadSinglePhotoItem(job.id, job.file);
+      }
     } finally {
       setIsUploadingAsset(false);
-      if (e.target) e.target.value = '';
+    }
+  };
+
+  const handleRetryEmailImage = async (id: string) => {
+    const target = emailImages.find((img) => img.id === id);
+    if (!target || target.status === 'uploading') return;
+
+    setFeedbackError(null);
+    setBrokenImageIds((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+
+    if (target._retryFile) {
+      setEmailImages((prev) =>
+        prev.map((img) => (img.id === id ? { ...img, status: 'uploading', error: undefined } : img))
+      );
+      setIsUploadingAsset(true);
+      try {
+        await uploadSinglePhotoItem(id, target._retryFile);
+      } finally {
+        setIsUploadingAsset(false);
+      }
+      return;
+    }
+
+    if (target.url && !target.url.startsWith('blob:')) {
+      setEmailImages((prev) =>
+        prev.map((img) =>
+          img.id === id
+            ? { ...img, status: img.status === 'failed' ? 'uploaded' : img.status, error: undefined }
+            : img
+        )
+      );
+      setImageRefreshNonce((prev) => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
+      return;
+    }
+
+    replacingImageIdRef.current = id;
+    replaceEmailImageInputRef.current?.click();
+  };
+
+  const handleReplaceEmailImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const targetId = replacingImageIdRef.current;
+    if (e.target) e.target.value = '';
+    replacingImageIdRef.current = null;
+    if (!file || !targetId) return;
+
+    const validation = validateNewsletterImageFile(file);
+    if (!validation.valid) {
+      setFeedbackError(validation.error || `Unsupported image "${file.name}".`);
+      return;
+    }
+
+    const existing = emailImages.find((img) => img.id === targetId);
+    if (existing?.localPreviewUrl && existing.localPreviewUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(existing.localPreviewUrl);
+      } catch {}
+    }
+
+    const localPreviewUrl = URL.createObjectURL(file);
+    setBrokenImageIds((prev) => {
+      if (!prev[targetId]) return prev;
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+    setEmailImages((prev) =>
+      prev.map((img) =>
+        img.id === targetId
+          ? {
+              ...img,
+              url: localPreviewUrl,
+              localPreviewUrl,
+              filename: file.name,
+              size: formatNewsletterImageSize(file.size),
+              mimeType: validation.mimeType,
+              status: 'uploading',
+              error: undefined,
+              _retryFile: file,
+            }
+          : img
+      )
+    );
+
+    setIsUploadingAsset(true);
+    try {
+      await uploadSinglePhotoItem(targetId, file);
+    } finally {
+      setIsUploadingAsset(false);
+    }
+  };
+
+  const handleRemoveEmailImage = (id: string) => {
+    const target = emailImages.find((img) => img.id === id);
+    if (target?.localPreviewUrl && target.localPreviewUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(target.localPreviewUrl);
+      } catch {}
+    }
+    setEmailImages((prev) => prev.filter((img) => img.id !== id));
+    setBrokenImageIds((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    if (target) {
+      const nextHtml = sanitizeNewsletterRichHtml(removeEmailImageReferencesFromHtml(getCurrentEditorHtml(), target));
+      setBodyHtml(nextHtml);
+      if (editorRef.current && editorMode === 'visual') {
+        editorRef.current.innerHTML = nextHtml;
+      }
     }
   };
 
@@ -522,6 +738,13 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
   const resetComposer = () => {
     const slot = getDefaultFutureSchedule(DEFAULT_NEWSLETTER_TIMEZONE);
+    emailImages.forEach((img) => {
+      if (img.localPreviewUrl && img.localPreviewUrl.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(img.localPreviewUrl);
+        } catch {}
+      }
+    });
     setEditingCampaignId(null);
     setTitle('');
     setSubject('');
@@ -534,6 +757,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setSendToMode('entireAudience');
     setSpecificRecipientEmail('');
     setEmailImages([]);
+    setBrokenImageIds({});
     setAttachments([]);
     setImageDeliveryMethod('embed');
     setImagePosition('top');
@@ -542,6 +766,11 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setScheduledTime(slot.time);
     setTimezone(DEFAULT_NEWSLETTER_TIMEZONE);
     setRecurrence('none');
+    setBatchSizeMode('all');
+    setCustomBatchSize('200');
+    setBatchIntervalMode('5');
+    setCustomBatchInterval('20');
+    setMaxRetries(3);
   };
 
   const loadCampaignIntoComposer = (c: ScheduledNewsletter) => {
@@ -556,7 +785,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setCategory(c.category || 'allUpdates');
     setSendToMode(c.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience');
     setSpecificRecipientEmail(c.specificRecipientEmail || '');
-    setEmailImages(Array.isArray(c.emailImages) ? c.emailImages : []);
+    setBrokenImageIds({});
+    setEmailImages(normalizePersistedEmailImages(c.emailImages));
     setAttachments(Array.isArray(c.attachments) ? c.attachments : []);
     setImageDeliveryMethod(c.imageDeliveryMethod || 'embed');
     setImagePosition(c.imagePosition || 'top');
@@ -566,6 +796,26 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setScheduledTime(c.scheduledTime || slot.time);
     setTimezone(c.timezone || DEFAULT_NEWSLETTER_TIMEZONE);
     setRecurrence(c.recurrence || 'none');
+
+    const bs = Number(c.batchSize || 0);
+    if (bs <= 0) {
+      setBatchSizeMode('all');
+    } else if (['100', '200', '300', '500'].includes(String(bs))) {
+      setBatchSizeMode(String(bs) as '100' | '200' | '300' | '500');
+    } else {
+      setBatchSizeMode('custom');
+      setCustomBatchSize(String(bs));
+    }
+
+    const bi = Number(c.batchIntervalMinutes ?? 5);
+    if (['0', '5', '10', '15', '30'].includes(String(bi))) {
+      setBatchIntervalMode(String(bi) as '0' | '5' | '10' | '15' | '30');
+    } else {
+      setBatchIntervalMode('custom');
+      setCustomBatchInterval(String(bi));
+    }
+    setMaxRetries(Math.max(1, Math.min(5, Number(c.maxRetries || 3))));
+
     setActiveTab('composer');
     setFeedbackError(null);
     setFeedbackSuccess(`Loaded "${c.title || c.subject}" into editor.`);
@@ -583,6 +833,12 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setFeedbackSuccess(null);
     const cleanBody = getCurrentEditorHtml();
     setBodyHtml(cleanBody);
+
+    const imgErr = validateImagesReady();
+    if (imgErr) {
+      setFeedbackError(imgErr);
+      return;
+    }
 
     if (!saveAsDraft) {
       if (!subject.trim()) {
@@ -616,7 +872,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         bannerUrl: bannerUrl.trim() || null,
         buttonLabel: buttonLabel.trim() || null,
         buttonUrl: buttonUrl.trim() || null,
-        emailImages,
+        emailImages: serializeEmailImagesForPayload(emailImages),
         attachments,
         imageDeliveryMethod,
         imagePosition,
@@ -625,6 +881,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         scheduledTime,
         timezone,
         recurrence,
+        batchSize: resolvedBatchSize,
+        batchIntervalMinutes: resolvedBatchInterval,
+        maxRetries,
         saveAsDraft,
         reschedule: !saveAsDraft && scheduleMode === 'scheduled',
       };
@@ -655,22 +914,38 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     }
   };
 
-  const handleOpenPreview = async (fromCampaign?: ScheduledNewsletter) => {
+  const handleOpenPreview = async (fromCampaign?: ScheduledNewsletter | null, themeOverride?: 'light' | 'dark') => {
+    const activeCampaign = fromCampaign === undefined ? null : fromCampaign;
+    const activeTheme = themeOverride || previewTheme;
+    setPreviewSourceCampaign(activeCampaign);
+    setPreviewTheme(activeTheme);
+
+    if (!activeCampaign) {
+      const imgErr = validateImagesReady();
+      if (imgErr) {
+        setFeedbackError(imgErr);
+        return;
+      }
+    }
     try {
       setIsLoadingPreview(true);
       setPreviewModalOpen(true);
-      const payload = fromCampaign
+      const payloadImages = activeCampaign
+        ? serializeEmailImagesForPayload(normalizePersistedEmailImages(activeCampaign.emailImages || []))
+        : serializeEmailImagesForPayload(emailImages);
+      const payload = activeCampaign
         ? {
-            subject: fromCampaign.subject,
-            heading: fromCampaign.heading || fromCampaign.title || fromCampaign.subject,
-            body: fromCampaign.body,
-            bannerUrl: fromCampaign.bannerUrl || '',
-            buttonLabel: fromCampaign.buttonLabel || '',
-            buttonUrl: fromCampaign.buttonUrl || '',
-            emailImages: fromCampaign.emailImages || [],
-            attachments: fromCampaign.attachments || [],
-            imageDeliveryMethod: fromCampaign.imageDeliveryMethod || 'embed',
-            imagePosition: fromCampaign.imagePosition || 'top',
+            subject: activeCampaign.subject,
+            heading: activeCampaign.heading || activeCampaign.title || activeCampaign.subject,
+            body: activeCampaign.body,
+            bannerUrl: activeCampaign.bannerUrl || '',
+            buttonLabel: activeCampaign.buttonLabel || '',
+            buttonUrl: activeCampaign.buttonUrl || '',
+            emailImages: payloadImages,
+            attachments: activeCampaign.attachments || [],
+            imageDeliveryMethod: activeCampaign.imageDeliveryMethod || 'embed',
+            imagePosition: activeCampaign.imagePosition || 'top',
+            theme: activeTheme,
           }
         : {
             subject: subject.trim() || 'Newsletter Preview',
@@ -679,10 +954,11 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
             bannerUrl: bannerUrl.trim(),
             buttonLabel: buttonLabel.trim(),
             buttonUrl: buttonUrl.trim(),
-            emailImages,
+            emailImages: payloadImages,
             attachments,
             imageDeliveryMethod,
             imagePosition,
+            theme: activeTheme,
           };
 
       setPreviewTitle(payload.subject || 'Newsletter Preview');
@@ -695,6 +971,11 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         throw new Error(data?.error || 'Failed to render newsletter preview.');
       }
       setPreviewHtml(data.html);
+      if (!activeCampaign && payloadImages.length > 0) {
+        setEmailImages((prev) =>
+          prev.map((img) => (img.status === 'uploaded' ? { ...img, status: 'embedded' } : img))
+        );
+      }
     } catch (err: any) {
       setFeedbackError(err?.message || 'Failed to generate preview.');
       setPreviewModalOpen(false);
@@ -711,10 +992,21 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
       return;
     }
 
+    const c = testTargetCampaign;
+    if (!c) {
+      const imgErr = validateImagesReady();
+      if (imgErr) {
+        setFeedbackError(imgErr);
+        return;
+      }
+    }
+
     try {
       setIsSendingTest(true);
       setFeedbackError(null);
-      const c = testTargetCampaign;
+      const payloadImages = c
+        ? serializeEmailImagesForPayload(normalizePersistedEmailImages(c.emailImages || []))
+        : serializeEmailImagesForPayload(emailImages);
       const payload = c
         ? {
             testEmail: cleanEmail,
@@ -724,7 +1016,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
             bannerUrl: c.bannerUrl || '',
             buttonLabel: c.buttonLabel || '',
             buttonUrl: c.buttonUrl || '',
-            emailImages: c.emailImages || [],
+            emailImages: payloadImages,
             attachments: c.attachments || [],
             imageDeliveryMethod: c.imageDeliveryMethod || 'embed',
             imagePosition: c.imagePosition || 'top',
@@ -737,7 +1029,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
             bannerUrl: bannerUrl.trim(),
             buttonLabel: buttonLabel.trim(),
             buttonUrl: buttonUrl.trim(),
-            emailImages,
+            emailImages: payloadImages,
             attachments,
             imageDeliveryMethod,
             imagePosition,
@@ -751,6 +1043,11 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Test email delivery failed.');
       }
+      if (!c && payloadImages.length > 0) {
+        setEmailImages((prev) =>
+          prev.map((img) => (img.status === 'uploaded' ? { ...img, status: 'embedded' } : img))
+        );
+      }
       setFeedbackSuccess(data.message || `Test newsletter sent to ${cleanEmail}.`);
       setTestModalOpen(false);
       setTestTargetCampaign(null);
@@ -763,7 +1060,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
   const handleCampaignAction = async (
     c: ScheduledNewsletter,
-    action: 'pause' | 'resume' | 'cancel' | 'duplicate' | 'send-now' | 'delete'
+    action: 'pause' | 'resume' | 'cancel' | 'duplicate' | 'send-now' | 'retry-failed' | 'delete'
   ) => {
     try {
       setActionBusyId(c.id);
@@ -785,6 +1082,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
       } else if (action === 'send-now') {
         const res = await sendScheduledNewsletterNow(c.id);
         setFeedbackSuccess(res.message || 'Campaign dispatch started.');
+      } else if (action === 'retry-failed') {
+        const res = await retryScheduledCampaignFailed(c.id);
+        setFeedbackSuccess(res.message || 'Retrying failed recipients only.');
       } else if (action === 'delete') {
         await deleteScheduledNewsletter(c.id);
         setConfirmDeleteId(null);
@@ -797,6 +1097,34 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     } finally {
       setActionBusyId(null);
     }
+  };
+
+  const handleExportHistoryCsv = (c: ScheduledNewsletter) => {
+    const runs = Array.isArray(c.history) ? c.history : [];
+    const rows = runs.map((run, idx) => ({
+      serialNumber: idx + 1,
+      email: `Run ${run.runId} (${run.recipientCount} recipients)`,
+      status: run.status,
+      resendMessageId: run.broadcastId || '',
+      sentAt: run.executedAt || '',
+      deliveredAt: run.completedAt || '',
+      updatedAt: c.updatedAt || '',
+      lastError: run.error || (run.failedCount > 0 ? `${run.failedCount} failed` : ''),
+    }));
+    const csv = buildNewsletterReportCsv(rows, {
+      campaignId: c.id,
+      subject: c.subject || c.title || 'Scheduled Campaign Report',
+      serialOffset: 1,
+    });
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `tonygists-scheduled-report-${c.id}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const openRescheduleModal = (c: ScheduledNewsletter) => {
@@ -1109,7 +1437,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   <input
                     ref={bannerInputRef}
                     type="file"
-                    accept="image/*"
+                    accept="image/png, image/jpeg, image/jpg, image/webp, .jpg, .jpeg, .png, .webp"
                     onChange={handleBannerUpload}
                     className="hidden"
                   />
@@ -1126,7 +1454,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
             {bannerUrl && (
               <div className="p-3 bg-slate-900/70 border border-slate-800 rounded-xl flex items-center justify-between gap-4">
-                <img src={bannerUrl} alt="Newsletter Banner" className="h-16 w-28 object-cover rounded-lg border border-slate-800" />
+                <img src={bannerUrl} alt="Newsletter Banner" className="h-16 w-28 object-contain bg-slate-950 rounded-lg border border-slate-800" />
                 <div className="flex-1 min-w-0 text-xs text-slate-300 truncate font-mono">{bannerUrl}</div>
                 <button
                   type="button"
@@ -1229,7 +1557,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   <input
                     ref={inlineImageInputRef}
                     type="file"
-                    accept="image/*"
+                    accept="image/png, image/jpeg, image/jpg, image/webp, .jpg, .jpeg, .png, .webp"
                     onChange={handleInlineBodyImageUpload}
                     className="hidden"
                   />
@@ -1335,9 +1663,16 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   <input
                     ref={emailImageInputRef}
                     type="file"
-                    accept="image/*"
+                    accept="image/png, image/jpeg, image/jpg, image/webp, .jpg, .jpeg, .png, .webp"
                     multiple
                     onChange={handleAddEmailImage}
+                    className="hidden"
+                  />
+                  <input
+                    ref={replaceEmailImageInputRef}
+                    type="file"
+                    accept="image/png, image/jpeg, image/jpg, image/webp, .jpg, .jpeg, .png, .webp"
+                    onChange={handleReplaceEmailImage}
                     className="hidden"
                   />
                 </div>
@@ -1365,21 +1700,128 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   </div>
                 )}
 
-                <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                  {emailImages.map((img, idx) => (
-                    <div key={img.id || idx} className="flex items-center justify-between gap-2 p-2 bg-slate-950 border border-slate-800 rounded-lg">
-                      <span className="truncate text-slate-300 font-mono text-[11px]">{img.filename || img.url}</span>
-                      <button
-                        type="button"
-                        onClick={() => setEmailImages((prev) => prev.filter((_, i) => i !== idx))}
-                        className="text-slate-500 hover:text-rose-400 p-1 cursor-pointer"
+                <div className="space-y-2 max-h-56 overflow-y-auto">
+                  {emailImages.map((img, idx) => {
+                    const isBroken = Boolean(brokenImageIds[img.id]);
+                    const rawPreviewSrc =
+                      img.status === 'uploading'
+                        ? img.localPreviewUrl || img.url
+                        : img.url || img.localPreviewUrl || '';
+                    const nonce = imageRefreshNonce[img.id];
+                    const displaySrc =
+                      nonce && rawPreviewSrc && !rawPreviewSrc.startsWith('blob:') && !rawPreviewSrc.startsWith('data:')
+                        ? `${rawPreviewSrc}${rawPreviewSrc.includes('?') ? '&' : '?'}_v=${nonce}`
+                        : rawPreviewSrc;
+
+                    const statusLabel =
+                      img.status === 'uploading'
+                        ? 'Uploading'
+                        : img.status === 'failed'
+                        ? 'Failed'
+                        : img.status === 'embedded'
+                        ? imageDeliveryMethod === 'attach'
+                          ? 'Attached'
+                          : 'Embedded'
+                        : 'Uploaded';
+
+                    const statusColorClass =
+                      img.status === 'uploading'
+                        ? 'text-amber-400'
+                        : img.status === 'failed'
+                        ? 'text-rose-400'
+                        : img.status === 'embedded'
+                        ? 'text-emerald-400'
+                        : 'text-sky-400';
+
+                    return (
+                      <div
+                        key={img.id || idx}
+                        className={`flex items-center gap-2.5 p-2 bg-slate-950 border rounded-lg ${
+                          img.status === 'failed' ? 'border-rose-500/40' : 'border-slate-800'
+                        }`}
                       >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                        <div className="w-12 h-12 bg-slate-900 border border-slate-800 rounded-md overflow-hidden shrink-0 flex items-center justify-center relative p-0.5">
+                          {isBroken || !displaySrc ? (
+                            <AlertTriangle className="w-4 h-4 text-amber-400" />
+                          ) : (
+                            <img
+                              src={displaySrc}
+                              alt={img.filename || `Photo ${idx + 1}`}
+                              className="max-w-full max-h-full w-auto h-auto object-contain rounded"
+                              onLoad={() => {
+                                setBrokenImageIds((prev) => {
+                                  if (!prev[img.id]) return prev;
+                                  const next = { ...prev };
+                                  delete next[img.id];
+                                  return next;
+                                });
+                              }}
+                              onError={() => {
+                                if (img.status === 'uploading') return;
+                                setBrokenImageIds((prev) => ({ ...prev, [img.id]: true }));
+                                setEmailImages((prev) =>
+                                  prev.map((item) =>
+                                    item.id === img.id
+                                      ? { ...item, status: 'failed', error: item.error || 'Preview failed to load. Click Retry.' }
+                                      : item
+                                  )
+                                );
+                              }}
+                            />
+                          )}
+                          {img.status === 'uploading' && (
+                            <div className="absolute inset-0 bg-slate-950/60 flex items-center justify-center">
+                              <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="truncate text-slate-200 font-mono text-[11px] font-semibold">{img.filename || img.url}</div>
+                          <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-500">
+                            <span>{img.size || 'Image'}</span>
+                            <span>•</span>
+                            <span className={`${statusColorClass} font-bold uppercase`}>{statusLabel}</span>
+                          </div>
+                          {img.status === 'failed' && img.error && (
+                            <div className="text-[10px] text-rose-400 truncate mt-0.5">{img.error}</div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleRetryEmailImage(img.id)}
+                            disabled={img.status === 'uploading'}
+                            className="text-slate-400 hover:text-amber-400 p-1 cursor-pointer disabled:opacity-40"
+                            title={img.status === 'failed' || isBroken ? 'Retry upload / reload preview' : 'Refresh preview'}
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${img.status === 'uploading' ? 'animate-spin' : ''}`} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              replacingImageIdRef.current = img.id;
+                              replaceEmailImageInputRef.current?.click();
+                            }}
+                            disabled={img.status === 'uploading'}
+                            className="text-slate-400 hover:text-sky-400 p-1 cursor-pointer disabled:opacity-40"
+                            title="Replace image"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveEmailImage(img.id)}
+                            className="text-slate-500 hover:text-rose-400 p-1 cursor-pointer"
+                            title="Remove photo"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                   {emailImages.length === 0 && (
-                    <p className="text-[11px] text-slate-500">Optional photos embedded cleanly in email layout.</p>
+                    <p className="text-[11px] text-slate-500">Supports JPG, JPEG, PNG, WEBP (Max 10MB).</p>
                   )}
                 </div>
               </div>
@@ -1498,63 +1940,66 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               </div>
             </div>
 
-            {/* SCHEDULE OPTIONS CARD */}
+            {/* NEWSLETTER DELIVERY SCHEDULE CARD */}
             <div className="bg-slate-950 border border-slate-800 rounded-2xl p-5 space-y-4 text-xs">
               <div className="border-b border-slate-850 pb-3">
-                <h5 className="text-white font-display font-bold text-sm flex items-center gap-2">
+                <h5 className="text-white font-display font-bold text-sm flex items-center gap-2 tracking-tight">
                   <CalendarClock className="w-4 h-4 text-sky-400" />
-                  <span>Delivery Schedule</span>
+                  <span>NEWSLETTER DELIVERY SCHEDULE</span>
                 </h5>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Send immediately or schedule future timed batch delivery.
+                </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setScheduleMode('scheduled')}
-                  className={`py-2.5 px-3 rounded-xl font-bold border text-center transition-colors cursor-pointer ${
-                    scheduleMode === 'scheduled'
-                      ? 'bg-sky-600/20 border-sky-500 text-white'
-                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Schedule Date &amp; Time
-                </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={() => setScheduleMode('immediate')}
-                  className={`py-2.5 px-3 rounded-xl font-bold border text-center transition-colors cursor-pointer ${
+                  className={`min-h-[44px] py-2.5 px-3 rounded-xl font-bold border text-center transition-colors cursor-pointer ${
                     scheduleMode === 'immediate'
                       ? 'bg-rose-600/20 border-rose-500 text-white'
                       : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
                   }`}
                 >
-                  Send Immediately
+                  A. SEND IMMEDIATELY
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScheduleMode('scheduled')}
+                  className={`min-h-[44px] py-2.5 px-3 rounded-xl font-bold border text-center transition-colors cursor-pointer ${
+                    scheduleMode === 'scheduled'
+                      ? 'bg-sky-600/20 border-sky-500 text-white'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  B. SCHEDULE FOR LATER
                 </button>
               </div>
 
               {scheduleMode === 'scheduled' && (
                 <div className="space-y-3">
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-1">
-                        Date *
+                        Delivery Date *
                       </label>
                       <input
                         type="date"
                         value={scheduledDate}
                         onChange={(e) => setScheduledDate(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-rose-500"
+                        className="w-full min-h-[44px] bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-rose-500"
                       />
                     </div>
                     <div>
                       <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-1">
-                        Time *
+                        Delivery Time *
                       </label>
                       <input
                         type="time"
                         value={scheduledTime}
                         onChange={(e) => setScheduledTime(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-rose-500"
+                        className="w-full min-h-[44px] bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-rose-500"
                       />
                     </div>
                   </div>
@@ -1566,7 +2011,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                     <select
                       value={timezone}
                       onChange={(e) => setTimezone(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:border-rose-500"
+                      className="w-full min-h-[44px] bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:border-rose-500"
                     >
                       {NEWSLETTER_TIMEZONES.map((tz) => (
                         <option key={tz.value} value={tz.value}>
@@ -1583,7 +2028,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                     <select
                       value={recurrence}
                       onChange={(e) => setRecurrence(e.target.value as NewsletterScheduleRecurrence)}
-                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:border-rose-500"
+                      className="w-full min-h-[44px] bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:border-rose-500"
                     >
                       <option value="none">One-time (No recurrence)</option>
                       <option value="daily">Daily Recurring</option>
@@ -1591,40 +2036,183 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                       <option value="monthly">Monthly Recurring</option>
                     </select>
                   </div>
-
-                  {computedScheduledUtc && (
-                    <div
-                      className={`p-3 rounded-xl border text-[11px] font-mono space-y-1 ${
-                        isScheduleInPast
-                          ? 'bg-rose-950/50 border-rose-500/40 text-rose-300'
-                          : 'bg-slate-900/80 border-slate-800 text-slate-300'
-                      }`}
-                    >
-                      <div className="font-bold">
-                        {isScheduleInPast ? 'Selected time is in the past' : 'Scheduled Dispatch Window'}
-                      </div>
-                      <div>{formatScheduledDateTime(computedScheduledUtc, timezone)}</div>
-                      <div className="text-slate-500">UTC: {computedScheduledUtc}</div>
-                    </div>
-                  )}
                 </div>
               )}
 
+              {/* Batch Size & Delivery Interval Options */}
+              <div className="space-y-3 pt-2 border-t border-slate-850">
+                <div>
+                  <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-1.5">
+                    Batch Size
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([
+                      { id: 'all', label: 'All at once' },
+                      { id: '100', label: '100 / batch' },
+                      { id: '200', label: '200 / batch' },
+                      { id: '300', label: '300 / batch' },
+                      { id: '500', label: '500 / batch' },
+                      { id: 'custom', label: 'Custom' },
+                    ] as const).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setBatchSizeMode(opt.id)}
+                        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg font-mono text-[11px] font-bold border transition-colors cursor-pointer ${
+                          batchSizeMode === opt.id
+                            ? 'bg-rose-600 border-rose-500 text-white'
+                            : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  {batchSizeMode === 'custom' && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <span className="text-[11px] text-slate-400 font-mono">Subscribers/batch:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5000}
+                        value={customBatchSize}
+                        onChange={(e) => setCustomBatchSize(e.target.value)}
+                        className="w-28 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono font-bold tabular-nums focus:outline-none focus:border-rose-500"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {batchSizeMode !== 'all' && (
+                  <div className="space-y-2">
+                    <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold">
+                      Batch Interval (Delay Between Batches)
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {([
+                        { id: '0', label: '0 min' },
+                        { id: '5', label: '5 min' },
+                        { id: '10', label: '10 min' },
+                        { id: '15', label: '15 min' },
+                        { id: '30', label: '30 min' },
+                        { id: 'custom', label: 'Custom' },
+                      ] as const).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setBatchIntervalMode(opt.id)}
+                          className={`min-h-[40px] px-2.5 py-1.5 rounded-lg font-mono text-[11px] font-bold border transition-colors cursor-pointer ${
+                            batchIntervalMode === opt.id
+                              ? 'bg-sky-600 border-sky-500 text-white'
+                              : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    {batchIntervalMode === 'custom' && (
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] text-slate-400 font-mono">Minutes between batches:</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1440}
+                          value={customBatchInterval}
+                          onChange={(e) => setCustomBatchInterval(e.target.value)}
+                          className="w-24 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono font-bold tabular-nums focus:outline-none focus:border-sky-500"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-1">
+                    Retry Limit on Transient Failures
+                  </label>
+                  <select
+                    value={maxRetries}
+                    onChange={(e) => setMaxRetries(Number(e.target.value) || 3)}
+                    className="w-full min-h-[40px] bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-rose-500"
+                  >
+                    <option value={1}>1 retry attempt</option>
+                    <option value={2}>2 retry attempts</option>
+                    <option value={3}>3 retry attempts (Recommended)</option>
+                    <option value={4}>4 retry attempts</option>
+                    <option value={5}>5 retry attempts</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Delivery Summary */}
+              <div
+                className={`p-3.5 rounded-xl border space-y-2 ${
+                  isScheduleInPast
+                    ? 'bg-rose-950/50 border-rose-500/40 text-rose-200'
+                    : 'bg-slate-900/90 border-slate-800 text-slate-200'
+                }`}
+              >
+                <div className="font-mono text-[10px] uppercase font-bold tracking-wider text-sky-400">
+                  {isScheduleInPast ? 'Selected Schedule Time Is In The Past' : 'Delivery Summary'}
+                </div>
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] font-mono">
+                  <dt className="text-slate-400">Subject:</dt>
+                  <dd className="text-white font-semibold truncate text-right">{subject.trim() || '(Not set)'}</dd>
+
+                  <dt className="text-slate-400">Total recipients:</dt>
+                  <dd className="text-emerald-300 font-bold tabular-nums text-right">{estimatedRecipients.toLocaleString()}</dd>
+
+                  <dt className="text-slate-400">Selected batch size:</dt>
+                  <dd className="text-white tabular-nums text-right">
+                    {resolvedBatchSize > 0 ? `${resolvedBatchSize} / batch` : 'All at once'}
+                  </dd>
+
+                  <dt className="text-slate-400">Number of batches:</dt>
+                  <dd className="text-white tabular-nums text-right">
+                    {scheduleBatchPlan.totalBatches} {scheduleBatchPlan.totalBatches === 1 ? 'batch' : 'batches'}
+                  </dd>
+
+                  <dt className="text-slate-400">Delivery interval:</dt>
+                  <dd className="text-white tabular-nums text-right">
+                    {resolvedBatchSize > 0 ? `${resolvedBatchInterval} min` : 'Single dispatch'}
+                  </dd>
+
+                  <dt className="text-slate-400">Scheduled start date:</dt>
+                  <dd className="text-white tabular-nums text-right">
+                    {scheduleMode === 'immediate' ? 'Immediate' : scheduledDate || '—'}
+                  </dd>
+
+                  <dt className="text-slate-400">Scheduled start time:</dt>
+                  <dd className="text-white tabular-nums text-right">
+                    {scheduleMode === 'immediate' ? 'Now' : scheduledTime || '—'}
+                  </dd>
+
+                  <dt className="text-slate-400">Time zone:</dt>
+                  <dd className="text-slate-300 text-right truncate">{timezone}</dd>
+                </dl>
+                {scheduleMode === 'scheduled' && computedScheduledUtc && (
+                  <div className="pt-1.5 border-t border-slate-800 text-[10px] font-mono text-slate-400">
+                    Dispatch window: <span className="text-slate-200">{formatScheduledDateTime(computedScheduledUtc, timezone)}</span>
+                  </div>
+                )}
+              </div>
+
               {/* ACTION BUTTONS */}
-              <div className="space-y-2.5 pt-2">
+              <div className="space-y-2.5 pt-1">
                 <button
                   type="button"
                   disabled={isSubmitting}
                   onClick={() => handleSaveOrSchedule(false)}
-                  className="w-full py-3 px-4 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 shadow-sm shadow-rose-600/30"
+                  className="w-full min-h-[48px] py-3 px-4 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 shadow-sm shadow-rose-600/30"
                 >
                   {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CalendarClock className="w-4 h-4" />}
                   <span>
                     {scheduleMode === 'immediate'
                       ? `Send Immediately (${estimatedRecipients})`
                       : editingCampaignId
-                      ? 'Save & Update Schedule'
-                      : 'Schedule Newsletter'}
+                      ? 'CONFIRM NEWSLETTER SCHEDULE (UPDATE)'
+                      : 'CONFIRM NEWSLETTER SCHEDULE'}
                   </span>
                 </button>
 
@@ -1633,7 +2221,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                     type="button"
                     disabled={isSubmitting}
                     onClick={() => handleSaveOrSchedule(true)}
-                    className="py-2.5 px-3 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-slate-200 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    className="min-h-[44px] py-2.5 px-3 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-slate-200 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <Save className="w-3.5 h-3.5 text-amber-400" />
                     <span>Save Draft</span>
@@ -1641,8 +2229,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
                   <button
                     type="button"
-                    onClick={() => handleOpenPreview()}
-                    className="py-2.5 px-3 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-slate-200 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    onClick={() => handleOpenPreview(null)}
+                    className="min-h-[44px] py-2.5 px-3 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-slate-200 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <Eye className="w-3.5 h-3.5 text-sky-400" />
                     <span>Preview</span>
@@ -1655,7 +2243,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                     setTestTargetCampaign(null);
                     setTestModalOpen(true);
                   }}
-                  className="w-full py-2.5 px-3 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-emerald-300 rounded-xl font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                  className="w-full min-h-[44px] py-2.5 px-3 bg-slate-900 hover:bg-slate-850 border border-slate-800 text-emerald-300 rounded-xl font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>Send Test Newsletter</span>
@@ -1746,15 +2334,31 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                     <div className="space-y-1.5 min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-3">
                         <span className={`inline-flex items-center gap-1.5 text-xs font-bold ${statusInfo.colorClass}`}>
-                          <span className={`w-2 h-2 rounded-full ${statusInfo.dotClass}`} />
-                          {statusInfo.label}
+                          {c.status === 'sent' || c.status === 'completed' ? (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          ) : c.status === 'failed' || c.status === 'partially_failed' ? (
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                          ) : c.status === 'sending' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Clock className="w-3.5 h-3.5" />
+                          )}
+                          <span>{statusInfo.label}</span>
                         </span>
                         <span className="text-slate-600">·</span>
                         <span className="text-slate-400 text-[11px] font-mono">
                           {RECURRENCE_LABELS[c.recurrence || 'none']}
                         </span>
+                        {(c.totalBatches || 0) > 1 && (
+                          <>
+                            <span className="text-slate-600">·</span>
+                            <span className="text-sky-300 text-[11px] font-mono tabular-nums font-bold">
+                              Batch {c.currentBatch || 0} of {c.totalBatches} ({c.batchSize}/batch · {c.batchIntervalMinutes ?? 0}m)
+                            </span>
+                          </>
+                        )}
                         <span className="text-slate-600">·</span>
-                        <span className="text-slate-400 text-[11px] font-mono">
+                        <span className="text-slate-400 text-[11px] font-mono tabular-nums">
                           Audience: {c.sendToMode === 'specificEmail' ? 'Specific Emails' : c.category || 'allUpdates'} (
                           {c.stats?.totalSent ? `${c.stats.totalSent} sent` : `~${c.recipientCountEstimate || 0} recipients`})
                         </span>
@@ -1767,7 +2371,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                         Subject: <span className="text-slate-200">{c.subject || '(No subject)'}</span>
                       </p>
 
-                      <div className="flex flex-wrap items-center gap-4 text-[11px] font-mono text-slate-400 pt-1">
+                      <div className="flex flex-wrap items-center gap-4 text-[11px] font-mono text-slate-400 pt-1 tabular-nums">
                         <span className="flex items-center gap-1">
                           <Clock className="w-3.5 h-3.5 text-sky-400" />
                           <span>Delivery: {scheduledText}</span>
@@ -1790,7 +2394,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                         type="button"
                         disabled={busy || c.status === 'sending'}
                         onClick={() => loadCampaignIntoComposer(c)}
-                        className="px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                        className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
                         title="Edit newsletter"
                       >
                         <Edit3 className="w-3.5 h-3.5 text-sky-400" />
@@ -1801,7 +2405,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                         type="button"
                         disabled={busy || c.status === 'sending'}
                         onClick={() => openRescheduleModal(c)}
-                        className="px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                        className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
                         title="Reschedule delivery time"
                       >
                         <Calendar className="w-3.5 h-3.5 text-amber-400" />
@@ -1813,7 +2417,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'pause')}
-                          className="px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-amber-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-amber-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
                           title="Pause campaign"
                         >
                           <Pause className="w-3.5 h-3.5" />
@@ -1826,11 +2430,24 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'resume')}
-                          className="px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-emerald-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-emerald-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
                           title="Resume campaign"
                         >
                           <Play className="w-3.5 h-3.5" />
                           <span>Resume</span>
+                        </button>
+                      )}
+
+                      {((c.stats?.failed || 0) > 0 || c.status === 'failed' || c.status === 'partially_failed') && (
+                        <button
+                          type="button"
+                          disabled={busy || c.status === 'sending'}
+                          onClick={() => handleCampaignAction(c, 'retry-failed')}
+                          className="min-h-[40px] px-2.5 py-2 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          title="Resend only to failed recipients"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Resend Failed Only</span>
                         </button>
                       )}
 
@@ -1839,7 +2456,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'cancel')}
-                          className="px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
                           title="Cancel scheduled send"
                         >
                           <XCircle className="w-3.5 h-3.5 text-rose-400" />
@@ -1852,7 +2469,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'send-now')}
-                          className="px-2.5 py-2 bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          className="min-h-[40px] px-2.5 py-2 bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
                           title="Send campaign right now"
                         >
                           <Send className="w-3.5 h-3.5" />
@@ -1864,7 +2481,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                         type="button"
                         disabled={busy}
                         onClick={() => handleCampaignAction(c, 'duplicate')}
-                        className="p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer disabled:opacity-40"
+                        className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer disabled:opacity-40 flex items-center justify-center"
                         title="Duplicate newsletter"
                       >
                         <Copy className="w-3.5 h-3.5" />
@@ -1873,7 +2490,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                       <button
                         type="button"
                         onClick={() => handleOpenPreview(c)}
-                        className="p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer"
+                        className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer flex items-center justify-center"
                         title="Preview rendered email"
                       >
                         <Eye className="w-3.5 h-3.5 text-sky-400" />
@@ -1885,7 +2502,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           setTestTargetCampaign(c);
                           setTestModalOpen(true);
                         }}
-                        className="p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-emerald-300 rounded-xl cursor-pointer"
+                        className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-emerald-300 rounded-xl cursor-pointer flex items-center justify-center"
                         title="Send test email"
                       >
                         <Mail className="w-3.5 h-3.5" />
@@ -1894,7 +2511,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                       <button
                         type="button"
                         onClick={() => setHistoryCampaign(c)}
-                        className="p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer"
+                        className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer flex items-center justify-center"
                         title="View delivery logs & run history"
                       >
                         <History className="w-3.5 h-3.5" />
@@ -1905,7 +2522,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'delete')}
-                          className="px-2.5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold cursor-pointer"
+                          className="min-h-[40px] px-2.5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold cursor-pointer"
                         >
                           Confirm Delete
                         </button>
@@ -1914,7 +2531,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => setConfirmDeleteId(c.id)}
-                          className="p-2 bg-slate-950 hover:bg-rose-950 border border-slate-800 hover:border-rose-500/40 text-slate-400 hover:text-rose-400 rounded-xl cursor-pointer"
+                          className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-rose-950 border border-slate-800 hover:border-rose-500/40 text-slate-400 hover:text-rose-400 rounded-xl cursor-pointer flex items-center justify-center"
                           title="Delete newsletter"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -2124,7 +2741,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
       )}
 
       {/* =====================================================================
-          MODAL 1: EMAIL PREVIEW MODAL (DESKTOP / MOBILE)
+          MODAL 1: EMAIL PREVIEW MODAL (LIGHT / DARK + DESKTOP / MOBILE)
           ===================================================================== */}
       {previewModalOpen && (
         <div
@@ -2138,13 +2755,35 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
               <div>
                 <h4 className="text-white font-display font-bold text-sm">Newsletter Preview: {previewTitle}</h4>
-                <p className="text-[11px] text-slate-400 font-mono">Exact HTML email rendering sent to subscribers</p>
+                <p className="text-[11px] text-slate-400 font-mono">
+                  High-contrast HTML email preview (16px body, 1.7 line height)
+                </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleOpenPreview(previewSourceCampaign, 'light')}
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                    previewTheme === 'light' ? 'bg-amber-500 text-slate-950' : 'bg-slate-950 text-slate-300 border border-slate-800'
+                  }`}
+                >
+                  <Sun className="w-3.5 h-3.5" />
+                  <span>Light Background</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenPreview(previewSourceCampaign, 'dark')}
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                    previewTheme === 'dark' ? 'bg-sky-600 text-white' : 'bg-slate-950 text-slate-300 border border-slate-800'
+                  }`}
+                >
+                  <Moon className="w-3.5 h-3.5" />
+                  <span>Dark Background</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setPreviewDevice('desktop')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
                     previewDevice === 'desktop' ? 'bg-rose-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800'
                   }`}
                 >
@@ -2154,7 +2793,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                 <button
                   type="button"
                   onClick={() => setPreviewDevice('mobile')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                  className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
                     previewDevice === 'mobile' ? 'bg-rose-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800'
                   }`}
                 >
@@ -2164,14 +2803,18 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                 <button
                   type="button"
                   onClick={() => setPreviewModalOpen(false)}
-                  className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer"
+                  className="min-h-[40px] min-w-[40px] p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer flex items-center justify-center"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
-            <div className="flex-1 overflow-auto bg-slate-950 rounded-xl p-4 flex justify-center">
+            <div
+              className={`flex-1 overflow-auto rounded-xl p-4 flex justify-center ${
+                previewTheme === 'dark' ? 'bg-slate-950' : 'bg-slate-200'
+              }`}
+            >
               {isLoadingPreview ? (
                 <div className="py-20 text-slate-400 text-xs flex items-center gap-2">
                   <Loader2 className="w-5 h-5 animate-spin text-rose-400" />
@@ -2181,7 +2824,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                 <iframe
                   title="Newsletter Email Preview"
                   srcDoc={previewHtml}
-                  className={`bg-white rounded-xl border border-slate-700 transition-all ${
+                  className={`rounded-xl border transition-all ${
+                    previewTheme === 'dark' ? 'bg-slate-950 border-slate-700' : 'bg-white border-slate-300'
+                  } ${
                     previewDevice === 'mobile' ? 'w-[375px] h-[640px]' : 'w-full max-w-[660px] h-[640px]'
                   }`}
                 />
@@ -2367,16 +3012,37 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
             onClick={(e) => e.stopPropagation()}
             className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 space-y-4 shadow-2xl max-h-[85vh] overflow-y-auto text-xs"
           >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <div>
                 <h4 className="text-white font-display font-bold text-sm">
-                  Delivery History — {historyCampaign.title || historyCampaign.subject}
+                  Delivery History &amp; Failed Reports — {historyCampaign.title || historyCampaign.subject}
                 </h4>
                 <p className="text-slate-400 font-mono text-[11px] mt-0.5">Campaign ID: {historyCampaign.id}</p>
               </div>
-              <button type="button" onClick={() => setHistoryCampaign(null)} className="text-slate-400 hover:text-white p-1">
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {((historyCampaign.stats?.failed || 0) > 0 || historyCampaign.status === 'failed' || historyCampaign.status === 'partially_failed') && (
+                  <button
+                    type="button"
+                    disabled={actionBusyId === historyCampaign.id}
+                    onClick={() => handleCampaignAction(historyCampaign, 'retry-failed')}
+                    className="px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Resend Failed Only</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleExportHistoryCsv(historyCampaign)}
+                  className="px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Export CSV Report</span>
+                </button>
+                <button type="button" onClick={() => setHistoryCampaign(null)} className="text-slate-400 hover:text-white p-1">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             {(!historyCampaign.history || historyCampaign.history.length === 0) ? (
@@ -2386,10 +3052,12 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
             ) : (
               <div className="space-y-2.5">
                 {historyCampaign.history.map((run) => (
-                  <div key={run.runId} className="p-3.5 bg-slate-950 border border-slate-800 rounded-xl space-y-1 font-mono">
+                  <div key={run.runId} className="p-3.5 bg-slate-950 border border-slate-800 rounded-xl space-y-1 font-mono tabular-nums">
                     <div className="flex items-center justify-between text-white font-bold">
                       <span>Run {run.runId}</span>
-                      <span className="uppercase text-[11px] text-sky-400">{run.status}</span>
+                      <span className={`uppercase text-[11px] ${run.failedCount > 0 ? 'text-amber-300' : 'text-sky-400'}`}>
+                        {run.status}
+                      </span>
                     </div>
                     <div className="text-slate-400 text-[11px]">
                       Executed: {new Date(run.executedAt).toLocaleString()} · Broadcast: {run.broadcastId}
