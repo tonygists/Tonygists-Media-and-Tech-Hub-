@@ -46,12 +46,27 @@ const SandboxedEmbedIframe: React.FC<{
   <script>
     (function() {
       try {
-        window.scrollTo = function() {};
-        window.scrollBy = function() {};
-        window.scroll = function() {};
+        var noop = function() {};
+        window.scrollTo = noop;
+        window.scrollBy = noop;
+        window.scroll = noop;
         if (window.Element && Element.prototype.scrollIntoView) {
-          Element.prototype.scrollIntoView = function() {};
+          Element.prototype.scrollIntoView = noop;
         }
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.scrollTo = noop;
+            window.parent.scrollBy = noop;
+            window.parent.scroll = noop;
+          }
+        } catch(pe) {}
+        try {
+          if (window.top && window.top !== window) {
+            window.top.scrollTo = noop;
+            window.top.scrollBy = noop;
+            window.top.scroll = noop;
+          }
+        } catch(te) {}
       } catch(e) {}
     })();
   </script>`;
@@ -60,12 +75,27 @@ const SandboxedEmbedIframe: React.FC<{
   <script>
     (function() {
       try {
-        window.scrollTo = function() {};
-        window.scrollBy = function() {};
-        window.scroll = function() {};
+        var noop = function() {};
+        window.scrollTo = noop;
+        window.scrollBy = noop;
+        window.scroll = noop;
         if (window.Element && Element.prototype.scrollIntoView) {
-          Element.prototype.scrollIntoView = function() {};
+          Element.prototype.scrollIntoView = noop;
         }
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.scrollTo = noop;
+            window.parent.scrollBy = noop;
+            window.parent.scroll = noop;
+          }
+        } catch(pe) {}
+        try {
+          if (window.top && window.top !== window) {
+            window.top.scrollTo = noop;
+            window.top.scrollBy = noop;
+            window.top.scroll = noop;
+          }
+        } catch(te) {}
       } catch(e) {}
       function notifyHeight() {
         try {

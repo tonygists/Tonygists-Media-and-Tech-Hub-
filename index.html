@@ -96,6 +96,23 @@
     }
     </script>
     <script>
+      (function() {
+        if ('scrollRestoration' in history) {
+          try {
+            history.scrollRestoration = 'manual';
+          } catch(e) {}
+        }
+        try {
+          document.documentElement.classList.add('no-smooth-scroll');
+          window.addEventListener('load', function() {
+            setTimeout(function() {
+              document.documentElement.classList.remove('no-smooth-scroll');
+            }, 1500);
+          });
+        } catch(e) {}
+      })();
+    </script>
+    <script>
       if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost')) {
         window.addEventListener('load', function() {
           navigator.serviceWorker.register('/sw.js').then(function(reg) {

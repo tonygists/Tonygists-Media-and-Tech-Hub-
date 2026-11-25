@@ -6,7 +6,77 @@ import './index.css';
 
 // Suppress unhandled Google AdSense TagError or cross-origin Script error exceptions in development or sandbox
 if (typeof window !== 'undefined') {
-  // Wrap window.adsbygoogle.push to catch internal AdSense exceptions
+  // 1. Anti-Auto-Scroll Shield: Prevent scripts, timers, ad embeds, or scroll restoration from forcing unwanted page movement
+  (function() {
+    try {
+      if ('scrollRestoration' in history) {
+        history.scrollRestoration = 'manual';
+      }
+    } catch {}
+
+    let lastUserGestureTime = 0;
+    const markUserGesture = () => {
+      lastUserGestureTime = Date.now();
+    };
+
+    ['pointerdown', 'mousedown', 'touchstart', 'touchmove', 'wheel', 'keydown'].forEach(evt => {
+      window.addEventListener(evt, markUserGesture, { passive: true, capture: true });
+    });
+
+    const isUserInitiated = () => (Date.now() - lastUserGestureTime) < 1500;
+
+    const nativeScrollTo = window.scrollTo.bind(window);
+    const nativeScrollBy = window.scrollBy.bind(window);
+    const nativeScrollIntoView = Element.prototype.scrollIntoView;
+
+    window.scrollTo = function(...args: any[]) {
+      try {
+        let top = 0;
+        if (typeof args[0] === 'object' && args[0] !== null) {
+          top = args[0].top ?? 0;
+        } else if (args.length >= 2) {
+          top = args[1] ?? 0;
+        }
+        // Always allow returning to top (top === 0)
+        if (top === 0) {
+          return nativeScrollTo.apply(window, args as any);
+        }
+        // Allow programmatic scroll down ONLY if recently initiated by legitimate user gesture
+        if (isUserInitiated()) {
+          return nativeScrollTo.apply(window, args as any);
+        }
+        // Block background/timer/script-forced scroll
+      } catch {
+        return nativeScrollTo.apply(window, args as any);
+      }
+    };
+
+    window.scroll = window.scrollTo;
+
+    window.scrollBy = function(...args: any[]) {
+      try {
+        if (isUserInitiated()) {
+          return nativeScrollBy.apply(window, args as any);
+        }
+      } catch {
+        return nativeScrollBy.apply(window, args as any);
+      }
+    };
+
+    Element.prototype.scrollIntoView = function(...args: any[]) {
+      try {
+        // If called within legitimate user gesture (e.g. click table of contents), allow
+        if (isUserInitiated()) {
+          return nativeScrollIntoView.apply(this, args);
+        }
+        // Block automatic unprovoked scrollIntoView from background widgets
+      } catch {
+        return nativeScrollIntoView.apply(this, args);
+      }
+    };
+  })();
+
+  // 2. Wrap window.adsbygoogle.push to catch internal AdSense exceptions
   (function() {
     let originalAdsbygoogle = (window as any).adsbygoogle || [];
     

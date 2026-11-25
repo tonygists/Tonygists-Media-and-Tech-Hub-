@@ -6,12 +6,13 @@ import {
   Smartphone, Bot, Zap, ShieldCheck, RefreshCw, Star, Video, Plus, MessageSquare,
   Heart, CreditCard, Globe, Briefcase, Copyright, FileCheck, BadgeCheck, Info, Lock
 } from 'lucide-react';
-import { BlogPost, AdPlacement, DownloadItem, SiteSettings, Comment, SitePage } from '../../types';
+import { BlogPost, AdPlacement, DownloadItem, SiteSettings, Comment, SitePage, SidebarSettings } from '../../types';
 import { 
   fetchBlogPosts, fetchAds, subscribeToNewsletter, fetchDownloads, incrementDownloadCount,
   subscribeToBlogPosts, subscribeToAds, subscribeToDownloads, subscribeToComments, getPostCommentsCount, parseToMs,
   subscribeToSitePages, fetchSitePages,
-  formatCommentCount, formatExactCommentCount, extractEmailsFromText
+  formatCommentCount, formatExactCommentCount, extractEmailsFromText,
+  fetchSidebarSettings, DEFAULT_SIDEBAR_SETTINGS
 } from '../../lib/db';
 import { BulkSubscriberModal } from '../common/BulkSubscriberModal';
 import { FALLBACK_POSTS, AD_SLOTS_FALLBACK } from '../../data/mockData';
@@ -108,6 +109,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [subscribeError, setSubscribeError] = useState('');
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
   const [bulkModalInitialText, setBulkModalInitialText] = useState('');
+  const [sidebarSettings, setSidebarSettings] = useState<SidebarSettings>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const local = localStorage.getItem('tonygists_sidebar_settings');
+        if (local) return { ...DEFAULT_SIDEBAR_SETTINGS, ...JSON.parse(local) };
+      }
+    } catch {}
+    return DEFAULT_SIDEBAR_SETTINGS;
+  });
+
+  useEffect(() => {
+    fetchSidebarSettings().then(setSidebarSettings).catch(() => {});
+    const onSettingsUpdate = (e: any) => {
+      if (e.detail) setSidebarSettings(e.detail);
+    };
+    window.addEventListener('tonygists:sidebar-settings-updated', onSettingsUpdate);
+    return () => window.removeEventListener('tonygists:sidebar-settings-updated', onSettingsUpdate);
+  }, []);
 
   const copySectionUrl = (sectionId: string) => {
     const url = `${window.location.origin}/#${sectionId}`;
@@ -1396,9 +1415,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
 
           {/* Responsive 12-column layout with Right Sidebar */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
             {/* Left/Main Column: 6 Newest Editorial Posts (8 cols) */}
-            <div className="lg:col-span-8">
+            <div className={`lg:col-span-8 ${sidebarSettings.mobilePlacement === 'top' ? 'order-2 lg:order-1' : 'order-1 lg:order-1'}`}>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                 {editorialPosts.slice(0, 6).map((post) => {
                   const targetSlug = post.slug || post.id;
@@ -1517,7 +1536,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
 
             {/* Right Column: Global Blogger Sidebar (4 cols on desktop, stacks below on mobile) */}
-            <div className="lg:col-span-4 w-full">
+            <div className={`lg:col-span-4 w-full self-start lg:sticky lg:top-24 ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
               <GlobalSidebar 
                 pageType="home"
                 onNavigate={setTab}

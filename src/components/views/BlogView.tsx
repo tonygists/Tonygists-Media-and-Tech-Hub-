@@ -6,11 +6,12 @@ import {
   Rss, FolderTree, Volume2, ArrowRight, Clock, BookOpen, ChevronRight,
   AlertCircle, ExternalLink, CheckCircle
 } from 'lucide-react';
-import { BlogPost, Comment, AdPlacement, SiteSettings } from '../../types';
+import { BlogPost, Comment, AdPlacement, SiteSettings, SidebarSettings } from '../../types';
 import { 
   fetchBlogPosts, fetchSingleBlogPost, fetchComments, createComment, incrementPostViews,
   subscribeToBlogPosts, subscribeToComments, subscribeToAds, getPostComments, getPostCommentsCount, parseToMs,
-  formatCommentCount, formatExactCommentCount, isPostDeleted
+  formatCommentCount, formatExactCommentCount, isPostDeleted,
+  fetchSidebarSettings, DEFAULT_SIDEBAR_SETTINGS
 } from '../../lib/db';
 import { User as FirebaseUser } from 'firebase/auth';
 import { FALLBACK_POSTS } from '../../data/mockData';
@@ -77,6 +78,24 @@ export const BlogView: React.FC<BlogViewProps> = ({
   const [posts, setPosts] = useState<BlogPost[]>([]);
   const [currentPost, setCurrentPost] = useState<BlogPost | null>(null);
   const [allComments, setAllComments] = useState<Comment[]>([]);
+  const [sidebarSettings, setSidebarSettings] = useState<SidebarSettings>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const local = localStorage.getItem('tonygists_sidebar_settings');
+        if (local) return { ...DEFAULT_SIDEBAR_SETTINGS, ...JSON.parse(local) };
+      }
+    } catch {}
+    return DEFAULT_SIDEBAR_SETTINGS;
+  });
+
+  useEffect(() => {
+    fetchSidebarSettings().then(setSidebarSettings).catch(() => {});
+    const onSettingsUpdate = (e: any) => {
+      if (e.detail) setSidebarSettings(e.detail);
+    };
+    window.addEventListener('tonygists:sidebar-settings-updated', onSettingsUpdate);
+    return () => window.removeEventListener('tonygists:sidebar-settings-updated', onSettingsUpdate);
+  }, []);
 
   // Dynamically computed genuine reader comments for the currently active post
   const postComments = useMemo(() => {

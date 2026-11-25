@@ -155,10 +155,14 @@ export const LiveChatWidget: React.FC<LiveChatWidgetProps> = ({ isDarkMode, user
     }
   }, [isIntroduced, sessionId, messages.length, isOpen, name, email, user]);
 
-  // C. Auto-scroll chat body
+  const chatBodyRef = useRef<HTMLDivElement>(null);
+
+  // C. Auto-scroll chat body internally (only when chat window is active, never scroll main window)
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isAiTyping]);
+    if (isOpen && chatBodyRef.current) {
+      chatBodyRef.current.scrollTop = chatBodyRef.current.scrollHeight;
+    }
+  }, [messages, isAiTyping, isOpen]);
 
   // D. Handlers
   const handleIntroduceSubmit = async (e: React.FormEvent) => {
@@ -456,7 +460,7 @@ export const LiveChatWidget: React.FC<LiveChatWidgetProps> = ({ isDarkMode, user
                 </div>
 
                 {/* Conversation area list */}
-                <div className="flex-1 overflow-y-auto p-4 space-y-4 text-left">
+                <div ref={chatBodyRef} className="flex-1 overflow-y-auto p-4 space-y-4 text-left">
                   {messages.map((msg, idx) => {
                     const isUser = msg.sender === 'user';
                     return (

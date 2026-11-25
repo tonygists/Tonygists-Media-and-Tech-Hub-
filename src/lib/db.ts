@@ -7518,19 +7518,45 @@ export async function reorderSidebarWidgets(orderedIds: string[]): Promise<void>
 
 export async function fetchSidebarSettings(): Promise<SidebarSettings> {
   try {
+    let fallback = DEFAULT_SIDEBAR_SETTINGS;
+    if (typeof window !== 'undefined') {
+      try {
+        const local = localStorage.getItem('tonygists_sidebar_settings');
+        if (local) fallback = { ...DEFAULT_SIDEBAR_SETTINGS, ...JSON.parse(local) };
+      } catch {}
+    }
     const docRef = doc(db, 'site_settings', 'sidebar_config');
     const snap = await getDoc(docRef);
     if (snap.exists()) {
-      return { ...DEFAULT_SIDEBAR_SETTINGS, ...(snap.data() as SidebarSettings) };
+      const merged = { ...DEFAULT_SIDEBAR_SETTINGS, ...(snap.data() as SidebarSettings) };
+      if (typeof window !== 'undefined') {
+        try { localStorage.setItem('tonygists_sidebar_settings', JSON.stringify(merged)); } catch {}
+      }
+      return merged;
     }
-    return DEFAULT_SIDEBAR_SETTINGS;
+    return fallback;
   } catch (err) {
     console.warn("Could not fetch sidebar settings, using default:", err);
+    if (typeof window !== 'undefined') {
+      try {
+        const local = localStorage.getItem('tonygists_sidebar_settings');
+        if (local) return { ...DEFAULT_SIDEBAR_SETTINGS, ...JSON.parse(local) };
+      } catch {}
+    }
     return DEFAULT_SIDEBAR_SETTINGS;
   }
 }
 
 export async function saveSidebarSettings(settings: Partial<SidebarSettings>): Promise<void> {
+  if (typeof window !== 'undefined') {
+    try {
+      const local = localStorage.getItem('tonygists_sidebar_settings');
+      const current = local ? JSON.parse(local) : DEFAULT_SIDEBAR_SETTINGS;
+      const merged = { ...current, ...settings };
+      localStorage.setItem('tonygists_sidebar_settings', JSON.stringify(merged));
+      window.dispatchEvent(new CustomEvent('tonygists:sidebar-settings-updated', { detail: merged }));
+    } catch {}
+  }
   try {
     const docRef = doc(db, 'site_settings', 'sidebar_config');
     await setDoc(docRef, settings, { merge: true });

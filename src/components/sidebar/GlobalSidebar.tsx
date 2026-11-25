@@ -51,7 +51,15 @@ export const GlobalSidebar: React.FC<GlobalSidebarProps> = ({
   customWidgets
 }) => {
   const [widgets, setWidgets] = useState<SidebarWidget[]>(customWidgets || []);
-  const [settings, setSettings] = useState<SidebarSettings>(DEFAULT_SIDEBAR_SETTINGS);
+  const [settings, setSettings] = useState<SidebarSettings>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const local = localStorage.getItem('tonygists_sidebar_settings');
+        if (local) return { ...DEFAULT_SIDEBAR_SETTINGS, ...JSON.parse(local) };
+      }
+    } catch {}
+    return DEFAULT_SIDEBAR_SETTINGS;
+  });
   const [adsEnabled, setAdsEnabled] = useState(false);
   const [posts, setPosts] = useState<BlogPost[]>([]);
   const [newsletterEmail, setNewsletterEmail] = useState('');
@@ -73,8 +81,14 @@ export const GlobalSidebar: React.FC<GlobalSidebarProps> = ({
     fetchSidebarSettings().then(setSettings).catch(() => {});
     fetchSiteSettings().then((s) => setAdsEnabled(Boolean(s?.adsEnabled))).catch(() => {});
 
+    const handleSettingsUpdate = (e: any) => {
+      if (e.detail) setSettings(e.detail);
+    };
+    window.addEventListener('tonygists:sidebar-settings-updated', handleSettingsUpdate);
+
     return () => {
       unsubWidgets();
+      window.removeEventListener('tonygists:sidebar-settings-updated', handleSettingsUpdate);
     };
   }, [customWidgets]);
 
@@ -240,7 +254,7 @@ export const GlobalSidebar: React.FC<GlobalSidebarProps> = ({
   return (
     <aside 
       className={`tg-global-sidebar w-full flex flex-col space-y-6 text-left transition-all ${
-        isSticky ? 'lg:sticky lg:top-24' : ''
+        isSticky ? 'lg:sticky lg:top-24 lg:max-h-[calc(100vh-6.5rem)] lg:overflow-y-auto scrollbar-thin' : ''
       } ${className}`}
       aria-label="Sidebar Gadgets"
     >

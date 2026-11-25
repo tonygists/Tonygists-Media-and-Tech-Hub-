@@ -98,9 +98,13 @@ export const LiveChatAdminSection: React.FC<{ isDarkMode: boolean }> = ({ isDark
     loadAiAcademyData();
   }, []);
 
-  // D. Scroll active chat console
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+
+  // D. Scroll active chat console internally without scrolling window
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (messagesContainerRef.current) {
+      messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+    }
   }, [currentMessages]);
 
   // E. Direct Handlers
@@ -276,7 +280,7 @@ export const LiveChatAdminSection: React.FC<{ isDarkMode: boolean }> = ({ isDark
               </div>
 
               {/* Message scroll log */}
-              <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
+              <div ref={messagesContainerRef} className="flex-1 overflow-y-auto p-4 space-y-3.5">
                 {currentMessages.map((msg, index) => {
                   const isUser = msg.sender === 'user';
                   const isAi = msg.sender === 'ai';
