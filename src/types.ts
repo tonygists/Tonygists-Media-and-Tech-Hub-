@@ -1604,6 +1604,10 @@ export interface NewsletterBatch {
   bannerUrl?: string | null;
   buttonLabel?: string | null;
   buttonUrl?: string | null;
+  emailImages?: any[];
+  attachments?: any[];
+  imageDeliveryMethod?: 'embed' | 'attach' | 'both' | string;
+  imagePosition?: 'top' | 'middle' | 'bottom' | string;
 }
 
 export interface NewsletterBatchJobProgress {

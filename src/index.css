@@ -29,7 +29,7 @@
 }
 
 html {
-  scroll-behavior: auto !important;
+  scroll-behavior: smooth;
   font-family: var(--font-sans);
 }
 
@@ -262,6 +262,3 @@ html.dark .prose blockquote, .dark .prose blockquote {
 
 
 
-
-/* Disable smooth/animated automatic scrolling on the page and within embedded gadgets. */
-html, body, *, *::before, *::after { scroll-behavior: auto !important; }

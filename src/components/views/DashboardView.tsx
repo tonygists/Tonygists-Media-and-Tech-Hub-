@@ -8,7 +8,7 @@ import {
   Facebook, Instagram, Twitter, Linkedin, Youtube, Share2, Search, Smartphone,
   RotateCcw, Terminal, ChevronDown, ChevronUp, Loader2, StopCircle, Clock,
   HeartHandshake, Heart, CheckCircle2, CheckSquare, Square, MinusSquare, FileEdit, UserCheck, Layout, Monitor,
-  Database, FolderKanban, Bot, Reply, ShieldAlert, Wand2, CalendarClock
+  Database, FolderKanban, Bot, Reply, ShieldAlert, Wand2, CalendarClock, Sun, Moon
 } from 'lucide-react';
 import { User as FirebaseUser } from 'firebase/auth';
 import { CommunityGuidelineSection } from '../../types';
@@ -60,6 +60,15 @@ import {
   getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBatchHistory as fetchBroadcastHistory, fetchNewsletterBatchDetail as fetchBroadcastById
 } from '../../lib/db';
 import { parseSpecificEmailList } from '../../lib/newsletterHelpers';
+import {
+  NewsletterEmailImageItem,
+  validateNewsletterImageFile,
+  uploadNewsletterImageAsset,
+  normalizePersistedEmailImages,
+  serializeEmailImagesForPayload,
+  removeEmailImageReferencesFromHtml,
+  formatNewsletterImageSize,
+} from '../../lib/newsletterImageHelper';
 import { getSafeGalleryImageUrl, handleImageErrorFallback, compressImageFile } from '../../lib/imageFallback';
 import { parseBloggerXML, BloggerImportResult } from '../../lib/bloggerImporter';
 import JSZip from 'jszip';
@@ -1343,7 +1352,18 @@ const AdminDashboard: React.FC<{
   const [newsletterBannerUrl, setNewsletterBannerUrl] = useState('');
   const [newsletterButtonLabel, setNewsletterButtonLabel] = useState('');
   const [newsletterButtonUrl, setNewsletterButtonUrl] = useState('');
-  const [emailImages, setEmailImages] = useState<Array<{ id: string; url: string; filename: string; size?: string; r2Key?: string; mimeType?: string }>>([]);
+  const [emailImages, setEmailImages] = useState<NewsletterEmailImageItem[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const saved = window.localStorage.getItem('tonygists_newsletter_composer_images');
+      if (!saved) return [];
+      return normalizePersistedEmailImages(JSON.parse(saved));
+    } catch {
+      return [];
+    }
+  });
+  const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
+  const [imageRefreshNonce, setImageRefreshNonce] = useState<Record<string, number>>({});
   const [imageDeliveryMethod, setImageDeliveryMethod] = useState<'embed' | 'attach' | 'both'>('embed');
   const [imagePosition, setImagePosition] = useState<'top' | 'middle' | 'bottom'>('top');
   const [isUploadingEmailImage, setIsUploadingEmailImage] = useState(false);
@@ -1363,6 +1383,7 @@ const AdminDashboard: React.FC<{
   const [isSendingTestEmail, setIsSendingTestEmail] = useState(false);
     const [isEmailPreviewOpen, setIsEmailPreviewOpen] = useState(false);
   const [previewDeviceMode, setPreviewDeviceMode] = useState<'desktop' | 'mobile'>('desktop');
+  const [previewThemeMode, setPreviewThemeMode] = useState<'light' | 'dark'>('light');
   const [previewHtml, setPreviewHtml] = useState('');
   const [isLoadingPreviewHtml, setIsLoadingPreviewHtml] = useState(false);
   const [copiedSubscriberEmail, setCopiedSubscriberEmail] = useState<string | null>(null);
@@ -1661,145 +1682,227 @@ const AdminDashboard: React.FC<{
     }
   };
 
-  const uploadImageAssetToR2 = async (file: File): Promise<{ url: string; r2Key?: string; mimeType?: string } | null> => {
-    const base64Content = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('Failed to read image file.'));
-      reader.readAsDataURL(file);
-    });
-
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
     try {
-      const headers = await getAdminAuthHeaders(true, user?.email);
-      const res = await fetchApiWithWorkerFallback('/api/upload', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          name: file.name,
-          type: file.type,
-          folder: 'uploads',
-          content: base64Content
-        })
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.url) {
-          const rawUrl = String(data.url);
-          const finalUrl = rawUrl.startsWith('/')
-            ? `https://tonygists-media-tech-hub.tonygiststv.workers.dev${rawUrl}`
-            : rawUrl;
-          return {
-            url: finalUrl,
-            r2Key: data.r2Key,
-            mimeType: data.mimeType || file.type
-          };
-        }
+      const serializable = serializeEmailImagesForPayload(emailImages);
+      if (serializable.length > 0) {
+        window.localStorage.setItem('tonygists_newsletter_composer_images', JSON.stringify(serializable));
+      } else {
+        window.localStorage.removeItem('tonygists_newsletter_composer_images');
       }
-    } catch (uploadErr) {
-      console.warn('[Newsletter Image Upload] R2 upload fallback to inline base64:', uploadErr);
-    }
+    } catch {}
+  }, [emailImages]);
 
-    return {
-      url: base64Content,
-      mimeType: file.type
-    };
+  const validateEmailImagesReady = (): string | null => {
+    if (emailImages.some((img) => img.status === 'uploading')) {
+      return 'Please wait for all selected images to finish uploading before continuing.';
+    }
+    if (emailImages.some((img) => img.status === 'failed') || Object.values(brokenImageIds).some(Boolean)) {
+      return 'One or more email images failed to upload or load. Please click Retry or remove the failed image(s).';
+    }
+    return null;
+  };
+
+  const uploadSingleEmailImageItem = async (id: string, file: File) => {
+    try {
+      const uploaded = await uploadNewsletterImageAsset(file);
+      setBrokenImageIds((prev) => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setEmailImages((prev) =>
+        prev.map((img) =>
+          img.id === id
+            ? {
+                ...img,
+                url: uploaded.url,
+                publicUrl: uploaded.url,
+                relativeUrl: uploaded.relativeUrl,
+                r2Key: uploaded.r2Key,
+                mimeType: uploaded.mimeType,
+                status: 'uploaded',
+                error: undefined,
+              }
+            : img
+        )
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Image upload failed. Click Retry to try again.';
+      setEmailImages((prev) =>
+        prev.map((img) =>
+          img.id === id
+            ? {
+                ...img,
+                status: 'failed',
+                error: msg,
+              }
+            : img
+        )
+      );
+      setNewsletterErrorMsg(msg);
+    }
   };
 
   const handleEmailImageFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'];
-    setIsUploadingEmailImage(true);
+    setNewsletterErrorMsg('');
+    const queuedUploads: Array<{ id: string; file: File }> = [];
+    const newItems: NewsletterEmailImageItem[] = [];
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
-      if (!validTypes.includes(file.type.toLowerCase()) && !file.type.startsWith('image/')) {
-        alert(`"${file.name}" is not a valid image format. Allowed: JPG, PNG, WEBP, GIF.`);
+      const validation = validateNewsletterImageFile(file);
+      if (!validation.valid) {
+        setNewsletterErrorMsg(validation.error || `Unsupported image "${file.name}".`);
         continue;
       }
 
-      if (file.size > 10 * 1024 * 1024) {
-        alert(`Image "${file.name}" exceeds 10MB limit.`);
-        continue;
-      }
-
-      const calculatedSize = file.size > 1048576 
-        ? (file.size / 1048576).toFixed(1) + " MB" 
-        : (file.size / 1024).toFixed(1) + " KB";
-
-      try {
-        const uploaded = await uploadImageAssetToR2(file);
-        if (uploaded && uploaded.url) {
-          const newImg = {
-            id: `img_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-            url: uploaded.url,
-            filename: file.name,
-            size: calculatedSize,
-            r2Key: uploaded.r2Key,
-            mimeType: uploaded.mimeType || file.type
-          };
-          setEmailImages(prev => [...prev, newImg]);
-        }
-      } catch (err) {
-        console.error("Error uploading recipient email image:", err);
-      }
+      const id = `img_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 7)}`;
+      const localPreviewUrl = URL.createObjectURL(file);
+      newItems.push({
+        id,
+        url: localPreviewUrl,
+        localPreviewUrl,
+        filename: file.name,
+        size: formatNewsletterImageSize(file.size),
+        mimeType: validation.mimeType,
+        status: 'uploading',
+        _retryFile: file,
+      });
+      queuedUploads.push({ id, file });
     }
-    setIsUploadingEmailImage(false);
+
     if (e.target) e.target.value = '';
+    if (queuedUploads.length === 0) return;
+
+    setEmailImages((prev) => [...prev, ...newItems]);
+    setIsUploadingEmailImage(true);
+    try {
+      for (const job of queuedUploads) {
+        await uploadSingleEmailImageItem(job.id, job.file);
+      }
+    } finally {
+      setIsUploadingEmailImage(false);
+    }
+  };
+
+  const handleRetryEmailImage = async (id: string) => {
+    const target = emailImages.find((img) => img.id === id);
+    if (!target || target.status === 'uploading') return;
+
+    setNewsletterErrorMsg('');
+    setBrokenImageIds((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+
+    if (target._retryFile) {
+      setEmailImages((prev) =>
+        prev.map((img) => (img.id === id ? { ...img, status: 'uploading', error: undefined } : img))
+      );
+      setIsUploadingEmailImage(true);
+      try {
+        await uploadSingleEmailImageItem(id, target._retryFile);
+      } finally {
+        setIsUploadingEmailImage(false);
+      }
+      return;
+    }
+
+    if (target.url && !target.url.startsWith('blob:')) {
+      setEmailImages((prev) =>
+        prev.map((img) =>
+          img.id === id
+            ? { ...img, status: img.status === 'failed' ? 'uploaded' : img.status, error: undefined }
+            : img
+        )
+      );
+      setImageRefreshNonce((prev) => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
+      return;
+    }
+
+    replacingImageIdRef.current = id;
+    replaceEmailImageInputRef.current?.click();
   };
 
   const handleRemoveEmailImage = (id: string) => {
-    setEmailImages(prev => prev.filter(img => img.id !== id));
+    const target = emailImages.find((img) => img.id === id);
+    if (target?.localPreviewUrl && target.localPreviewUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(target.localPreviewUrl);
+      } catch {}
+    }
+    setEmailImages((prev) => prev.filter((img) => img.id !== id));
+    setBrokenImageIds((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    if (target) {
+      setNewsletterBody((prev) => removeEmailImageReferencesFromHtml(prev, target));
+    }
   };
 
   const handleReplaceEmailImageFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     const targetId = replacingImageIdRef.current;
+    if (e.target) e.target.value = '';
+    replacingImageIdRef.current = null;
     if (!file || !targetId) return;
 
-    const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'];
-    if (!validTypes.includes(file.type.toLowerCase()) && !file.type.startsWith('image/')) {
-      alert(`"${file.name}" is not a valid image format. Allowed: JPG, PNG, WEBP, GIF.`);
+    const validation = validateNewsletterImageFile(file);
+    if (!validation.valid) {
+      setNewsletterErrorMsg(validation.error || `Unsupported image "${file.name}".`);
       return;
     }
 
-    if (file.size > 10 * 1024 * 1024) {
-      alert(`Image "${file.name}" exceeds 10MB limit.`);
-      return;
+    setNewsletterErrorMsg('');
+    const existing = emailImages.find((img) => img.id === targetId);
+    if (existing?.localPreviewUrl && existing.localPreviewUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(existing.localPreviewUrl);
+      } catch {}
     }
 
-    const calculatedSize = file.size > 1048576 
-      ? (file.size / 1048576).toFixed(1) + " MB" 
-      : (file.size / 1024).toFixed(1) + " KB";
+    const localPreviewUrl = URL.createObjectURL(file);
+    setBrokenImageIds((prev) => {
+      if (!prev[targetId]) return prev;
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+    setEmailImages((prev) =>
+      prev.map((img) =>
+        img.id === targetId
+          ? {
+              ...img,
+              url: localPreviewUrl,
+              localPreviewUrl,
+              filename: file.name,
+              size: formatNewsletterImageSize(file.size),
+              mimeType: validation.mimeType,
+              status: 'uploading',
+              error: undefined,
+              _retryFile: file,
+            }
+          : img
+      )
+    );
 
     setIsUploadingEmailImage(true);
     try {
-      const uploaded = await uploadImageAssetToR2(file);
-      if (uploaded && uploaded.url) {
-        setEmailImages(prev => prev.map(img => {
-          if (img.id === targetId) {
-            return {
-              ...img,
-              url: uploaded.url,
-              filename: file.name,
-              size: calculatedSize,
-              r2Key: uploaded.r2Key,
-              mimeType: uploaded.mimeType || file.type
-            };
-          }
-          return img;
-        }));
-      }
-    } catch (err) {
-      console.error("Error replacing recipient email image:", err);
+      await uploadSingleEmailImageItem(targetId, file);
     } finally {
       setIsUploadingEmailImage(false);
     }
-
-    if (e.target) e.target.value = '';
-    replacingImageIdRef.current = null;
   };
 
   const loadDraftsList = async () => {
@@ -1811,7 +1914,12 @@ const AdminDashboard: React.FC<{
 
   const handleSaveNewsletterDraft = async () => {
     if (!newsletterSubject.trim() && !newsletterBody.trim()) {
-      alert("Please enter a subject or message content to save a draft.");
+      setNewsletterErrorMsg("Please enter a subject or message content to save a draft.");
+      return;
+    }
+    const imgCheckError = validateEmailImagesReady();
+    if (imgCheckError) {
+      setNewsletterErrorMsg(imgCheckError);
       return;
     }
     setIsSavingDraft(true);
@@ -1828,7 +1936,7 @@ const AdminDashboard: React.FC<{
         category: newsletterCategory,
         sendToMode,
         specificRecipientEmail,
-        emailImages,
+        emailImages: serializeEmailImagesForPayload(emailImages),
         imageDeliveryMethod,
         imagePosition
       };
@@ -1840,7 +1948,7 @@ const AdminDashboard: React.FC<{
         await loadDraftsList();
       }
     } catch (err: any) {
-      alert("Could not save draft: " + (err?.message || err));
+      setNewsletterErrorMsg("Could not save draft: " + (err?.message || err));
     } finally {
       setIsSavingDraft(false);
     }
@@ -1859,18 +1967,8 @@ const AdminDashboard: React.FC<{
     if (draft.specificRecipientEmail) setSpecificRecipientEmail(draft.specificRecipientEmail);
     if (draft.imageDeliveryMethod) setImageDeliveryMethod(draft.imageDeliveryMethod);
     if (draft.imagePosition) setImagePosition(draft.imagePosition);
-    if (Array.isArray(draft.emailImages)) {
-      setEmailImages(draft.emailImages.map((img: any, idx: number) => ({
-        id: img.id || `img_${idx + 1}`,
-        url: img.url || img.publicUrl || '',
-        filename: img.filename || `image_${idx + 1}.jpg`,
-        size: img.size || '',
-        r2Key: img.r2Key,
-        mimeType: img.mimeType
-      })));
-    } else {
-      setEmailImages([]);
-    }
+    setBrokenImageIds({});
+    setEmailImages(normalizePersistedEmailImages(draft.emailImages));
     setShowDraftsModal(false);
     setNewsletterSuccessMsg(`Draft "${draft.title || draft.subject || 'Newsletter'}" loaded into composer!`);
     setTimeout(() => setNewsletterSuccessMsg(''), 4000);
@@ -1884,7 +1982,7 @@ const AdminDashboard: React.FC<{
       setNewsletterDrafts(prev => prev.filter(d => d.id !== id));
       if (currentDraftId === id) setCurrentDraftId(null);
     } catch (err: any) {
-      alert("Error deleting draft: " + (err?.message || err));
+      setNewsletterErrorMsg("Error deleting draft: " + (err?.message || err));
     }
   };
 
@@ -1892,6 +1990,13 @@ const AdminDashboard: React.FC<{
     if (newsletterSubject || newsletterBody || emailImages.length > 0) {
       if (!confirm("Clear all composer fields and start a fresh newsletter?")) return;
     }
+    emailImages.forEach((img) => {
+      if (img.localPreviewUrl && img.localPreviewUrl.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(img.localPreviewUrl);
+        } catch {}
+      }
+    });
     setCurrentDraftId(null);
     setNewsletterSubject('');
     setNewsletterHeading('');
@@ -1900,6 +2005,7 @@ const AdminDashboard: React.FC<{
     setNewsletterButtonLabel('');
     setNewsletterButtonUrl('');
     setEmailImages([]);
+    setBrokenImageIds({});
     setImageDeliveryMethod('embed');
     setImagePosition('top');
     setNewsletterSuccessMsg('');
@@ -1919,27 +2025,26 @@ const AdminDashboard: React.FC<{
     if (newsletter.specificRecipientEmail) setSpecificRecipientEmail(newsletter.specificRecipientEmail);
     if (newsletter.imageDeliveryMethod) setImageDeliveryMethod(newsletter.imageDeliveryMethod);
     if (newsletter.imagePosition) setImagePosition(newsletter.imagePosition);
-    if (Array.isArray(newsletter.emailImages)) {
-      setEmailImages(newsletter.emailImages.map((img: any, idx: number) => ({
-        id: img.id || `img_${idx + 1}`,
-        url: img.url || img.publicUrl || '',
-        filename: img.filename || `image_${idx + 1}.jpg`,
-        size: img.size || '',
-        r2Key: img.r2Key,
-        mimeType: img.mimeType
-      })));
-    } else {
-      setEmailImages([]);
-    }
+    setBrokenImageIds({});
+    setEmailImages(normalizePersistedEmailImages(newsletter.emailImages));
     setActiveAdminSection('subscribers');
     setNewsletterSuccessMsg(`Loaded "${newsletter.subject}" into composer!`);
     setTimeout(() => setNewsletterSuccessMsg(''), 4000);
   };
 
-  const handleOpenPreview = async () => {
+  const handleOpenPreview = async (themeOverride?: 'light' | 'dark') => {
+    const imgCheckError = validateEmailImagesReady();
+    if (imgCheckError) {
+      setNewsletterErrorMsg(imgCheckError);
+      return;
+    }
+
+    const activeTheme = themeOverride || previewThemeMode;
+    setPreviewThemeMode(activeTheme);
     setIsLoadingPreviewHtml(true);
     setNewsletterErrorMsg('');
     try {
+      const payloadImages = serializeEmailImagesForPayload(emailImages);
       const res = await fetchAdminApi('/api/newsletter/preview', {
         method: 'POST',
         body: JSON.stringify({
@@ -1949,15 +2054,23 @@ const AdminDashboard: React.FC<{
           bannerUrl: newsletterBannerUrl,
           buttonLabel: newsletterButtonLabel,
           buttonUrl: newsletterButtonUrl,
-          emailImages,
+          emailImages: payloadImages,
           imageDeliveryMethod,
-          imagePosition
+          imagePosition,
+          theme: activeTheme
         })
       });
       const data = await res.json();
       if (res.ok && data.success) {
         setPreviewHtml(data.html);
         setIsEmailPreviewOpen(true);
+        if (payloadImages.length > 0) {
+          setEmailImages((prev) =>
+            prev.map((img) =>
+              img.status === 'uploaded' ? { ...img, status: 'embedded' } : img
+            )
+          );
+        }
       } else {
         setNewsletterErrorMsg(data.error || "Banner or recipient image could not be prepared for email delivery.");
       }
@@ -1977,60 +2090,25 @@ const AdminDashboard: React.FC<{
 
   const handleBannerFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    if (e.target) e.target.value = '';
     if (!file) return;
 
-    const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'];
-    if (!validTypes.includes(file.type.toLowerCase()) && !file.type.startsWith('image/')) {
-      alert("Please select a valid image file.");
-      if (e.target) e.target.value = '';
-      return;
-    }
-
-    if (file.size > 10 * 1024 * 1024) {
-      alert("Image is too large. Please choose a smaller image.");
-      if (e.target) e.target.value = '';
+    const validation = validateNewsletterImageFile(file);
+    if (!validation.valid) {
+      setNewsletterErrorMsg(validation.error || 'Please select a valid JPG, JPEG, PNG, or WEBP image.');
       return;
     }
 
     try {
       setIsUploadingBanner(true);
-      const base64Content = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read banner image.'));
-        reader.readAsDataURL(file);
-      });
-
-      const res = await fetchAdminApi('/api/upload', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: file.name,
-          type: file.type,
-          folder: 'uploads',
-          content: base64Content
-        })
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data.url) {
-          const finalUrl = String(data.url).startsWith('/')
-            ? `https://tonygists-media-tech-hub.tonygiststv.workers.dev${data.url}`
-            : data.url;
-          setNewsletterBannerUrl(finalUrl);
-        } else {
-          alert("Upload failed. Could not retrieve image URL.");
-        }
-      } else {
-        const err = await res.json().catch(() => ({}));
-        alert("Upload error: " + (err.error || "Failed to upload image."));
-      }
+      setNewsletterErrorMsg('');
+      const uploaded = await uploadNewsletterImageAsset(file);
+      setNewsletterBannerUrl(uploaded.url);
     } catch (err: any) {
       console.error("Banner upload exception:", err);
-      alert("Error uploading image: " + err.message);
+      setNewsletterErrorMsg("Error uploading banner image: " + (err?.message || 'Upload failed.'));
     } finally {
       setIsUploadingBanner(false);
-      if (e.target) e.target.value = '';
     }
   };
 
@@ -2062,20 +2140,20 @@ const AdminDashboard: React.FC<{
           bannerUrl: newsletterBannerUrl,
           buttonLabel: newsletterButtonLabel,
           buttonUrl: newsletterButtonUrl,
-          emailImages,
+          emailImages: serializeEmailImagesForPayload(emailImages),
           imageDeliveryMethod,
           imagePosition
         })
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        alert(`Retry Completed!\n\nRetried: ${data.retriedCount}\nAccepted by Resend: ${data.newSentCount}\nStill Failed: ${data.stillFailedCount}`);
+        setNewsletterSuccessMsg(`Retry Completed! Retried: ${data.retriedCount}, Accepted by Resend: ${data.newSentCount}, Still Failed: ${data.stillFailedCount}`);
         fetchNewsletterLogs();
       } else {
-        alert("Retry Error: " + (data.error || data.message || "Failed to retry deliveries."));
+        setNewsletterErrorMsg("Retry Error: " + (data.error || data.message || "Failed to retry deliveries."));
       }
     } catch (err: any) {
-      alert("Error retrying failed deliveries: " + err.message);
+      setNewsletterErrorMsg("Error retrying failed deliveries: " + (err?.message || err));
     } finally {
       setIsRetryingFailed(false);
     }
@@ -4073,6 +4151,12 @@ const AdminDashboard: React.FC<{
       return;
     }
 
+    const imgCheckError = validateEmailImagesReady();
+    if (imgCheckError) {
+      setNewsletterErrorMsg(imgCheckError);
+      return;
+    }
+
     if (sendToMode === 'specificEmail') {
       if (specificEmailAnalysis.validEmails.length === 0) {
         setNewsletterErrorMsg("Please enter at least one valid, non-suppressed recipient email address.");
@@ -4085,10 +4169,18 @@ const AdminDashboard: React.FC<{
 
   const handleConfirmDispatch = async () => {
     if (isSendingNewsletter) return;
+    const imgCheckError = validateEmailImagesReady();
+    if (imgCheckError) {
+      setShowSendConfirmModal(false);
+      setNewsletterErrorMsg(imgCheckError);
+      return;
+    }
     setShowSendConfirmModal(false);
     setIsSendingNewsletter(true);
     setNewsletterSuccessMsg('');
     setNewsletterErrorMsg('');
+
+    const payloadImages = serializeEmailImagesForPayload(emailImages);
 
     try {
       if (sendToMode === 'batch') {
@@ -4117,7 +4209,7 @@ const AdminDashboard: React.FC<{
           buttonUrl: newsletterButtonUrl,
           category: newsletterCategory,
           campaignId: effectiveCampaignKey,
-          emailImages,
+          emailImages: payloadImages,
           imageDeliveryMethod,
           imagePosition,
           startSerial,
@@ -4134,6 +4226,7 @@ const AdminDashboard: React.FC<{
           setNewsletterButtonLabel('');
           setNewsletterButtonUrl('');
           setEmailImages([]);
+          setBrokenImageIds({});
           setImageDeliveryMethod('embed');
           setImagePosition('top');
           
@@ -4156,7 +4249,7 @@ const AdminDashboard: React.FC<{
           bannerUrl: newsletterBannerUrl,
           buttonLabel: newsletterButtonLabel,
           buttonUrl: newsletterButtonUrl,
-          emailImages,
+          emailImages: payloadImages,
           imageDeliveryMethod,
           imagePosition,
           sendToMode
@@ -4184,6 +4277,7 @@ const AdminDashboard: React.FC<{
           setNewsletterButtonLabel('');
           setNewsletterButtonUrl('');
           setEmailImages([]);
+          setBrokenImageIds({});
           setImageDeliveryMethod('embed');
           setImagePosition('top');
           fetchNewsletterLogs();
@@ -4217,7 +4311,7 @@ const AdminDashboard: React.FC<{
           bannerUrl: newsletterBannerUrl,
           buttonLabel: newsletterButtonLabel,
           buttonUrl: newsletterButtonUrl,
-          emailImages,
+          emailImages: payloadImages,
           imageDeliveryMethod,
           imagePosition,
           subscribers
@@ -4245,6 +4339,7 @@ const AdminDashboard: React.FC<{
         setNewsletterButtonLabel('');
         setNewsletterButtonUrl('');
         setEmailImages([]);
+        setBrokenImageIds({});
         setImageDeliveryMethod('embed');
         setImagePosition('top');
         fetchNewsletterLogs();
@@ -4271,9 +4366,16 @@ const AdminDashboard: React.FC<{
       setNewsletterErrorMsg("Please enter both Subject and Message Content before dispatching a test email.");
       return;
     }
+    const imgCheckError = validateEmailImagesReady();
+    if (imgCheckError) {
+      setNewsletterErrorMsg(imgCheckError);
+      return;
+    }
 
     setIsSendingTestEmail(true);
+    setNewsletterErrorMsg('');
     try {
+      const payloadImages = serializeEmailImagesForPayload(emailImages);
       const headers = await getAdminAuthHeaders(true);
       const res = await fetchApiWithWorkerFallback('/api/newsletter/test', {
         method: 'POST',
@@ -4286,7 +4388,7 @@ const AdminDashboard: React.FC<{
           bannerUrl: newsletterBannerUrl,
           buttonLabel: newsletterButtonLabel,
           buttonUrl: newsletterButtonUrl,
-          emailImages,
+          emailImages: payloadImages,
           imageDeliveryMethod,
           imagePosition
         })
@@ -4301,13 +4403,20 @@ const AdminDashboard: React.FC<{
       }
 
       if (res.ok && data.success) {
-        alert(`Test Email Accepted by Resend!\n\nRecipient: ${testEmailInput}\nResend Message ID: ${data.messageId || 'N/A'}\nStatus: ${data.message}`);
+        setNewsletterSuccessMsg(`Test email accepted for ${testEmailInput} (Message ID: ${data.messageId || 'N/A'}).`);
+        if (payloadImages.length > 0) {
+          setEmailImages((prev) =>
+            prev.map((img) =>
+              img.status === 'uploaded' ? { ...img, status: 'embedded' } : img
+            )
+          );
+        }
         fetchNewsletterLogs();
       } else {
-        alert(`Test Email Rejected by Resend:\n\n${data.error || data.message || "Failed to send test email."}`);
+        setNewsletterErrorMsg(`Test Email Rejected: ${data.error || data.message || "Failed to send test email."}`);
       }
     } catch (err: any) {
-      alert("Error sending test email: " + (err?.message || err));
+      setNewsletterErrorMsg("Error sending test email: " + (err?.message || err));
     } finally {
       setIsSendingTestEmail(false);
     }
@@ -7846,7 +7955,7 @@ const AdminDashboard: React.FC<{
                     bannerUrl={newsletterBannerUrl}
                     buttonLabel={newsletterButtonLabel}
                     buttonUrl={newsletterButtonUrl}
-                    emailImages={emailImages}
+                    emailImages={serializeEmailImagesForPayload(emailImages)}
                     imageDeliveryMethod={imageDeliveryMethod}
                     imagePosition={imagePosition}
                     onSendComplete={() => {
@@ -8016,7 +8125,7 @@ const AdminDashboard: React.FC<{
                           bannerUrl={newsletterBannerUrl}
                           buttonLabel={newsletterButtonLabel}
                           buttonUrl={newsletterButtonUrl}
-                          emailImages={emailImages}
+                          emailImages={serializeEmailImagesForPayload(emailImages)}
                           imageDeliveryMethod={imageDeliveryMethod}
                           imagePosition={imagePosition}
                           onSendComplete={() => {
@@ -8200,7 +8309,7 @@ const AdminDashboard: React.FC<{
                           type="file"
                           ref={bannerFileInputRef}
                           onChange={handleBannerFileChange}
-                          accept="image/png, image/jpeg, image/jpg, image/webp, image/gif"
+                          accept="image/png, image/jpeg, image/jpg, image/webp, .jpg, .jpeg, .png, .webp"
                           className="hidden"
                         />
                       </div>
@@ -8405,7 +8514,7 @@ const AdminDashboard: React.FC<{
                             type="file"
                             ref={emailImageInputRef}
                             onChange={handleEmailImageFileChange}
-                            accept="image/png, image/jpeg, image/jpg, image/webp, image/gif"
+                            accept="image/png, image/jpeg, image/jpg, image/webp, .jpg, .jpeg, .png, .webp"
                             multiple
                             className="hidden"
                           />
@@ -8413,51 +8522,154 @@ const AdminDashboard: React.FC<{
                             type="file"
                             ref={replaceEmailImageInputRef}
                             onChange={handleReplaceEmailImageFileChange}
-                            accept="image/png, image/jpeg, image/jpg, image/webp, image/gif"
+                            accept="image/png, image/jpeg, image/jpg, image/webp, .jpg, .jpeg, .png, .webp"
                             className="hidden"
                           />
                         </div>
 
                         {emailImages.length > 0 ? (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            {emailImages.map((img) => (
-                              <div key={img.id} className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl flex items-center space-x-3">
-                                <div className="w-14 h-14 bg-slate-900 border border-slate-800 rounded-lg overflow-hidden shrink-0 flex items-center justify-center">
-                                  <img src={img.url || undefined} alt={img.filename} className="w-full h-full object-cover" />
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                  <p className="text-xs font-bold text-white truncate font-mono">{img.filename}</p>
-                                  <div className="flex items-center space-x-2 mt-0.5 text-[10px] text-slate-400 font-mono">
-                                    <span>{img.size || 'Image'}</span>
-                                    <span>•</span>
-                                    <span className="text-rose-400 uppercase font-bold">
-                                      {imageDeliveryMethod === 'attach' ? 'Attachment' : imageDeliveryMethod === 'both' ? 'Embed + Attach' : 'Embedded'}
-                                    </span>
+                            {emailImages.map((img) => {
+                              const isBroken = Boolean(brokenImageIds[img.id]);
+                              const rawPreviewSrc =
+                                img.status === 'uploading'
+                                  ? img.localPreviewUrl || img.url
+                                  : img.url || img.localPreviewUrl || '';
+                              const nonce = imageRefreshNonce[img.id];
+                              const displaySrc =
+                                nonce && rawPreviewSrc && !rawPreviewSrc.startsWith('blob:') && !rawPreviewSrc.startsWith('data:')
+                                  ? `${rawPreviewSrc}${rawPreviewSrc.includes('?') ? '&' : '?'}_v=${nonce}`
+                                  : rawPreviewSrc;
+
+                              const statusLabel =
+                                img.status === 'uploading'
+                                  ? 'Uploading'
+                                  : img.status === 'failed'
+                                  ? 'Failed'
+                                  : img.status === 'embedded'
+                                  ? imageDeliveryMethod === 'attach'
+                                    ? 'Attached'
+                                    : 'Embedded'
+                                  : 'Uploaded';
+
+                              const statusColorClass =
+                                img.status === 'uploading'
+                                  ? 'text-amber-400'
+                                  : img.status === 'failed'
+                                  ? 'text-rose-400'
+                                  : img.status === 'embedded'
+                                  ? 'text-emerald-400'
+                                  : 'text-sky-400';
+
+                              return (
+                                <div
+                                  key={img.id}
+                                  className={`p-2.5 bg-slate-950 border rounded-xl flex items-center space-x-3 ${
+                                    img.status === 'failed' ? 'border-rose-500/40' : 'border-slate-800'
+                                  }`}
+                                >
+                                  <div className="w-16 h-16 bg-slate-900 border border-slate-800 rounded-lg overflow-hidden shrink-0 flex items-center justify-center relative p-0.5">
+                                    {isBroken || !displaySrc ? (
+                                      <div className="flex flex-col items-center justify-center text-amber-400 p-1" title={img.error || 'Preview unavailable'}>
+                                        <AlertTriangle className="w-5 h-5" />
+                                      </div>
+                                    ) : (
+                                      <img
+                                        src={displaySrc}
+                                        alt={img.filename}
+                                        className="max-w-full max-h-full w-auto h-auto object-contain rounded"
+                                        onLoad={() => {
+                                          setBrokenImageIds((prev) => {
+                                            if (!prev[img.id]) return prev;
+                                            const next = { ...prev };
+                                            delete next[img.id];
+                                            return next;
+                                          });
+                                        }}
+                                        onError={() => {
+                                          if (img.status === 'uploading') return;
+                                          setBrokenImageIds((prev) => ({ ...prev, [img.id]: true }));
+                                          setEmailImages((prev) =>
+                                            prev.map((item) =>
+                                              item.id === img.id
+                                                ? {
+                                                    ...item,
+                                                    status: 'failed',
+                                                    error: item.error || 'Image preview failed to load. Click Retry to reload or replace.',
+                                                  }
+                                                : item
+                                            )
+                                          );
+                                        }}
+                                      />
+                                    )}
+                                    {img.status === 'uploading' && (
+                                      <div className="absolute inset-0 bg-slate-950/60 flex items-center justify-center">
+                                        <Loader2 className="w-4 h-4 text-amber-400 animate-spin" />
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="flex-1 min-w-0">
+                                    <p className="text-xs font-bold text-white truncate font-mono">{img.filename}</p>
+                                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-0.5 text-[10px] text-slate-400 font-mono">
+                                      <span>{img.size || 'Image'}</span>
+                                      <span>•</span>
+                                      <span className={`${statusColorClass} uppercase font-bold`}>
+                                        {statusLabel}
+                                      </span>
+                                      {img.status !== 'uploading' && img.status !== 'failed' && (
+                                        <>
+                                          <span>•</span>
+                                          <span className="text-slate-500">
+                                            {imageDeliveryMethod === 'attach'
+                                              ? 'Attachment'
+                                              : imageDeliveryMethod === 'both'
+                                              ? 'Embed + Attach'
+                                              : 'Inline'}
+                                          </span>
+                                        </>
+                                      )}
+                                    </div>
+                                    {img.status === 'failed' && img.error && (
+                                      <p className="text-[10px] text-rose-400 mt-1 line-clamp-2 leading-tight">{img.error}</p>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center space-x-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRetryEmailImage(img.id)}
+                                      disabled={img.status === 'uploading'}
+                                      className="p-1.5 text-slate-400 hover:text-amber-400 hover:bg-slate-900 rounded-lg transition-colors cursor-pointer disabled:opacity-40"
+                                      title={img.status === 'failed' || isBroken ? 'Retry upload / reload preview' : 'Refresh preview'}
+                                    >
+                                      <RefreshCw className={`w-3.5 h-3.5 ${img.status === 'uploading' ? 'animate-spin' : ''}`} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        replacingImageIdRef.current = img.id;
+                                        replaceEmailImageInputRef.current?.click();
+                                      }}
+                                      disabled={img.status === 'uploading'}
+                                      className="p-1.5 text-slate-400 hover:text-sky-400 hover:bg-slate-900 rounded-lg transition-colors cursor-pointer disabled:opacity-40"
+                                      title="Replace with another image"
+                                    >
+                                      <Upload className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveEmailImage(img.id)}
+                                      className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-900 rounded-lg transition-colors cursor-pointer"
+                                      title="Remove image"
+                                    >
+                                      <X className="w-4 h-4" />
+                                    </button>
                                   </div>
                                 </div>
-                                <div className="flex items-center space-x-1 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      replacingImageIdRef.current = img.id;
-                                      replaceEmailImageInputRef.current?.click();
-                                    }}
-                                    className="p-1.5 text-slate-400 hover:text-amber-400 hover:bg-slate-900 rounded-lg transition-colors cursor-pointer"
-                                    title="Replace image with another file"
-                                  >
-                                    <RefreshCw className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRemoveEmailImage(img.id)}
-                                    className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-900 rounded-lg transition-colors cursor-pointer"
-                                    title="Remove image"
-                                  >
-                                    <X className="w-4 h-4" />
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         ) : (
                           <div
@@ -8559,7 +8771,7 @@ const AdminDashboard: React.FC<{
 
                       <button
                         type="button"
-                        onClick={handleOpenPreview}
+                        onClick={() => handleOpenPreview()}
                         disabled={isLoadingPreviewHtml}
                         className="px-4 py-2.5 bg-slate-900 hover:bg-slate-850 text-slate-300 font-bold rounded-xl border border-slate-800 transition-all cursor-pointer flex items-center justify-center space-x-2 disabled:opacity-50"
                       >
@@ -8760,39 +8972,60 @@ const AdminDashboard: React.FC<{
                 {/* Live HTML Email Preview Modal */}
                 {isEmailPreviewOpen && (
                   <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-                    <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
-                      <div className="p-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
+                    <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+                      <div className="p-4 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center space-x-2">
                           <Eye className="w-4 h-4 text-rose-500" />
                           <h3 className="text-white font-bold text-sm">Live Email Template Preview</h3>
                         </div>
-                        <div className="flex items-center space-x-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
+                            type="button"
+                            onClick={() => handleOpenPreview('light')}
+                            disabled={isLoadingPreviewHtml}
+                            className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer flex items-center gap-1 ${previewThemeMode === 'light' ? 'bg-amber-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'}`}
+                          >
+                            <Sun className="w-3.5 h-3.5" />
+                            <span>Light Background</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenPreview('dark')}
+                            disabled={isLoadingPreviewHtml}
+                            className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer flex items-center gap-1 ${previewThemeMode === 'dark' ? 'bg-sky-600 text-white' : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'}`}
+                          >
+                            <Moon className="w-3.5 h-3.5" />
+                            <span>Dark Background</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setPreviewDeviceMode('desktop')}
-                            className={`px-2.5 py-1 text-xs rounded-lg font-mono font-bold transition-all ${previewDeviceMode === 'desktop' ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' : 'text-slate-400 hover:text-white'}`}
+                            className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer ${previewDeviceMode === 'desktop' ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' : 'text-slate-400 hover:text-white'}`}
                           >
                             Desktop
                           </button>
                           <button
+                            type="button"
                             onClick={() => setPreviewDeviceMode('mobile')}
-                            className={`px-2.5 py-1 text-xs rounded-lg font-mono font-bold transition-all ${previewDeviceMode === 'mobile' ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' : 'text-slate-400 hover:text-white'}`}
+                            className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer ${previewDeviceMode === 'mobile' ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' : 'text-slate-400 hover:text-white'}`}
                           >
                             Mobile
                           </button>
                           <button
+                            type="button"
                             onClick={() => setIsEmailPreviewOpen(false)}
-                            className="p-1 hover:bg-slate-800 text-slate-400 hover:text-white rounded-lg transition-all"
+                            className="p-1.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
                           >
                             <X className="w-5 h-5" />
                           </button>
                         </div>
                       </div>
 
-                      <div className="p-6 overflow-y-auto bg-slate-950 flex flex-col items-center flex-1">
-                        <div className={`transition-all bg-white rounded-xl shadow-xl overflow-hidden ${previewDeviceMode === 'mobile' ? 'w-[360px]' : 'w-full max-w-[600px]'}`}>
+                      <div className={`p-6 overflow-y-auto flex flex-col items-center flex-1 ${previewThemeMode === 'dark' ? 'bg-slate-950' : 'bg-slate-200'}`}>
+                        <div className={`transition-all rounded-xl shadow-xl overflow-hidden ${previewThemeMode === 'dark' ? 'bg-slate-950 border border-slate-800' : 'bg-white border border-slate-300'} ${previewDeviceMode === 'mobile' ? 'w-[360px]' : 'w-full max-w-[600px]'}`}>
                           <iframe
                             srcDoc={previewHtml}
-                            className="w-full h-[520px] rounded-xl border-0 bg-white"
+                            className={`w-full h-[520px] rounded-xl border-0 ${previewThemeMode === 'dark' ? 'bg-slate-950' : 'bg-white'}`}
                             title="Live Email Template Preview"
                           />
                         </div>

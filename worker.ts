@@ -1389,8 +1389,13 @@ function normalizePublicAssetUrlWorker(rawUrl: string, origin?: string): string 
 function extractR2KeyFromUrlWorker(rawUrl: string): string | null {
   const trimmed = String(rawUrl || '').trim().split('?')[0];
   if (!trimmed) return null;
+  if (trimmed.startsWith('/api/uploads/')) return `uploads/${trimmed.slice('/api/uploads/'.length)}`;
   if (trimmed.startsWith('/uploads/')) return trimmed.slice(1);
   if (trimmed.startsWith('uploads/')) return trimmed;
+  const apiIdx = trimmed.indexOf('/api/uploads/');
+  if (apiIdx !== -1) {
+    return `uploads/${trimmed.slice(apiIdx + '/api/uploads/'.length)}`;
+  }
   const idx = trimmed.indexOf('/uploads/');
   if (idx !== -1) {
     return trimmed.slice(idx + 1);
@@ -1576,15 +1581,15 @@ async function hydrateEmailImagesWorker(
       }
     }
 
-    // 3. Fallback HTTP fetch for external https:// image URLs
+    // 3. Fallback HTTP fetch for external https:// image URLs (reject HTML SPA fallbacks)
     if (!base64Content && rawUrl.startsWith('http')) {
       try {
         const res = await fetch(rawUrl);
-        if (res.ok) {
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && ct.startsWith('image/')) {
           const buf = await res.arrayBuffer();
           base64Content = uint8ArrayToBase64Worker(new Uint8Array(buf));
-          const ct = res.headers.get('content-type');
-          if (ct && ct.startsWith('image/')) mimeType = ct.split(';')[0].trim();
+          mimeType = ct.split(';')[0].trim();
         }
       } catch (e: any) {
         console.warn(`[hydrateEmailImagesWorker URL fetch warning for ${rawUrl}]:`, e?.message || e);
@@ -2576,48 +2581,8 @@ async function processDueScheduledNewslettersWorker(env: Env, ctx?: any): Promis
     if (c && c.status === 'sending' && c.linkedBatchPlanId) {
       const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', c.linkedBatchPlanId);
       if (plan) {
-        c.currentBatch = plan.currentBatch || c.currentBatch;
-        c.totalBatches = plan.totalBatches || c.totalBatches;
-        c.nextBatchAtUtc = plan.nextBatchAtUtc || null;
-        c.stats = {
-          totalSent: plan.sentCount || 0,
-          delivered: plan.deliveredCount || 0,
-          failed: plan.failedCount || 0,
-          opened: c.stats?.opened || 0,
-          clicked: c.stats?.clicked || 0,
-          unsubscribed: c.stats?.unsubscribed || 0,
-        };
-        if (plan.status === 'completed' || plan.status === 'partially_failed' || plan.status === 'failed' || plan.status === 'cancelled') {
-          if (c.recurrence && c.recurrence !== 'none' && plan.status !== 'failed' && plan.status !== 'cancelled') {
-            const nextRec = computeNextRecurrenceRunUtc({
-              scheduledDate: c.scheduledDate,
-              scheduledTime: c.scheduledTime,
-              timezone: c.timezone,
-              recurrence: c.recurrence,
-              fromUtcIso: c.lastRunAt || new Date().toISOString(),
-            });
-            if (nextRec.nextRunAtUtc) {
-              c.scheduledDate = nextRec.nextDateStr;
-              c.scheduledTime = nextRec.nextTimeStr;
-              c.scheduledForUtc = nextRec.nextRunAtUtc;
-              c.nextRunAtUtc = nextRec.nextRunAtUtc;
-              c.status = 'scheduled';
-            } else {
-              c.status = plan.status;
-              c.nextRunAtUtc = null;
-            }
-          } else {
-            c.status = plan.status;
-            c.nextRunAtUtc = null;
-          }
-          c.lastRunStatus = plan.status === 'completed' ? 'sent' : plan.status;
-          c.updatedAt = new Date().toISOString();
-          await saveD1Doc(env.DB, 'scheduledNewsletters', c.id, c);
-          synced.push(c.id);
-        } else {
-          c.updatedAt = new Date().toISOString();
-          await saveD1Doc(env.DB, 'scheduledNewsletters', c.id, c);
-        }
+        const syncedDone = await syncScheduledCampaignWithMultiBatchPlanWorker(env.DB, plan, c);
+        if (syncedDone) synced.push(c.id);
       }
       continue;
     }
@@ -2947,6 +2912,8 @@ async function runWorkerBatchTask(
   }
 }
 
+const inFlightPlanReconcileWorker = new Map<string, Promise<any>>();
+
 async function launchBatchSliceForPlanWorker(
   env: Env,
   plan: any,
@@ -2957,7 +2924,17 @@ async function launchBatchSliceForPlanWorker(
   if (!plan || !Array.isArray(plan.batches) || !plan.batches[sliceIdx]) {
     return { launched: false };
   }
+  const latestPlan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', plan.id);
+  const latestSlice = latestPlan?.batches?.[sliceIdx];
+  const terminalOrClaimed = new Set(['completed', 'failed', 'partially_failed', 'cancelled', 'paused']);
+  if (latestSlice && (latestSlice.batchId || terminalOrClaimed.has(String(latestSlice.status || '')))) {
+    Object.assign(plan, latestPlan);
+    return { batchId: latestSlice.batchId, launched: false };
+  }
   const slice = plan.batches[sliceIdx];
+  if (slice.batchId || terminalOrClaimed.has(String(slice.status || ''))) {
+    return { batchId: slice.batchId, launched: false };
+  }
   const { eligible: activeSubs } = await getEligibleSubscribersWorker(env.DB, plan.category || 'allUpdates');
   const existingLogs = await getAllD1CollectionDocs(env.DB, 'newsletterLogs');
   const alreadySentEmails = new Set<string>();
@@ -3054,6 +3031,28 @@ async function launchBatchSliceForPlanWorker(
 
 async function reconcileMultiBatchPlanWorker(env: Env, plan: any, origin: string, ctx?: any): Promise<any> {
   if (!plan || !Array.isArray(plan.batches)) return plan;
+  const existingInFlight = plan.id ? inFlightPlanReconcileWorker.get(plan.id) : undefined;
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+  const runPromise = (async () => {
+    const latestPlan = plan.id ? (await getD1Doc(env.DB, 'newsletterBatchCampaigns', plan.id)) || plan : plan;
+    return await reconcileMultiBatchPlanWorkerInner(env, latestPlan, origin, ctx);
+  })();
+  if (plan.id) {
+    inFlightPlanReconcileWorker.set(plan.id, runPromise);
+  }
+  try {
+    return await runPromise;
+  } finally {
+    if (plan.id && inFlightPlanReconcileWorker.get(plan.id) === runPromise) {
+      inFlightPlanReconcileWorker.delete(plan.id);
+    }
+  }
+}
+
+async function reconcileMultiBatchPlanWorkerInner(env: Env, plan: any, origin: string, ctx?: any): Promise<any> {
+  if (!plan || !Array.isArray(plan.batches)) return plan;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
@@ -3144,7 +3143,58 @@ async function reconcileMultiBatchPlanWorker(env: Env, plan: any, origin: string
   plan.updatedAt = nowIso;
   await saveD1Doc(env.DB, 'newsletterBatchCampaigns', plan.id, plan);
   await syncMultiBatchPlanLedgerWorker(env.DB, plan);
+  if (plan.scheduledNewsletterId) {
+    await syncScheduledCampaignWithMultiBatchPlanWorker(env.DB, plan);
+  }
   return plan;
+}
+
+async function syncScheduledCampaignWithMultiBatchPlanWorker(db: any, plan: any, existingCampaign?: any): Promise<boolean> {
+  const schedId = plan?.scheduledNewsletterId || existingCampaign?.id;
+  if (!db || !schedId) return false;
+  const c = existingCampaign || await getD1Doc(db, 'scheduledNewsletters', schedId);
+  if (!c) return false;
+  c.currentBatch = plan.currentBatch || c.currentBatch;
+  c.totalBatches = plan.totalBatches || c.totalBatches;
+  c.nextBatchAtUtc = plan.nextBatchAtUtc || null;
+  c.stats = {
+    totalSent: plan.sentCount || 0,
+    delivered: plan.deliveredCount || 0,
+    failed: plan.failedCount || 0,
+    opened: c.stats?.opened || 0,
+    clicked: c.stats?.clicked || 0,
+    unsubscribed: c.stats?.unsubscribed || 0,
+  };
+  let terminalSynced = false;
+  if (plan.status === 'completed' || plan.status === 'partially_failed' || plan.status === 'failed' || plan.status === 'cancelled') {
+    if (c.recurrence && c.recurrence !== 'none' && plan.status !== 'failed' && plan.status !== 'cancelled') {
+      const nextRec = computeNextRecurrenceRunUtc({
+        scheduledDate: c.scheduledDate,
+        scheduledTime: c.scheduledTime,
+        timezone: c.timezone,
+        recurrence: c.recurrence,
+        fromUtcIso: c.lastRunAt || new Date().toISOString(),
+      });
+      if (nextRec.nextRunAtUtc) {
+        c.scheduledDate = nextRec.nextDateStr;
+        c.scheduledTime = nextRec.nextTimeStr;
+        c.scheduledForUtc = nextRec.nextRunAtUtc;
+        c.nextRunAtUtc = nextRec.nextRunAtUtc;
+        c.status = 'scheduled';
+      } else {
+        c.status = plan.status;
+        c.nextRunAtUtc = null;
+      }
+    } else {
+      c.status = plan.status;
+      c.nextRunAtUtc = null;
+    }
+    c.lastRunStatus = plan.status === 'completed' ? 'sent' : plan.status;
+    terminalSynced = true;
+  }
+  c.updatedAt = new Date().toISOString();
+  await saveD1Doc(db, 'scheduledNewsletters', c.id, c);
+  return terminalSynced;
 }
 
 async function reconcileAndAdvanceAllMultiBatchPlansWorker(env: Env, ctx?: any): Promise<void> {
@@ -3257,14 +3307,14 @@ async function startMultiBatchCampaignPlanWorker(
     updatedAt: nowIso,
     batches: dist.batches.map((b, idx) => ({
       batchNumber: b.batchNumber,
-      startPosition: b.startPosition,
-      endPosition: b.endPosition,
+      startPosition: b.startSerial,
+      endPosition: b.endSerial,
       recipientCount: b.recipientCount,
       sentCount: 0,
       deliveredCount: 0,
       failedCount: 0,
       pendingCount: b.recipientCount,
-      status: idx === 0 ? 'sending' : 'pending',
+      status: 'pending',
       scheduledForUtc: idx === 0 ? nowIso : null,
     }))
   };
@@ -3666,7 +3716,11 @@ export default {
       try {
         const body = await request.json().catch(() => ({}));
         const rawFileName = (body as any)?.name || `upload_${Date.now()}.bin`;
-        const contentType = String((body as any)?.type || inferMimeTypeFromKeyWorker(rawFileName, 'application/octet-stream'));
+        const rawType = String((body as any)?.type || '').trim().toLowerCase();
+        const inferredFromName = inferMimeTypeFromKeyWorker(rawFileName, 'application/octet-stream');
+        let contentType = (!rawType || rawType === 'application/octet-stream')
+          ? inferredFromName
+          : (rawType === 'image/jpg' || rawType === 'image/pjpeg' ? 'image/jpeg' : rawType);
         const rawContent = String((body as any)?.content || '');
         const folderHint = String((body as any)?.folder || 'uploads').toLowerCase() === 'certificates' ? 'certificates' : 'uploads';
 
@@ -3677,12 +3731,25 @@ export default {
           });
         }
 
+        const bytes = base64ToUint8ArrayWorker(rawContent);
+        if (bytes.length === 0) {
+          return new Response(JSON.stringify({ success: false, error: 'Uploaded file is empty or invalid base64.' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        if (contentType === 'application/octet-stream') {
+          if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) contentType = 'image/jpeg';
+          else if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) contentType = 'image/png';
+          else if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) contentType = 'image/webp';
+        }
+
         const ext = inferImageExtensionWorker(contentType, rawFileName);
         const safeFileName = sanitizeUploadFilenameWorker(rawFileName, ext);
-        const bytes = base64ToUint8ArrayWorker(rawContent);
         const r2Key = `${folderHint}/${safeFileName}`;
-        const servePath = `/uploads/${safeFileName}`;
-        const publicUrl = `${WORKER_PUBLIC_ORIGIN}${servePath}`;
+        const servePath = `/api/uploads/${safeFileName}`;
+        const originBase = (url.origin && url.origin.startsWith('http')) ? url.origin.replace(/\/$/, '') : WORKER_PUBLIC_ORIGIN;
+        const publicUrl = `${originBase}${servePath}`;
 
         if (env.R2_BUCKET) {
           await env.R2_BUCKET.put(r2Key, bytes.buffer, {
@@ -3698,6 +3765,7 @@ export default {
             r2Key,
             filename: rawFileName,
             mimeType: contentType,
+            size: bytes.length,
             bucket: 'tonygists-copyright'
           }), {
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -7119,7 +7187,7 @@ export default {
       }
     }
 
-    if (path.endsWith('/pause') && path.includes('/api/newsletter/batches/') && method === 'POST') {
+    if (path.endsWith('/pause') && path.includes('/api/newsletter/batches/') && !path.startsWith('/api/newsletter/batches/campaigns/') && method === 'POST') {
       try {
         const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').replace('/pause', '').trim());
         const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
@@ -7144,7 +7212,7 @@ export default {
       }
     }
 
-    if (path.endsWith('/continue') && path.includes('/api/newsletter/batches/') && method === 'POST') {
+    if (path.endsWith('/continue') && path.includes('/api/newsletter/batches/') && !path.startsWith('/api/newsletter/batches/campaigns/') && method === 'POST') {
       try {
         const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').replace('/continue', '').trim());
         const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
@@ -7190,7 +7258,7 @@ export default {
       }
     }
 
-    if (path.endsWith('/resume') && path.includes('/api/newsletter/batches/') && method === 'POST') {
+    if (path.endsWith('/resume') && path.includes('/api/newsletter/batches/') && !path.startsWith('/api/newsletter/batches/campaigns/') && method === 'POST') {
       try {
         if (!(env.RESEND_API_KEY || '').trim()) {
           return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured in Cloudflare secrets.' }), {
@@ -7233,7 +7301,7 @@ export default {
       }
     }
 
-    if (path.endsWith('/retry') && path.includes('/api/newsletter/batches/') && method === 'POST') {
+    if (path.endsWith('/retry') && path.includes('/api/newsletter/batches/') && !path.startsWith('/api/newsletter/batches/campaigns/') && method === 'POST') {
       try {
         if (!(env.RESEND_API_KEY || '').trim()) {
           return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured in Cloudflare secrets.' }), {
@@ -8223,19 +8291,21 @@ export default {
       });
     }
 
-    // Serve R2 Object Directly (with legacy certificates/ fallback for older uploads)
-    if (path.startsWith('/uploads/') || path.startsWith('/apps/')) {
-      const objectKey = path.startsWith('/') ? path.slice(1) : path;
+    // Serve R2 Object Directly (/uploads/*, /api/uploads/*, /apps/* with legacy certificates/ fallback)
+    if (path.startsWith('/uploads/') || path.startsWith('/api/uploads/') || path.startsWith('/apps/')) {
+      const objectKey = path.startsWith('/api/uploads/')
+        ? `uploads/${path.slice('/api/uploads/'.length)}`
+        : (path.startsWith('/') ? path.slice(1) : path);
       if (env.R2_BUCKET && env.R2_BUCKET.get) {
         let object = await env.R2_BUCKET.get(objectKey);
-        if (!object && path.startsWith('/uploads/')) {
-          const legacyName = path.replace(/^\/uploads\//, '');
+        if (!object && (path.startsWith('/uploads/') || path.startsWith('/api/uploads/'))) {
+          const legacyName = path.replace(/^\/(?:api\/)?uploads\//, '');
           object = await env.R2_BUCKET.get(`certificates/${legacyName}`);
         }
         if (object) {
           const headers = new Headers();
           object.writeHttpMetadata(headers);
-          if (!headers.get('Content-Type')) {
+          if (!headers.get('Content-Type') || headers.get('Content-Type') === 'application/octet-stream') {
             headers.set('Content-Type', inferMimeTypeFromKeyWorker(objectKey, 'application/octet-stream'));
           }
           if (!headers.get('Cache-Control')) {
@@ -8243,8 +8313,16 @@ export default {
           }
           headers.set('etag', object.httpEtag);
           headers.set('Access-Control-Allow-Origin', '*');
+          headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
+          headers.set('X-Content-Type-Options', 'nosniff');
           return new Response(object.body, { headers });
         }
+      }
+      if (path.startsWith('/api/uploads/')) {
+        return new Response(JSON.stringify({ success: false, error: 'Uploaded asset not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
       }
     }
 
@@ -8747,23 +8825,25 @@ export default {
             await runWorkerBatchTask(env, batch.id, { onlyFailed: batch.status === 'retrying', origin: WORKER_PUBLIC_ORIGIN }, ctx);
           }
         }
-        await reconcileAndAdvanceAllMultiBatchPlansWorker(env, ctx);
       } catch (err) {
         console.warn('[Scheduled Newsletter Resume Warning]:', err);
       }
     };
 
+    const runNewsletterCronSequence = async () => {
+      await resumeStalledNewsletterJobs();
+      await processDueScheduledNewslettersWorker(env, ctx);
+    };
+
     if (ctx && typeof ctx.waitUntil === 'function') {
       ctx.waitUntil(Promise.allSettled([
         runScheduledMaintenance(env),
-        resumeStalledNewsletterJobs(),
-        processDueScheduledNewslettersWorker(env, ctx)
+        runNewsletterCronSequence()
       ]));
     } else {
       await Promise.allSettled([
         runScheduledMaintenance(env),
-        resumeStalledNewsletterJobs(),
-        processDueScheduledNewslettersWorker(env, ctx)
+        runNewsletterCronSequence()
       ]);
     }
   }

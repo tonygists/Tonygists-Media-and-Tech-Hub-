@@ -42,21 +42,6 @@ const SandboxedEmbedIframe: React.FC<{
     const isLiveTrafficFeed = lowerClean.includes('livetrafficfeed.com');
     const isFullDocument = /^\s*(<!doctype\s+html|<html[\s>])/i.test(clean);
 
-    const autoScrollGuardScript = `
-  <script>
-    (function() {
-      var ua = navigator.userActivation;
-      var allowUserScroll = function() { return !!(ua && ua.isActive); };
-      var originalTo = window.scrollTo.bind(window);
-      var originalBy = window.scrollBy.bind(window);
-      var originalInto = Element.prototype.scrollIntoView;
-      window.scrollTo = function() { if (allowUserScroll()) originalTo.apply(window, arguments); };
-      window.scrollBy = function() { if (allowUserScroll()) originalBy.apply(window, arguments); };
-      Element.prototype.scrollIntoView = function() { if (allowUserScroll()) originalInto.apply(this, arguments); };
-      try { document.documentElement.style.scrollBehavior = 'auto'; } catch(e) {}
-    })();
-  </script>`;
-
     const resizeObserverScript = `
   <script>
     (function() {
@@ -87,11 +72,6 @@ const SandboxedEmbedIframe: React.FC<{
         if (/<head[^>]*>/i.test(docHtml)) {
           docHtml = docHtml.replace(/<head[^>]*>/i, (m) => `${m}\n<base target="_blank">`);
         }
-      }
-      if (/<head[^>]*>/i.test(docHtml)) {
-        docHtml = docHtml.replace(/<head[^>]*>/i, (m) => `${m}\n${autoScrollGuardScript}`);
-      } else {
-        docHtml = `${autoScrollGuardScript}\n${docHtml}`;
       }
       if (/<\/body>/i.test(docHtml)) {
         return docHtml.replace(/<\/body>/i, `${resizeObserverScript}\n</body>`);
@@ -143,7 +123,6 @@ const SandboxedEmbedIframe: React.FC<{
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <base target="_blank">
-  ${autoScrollGuardScript}
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html, body {
@@ -263,7 +242,7 @@ const SandboxedEmbedIframe: React.FC<{
       <iframe
         ref={iframeRef}
         srcDoc={srcDoc}
-        sandbox="allow-scripts allow-popups allow-forms"
+        sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
         style={{
           width: '100%',
           height: `${frameHeight}px`,
