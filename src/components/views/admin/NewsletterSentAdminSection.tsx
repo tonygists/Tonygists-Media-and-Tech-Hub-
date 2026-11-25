@@ -708,7 +708,7 @@ export const NewsletterSentAdminSection: React.FC<Props> = ({
                               <img
                                 src={img.url || img.publicUrl || ''}
                                 alt={img.filename || 'Attached image'}
-                                className="max-w-full max-h-full w-auto h-auto object-contain"
+                                className="w-full h-full object-cover"
                                 onError={(e) => {
                                   (e.target as HTMLElement).style.display = 'none';
                                 }}

@@ -14,6 +14,7 @@ import { useCustomHtmlInjections, CustomHtmlRenderer } from './components/Custom
 import { LiveChatWidget } from './components/LiveChatWidget';
 import { GlobalReaderActivityWidget } from './components/GlobalReaderActivityWidget';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AutoScrollProtection } from './components/common/AutoScrollProtection';
 
 // Helper for robust code-splitting with automatic network-retry
 function lazyWithRetry<T extends React.ComponentType<any>>(
@@ -65,6 +66,8 @@ const AuthorProfileView = lazyWithRetry(() => import('./components/views/AuthorP
 const LoginModal = lazyWithRetry(() => import('./components/LoginModal'), 'LoginModal');
 
 export default function App() {
+  // Block automatic scroll movement from page scripts and third-party gadgets.
+  // User-controlled scrolling and user-activated navigation remain available.
   const [tab, setTab] = useState<string>('home');
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
@@ -948,13 +951,18 @@ export default function App() {
   // Render Tonygists Forms as a completely standalone application hosted under /forms
   if (tab === 'forms' || window.location.pathname.toLowerCase().startsWith('/forms')) {
     return (
-      <React.Suspense fallback={<ViewLoadingSkeleton />}>
-        <TonygistsFormsApp />
-      </React.Suspense>
+      <>
+        <AutoScrollProtection />
+        <React.Suspense fallback={<ViewLoadingSkeleton />}>
+          <TonygistsFormsApp />
+        </React.Suspense>
+      </>
     );
   }
 
   return (
+    <>
+    <AutoScrollProtection />
     <div className={`min-h-screen flex flex-col transition-colors duration-300 ${
       isDarkMode ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900'
     }`}>
@@ -1233,5 +1241,6 @@ export default function App() {
       <CustomHtmlRenderer placement="body_end" className="w-full text-center py-2 bg-transparent z-10" />
 
     </div>
+    </>
   );
 }

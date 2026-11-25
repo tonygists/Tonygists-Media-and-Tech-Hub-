@@ -74,10 +74,15 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
     return isNaN(parsed) ? 0 : parsed;
   };
 
-  // Deep-linked product selection
+  // Smooth scroll and highlight of targeted deep-linked products
   useEffect(() => {
     if (selectedProductId && products.length > 0) {
-      // Stationary selection without automatic page movement
+      const element = document.getElementById(`product-card-${selectedProductId}`);
+      if (element) {
+        setTimeout(() => {
+          element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 200);
+      }
     }
   }, [selectedProductId, products]);
   const [selectedProduct, setSelectedProduct] = useState<TechProduct | null>(null);

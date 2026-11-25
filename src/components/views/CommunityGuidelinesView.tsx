@@ -87,6 +87,9 @@ export const CommunityGuidelinesView: React.FC<CommunityGuidelinesViewProps> = (
     }
     metaDesc.setAttribute('content', 'Community Guidelines for Tonygists.name.ng. Learn our community standards for safety, respect, authenticity, privacy, responsible AI use, and enforcement.');
 
+    // Scroll to top on page load
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
     // Initial load
     fetchCommunityGuidelines().then(data => {
       if (data && data.length > 0) {
@@ -120,6 +123,12 @@ export const CommunityGuidelinesView: React.FC<CommunityGuidelinesViewProps> = (
 
   const scrollToSection = (id: string) => {
     setActiveSection(id);
+    const element = document.getElementById(id);
+    if (element) {
+      const yOffset = -90; // account for sticky header
+      const y = element.getBoundingClientRect().top + window.pageYOffset + yOffset;
+      window.scrollTo({ top: y, behavior: 'smooth' });
+    }
   };
 
   const filteredGuidelines = guidelines.filter(item => {

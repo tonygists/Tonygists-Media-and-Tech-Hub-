@@ -354,7 +354,7 @@ export function formatNewsletterBodyForEmail(
       .replace(/<p(?![^>]*style=)/gi, `<p class="nl-p" style="margin: 0 0 16px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText};"`)
       .replace(/<div(?![^>]*style=)/gi, `<div class="nl-div" style="margin: 0 0 12px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText};"`)
       .replace(/<h1(?![^>]*style=)/gi, `<h1 class="nl-h2" style="margin: 24px 0 12px 0; font-size: 22px; font-weight: 800; color: ${palette.headingText}; line-height: 1.3;"`)
-      .replace(/<h2(?![^>]*style=)/gi, `<h2 style="margin: 22px 0 10px 0; font-size: 20px; font-weight: 700; color: ${palette.headingText}; line-height: 1.3;" class="nl-h2"`)
+      .replace(/<h2(?![^>]*style=)/gi, `<h2 class="nl-h2" style="margin: 22px 0 10px 0; font-size: 20px; font-weight: 700; color: ${palette.headingText}; line-height: 1.3;"`)
       .replace(/<h3(?![^>]*style=)/gi, `<h3 class="nl-h3" style="margin: 18px 0 8px 0; font-size: 17px; font-weight: 700; color: ${palette.subHeadingText}; line-height: 1.35;"`)
       .replace(/<ul(?![^>]*style=)/gi, `<ul class="nl-list" style="margin: 0 0 16px 20px; padding-left: 18px; color: ${palette.bodyText}; line-height: 1.7; font-size: 16px;"`)
       .replace(/<ol(?![^>]*style=)/gi, `<ol class="nl-list" style="margin: 0 0 16px 20px; padding-left: 18px; color: ${palette.bodyText}; line-height: 1.7; font-size: 16px;"`)

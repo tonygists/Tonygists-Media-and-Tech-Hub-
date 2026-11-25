@@ -342,6 +342,10 @@ export const CertificationsView: React.FC<CertificationsViewProps> = ({ isDarkMo
                         handleCopyCredentialId(item.credentialId);
                         setCustomVerificationCode(item.credentialId);
                         document.getElementById('verify-input-field')?.focus();
+                        const portalEl = document.getElementById('submit-verification-btn');
+                        if (portalEl) {
+                          portalEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }
                       }}
                       id={`verify-action-btn-${item.id}`}
                       className="text-xs font-mono font-bold text-slate-500 dark:text-slate-400 hover:text-emerald-500 dark:hover:text-emerald-400 transition-colors cursor-pointer flex items-center space-x-1"

@@ -32,6 +32,8 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
   const [visibleArticleCount, setVisibleArticleCount] = useState(6);
 
   useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
     // Update document title for SEO
     const prevTitle = document.title;
     document.title = `${author.name} - ${author.jobTitle} | TonyGists`;
@@ -260,6 +262,10 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
               <div className="pt-3 flex flex-wrap items-center justify-center md:justify-start gap-3">
                 <a
                   href="#articles"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    document.getElementById('articles-section')?.scrollIntoView({ behavior: 'smooth' });
+                  }}
                   className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs sm:text-sm flex items-center space-x-2 transition-all shadow-lg hover:shadow-rose-600/30 active:scale-95 cursor-pointer"
                 >
                   <BookOpen className="w-4 h-4" />
@@ -303,6 +309,10 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
                 key={tabItem.id}
                 onClick={() => {
                   setActiveSection(tabItem.id as any);
+                  const el = document.getElementById(`${tabItem.id}-section`);
+                  if (el) {
+                    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }
                 }}
                 className={`px-4 py-2.5 rounded-xl text-xs font-bold whitespace-nowrap flex items-center space-x-2 transition-all cursor-pointer ${
                   isActive

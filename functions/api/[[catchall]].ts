@@ -16,7 +16,7 @@ import {
   AdminAuthorizationResult
 } from '../../src/lib/firebaseTokenVerifier';
 import { handleWorkerBlogAutomationRoutes } from '../../src/lib/workerBlogAutomation';
-import { parseSpecificEmailList, recomputeBroadcastCounters, recomputeBatchCounters, computeMultiBatchDashboardMetrics, mapResendWebhookEvent } from '../../src/lib/newsletterHelpers';
+import { parseSpecificEmailList, recomputeBroadcastCounters, mapResendWebhookEvent } from '../../src/lib/newsletterHelpers';
 import {
   DEFAULT_NEWSLETTER_TIMEZONE,
   NewsletterRecurrence,
@@ -28,7 +28,6 @@ import {
   isRichHtmlContent,
   formatNewsletterBodyForEmail,
   stripHtmlToPlainText,
-  computeBatchDistributionPlan,
   computeNewsletterAnalyticsSummary,
 } from '../../src/lib/newsletterScheduling';
 
@@ -373,183 +372,10 @@ async function ensureD1Tables(db: any) {
     await db.prepare(`
       CREATE INDEX IF NOT EXISTS idx_suppression_registry_email ON suppression_registry(email)
     `).run();
-    await db.prepare(`
-      CREATE TABLE IF NOT EXISTS newsletter_campaigns (
-        id TEXT PRIMARY KEY,
-        title TEXT,
-        subject TEXT NOT NULL,
-        status TEXT NOT NULL,
-        schedule_mode TEXT,
-        batch_size INTEGER,
-        batch_interval_minutes INTEGER,
-        total_subscribers INTEGER DEFAULT 0,
-        target_subscribers INTEGER DEFAULT 0,
-        total_batches INTEGER DEFAULT 0,
-        current_batch INTEGER DEFAULT 0,
-        sent_count INTEGER DEFAULT 0,
-        delivered_count INTEGER DEFAULT 0,
-        failed_count INTEGER DEFAULT 0,
-        pending_count INTEGER DEFAULT 0,
-        scheduled_at_utc TEXT,
-        next_batch_at_utc TEXT,
-        timezone TEXT,
-        recurrence TEXT,
-        max_retries INTEGER DEFAULT 3,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      )
-    `).run();
-    await db.prepare(`
-      CREATE TABLE IF NOT EXISTS newsletter_campaign_batches (
-        id TEXT PRIMARY KEY,
-        campaign_id TEXT NOT NULL,
-        batch_number INTEGER NOT NULL,
-        start_position INTEGER NOT NULL,
-        end_position INTEGER NOT NULL,
-        recipient_count INTEGER NOT NULL,
-        sent_count INTEGER DEFAULT 0,
-        delivered_count INTEGER DEFAULT 0,
-        failed_count INTEGER DEFAULT 0,
-        pending_count INTEGER DEFAULT 0,
-        status TEXT NOT NULL,
-        scheduled_for_utc TEXT,
-        started_at TEXT,
-        completed_at TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        UNIQUE(campaign_id, batch_number)
-      )
-    `).run();
-    await db.prepare(`
-      CREATE TABLE IF NOT EXISTS newsletter_campaign_recipients (
-        id TEXT PRIMARY KEY,
-        campaign_id TEXT NOT NULL,
-        batch_id TEXT NOT NULL,
-        email TEXT NOT NULL,
-        serial_number INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        resend_message_id TEXT,
-        attempts INTEGER DEFAULT 0,
-        last_error TEXT,
-        sent_at TEXT,
-        delivered_at TEXT,
-        updated_at TEXT NOT NULL,
-        UNIQUE(campaign_id, email)
-      )
-    `).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_batches_campaign ON newsletter_campaign_batches(campaign_id, batch_number)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_recipients_lookup ON newsletter_campaign_recipients(campaign_id, status)`).run();
     d1TablesEnsuredPages = true;
   } catch (e) {
     console.warn('[D1 Table Setup Warning]:', e);
   }
-}
-
-async function syncMultiBatchPlanLedgerPages(db: any, plan: any): Promise<void> {
-  if (!db || !db.prepare || !plan || !plan.id) return;
-  const nowIso = new Date().toISOString();
-  try {
-    await db.prepare(`
-      INSERT INTO newsletter_campaigns (
-        id, title, subject, status, schedule_mode, batch_size, batch_interval_minutes,
-        total_subscribers, target_subscribers, total_batches, current_batch,
-        sent_count, delivered_count, failed_count, pending_count,
-        scheduled_at_utc, next_batch_at_utc, timezone, recurrence, max_retries, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        status = excluded.status,
-        current_batch = excluded.current_batch,
-        sent_count = excluded.sent_count,
-        delivered_count = excluded.delivered_count,
-        failed_count = excluded.failed_count,
-        pending_count = excluded.pending_count,
-        next_batch_at_utc = excluded.next_batch_at_utc,
-        updated_at = excluded.updated_at
-    `).bind(
-      plan.id,
-      plan.title || plan.subject || '',
-      plan.subject || '',
-      plan.status || 'sending',
-      plan.scheduledNewsletterId ? 'scheduled' : 'immediate',
-      Number(plan.batchSize || 0),
-      Number(plan.batchIntervalMinutes || 0),
-      Number(plan.totalSubscribers || 0),
-      Number(plan.targetSubscribers || 0),
-      Number(plan.totalBatches || 0),
-      Number(plan.currentBatch || 1),
-      Number(plan.sentCount || 0),
-      Number(plan.deliveredCount || 0),
-      Number(plan.failedCount || 0),
-      Number(plan.pendingCount || 0),
-      plan.scheduledForUtc || null,
-      plan.nextBatchAtUtc || null,
-      plan.timezone || DEFAULT_NEWSLETTER_TIMEZONE,
-      plan.recurrence || 'none',
-      Number(plan.maxRetries ?? 3),
-      plan.createdAt || nowIso,
-      nowIso
-    ).run();
-    if (Array.isArray(plan.batches)) {
-      for (const sl of plan.batches) {
-        const bRowId = sl.batchId || `${plan.id}_b${sl.batchNumber}`;
-        await db.prepare(`
-          INSERT INTO newsletter_campaign_batches (
-            id, campaign_id, batch_number, start_position, end_position, recipient_count,
-            sent_count, delivered_count, failed_count, pending_count, status,
-            scheduled_for_utc, started_at, completed_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(campaign_id, batch_number) DO UPDATE SET
-            id = excluded.id,
-            sent_count = excluded.sent_count,
-            delivered_count = excluded.delivered_count,
-            failed_count = excluded.failed_count,
-            pending_count = excluded.pending_count,
-            status = excluded.status,
-            scheduled_for_utc = excluded.scheduled_for_utc,
-            started_at = excluded.started_at,
-            completed_at = excluded.completed_at,
-            updated_at = excluded.updated_at
-        `).bind(
-          bRowId, plan.id, Number(sl.batchNumber), Number(sl.startPosition), Number(sl.endPosition),
-          Number(sl.recipientCount), Number(sl.sentCount || 0), Number(sl.deliveredCount || 0),
-          Number(sl.failedCount || 0), Number(sl.pendingCount ?? sl.recipientCount ?? 0),
-          sl.status || 'pending', sl.scheduledForUtc || null, sl.startedAt || null, sl.completedAt || null,
-          plan.createdAt || nowIso, nowIso
-        ).run();
-      }
-    }
-  } catch {}
-}
-
-async function recordCampaignRecipientLedgerPages(db: any, params: {
-  campaignId: string; batchId: string; email: string; serialNumber: number; status: string;
-  messageId?: string | null; attempts?: number; error?: string | null; sentAt?: string | null; deliveredAt?: string | null;
-}): Promise<void> {
-  if (!db || !db.prepare || !params.email || !params.campaignId) return;
-  const cleanEmail = params.email.trim().toLowerCase();
-  const rowId = `rcp_${params.campaignId}_${cleanEmail.replace(/[^a-z0-9]+/g, '_')}`;
-  const nowIso = new Date().toISOString();
-  try {
-    await db.prepare(`
-      INSERT INTO newsletter_campaign_recipients (
-        id, campaign_id, batch_id, email, serial_number, status,
-        resend_message_id, attempts, last_error, sent_at, delivered_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(campaign_id, email) DO UPDATE SET
-        batch_id = excluded.batch_id,
-        status = excluded.status,
-        resend_message_id = COALESCE(excluded.resend_message_id, newsletter_campaign_recipients.resend_message_id),
-        attempts = excluded.attempts,
-        last_error = excluded.last_error,
-        sent_at = COALESCE(excluded.sent_at, newsletter_campaign_recipients.sent_at),
-        delivered_at = COALESCE(excluded.delivered_at, newsletter_campaign_recipients.delivered_at),
-        updated_at = excluded.updated_at
-    `).bind(
-      rowId, params.campaignId, params.batchId, cleanEmail, Number(params.serialNumber || 1),
-      params.status || 'pending', params.messageId || null, Number(params.attempts || 0),
-      params.error || null, params.sentAt || null, params.deliveredAt || null, nowIso
-    ).run();
-  } catch {}
 }
 
 // Helper: Fetch all suppression registry rows from D1
@@ -1498,11 +1324,8 @@ function normalizePublicAssetUrlPages(rawUrl: string, origin?: string): string {
 function extractR2KeyFromUrlPages(rawUrl: string): string | null {
   const trimmed = String(rawUrl || '').trim().split('?')[0];
   if (!trimmed) return null;
-  if (trimmed.startsWith('/api/uploads/')) return `uploads/${trimmed.slice('/api/uploads/'.length)}`;
   if (trimmed.startsWith('/uploads/')) return trimmed.slice(1);
   if (trimmed.startsWith('uploads/')) return trimmed;
-  const apiIdx = trimmed.indexOf('/api/uploads/');
-  if (apiIdx !== -1) return `uploads/${trimmed.slice(apiIdx + '/api/uploads/'.length)}`;
   const idx = trimmed.indexOf('/uploads/');
   if (idx !== -1) return trimmed.slice(idx + 1);
   return null;
@@ -1667,11 +1490,11 @@ async function hydrateEmailImagesPages(
     if (!base64Content && rawUrl.startsWith('http')) {
       try {
         const res = await fetch(rawUrl);
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (res.ok && ct.startsWith('image/')) {
+        if (res.ok) {
           const buf = await res.arrayBuffer();
           base64Content = uint8ArrayToBase64Pages(new Uint8Array(buf));
-          mimeType = ct.split(';')[0].trim();
+          const ct = res.headers.get('content-type');
+          if (ct && ct.startsWith('image/')) mimeType = ct.split(';')[0].trim();
         }
       } catch (e: any) {
         console.warn(`[hydrateEmailImagesPages URL fetch warning for ${rawUrl}]:`, e?.message || e);
@@ -1793,7 +1616,6 @@ function generateNewsletterHtmlPages(options: {
   imagePosition?: 'top' | 'middle' | 'bottom' | string;
   imageDeliveryMethod?: 'embed' | 'attach' | 'both' | string;
   useCidForEmail?: boolean;
-  theme?: 'light' | 'dark';
 }): string {
   const {
     subject,
@@ -1806,21 +1628,8 @@ function generateNewsletterHtmlPages(options: {
     embeddedImages = [],
     imagePosition = 'top',
     imageDeliveryMethod = 'embed',
-    useCidForEmail = false,
-    theme = 'light'
+    useCidForEmail = false
   } = options;
-
-  const isDark = theme === 'dark';
-  const outerBg = isDark ? '#020617' : '#f8fafc';
-  const cardBg = isDark ? '#0f172a' : '#ffffff';
-  const cardBorder = isDark ? '#334155' : '#e2e8f0';
-  const headingColor = isDark ? '#f8fafc' : '#0f172a';
-  const bodyTextColor = isDark ? '#e2e8f0' : '#1e293b';
-  const footerBg = isDark ? '#1e293b' : '#f1f5f9';
-  const footerBorder = isDark ? '#334155' : '#e2e8f0';
-  const footerHeadingColor = isDark ? '#e2e8f0' : '#334155';
-  const footerTextColor = isDark ? '#cbd5e1' : '#475569';
-  const linkColor = isDark ? '#fb7185' : '#e11d48';
 
   const shouldEmbedInline = imageDeliveryMethod !== 'attach';
   let imagesHtml = '';
@@ -1845,7 +1654,7 @@ function generateNewsletterHtmlPages(options: {
   }
 
   const richContentDetected = isRichHtmlContent(String(body || ''));
-  const bodyHtml = formatNewsletterBodyForEmail(String(body || ''), { theme: isDark ? 'dark' : 'light' });
+  const bodyHtml = formatNewsletterBodyForEmail(String(body || ''));
 
   let formattedBody = '';
   if (imagesHtml) {
@@ -1866,9 +1675,9 @@ function generateNewsletterHtmlPages(options: {
         if (rawParagraphs.length > 1) {
           const midIndex = Math.ceil(rawParagraphs.length / 2);
           formattedBody =
-            formatNewsletterBodyForEmail(rawParagraphs.slice(0, midIndex).join('\n\n'), { theme: isDark ? 'dark' : 'light' }) +
+            formatNewsletterBodyForEmail(rawParagraphs.slice(0, midIndex).join('\n\n')) +
             imagesHtml +
-            formatNewsletterBodyForEmail(rawParagraphs.slice(midIndex).join('\n\n'), { theme: isDark ? 'dark' : 'light' });
+            formatNewsletterBodyForEmail(rawParagraphs.slice(midIndex).join('\n\n'));
         } else {
           formattedBody = bodyHtml + imagesHtml;
         }
@@ -1881,32 +1690,17 @@ function generateNewsletterHtmlPages(options: {
   }
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="light dark">
-  <meta name="supported-color-schemes" content="light dark">
   <title>${escapeHtmlPages(subject)}</title>
-  <style>
-    :root { color-scheme: light dark; supported-color-schemes: light dark; }
-    .nl-body-content { font-size: 16px !important; line-height: 1.7 !important; color: ${bodyTextColor} !important; word-break: break-word; }
-    .nl-body-content a { color: ${linkColor}; text-decoration: underline; }
-    @media (prefers-color-scheme: dark) {
-      .nl-adaptive-outer { background-color: #020617 !important; }
-      .nl-adaptive-card { background-color: #0f172a !important; border-color: #334155 !important; }
-      .nl-adaptive-heading { color: #f8fafc !important; }
-      .nl-adaptive-body, .nl-adaptive-body p, .nl-adaptive-body li, .nl-adaptive-body span, .nl-adaptive-body div { color: #e2e8f0 !important; }
-      .nl-adaptive-body h1, .nl-adaptive-body h2, .nl-adaptive-body h3, .nl-adaptive-body strong { color: #f8fafc !important; }
-      .nl-adaptive-footer { background-color: #1e293b !important; border-top-color: #334155 !important; color: #cbd5e1 !important; }
-    }
-  </style>
 </head>
-<body class="${isDark ? '' : 'nl-adaptive-outer'}" style="margin: 0; padding: 0; background-color: ${outerBg}; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: ${bodyTextColor};">
-  <table class="${isDark ? '' : 'nl-adaptive-outer'}" width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: ${outerBg}; padding: 20px 10px;">
+<body style="margin: 0; padding: 0; background-color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b;">
+  <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #f8fafc; padding: 20px 10px;">
     <tr>
       <td align="center">
-        <table class="${isDark ? '' : 'nl-adaptive-card'}" width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 600px; background-color: ${cardBg}; border-radius: 12px; overflow: hidden; border: 1px solid ${cardBorder}; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);">
+        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 600px; background-color: #ffffff; border-radius: 12px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
           <tr>
             <td style="background-color: #0f172a; padding: 24px; text-align: center; border-bottom: 3px solid #e11d48;">
               <h1 style="color: #ffffff; margin: 0; font-size: 20px; font-weight: 800; letter-spacing: -0.5px;">TonyGists <span style="color: #f43f5e;">Media and Technology Hub</span></h1>
@@ -1922,13 +1716,13 @@ function generateNewsletterHtmlPages(options: {
           ` : ''}
           <tr>
             <td style="padding: 32px 24px;">
-              ${heading ? `<h2 class="${isDark ? '' : 'nl-adaptive-heading'}" style="margin: 0 0 18px 0; color: ${headingColor}; font-size: 22px; font-weight: 700; line-height: 1.35;">${escapeHtmlPages(heading)}</h2>` : ''}
-              <div class="nl-body-content ${isDark ? '' : 'nl-adaptive-body'}" style="font-size: 16px; color: ${bodyTextColor}; line-height: 1.7;">
+              ${heading ? `<h2 style="margin: 0 0 16px 0; color: #0f172a; font-size: 20px; font-weight: 700; line-height: 1.3;">${escapeHtmlPages(heading)}</h2>` : ''}
+              <div style="font-size: 15px; color: #334155; line-height: 1.6;">
                 ${formattedBody}
               </div>
               ${buttonLabel && buttonUrl ? `
               <div style="margin: 28px 0 12px 0; text-align: center;">
-                <a href="${escapeHtmlPages(buttonUrl)}" style="background-color: #e11d48; color: #ffffff; padding: 13px 28px; border-radius: 8px; font-weight: 700; text-decoration: none; display: inline-block; font-size: 15px;">
+                <a href="${escapeHtmlPages(buttonUrl)}" style="background-color: #e11d48; color: #ffffff; padding: 12px 28px; border-radius: 8px; font-weight: 700; text-decoration: none; display: inline-block; font-size: 14px;">
                   ${escapeHtmlPages(buttonLabel)}
                 </a>
               </div>
@@ -1936,11 +1730,11 @@ function generateNewsletterHtmlPages(options: {
             </td>
           </tr>
           <tr>
-            <td class="${isDark ? '' : 'nl-adaptive-footer'}" style="background-color: ${footerBg}; padding: 20px 24px; text-align: center; border-top: 1px solid ${footerBorder}; font-size: 13px; color: ${footerTextColor}; line-height: 1.6;">
-              <p style="margin: 0 0 8px 0; font-weight: 600; color: ${footerHeadingColor};">TonyGists Media and Technology Hub &bull; West Africa Digital Publishing</p>
-              <p style="margin: 0 0 12px 0;">You are receiving this broadcast because you subscribed at <a href="https://tonygists.name.ng" style="color: ${linkColor}; text-decoration: none;">tonygists.name.ng</a>.</p>
+            <td style="background-color: #f1f5f9; padding: 20px 24px; text-align: center; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; line-height: 1.5;">
+              <p style="margin: 0 0 8px 0; font-weight: 600; color: #475569;">TonyGists Media and Technology Hub &bull; West Africa Digital Publishing</p>
+              <p style="margin: 0 0 12px 0;">You are receiving this broadcast because you subscribed at <a href="https://tonygists.name.ng" style="color: #e11d48; text-decoration: none;">tonygists.name.ng</a>.</p>
               <p style="margin: 0;">
-                <a href="${escapeHtmlPages(unsubscribeUrl)}" style="color: ${linkColor}; text-decoration: underline; font-weight: 600;">Unsubscribe from updates</a>
+                <a href="${escapeHtmlPages(unsubscribeUrl)}" style="color: #f43f5e; text-decoration: underline; font-weight: 600;">Unsubscribe from updates</a>
               </p>
             </td>
           </tr>
@@ -1975,10 +1769,8 @@ async function sendEmailViaResendPages(
     text?: string;
     from?: string;
     attachments?: Array<{ filename: string; content: string; content_type?: string; content_id?: string }>;
-    maxRetries?: number;
-    maxAttempts?: number;
   }
-): Promise<{ success: boolean; messageId?: string; error?: string; code?: string; nonRetryable?: boolean; attemptsMade?: number }> {
+): Promise<{ success: boolean; messageId?: string; error?: string; code?: string; nonRetryable?: boolean }> {
   const cleanEmail = (options.to || '').trim().toLowerCase();
   const apiKey = (env.RESEND_API_KEY || '').trim();
 
@@ -2021,15 +1813,8 @@ async function sendEmailViaResendPages(
     });
   }
 
-  const maxAttempts = options.maxAttempts !== undefined
-    ? Math.max(1, Math.min(6, Number(options.maxAttempts)))
-    : (options.maxRetries !== undefined
-        ? Math.max(1, Math.min(6, Number(options.maxRetries) + 1))
-        : 4);
-
-  let attemptsMade = 0;
+  const maxAttempts = 4;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    attemptsMade = attempt;
     try {
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
@@ -2042,7 +1827,7 @@ async function sendEmailViaResendPages(
 
       const data: any = await res.json().catch(() => ({}));
       if (res.ok && data?.id) {
-        return { success: true, messageId: data.id, attemptsMade };
+        return { success: true, messageId: data.id };
       }
 
       const errDetail = data?.message || data?.error || data?.name || `Resend returned HTTP ${res.status}`;
@@ -2057,7 +1842,6 @@ async function sendEmailViaResendPages(
       return {
         success: false,
         nonRetryable: !isRetryable,
-        attemptsMade,
         error: `${errDetail} (HTTP ${res.status})`
       };
     } catch (err: any) {
@@ -2065,11 +1849,11 @@ async function sendEmailViaResendPages(
         await new Promise(r => setTimeout(r, 700 * attempt));
         continue;
       }
-      return { success: false, nonRetryable: false, attemptsMade, error: err?.message || String(err) };
+      return { success: false, nonRetryable: false, error: err?.message || String(err) };
     }
   }
 
-  return { success: false, attemptsMade, error: 'Failed after maximum retry attempts.' };
+  return { success: false, error: 'Failed after maximum retry attempts.' };
 }
 
 async function triggerContinuationPages(env: Env, origin: string, path: string): Promise<void> {
@@ -2405,12 +2189,8 @@ async function syncScheduledCampaignWithBroadcastPages(env: Env, campaignId: str
       campaign.retryCount = 0;
       campaign.nextRetryAtUtc = null;
       campaign.nextRunAtUtc = null;
-      campaign.status = allFailed || broadcastJob.status === 'Failed'
-        ? 'failed'
-        : (totalFailed > 0 || broadcastJob.status === 'Completed with Errors' ? 'partially_failed' : 'sent');
-      campaign.lastRunStatus = allFailed || broadcastJob.status === 'Failed'
-        ? 'failed'
-        : (broadcastJob.status === 'Completed' && totalFailed === 0 ? 'sent' : 'partially_failed');
+      campaign.status = allFailed || broadcastJob.status === 'Failed' ? 'failed' : 'sent';
+      campaign.lastRunStatus = allFailed || broadcastJob.status === 'Failed' ? 'failed' : (broadcastJob.status === 'Completed' ? 'sent' : 'partially_sent');
       campaign.lastError = allFailed
         ? (broadcastJob.errorMessage || recs.find((r: any) => r.lastError)?.lastError || 'All recipient deliveries failed.')
         : null;
@@ -2484,76 +2264,6 @@ async function launchScheduledCampaignPages(
     emailImages: Array.isArray(campaign.emailImages) ? campaign.emailImages : [],
     origin: options?.origin || PAGES_PUBLIC_ORIGIN,
   });
-
-  if (Number(campaign.batchSize || 0) > 0 && subscribers.length > 0) {
-    const planRes = await startMultiBatchCampaignPlanPages(env, {
-      title: campaign.title || campaign.subject,
-      subject: campaign.subject,
-      heading: campaign.heading || campaign.subject,
-      body: campaign.body,
-      bannerUrl: preparedAssets.bannerUrl || campaign.bannerUrl || null,
-      buttonLabel: campaign.buttonLabel || null,
-      buttonUrl: campaign.buttonUrl || null,
-      category: campaign.category || 'allUpdates',
-      campaignId: campaign.id,
-      scheduledNewsletterId: campaign.id,
-      emailImages: preparedAssets.emailImages || [],
-      attachments: Array.isArray(campaign.attachments) ? campaign.attachments : [],
-      imageDeliveryMethod: campaign.imageDeliveryMethod || 'embed',
-      imagePosition: campaign.imagePosition || 'top',
-      batchSize: Number(campaign.batchSize),
-      batchIntervalMinutes: Number(campaign.batchIntervalMinutes || 0),
-      startSerial: campaign.startSerial,
-      endSerial: campaign.endSerial,
-      maxRetries: campaign.maxRetries ?? 3,
-      timezone: campaign.timezone,
-      recurrence: campaign.recurrence,
-      explicitSubscribers: subscribers,
-    }, options?.origin || PAGES_PUBLIC_ORIGIN, options?.waitUntil);
-
-    if (!planRes.started || !planRes.plan) {
-      return { started: false, error: planRes.error || 'Failed to initiate scheduled multi-batch campaign.' };
-    }
-
-    const runKeys = Array.isArray(campaign.dispatchedRunKeys) ? [...campaign.dispatchedRunKeys] : [];
-    if (options?.runKey && !runKeys.includes(options.runKey)) {
-      runKeys.push(options.runKey);
-      if (runKeys.length > 50) runKeys.splice(0, runKeys.length - 50);
-    }
-
-    campaign.dispatchedRunKeys = runKeys;
-    campaign.status = 'sending';
-    campaign.lastRunAt = nowIso;
-    campaign.linkedBatchPlanId = planRes.plan.id;
-    campaign.currentBatch = 1;
-    campaign.totalBatches = planRes.plan.totalBatches;
-    campaign.nextBatchAtUtc = planRes.plan.nextBatchAtUtc || null;
-    campaign.lastRunStatus = 'sending';
-    campaign.lastError = null;
-    campaign.runCount = Number(campaign.runCount || 0) + 1;
-    campaign.updatedAt = nowIso;
-    campaign.history = [
-      {
-        runId: `run_${Date.now()}`,
-        broadcastId: planRes.firstBatchId || planRes.plan.id,
-        executedAt: nowIso,
-        status: 'sending',
-        recipientCount: planRes.plan.targetSubscribers,
-        sentCount: 0,
-        deliveredCount: 0,
-        failedCount: 0,
-      },
-      ...(Array.isArray(campaign.history) ? campaign.history.slice(0, 24) : []),
-    ];
-    await saveD1Doc(env.DB, 'scheduledNewsletters', campaign.id, campaign);
-    return {
-      started: true,
-      broadcast: {
-        id: planRes.firstBatchId || planRes.plan.id,
-        totalRecipients: planRes.plan.targetSubscribers,
-      }
-    };
-  }
 
   const broadcastId = `sched_bcast_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   const initialLeaseId = `bcast_sched_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -2659,23 +2369,12 @@ async function processDueScheduledNewslettersPages(
   waitUntil?: (p: Promise<any>) => void
 ): Promise<{ checked: number; dispatched: string[]; synced: string[] }> {
   if (!env.DB || !env.DB.prepare) return { checked: 0, dispatched: [], synced: [] };
-  await ensureD1Tables(env.DB);
-  await reconcileAndAdvanceAllMultiBatchPlansPages(env, waitUntil);
   const items = await getAllD1CollectionDocs(env.DB, 'scheduledNewsletters');
   const nowMs = Date.now();
   const dispatched: string[] = [];
   const synced: string[] = [];
 
   for (const c of items) {
-    if (c && c.status === 'sending' && c.linkedBatchPlanId) {
-      const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', c.linkedBatchPlanId);
-      if (plan) {
-        const syncedDone = await syncScheduledCampaignWithMultiBatchPlanPages(env.DB, plan, c);
-        if (syncedDone) synced.push(c.id);
-      }
-      continue;
-    }
-
     if (c && c.status === 'sending' && c.lastRunBroadcastId) {
       const bJob = await getD1Doc(env.DB, 'newsletterBroadcasts', c.lastRunBroadcastId);
       if (bJob) {
@@ -2723,7 +2422,20 @@ async function processDueScheduledNewslettersPages(
 }
 
 function recomputeBatchCountersPages(batchRecord: any) {
-  return recomputeBatchCounters(batchRecord);
+  const recs = Array.isArray(batchRecord.recipients) ? batchRecord.recipients : [];
+  const successfulCount = recs.filter((r: any) => r.status === 'sent' || r.status === 'delivered').length;
+  const failedCount = recs.filter((r: any) => r.status === 'failed').length;
+  const skippedCount = recs.filter((r: any) => r.status === 'skipped').length;
+  const pendingCount = recs.filter((r: any) => r.status === 'pending' || r.status === 'retrying').length;
+
+  batchRecord.successfulCount = successfulCount;
+  batchRecord.failedCount = failedCount;
+  batchRecord.skippedCount = skippedCount;
+  batchRecord.failedRecipients = recs
+    .filter((r: any) => r.status === 'failed')
+    .map((r: any) => ({ email: r.email, serialNumber: r.serialNumber, error: r.error || 'Provider rejected email' }));
+
+  return { successfulCount, failedCount, skippedCount, pendingCount };
 }
 
 async function runPagesBatchTask(
@@ -2791,19 +2503,19 @@ async function runPagesBatchTask(
 
     const rec = recs[i];
     if (options?.onlyFailed) {
-      if (rec.status !== 'failed' && rec.status !== 'retrying' && rec.status !== 'bounced') continue;
+      if (rec.status !== 'failed' && rec.status !== 'retrying') continue;
     } else {
-      if (rec.status === 'sent' || rec.status === 'delivered' || rec.status === 'skipped' || rec.status === 'bounced' || rec.status === 'complained' || rec.status === 'cancelled') {
+      if (rec.status === 'sent' || rec.status === 'delivered' || rec.status === 'skipped') {
         continue;
       }
     }
 
     if (chunkProcessedCount > 0 && chunkProcessedCount % 3 === 0) {
       const latest = await getD1Doc(env.DB, 'newsletterBatches', jobId);
-      if (latest && (latest.status === 'paused' || latest.status === 'cancelled' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
-        if (latest.status === 'paused' || latest.status === 'cancelled') {
-          batchRecord.status = latest.status;
-          batchRecord.chunkState = latest.status;
+      if (latest && (latest.status === 'paused' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
+        if (latest.status === 'paused') {
+          batchRecord.status = 'paused';
+          batchRecord.chunkState = 'paused';
           recomputeBatchCountersPages(batchRecord);
           batchRecord.updatedAt = new Date().toISOString();
           await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
@@ -2851,19 +2563,16 @@ async function runPagesBatchTask(
       to: recipientEmail,
       subject: batchRecord.subject,
       html: htmlContent,
-      text: stripHtmlToPlainText(batchRecord.body) || batchRecord.subject,
-      attachments: emailAttachments,
-      maxRetries: batchRecord.maxRetries !== undefined ? Number(batchRecord.maxRetries) : undefined
+      text: batchRecord.body,
+      attachments: emailAttachments
     });
 
     chunkProcessedCount++;
     const nowIso = new Date().toISOString();
-    rec.attempts = Number(sendResult.attemptsMade || ((rec.attempts || 0) + 1));
     const logId = `log_${jobId}_${recipientEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
     await saveD1Doc(env.DB, 'newsletterLogs', logId, {
       id: logId,
       batchId: jobId,
-      batchCampaignId: batchRecord.batchCampaignId || null,
       campaignId,
       serialNumber: currentSerial,
       newsletterId: jobId,
@@ -2872,9 +2581,8 @@ async function runPagesBatchTask(
       subject: batchRecord.subject,
       heading: batchRecord.heading,
       body: batchRecord.body,
-      status: sendResult.success ? 'accepted by resend' : 'failed',
+      status: sendResult.success ? 'sent' : 'failed',
       resendMessageId: sendResult.messageId || null,
-      attempts: rec.attempts,
       error: sendResult.error || null,
       sentAt: nowIso
     });
@@ -2890,18 +2598,6 @@ async function runPagesBatchTask(
       rec.status = 'failed';
       rec.error = sendResult.error || 'Provider rejected email';
     }
-
-    await recordCampaignRecipientLedgerPages(env.DB, {
-      campaignId: batchRecord.batchCampaignId || campaignId,
-      batchId: jobId,
-      email: recipientEmail,
-      serialNumber: currentSerial,
-      status: rec.status,
-      messageId: rec.messageId || null,
-      attempts: rec.attempts,
-      error: rec.error || null,
-      sentAt: rec.sentAt || null,
-    });
 
     recomputeBatchCountersPages(batchRecord);
     batchRecord.updatedAt = nowIso;
@@ -2930,16 +2626,12 @@ async function runPagesBatchTask(
   }
 
   const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBatches', jobId);
-  if (latestAfterLoop && (latestAfterLoop.status === 'paused' || latestAfterLoop.status === 'cancelled')) {
-    batchRecord.status = latestAfterLoop.status;
-    batchRecord.chunkState = latestAfterLoop.status;
+  if (latestAfterLoop && latestAfterLoop.status === 'paused') {
+    batchRecord.status = 'paused';
+    batchRecord.chunkState = 'paused';
     recomputeBatchCountersPages(batchRecord);
     batchRecord.updatedAt = new Date().toISOString();
     await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
-    if (batchRecord.batchCampaignId) {
-      const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', batchRecord.batchCampaignId);
-      if (plan) await reconcileMultiBatchPlanPages(env, plan, options?.origin || PAGES_PUBLIC_ORIGIN, waitUntil);
-    }
     return;
   }
 
@@ -2968,7 +2660,7 @@ async function runPagesBatchTask(
     batchRecord.status = 'completed';
     batchRecord.completedAt = new Date().toISOString();
   } else if (counts.successfulCount > 0) {
-    batchRecord.status = batchRecord.batchCampaignId ? 'partially_failed' : 'partially_completed';
+    batchRecord.status = 'partially_completed';
     batchRecord.completedAt = new Date().toISOString();
   } else {
     batchRecord.status = 'failed';
@@ -2995,468 +2687,6 @@ async function runPagesBatchTask(
     sentAt: new Date().toISOString(),
     createdAt: batchRecord.createdAt || new Date().toISOString()
   });
-
-  if (batchRecord.batchCampaignId) {
-    const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', batchRecord.batchCampaignId);
-    if (plan) {
-      await reconcileMultiBatchPlanPages(env, plan, options?.origin || PAGES_PUBLIC_ORIGIN, waitUntil);
-    }
-  }
-}
-
-const inFlightPlanReconcilePages = new Map<string, Promise<any>>();
-
-async function launchBatchSliceForPlanPages(
-  env: any,
-  plan: any,
-  sliceIdx: number,
-  origin: string,
-  waitUntil?: (p: Promise<any>) => void
-): Promise<{ batchId?: string; launched: boolean }> {
-  if (!plan || !Array.isArray(plan.batches) || !plan.batches[sliceIdx]) {
-    return { launched: false };
-  }
-  const latestPlan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', plan.id);
-  const latestSlice = latestPlan?.batches?.[sliceIdx];
-  const terminalOrClaimed = new Set(['completed', 'failed', 'partially_failed', 'cancelled', 'paused']);
-  if (latestSlice && (latestSlice.batchId || terminalOrClaimed.has(String(latestSlice.status || '')))) {
-    Object.assign(plan, latestPlan);
-    return { batchId: latestSlice.batchId, launched: false };
-  }
-  const slice = plan.batches[sliceIdx];
-  if (slice.batchId || terminalOrClaimed.has(String(slice.status || ''))) {
-    return { batchId: slice.batchId, launched: false };
-  }
-  const { eligible: activeSubs } = await getEligibleSubscribersPages(env.DB, plan.category || 'allUpdates');
-  const existingLogs = await getAllD1CollectionDocs(env.DB, 'newsletterLogs');
-  const alreadySentEmails = new Set<string>();
-  for (const l of existingLogs) {
-    if (
-      l &&
-      (l.batchCampaignId === plan.id || l.campaignId === plan.campaignId) &&
-      l.recipientEmail &&
-      (l.status === 'sent' || l.status === 'delivered' || l.status === 'accepted by resend' || l.resendMessageId)
-    ) {
-      alreadySentEmails.add(String(l.recipientEmail).trim().toLowerCase());
-    }
-  }
-
-  const subSlice = activeSubs.slice(slice.startPosition - 1, slice.endPosition);
-  const nowIso = new Date().toISOString();
-  const jobId = `batch_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-  const initialLeaseId = `batch_plan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-
-  const recipients = subSlice.map((sub: any, idx: number) => {
-    const cleanEmail = String(sub.email || '').trim().toLowerCase();
-    const alreadyDone = alreadySentEmails.has(cleanEmail);
-    return {
-      id: sub.id || cleanEmail,
-      email: cleanEmail,
-      serialNumber: slice.startPosition + idx,
-      status: alreadyDone ? 'sent' : 'pending',
-      sentAt: alreadyDone ? nowIso : undefined,
-      name: sub.name || ''
-    };
-  });
-
-  const batchRecord: any = {
-    id: jobId,
-    batchId: jobId,
-    batchCampaignId: plan.id,
-    campaignId: plan.campaignId,
-    category: plan.category || 'allUpdates',
-    batchNumber: slice.batchNumber,
-    totalBatches: plan.totalBatches,
-    batchIntervalMinutes: plan.batchIntervalMinutes || 0,
-    maxRetries: plan.maxRetries ?? 3,
-    startPosition: slice.startPosition,
-    endPosition: slice.endPosition,
-    requestedCount: slice.recipientCount,
-    actualRecipientCount: recipients.length,
-    successfulCount: recipients.filter((r: any) => r.status === 'sent').length,
-    deliveredCount: 0,
-    failedCount: 0,
-    skippedCount: 0,
-    createdAt: nowIso,
-    startedAt: nowIso,
-    updatedAt: nowIso,
-    status: 'sending',
-    chunkState: 'running',
-    chunkLeaseId: initialLeaseId,
-    chunkStartedAt: nowIso,
-    chunkNumber: 0,
-    recipients,
-    failedRecipients: [],
-    subject: plan.subject,
-    heading: plan.heading || plan.subject,
-    body: plan.body,
-    bannerUrl: plan.bannerUrl || '',
-    emailImages: plan.emailImages || [],
-    attachments: plan.attachments || [],
-    imageDeliveryMethod: plan.imageDeliveryMethod || 'embed',
-    imagePosition: plan.imagePosition || 'top',
-    buttonLabel: plan.buttonLabel || '',
-    buttonUrl: plan.buttonUrl || '',
-  };
-
-  await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
-
-  slice.batchId = jobId;
-  slice.status = 'sending';
-  slice.startedAt = nowIso;
-  plan.currentBatch = slice.batchNumber;
-  plan.status = 'sending';
-  plan.nextBatchAtUtc = null;
-  plan.updatedAt = nowIso;
-  await saveD1Doc(env.DB, 'newsletterBatchCampaigns', plan.id, plan);
-  await syncMultiBatchPlanLedgerPages(env.DB, plan);
-
-  const task = runPagesBatchTask(env, jobId, { expectedLeaseId: initialLeaseId, origin }, waitUntil);
-  if (typeof waitUntil === 'function') {
-    waitUntil(task);
-  } else {
-    task.catch((e: any) => console.error('[Plan batch slice run error]:', e));
-  }
-
-  return { batchId: jobId, launched: true };
-}
-
-async function reconcileMultiBatchPlanPages(env: any, plan: any, origin: string, waitUntil?: (p: Promise<any>) => void): Promise<any> {
-  if (!plan || !Array.isArray(plan.batches)) return plan;
-  const existingInFlight = plan.id ? inFlightPlanReconcilePages.get(plan.id) : undefined;
-  if (existingInFlight) {
-    return existingInFlight;
-  }
-  const runPromise = (async () => {
-    const latestPlan = plan.id ? (await getD1Doc(env.DB, 'newsletterBatchCampaigns', plan.id)) || plan : plan;
-    return await reconcileMultiBatchPlanPagesInner(env, latestPlan, origin, waitUntil);
-  })();
-  if (plan.id) {
-    inFlightPlanReconcilePages.set(plan.id, runPromise);
-  }
-  try {
-    return await runPromise;
-  } finally {
-    if (plan.id && inFlightPlanReconcilePages.get(plan.id) === runPromise) {
-      inFlightPlanReconcilePages.delete(plan.id);
-    }
-  }
-}
-
-async function reconcileMultiBatchPlanPagesInner(env: any, plan: any, origin: string, waitUntil?: (p: Promise<any>) => void): Promise<any> {
-  if (!plan || !Array.isArray(plan.batches)) return plan;
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-
-  let anySending = false;
-  let totalSent = 0;
-  let totalDelivered = 0;
-  let totalFailed = 0;
-  let totalPending = 0;
-  let allBatchesFinished = true;
-  let lastCompletedMs = 0;
-
-  for (const slice of plan.batches) {
-    if (slice.batchId) {
-      const bDoc = await getD1Doc(env.DB, 'newsletterBatches', slice.batchId);
-      if (bDoc) {
-        const bCounts = recomputeBatchCountersPages(bDoc);
-        slice.sentCount = bCounts.successfulCount;
-        slice.deliveredCount = bCounts.deliveredCount;
-        slice.failedCount = bCounts.failedCount;
-        slice.pendingCount = bCounts.pendingCount;
-        slice.status = bDoc.status === 'partially_completed' ? 'partially_failed' : bDoc.status;
-        slice.completedAt = bDoc.completedAt || slice.completedAt || null;
-        if (slice.status === 'sending' || slice.status === 'retrying') anySending = true;
-        if (slice.completedAt) {
-          lastCompletedMs = Math.max(lastCompletedMs, Date.parse(slice.completedAt) || nowMs);
-        }
-      }
-    }
-
-    totalSent += Number(slice.sentCount || 0);
-    totalDelivered += Number(slice.deliveredCount || 0);
-    totalFailed += Number(slice.failedCount || 0);
-
-    if (slice.status === 'pending' || slice.status === 'scheduled') {
-      slice.pendingCount = slice.recipientCount;
-      totalPending += slice.recipientCount;
-      allBatchesFinished = false;
-    } else if (slice.status === 'sending' || slice.status === 'retrying' || slice.status === 'paused') {
-      totalPending += Number(slice.pendingCount || 0);
-      allBatchesFinished = false;
-    }
-  }
-
-  plan.sentCount = totalSent;
-  plan.deliveredCount = totalDelivered;
-  plan.failedCount = totalFailed;
-  plan.pendingCount = totalPending;
-
-  if (plan.status === 'paused' || plan.status === 'cancelled') {
-    plan.updatedAt = nowIso;
-    await saveD1Doc(env.DB, 'newsletterBatchCampaigns', plan.id, plan);
-    await syncMultiBatchPlanLedgerPages(env.DB, plan);
-    return plan;
-  }
-
-  if (!anySending) {
-    const nextIdx = plan.batches.findIndex((s: any) => s.status === 'pending' || s.status === 'scheduled');
-    if (nextIdx >= 0) {
-      const nextSlice = plan.batches[nextIdx];
-      const intervalMs = Math.max(0, Number(plan.batchIntervalMinutes || 0)) * 60_000;
-      if (!nextSlice.scheduledForUtc) {
-        const baseMs = lastCompletedMs > 0 ? lastCompletedMs : nowMs;
-        nextSlice.scheduledForUtc = new Date(baseMs + intervalMs).toISOString();
-        nextSlice.status = intervalMs > 0 ? 'scheduled' : 'pending';
-      }
-      plan.nextBatchAtUtc = nextSlice.scheduledForUtc;
-      plan.status = intervalMs > 0 && Date.parse(nextSlice.scheduledForUtc) > nowMs ? 'scheduled' : 'sending';
-
-      if (Date.parse(nextSlice.scheduledForUtc) <= nowMs && (env.RESEND_API_KEY || '').trim()) {
-        await launchBatchSliceForPlanPages(env, plan, nextIdx, origin, waitUntil);
-        return plan;
-      }
-    } else if (allBatchesFinished) {
-      plan.nextBatchAtUtc = null;
-      plan.completedAt = plan.completedAt || nowIso;
-      if (totalFailed > 0 && (totalSent > 0 || totalDelivered > 0)) {
-        plan.status = 'partially_failed';
-      } else if (totalSent === 0 && totalDelivered === 0 && totalFailed > 0) {
-        plan.status = 'failed';
-      } else {
-        plan.status = 'completed';
-      }
-    }
-  } else {
-    plan.status = 'sending';
-  }
-
-  plan.updatedAt = nowIso;
-  await saveD1Doc(env.DB, 'newsletterBatchCampaigns', plan.id, plan);
-  await syncMultiBatchPlanLedgerPages(env.DB, plan);
-  if (plan.scheduledNewsletterId) {
-    await syncScheduledCampaignWithMultiBatchPlanPages(env.DB, plan);
-  }
-  return plan;
-}
-
-async function syncScheduledCampaignWithMultiBatchPlanPages(db: any, plan: any, existingCampaign?: any): Promise<boolean> {
-  const schedId = plan?.scheduledNewsletterId || existingCampaign?.id;
-  if (!db || !schedId) return false;
-  const c = existingCampaign || await getD1Doc(db, 'scheduledNewsletters', schedId);
-  if (!c) return false;
-  c.currentBatch = plan.currentBatch || c.currentBatch;
-  c.totalBatches = plan.totalBatches || c.totalBatches;
-  c.nextBatchAtUtc = plan.nextBatchAtUtc || null;
-  c.stats = {
-    totalSent: plan.sentCount || 0,
-    delivered: plan.deliveredCount || 0,
-    failed: plan.failedCount || 0,
-    opened: c.stats?.opened || 0,
-    clicked: c.stats?.clicked || 0,
-    unsubscribed: c.stats?.unsubscribed || 0,
-  };
-  let terminalSynced = false;
-  if (plan.status === 'completed' || plan.status === 'partially_failed' || plan.status === 'failed' || plan.status === 'cancelled') {
-    if (c.recurrence && c.recurrence !== 'none' && plan.status !== 'failed' && plan.status !== 'cancelled') {
-      const nextRec = computeNextRecurrenceRunUtc({
-        scheduledDate: c.scheduledDate,
-        scheduledTime: c.scheduledTime,
-        timezone: c.timezone,
-        recurrence: c.recurrence,
-        fromUtcIso: c.lastRunAt || new Date().toISOString(),
-      });
-      if (nextRec.nextRunAtUtc) {
-        c.scheduledDate = nextRec.nextDateStr;
-        c.scheduledTime = nextRec.nextTimeStr;
-        c.scheduledForUtc = nextRec.nextRunAtUtc;
-        c.nextRunAtUtc = nextRec.nextRunAtUtc;
-        c.status = 'scheduled';
-      } else {
-        c.status = plan.status;
-        c.nextRunAtUtc = null;
-      }
-    } else {
-      c.status = plan.status;
-      c.nextRunAtUtc = null;
-    }
-    c.lastRunStatus = plan.status === 'completed' ? 'sent' : plan.status;
-    terminalSynced = true;
-  }
-  c.updatedAt = new Date().toISOString();
-  await saveD1Doc(db, 'scheduledNewsletters', c.id, c);
-  return terminalSynced;
-}
-
-async function reconcileAndAdvanceAllMultiBatchPlansPages(env: any, waitUntil?: (p: Promise<any>) => void): Promise<void> {
-  if (!env.DB || !env.DB.prepare) return;
-  try {
-    const plans = await getAllD1CollectionDocs(env.DB, 'newsletterBatchCampaigns');
-    for (const p of plans) {
-      if (!p || !p.id) continue;
-      if (p.status === 'sending' || p.status === 'scheduled') {
-        await reconcileMultiBatchPlanPages(env, p, PAGES_PUBLIC_ORIGIN, waitUntil);
-      }
-    }
-  } catch (err) {
-    console.warn('[Pages MultiBatch Plan Reconcile Warning]:', err);
-  }
-}
-
-async function startMultiBatchCampaignPlanPages(
-  env: any,
-  input: any,
-  origin: string,
-  waitUntil?: (p: Promise<any>) => void
-): Promise<{ started: boolean; plan?: any; firstBatchId?: string; error?: string }> {
-  const category = String(input.category || 'allUpdates').trim();
-  let activeSubs = Array.isArray(input.explicitSubscribers) ? input.explicitSubscribers : null;
-  if (!activeSubs) {
-    const { eligible } = await getEligibleSubscribersPages(env.DB, category);
-    activeSubs = eligible;
-  }
-  const totalEligible = activeSubs.length;
-  if (totalEligible === 0) {
-    return { started: false, error: 'No eligible active subscribers found.' };
-  }
-
-  const dist = computeBatchDistributionPlan(totalEligible, input.batchSize, input.startSerial, input.endSerial);
-  if (dist.totalBatches === 0 || dist.targetRecipientCount === 0) {
-    return { started: false, error: 'Invalid batch size or subscriber range.' };
-  }
-
-  const preparedAssets = await prepareAndPersistEmailAssetsPages(env, {
-    bannerUrl: String(input.bannerUrl || ''),
-    emailImages: Array.isArray(input.emailImages) ? input.emailImages : [],
-    origin
-  });
-
-  const nowIso = new Date().toISOString();
-  const planId = `mbplan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const campaignId = String(input.campaignId || deriveCampaignKeyPages(input.heading, input.subject));
-  const intervalMinutes = Math.max(0, Number(input.batchIntervalMinutes || 0));
-  const maxRetries = Math.max(0, Math.min(5, Number(input.maxRetries ?? 3)));
-
-  const plan: any = {
-    id: planId,
-    campaignId,
-    scheduledNewsletterId: input.scheduledNewsletterId || undefined,
-    title: String(input.title || input.subject).trim(),
-    subject: String(input.subject).trim(),
-    heading: String(input.heading || input.subject).trim(),
-    body: String(input.body || ''),
-    bannerUrl: preparedAssets.bannerUrl || null,
-    buttonLabel: input.buttonLabel || null,
-    buttonUrl: input.buttonUrl || null,
-    category,
-    emailImages: preparedAssets.emailImages || [],
-    attachments: Array.isArray(input.attachments) ? input.attachments : [],
-    imageDeliveryMethod: input.imageDeliveryMethod || 'embed',
-    imagePosition: input.imagePosition || 'top',
-    totalSubscribers: totalEligible,
-    targetSubscribers: dist.targetRecipientCount,
-    startSerial: dist.startSerial,
-    endSerial: dist.endSerial,
-    batchSize: dist.batchSize,
-    batchIntervalMinutes: intervalMinutes,
-    totalBatches: dist.totalBatches,
-    currentBatch: 1,
-    sentCount: 0,
-    deliveredCount: 0,
-    failedCount: 0,
-    pendingCount: dist.targetRecipientCount,
-    maxRetries,
-    timezone: input.timezone || DEFAULT_NEWSLETTER_TIMEZONE,
-    recurrence: input.recurrence || 'none',
-    status: 'sending',
-    nextBatchAtUtc: null,
-    startedAt: nowIso,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-    batches: dist.batches.map((b: any, idx: number) => ({
-      batchNumber: b.batchNumber,
-      startPosition: b.startSerial,
-      endPosition: b.endSerial,
-      recipientCount: b.recipientCount,
-      sentCount: 0,
-      deliveredCount: 0,
-      failedCount: 0,
-      pendingCount: b.recipientCount,
-      status: 'pending',
-      scheduledForUtc: idx === 0 ? nowIso : null,
-    }))
-  };
-
-  await saveD1Doc(env.DB, 'newsletterBatchCampaigns', planId, plan);
-  await syncMultiBatchPlanLedgerPages(env.DB, plan);
-
-  const launchRes = await launchBatchSliceForPlanPages(env, plan, 0, origin, waitUntil);
-  return {
-    started: launchRes.launched,
-    plan,
-    firstBatchId: launchRes.batchId
-  };
-}
-
-async function retryFailedPlanPages(
-  env: any,
-  plan: any,
-  origin: string,
-  waitUntil?: (p: Promise<any>) => void
-): Promise<{ plan: any; retriedCount: number }> {
-  const nowIso = new Date().toISOString();
-  let retriedCount = 0;
-  if (!plan || !Array.isArray(plan.batches)) return { plan, retriedCount: 0 };
-
-  for (const slice of plan.batches) {
-    if (!slice.batchId) continue;
-    const bDoc = await getD1Doc(env.DB, 'newsletterBatches', slice.batchId);
-    if (!bDoc || !Array.isArray(bDoc.recipients)) continue;
-
-    let sliceRetried = 0;
-    for (const r of bDoc.recipients) {
-      if (r.status === 'failed' || r.status === 'bounced' || r.status === 'complained') {
-        r.status = 'retrying';
-        delete r.error;
-        sliceRetried++;
-        retriedCount++;
-      }
-    }
-    if (sliceRetried === 0) continue;
-
-    const newLeaseId = `batch_plan_retry_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    recomputeBatchCountersPages(bDoc);
-    bDoc.status = 'retrying';
-    bDoc.chunkState = 'running';
-    bDoc.chunkLeaseId = newLeaseId;
-    bDoc.chunkStartedAt = nowIso;
-    bDoc.completedAt = undefined;
-    bDoc.updatedAt = nowIso;
-    await saveD1Doc(env.DB, 'newsletterBatches', slice.batchId, bDoc);
-
-    slice.status = 'retrying';
-    slice.failedCount = bDoc.failedCount;
-    slice.pendingCount = bDoc.pendingCount;
-    slice.completedAt = null;
-
-    const task = runPagesBatchTask(env, slice.batchId, { onlyFailed: true, expectedLeaseId: newLeaseId, origin }, waitUntil);
-    if (typeof waitUntil === 'function') {
-      waitUntil(task);
-    } else {
-      task.catch((e: any) => console.error('[Pages Plan retry-failed error]:', e));
-    }
-  }
-
-  if (retriedCount > 0) {
-    plan.status = 'sending';
-    plan.completedAt = null;
-    plan.updatedAt = nowIso;
-    await saveD1Doc(env.DB, 'newsletterBatchCampaigns', plan.id, plan);
-    await syncMultiBatchPlanLedgerPages(env.DB, plan);
-  }
-
-  return { plan, retriedCount };
 }
 
 export const onRequest = async (context: { request: Request; env: Env; waitUntil?: (p: Promise<any>) => void }): Promise<Response> => {
@@ -3777,11 +3007,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     try {
       const body = await request.json().catch(() => ({}));
       const rawFileName = (body as any)?.name || `upload_${Date.now()}.bin`;
-      const rawType = String((body as any)?.type || '').trim().toLowerCase();
-      const inferredFromName = inferMimeTypeFromKeyPages(rawFileName, 'application/octet-stream');
-      let contentType = (!rawType || rawType === 'application/octet-stream')
-        ? inferredFromName
-        : (rawType === 'image/jpg' || rawType === 'image/pjpeg' ? 'image/jpeg' : rawType);
+      const contentType = String((body as any)?.type || inferMimeTypeFromKeyPages(rawFileName, 'application/octet-stream'));
       const rawContent = String((body as any)?.content || '');
       const folderHint = String((body as any)?.folder || 'uploads').toLowerCase() === 'certificates' ? 'certificates' : 'uploads';
 
@@ -3792,25 +3018,12 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         });
       }
 
-      const bytes = base64ToUint8ArrayPages(rawContent);
-      if (bytes.length === 0) {
-        return new Response(JSON.stringify({ success: false, error: 'Uploaded file is empty or invalid base64.' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
-      if (contentType === 'application/octet-stream') {
-        if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) contentType = 'image/jpeg';
-        else if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) contentType = 'image/png';
-        else if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) contentType = 'image/webp';
-      }
-
       const ext = inferImageExtensionPages(contentType, rawFileName);
       const safeFileName = sanitizeUploadFilenamePages(rawFileName, ext);
+      const bytes = base64ToUint8ArrayPages(rawContent);
       const r2Key = `${folderHint}/${safeFileName}`;
-      const servePath = `/api/uploads/${safeFileName}`;
-      const originBase = (url.origin && url.origin.startsWith('http')) ? url.origin.replace(/\/$/, '') : PAGES_PUBLIC_ORIGIN;
-      const publicUrl = `${originBase}${servePath}`;
+      const servePath = `/uploads/${safeFileName}`;
+      const publicUrl = `${PAGES_PUBLIC_ORIGIN}${servePath}`;
 
       if (env.R2_BUCKET) {
         await env.R2_BUCKET.put(r2Key, bytes.buffer, {
@@ -3826,7 +3039,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           r2Key,
           filename: rawFileName,
           mimeType: contentType,
-          size: bytes.length,
           bucket: 'tonygists-copyright'
         }), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -4894,7 +4106,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       const targetNewsletterId = (body as any)?.newsletterId;
       const deliveryMethod = String((body as any)?.imageDeliveryMethod || 'embed');
       const imgPosition = String((body as any)?.imagePosition || 'top');
-      const previewTheme: 'light' | 'dark' = (body as any)?.theme === 'dark' ? 'dark' : 'light';
 
       const preparedAssets = await prepareAndPersistEmailAssetsPages(env, {
         bannerUrl: (body as any)?.bannerUrl || '',
@@ -4999,7 +4210,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       const rawAttachments = Array.isArray((body as any)?.attachments) ? (body as any).attachments : [];
       const deliveryMethod = String((body as any)?.imageDeliveryMethod || 'embed');
       const imgPosition = String((body as any)?.imagePosition || 'top');
-      const previewTheme: 'light' | 'dark' = String((body as any)?.theme || '').toLowerCase() === 'dark' ? 'dark' : 'light';
 
       const preparedAssets = await prepareAndPersistEmailAssetsPages(env, {
         bannerUrl: rawBannerUrl,
@@ -5120,7 +4330,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       const rawImages = Array.isArray((body as any)?.emailImages) ? (body as any).emailImages : [];
       const deliveryMethod = String((body as any)?.imageDeliveryMethod || 'embed');
       const imgPosition = String((body as any)?.imagePosition || 'top');
-      const previewTheme: 'light' | 'dark' = String((body as any)?.theme || '').toLowerCase() === 'dark' ? 'dark' : 'light';
 
       const preparedAssets = await prepareAndPersistEmailAssetsPages(env, {
         bannerUrl: rawBannerUrl,
@@ -5147,8 +4356,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         embeddedImages: preparedAssets.emailImages,
         imagePosition: imgPosition,
         imageDeliveryMethod: deliveryMethod,
-        useCidForEmail: false,
-        theme: previewTheme
+        useCidForEmail: false
       });
 
       return new Response(JSON.stringify({
@@ -5537,17 +4745,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         }
       }
 
-      const parsedBatchSize = bodyData.batchSize !== undefined && bodyData.batchSize !== null && Number(bodyData.batchSize) > 0
-        ? Math.max(1, Number(bodyData.batchSize))
-        : null;
-      const parsedBatchInterval = Math.max(0, Number(bodyData.batchIntervalMinutes || 0));
-      const parsedMaxRetries = bodyData.maxRetries !== undefined ? Math.max(0, Math.min(5, Number(bodyData.maxRetries))) : 3;
-      const startSerialNum = bodyData.startSerial ? Number(bodyData.startSerial) : null;
-      const endSerialNum = bodyData.endSerial ? Number(bodyData.endSerial) : null;
-      const batchPlanPreview = parsedBatchSize && recipientEstimate > 0
-        ? computeBatchDistributionPlan(recipientEstimate, parsedBatchSize, startSerialNum || undefined, endSerialNum || undefined)
-        : null;
-
       const id = `nlcamp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const record: any = {
         id,
@@ -5577,13 +4774,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         recurrence,
         status,
         retryCount: 0,
-        maxRetries: parsedMaxRetries,
-        batchSize: parsedBatchSize,
-        batchIntervalMinutes: parsedBatchInterval,
-        startSerial: startSerialNum,
-        endSerial: endSerialNum,
-        totalBatches: batchPlanPreview ? batchPlanPreview.totalBatches : 1,
-        currentBatch: 0,
+        maxRetries: 3,
         dispatchedRunKeys: [],
         recipientCountEstimate: recipientEstimate,
         stats: { totalSent: 0, delivered: 0, failed: 0, opened: 0, clicked: 0, unsubscribed: 0 },
@@ -5716,11 +4907,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         recurrence: nextRecurrence,
         status,
         retryCount: 0,
-        maxRetries: bodyData.maxRetries !== undefined ? Math.max(0, Math.min(5, Number(bodyData.maxRetries))) : (existing.maxRetries ?? 3),
-        batchSize: bodyData.batchSize !== undefined ? (bodyData.batchSize && Number(bodyData.batchSize) > 0 ? Number(bodyData.batchSize) : null) : (existing.batchSize ?? null),
-        batchIntervalMinutes: bodyData.batchIntervalMinutes !== undefined ? Math.max(0, Number(bodyData.batchIntervalMinutes || 0)) : (existing.batchIntervalMinutes ?? 0),
-        startSerial: bodyData.startSerial !== undefined ? (bodyData.startSerial ? Number(bodyData.startSerial) : null) : (existing.startSerial ?? null),
-        endSerial: bodyData.endSerial !== undefined ? (bodyData.endSerial ? Number(bodyData.endSerial) : null) : (existing.endSerial ?? null),
         nextRetryAtUtc: null,
         lastError: null,
         updatedAt: new Date().toISOString(),
@@ -5867,66 +5053,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           broadcast: launch.broadcast,
           message: `Newsletter dispatch started for ${launch.broadcast?.totalRecipients || 0} recipients.`,
         }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
-      }
-
-      if (action === 'retry-failed') {
-        if (campaign.linkedBatchPlanId) {
-          const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', campaign.linkedBatchPlanId);
-          if (plan) {
-            const r = await retryFailedPlanPages(env, plan, url.origin, context?.waitUntil);
-            campaign.status = 'sending';
-            campaign.updatedAt = new Date().toISOString();
-            await saveD1Doc(env.DB, 'scheduledNewsletters', id, campaign);
-            return new Response(JSON.stringify({
-              success: true,
-              campaign,
-              retriedCount: r.retriedCount,
-              message: r.retriedCount > 0 ? `Retrying ${r.retriedCount} failed recipients across campaign batches.` : 'No failed recipients found to retry.'
-            }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
-          }
-        }
-        if (campaign.lastRunBroadcastId) {
-          const job = await getD1Doc(env.DB, 'newsletterBroadcasts', campaign.lastRunBroadcastId);
-          if (job && Array.isArray(job.recipients)) {
-            const failedRecs = job.recipients.filter((r: any) => r.status === 'Failed' || r.status === 'Bounced');
-            if (failedRecs.length === 0) {
-              return new Response(JSON.stringify({ success: true, campaign, message: 'No failed recipients found to retry.' }), {
-                headers: { 'Content-Type': 'application/json', ...corsHeaders }
-              });
-            }
-            const nowIso = new Date().toISOString();
-            for (const r of failedRecs) {
-              r.status = 'Queued';
-              r.updatedAt = nowIso;
-              delete r.lastError;
-            }
-            recomputeBroadcastCountersPages(job);
-            const newLeaseId = `bcast_retry_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-            job.status = 'Sending';
-            job.chunkState = 'running';
-            job.chunkLeaseId = newLeaseId;
-            job.chunkStartedAt = nowIso;
-            job.completionTime = undefined;
-            job.lastUpdatedAt = nowIso;
-            await saveD1Doc(env.DB, 'newsletterBroadcasts', job.id, job);
-            campaign.status = 'sending';
-            campaign.updatedAt = nowIso;
-            await saveD1Doc(env.DB, 'scheduledNewsletters', id, campaign);
-            const task = runPagesBroadcastTask(env, job.id, { retryOnlyFailed: true, expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
-            if (typeof context?.waitUntil === 'function') context.waitUntil(task);
-            else task.catch(() => {});
-            return new Response(JSON.stringify({
-              success: true,
-              campaign,
-              retriedCount: failedRecs.length,
-              message: `Retrying ${failedRecs.length} failed recipients without resending delivered addresses.`
-            }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
-          }
-        }
-        return new Response(JSON.stringify({ success: false, error: 'No prior broadcast or batch run found for this campaign.' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
       }
     } catch (err: any) {
       return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
@@ -6618,24 +5744,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
             recomputeBatchCountersPages(b);
             b.updatedAt = nowIso;
             await saveD1Doc(env.DB, 'newsletterBatches', b.id, b);
-            await recordCampaignRecipientLedgerPages(env.DB, {
-              campaignId: b.batchCampaignId || b.campaignId || 'TG-NEWSLETTER-2026',
-              batchId: b.id,
-              email: String(rec.email || recipientEmail || '').trim().toLowerCase(),
-              serialNumber: Number(rec.serialNumber || 1),
-              status: rec.status,
-              messageId: rec.messageId || messageId || null,
-              attempts: Number(rec.attempts || 1),
-              error: rec.error || null,
-              sentAt: rec.sentAt || null,
-              deliveredAt: rec.deliveredAt || null,
-            });
-            if (b.batchCampaignId) {
-              const linkedPlan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', b.batchCampaignId);
-              if (linkedPlan) {
-                await reconcileMultiBatchPlanPages(env, linkedPlan, url.origin, context?.waitUntil);
-              }
-            }
             break;
           }
         }
@@ -6701,11 +5809,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       const remainingSubscribers = Math.max(0, totalSubscribers - clampedCursor);
       const isCompleted = totalSubscribers > 0 && remainingSubscribers <= 0;
 
-      await reconcileAndAdvanceAllMultiBatchPlansPages(env, context?.waitUntil);
-      const allPlans = await getAllD1CollectionDocs(env.DB, 'newsletterBatchCampaigns');
-      allPlans.sort((a: any, b: any) => new Date(b.createdAt || b.updatedAt || 0).getTime() - new Date(a.createdAt || a.updatedAt || 0).getTime());
-      const activeCampaignPlan = allPlans.find((p: any) => p.status === 'sending' || p.status === 'scheduled' || p.status === 'paused') || allPlans[0] || null;
-
       return new Response(JSON.stringify({
         success: true,
         campaignId,
@@ -6716,7 +5819,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         nextStartingSerial,
         remainingSubscribers,
         isCompleted,
-        activeCampaignPlan,
         resendConfigured: Boolean((env.RESEND_API_KEY || '').trim()),
         currentCursor: {
           nextAvailableSerial: nextStartingSerial,
@@ -7118,7 +6220,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     }
   }
 
-  if (path.endsWith('/pause') && path.includes('/api/newsletter/batches/') && !path.startsWith('/api/newsletter/batches/campaigns/') && method === 'POST') {
+  if (path.endsWith('/pause') && path.includes('/api/newsletter/batches/') && method === 'POST') {
     try {
       const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').replace('/pause', '').trim());
       const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
@@ -7143,7 +6245,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     }
   }
 
-  if (path.endsWith('/continue') && path.includes('/api/newsletter/batches/') && !path.startsWith('/api/newsletter/batches/campaigns/') && method === 'POST') {
+  if (path.endsWith('/continue') && path.includes('/api/newsletter/batches/') && method === 'POST') {
     try {
       const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').replace('/continue', '').trim());
       const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
@@ -7189,7 +6291,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     }
   }
 
-  if (path.endsWith('/resume') && path.includes('/api/newsletter/batches/') && !path.startsWith('/api/newsletter/batches/campaigns/') && method === 'POST') {
+  if (path.endsWith('/resume') && path.includes('/api/newsletter/batches/') && method === 'POST') {
     try {
       if (!(env.RESEND_API_KEY || '').trim()) {
         return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured in Cloudflare secrets.' }), {
@@ -7232,7 +6334,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     }
   }
 
-  if (path.endsWith('/retry') && path.includes('/api/newsletter/batches/') && !path.startsWith('/api/newsletter/batches/campaigns/') && method === 'POST') {
+  if (path.endsWith('/retry') && path.includes('/api/newsletter/batches/') && method === 'POST') {
     try {
       if (!(env.RESEND_API_KEY || '').trim()) {
         return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured in Cloudflare secrets.' }), {
@@ -7257,229 +6359,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       }
       return new Response(JSON.stringify({ success: false, error: 'Batch not found' }), {
         status: 404,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders }
-      });
-    } catch (err: any) {
-      return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders }
-      });
-    }
-  }
-
-  if (path === '/api/newsletter/batches/start-plan' && method === 'POST') {
-    try {
-      const body = await request.json().catch(() => ({}));
-      const subject = String((body as any).subject || '').trim();
-      const emailBody = String((body as any).body || '').trim();
-      if (!subject || !emailBody) {
-        return new Response(JSON.stringify({ success: false, error: 'Subject and message body are required.' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
-      if (!(env.RESEND_API_KEY || '').trim()) {
-        return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured.' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
-      const resPlan = await startMultiBatchCampaignPlanPages(env, {
-        ...(body as any),
-        subject,
-        body: emailBody,
-        batchSize: Number((body as any).batchSize || 200),
-        batchIntervalMinutes: Number((body as any).batchIntervalMinutes || 0),
-      }, url.origin, context?.waitUntil);
-      if (!resPlan.started || !resPlan.plan) {
-        return new Response(JSON.stringify({ success: false, error: resPlan.error || 'Unable to launch multi-batch campaign.' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
-      return new Response(JSON.stringify({
-        success: true,
-        plan: resPlan.plan,
-        firstBatchId: resPlan.firstBatchId,
-        jobId: resPlan.firstBatchId,
-        message: `Campaign queued into ${resPlan.plan.totalBatches} batches (${resPlan.plan.targetSubscribers} recipients). Batch #1 is now sending.`
-      }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
-    } catch (err: any) {
-      return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders }
-      });
-    }
-  }
-
-  if (path === '/api/newsletter/batches/campaigns' && method === 'GET') {
-    try {
-      await reconcileAndAdvanceAllMultiBatchPlansPages(env, context?.waitUntil);
-      const plans = await getAllD1CollectionDocs(env.DB, 'newsletterBatchCampaigns');
-      plans.sort((a: any, b: any) => new Date(b.createdAt || b.updatedAt || 0).getTime() - new Date(a.createdAt || a.updatedAt || 0).getTime());
-      return new Response(JSON.stringify({ success: true, campaigns: plans }), {
-        headers: { 'Content-Type': 'application/json', ...corsHeaders }
-      });
-    } catch (err: any) {
-      return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders }
-      });
-    }
-  }
-
-  if (path.startsWith('/api/newsletter/batches/campaigns/') && method === 'POST') {
-    try {
-      const rest = path.replace('/api/newsletter/batches/campaigns/', '');
-      const [rawPlanId, action] = rest.split('/');
-      const planId = decodeURIComponent(rawPlanId || '').trim();
-      const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', planId);
-      if (!plan) {
-        return new Response(JSON.stringify({ success: false, error: 'Multi-batch campaign plan not found.' }), {
-          status: 404,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
-      const nowIso = new Date().toISOString();
-
-      if (action === 'pause') {
-        plan.status = 'paused';
-        plan.pausedAt = nowIso;
-        plan.updatedAt = nowIso;
-        for (const sl of plan.batches || []) {
-          if (sl.batchId && (sl.status === 'sending' || sl.status === 'retrying')) {
-            const bDoc = await getD1Doc(env.DB, 'newsletterBatches', sl.batchId);
-            if (bDoc) {
-              bDoc.status = 'paused';
-              bDoc.chunkState = 'paused';
-              bDoc.updatedAt = nowIso;
-              await saveD1Doc(env.DB, 'newsletterBatches', sl.batchId, bDoc);
-            }
-            sl.status = 'paused';
-          }
-        }
-        await saveD1Doc(env.DB, 'newsletterBatchCampaigns', planId, plan);
-        await syncMultiBatchPlanLedgerPages(env.DB, plan);
-        return new Response(JSON.stringify({ success: true, plan, message: 'Multi-batch campaign paused.' }), {
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
-
-      if (action === 'resume') {
-        plan.status = 'sending';
-        plan.pausedAt = null;
-        plan.updatedAt = nowIso;
-        const pausedSlice = (plan.batches || []).find((s: any) => s.status === 'paused' && s.batchId);
-        if (pausedSlice && pausedSlice.batchId) {
-          const bDoc = await getD1Doc(env.DB, 'newsletterBatches', pausedSlice.batchId);
-          if (bDoc) {
-            const newLeaseId = `batch_plan_res_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-            bDoc.status = 'sending';
-            bDoc.chunkState = 'running';
-            bDoc.chunkLeaseId = newLeaseId;
-            bDoc.chunkStartedAt = nowIso;
-            bDoc.updatedAt = nowIso;
-            await saveD1Doc(env.DB, 'newsletterBatches', pausedSlice.batchId, bDoc);
-            pausedSlice.status = 'sending';
-            await saveD1Doc(env.DB, 'newsletterBatchCampaigns', planId, plan);
-            const task = runPagesBatchTask(env, pausedSlice.batchId, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
-            if (typeof context?.waitUntil === 'function') context.waitUntil(task);
-            else task.catch(() => {});
-          }
-        } else {
-          const nextSliceIdx = (plan.batches || []).findIndex((s: any) => s.status === 'pending' || s.status === 'scheduled');
-          if (nextSliceIdx >= 0) {
-            plan.batches[nextSliceIdx].scheduledForUtc = nowIso;
-            await launchBatchSliceForPlanPages(env, plan, nextSliceIdx, url.origin, context?.waitUntil);
-          } else {
-            await reconcileMultiBatchPlanPages(env, plan, url.origin, context?.waitUntil);
-          }
-        }
-        const refreshed = await getD1Doc(env.DB, 'newsletterBatchCampaigns', planId);
-        return new Response(JSON.stringify({ success: true, plan: refreshed || plan, message: 'Multi-batch campaign resumed without duplicates.' }), {
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
-
-      if (action === 'cancel') {
-        plan.status = 'cancelled';
-        plan.nextBatchAtUtc = null;
-        plan.updatedAt = nowIso;
-        for (const sl of plan.batches || []) {
-          if (sl.batchId && (sl.status === 'sending' || sl.status === 'retrying' || sl.status === 'paused')) {
-            const bDoc = await getD1Doc(env.DB, 'newsletterBatches', sl.batchId);
-            if (bDoc) {
-              bDoc.status = 'cancelled';
-              bDoc.chunkState = 'cancelled';
-              if (Array.isArray(bDoc.recipients)) {
-                bDoc.recipients.forEach((r: any) => {
-                  if (r.status === 'pending' || r.status === 'retrying' || r.status === 'processing') r.status = 'cancelled';
-                });
-              }
-              recomputeBatchCountersPages(bDoc);
-              bDoc.updatedAt = nowIso;
-              await saveD1Doc(env.DB, 'newsletterBatches', sl.batchId, bDoc);
-            }
-            sl.status = 'cancelled';
-          } else if (sl.status === 'pending' || sl.status === 'scheduled') {
-            sl.status = 'cancelled';
-            sl.pendingCount = 0;
-          }
-        }
-        await saveD1Doc(env.DB, 'newsletterBatchCampaigns', planId, plan);
-        await syncMultiBatchPlanLedgerPages(env.DB, plan);
-        return new Response(JSON.stringify({ success: true, plan, message: 'Multi-batch campaign cancelled. Sent deliveries preserved.' }), {
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
-
-      if (action === 'retry-failed') {
-        const r = await retryFailedPlanPages(env, plan, url.origin, context?.waitUntil);
-        return new Response(JSON.stringify({
-          success: true,
-          plan: r.plan,
-          retriedCount: r.retriedCount,
-          message: r.retriedCount > 0 ? `Retrying ${r.retriedCount} failed recipients across batches.` : 'No failed recipients remaining.'
-        }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
-      }
-
-      return new Response(JSON.stringify({ success: false, error: `Unknown batch campaign action: ${action}` }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders }
-      });
-    } catch (err: any) {
-      return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders }
-      });
-    }
-  }
-
-  if (path.endsWith('/cancel') && path.includes('/api/newsletter/batches/') && method === 'POST') {
-    try {
-      const batchId = decodeURIComponent(path.replace('/api/newsletter/batches/', '').replace('/cancel', '').trim());
-      const batch = await getD1Doc(env.DB, 'newsletterBatches', batchId);
-      if (!batch) {
-        return new Response(JSON.stringify({ success: false, error: 'Batch not found' }), {
-          status: 404,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
-      if (Array.isArray(batch.recipients)) {
-        batch.recipients.forEach((r: any) => {
-          if (r.status === 'pending' || r.status === 'retrying' || r.status === 'processing') r.status = 'cancelled';
-        });
-      }
-      recomputeBatchCountersPages(batch);
-      batch.status = 'cancelled';
-      batch.chunkState = 'cancelled';
-      batch.updatedAt = new Date().toISOString();
-      await saveD1Doc(env.DB, 'newsletterBatches', batchId, batch);
-      if (batch.batchCampaignId) {
-        const linkedPlan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', batch.batchCampaignId);
-        if (linkedPlan) await reconcileMultiBatchPlanPages(env, linkedPlan, url.origin, context?.waitUntil);
-      }
-      return new Response(JSON.stringify({ success: true, batch, message: `Batch ${batchId} cancelled.` }), {
         headers: { 'Content-Type': 'application/json', ...corsHeaders }
       });
     } catch (err: any) {
@@ -8168,20 +7047,18 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
   }
 
   // Serve R2 Object Directly (with legacy certificates/ fallback for older uploads)
-  if (path.startsWith('/uploads/') || path.startsWith('/api/uploads/') || path.startsWith('/apps/')) {
-    const objectKey = path.startsWith('/api/uploads/')
-      ? `uploads/${path.slice('/api/uploads/'.length)}`
-      : (path.startsWith('/') ? path.slice(1) : path);
+  if (path.startsWith('/uploads/') || path.startsWith('/apps/')) {
+    const objectKey = path.startsWith('/') ? path.slice(1) : path;
     if (env.R2_BUCKET && env.R2_BUCKET.get) {
       let object = await env.R2_BUCKET.get(objectKey);
-      if (!object && (path.startsWith('/uploads/') || path.startsWith('/api/uploads/'))) {
-        const legacyName = path.replace(/^\/(?:api\/)?uploads\//, '');
+      if (!object && path.startsWith('/uploads/')) {
+        const legacyName = path.replace(/^\/uploads\//, '');
         object = await env.R2_BUCKET.get(`certificates/${legacyName}`);
       }
       if (object) {
         const headers = new Headers();
         object.writeHttpMetadata(headers);
-        if (!headers.get('Content-Type') || headers.get('Content-Type') === 'application/octet-stream') {
+        if (!headers.get('Content-Type')) {
           headers.set('Content-Type', inferMimeTypeFromKeyPages(objectKey, 'application/octet-stream'));
         }
         if (!headers.get('Cache-Control')) {
@@ -8189,16 +7066,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         }
         headers.set('etag', object.httpEtag);
         headers.set('Access-Control-Allow-Origin', '*');
-        headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
-        headers.set('X-Content-Type-Options', 'nosniff');
         return new Response(object.body, { headers });
       }
-    }
-    if (path.startsWith('/api/uploads/')) {
-      return new Response(JSON.stringify({ success: false, error: 'Uploaded asset not found' }), {
-        status: 404,
-        headers: { 'Content-Type': 'application/json', ...corsHeaders }
-      });
     }
   }
 
