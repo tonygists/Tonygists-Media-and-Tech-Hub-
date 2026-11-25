@@ -42,9 +42,31 @@ const SandboxedEmbedIframe: React.FC<{
     const isLiveTrafficFeed = lowerClean.includes('livetrafficfeed.com');
     const isFullDocument = /^\s*(<!doctype\s+html|<html[\s>])/i.test(clean);
 
+    const antiScrollScript = `
+  <script>
+    (function() {
+      try {
+        window.scrollTo = function() {};
+        window.scrollBy = function() {};
+        window.scroll = function() {};
+        if (window.Element && Element.prototype.scrollIntoView) {
+          Element.prototype.scrollIntoView = function() {};
+        }
+      } catch(e) {}
+    })();
+  </script>`;
+
     const resizeObserverScript = `
   <script>
     (function() {
+      try {
+        window.scrollTo = function() {};
+        window.scrollBy = function() {};
+        window.scroll = function() {};
+        if (window.Element && Element.prototype.scrollIntoView) {
+          Element.prototype.scrollIntoView = function() {};
+        }
+      } catch(e) {}
       function notifyHeight() {
         try {
           var h = Math.max(

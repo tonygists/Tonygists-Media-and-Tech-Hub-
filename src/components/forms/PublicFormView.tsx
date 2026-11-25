@@ -122,10 +122,6 @@ export const PublicFormView: React.FC<PublicFormViewProps> = ({
     if (!form) return;
 
     if (!validateForm()) {
-      const firstErrorEl = document.querySelector('[data-has-error="true"]');
-      if (firstErrorEl) {
-        firstErrorEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
       return;
     }
 
@@ -135,7 +131,6 @@ export const PublicFormView: React.FC<PublicFormViewProps> = ({
       const entry = await submitFormResponse(form.id, answers, email);
       setSubmissionReceipt(entry);
       setSubmitted(true);
-      window.scrollTo(0, 0);
     } catch (err) {
       console.error('Submission failed:', err);
     } finally {

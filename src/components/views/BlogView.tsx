@@ -1206,7 +1206,6 @@ export const BlogView: React.FC<BlogViewProps> = ({
                               if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
                                 e.preventDefault();
                                 setSelectedPostId(rel.slug || rel.id);
-                                window.scrollTo({ top: 0, behavior: 'smooth' });
                               }
                             }}
                             className="block space-y-2 flex-1 cursor-pointer"
@@ -1225,7 +1224,6 @@ export const BlogView: React.FC<BlogViewProps> = ({
                               type="button"
                               onClick={() => {
                                 setSelectedPostId(rel.slug || rel.id);
-                                window.scrollTo({ top: 0, behavior: 'smooth' });
                               }}
                               className="text-rose-500 hover:underline font-semibold text-xs inline-flex items-center space-x-1"
                             >
@@ -1853,7 +1851,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
 
                   <div className="flex items-center space-x-1.5">
                     <button
-                      onClick={() => { setCurrentPage(1); window.scrollTo({ top: 300, behavior: 'smooth' }); }}
+                      onClick={() => { setCurrentPage(1); }}
                       disabled={currentPage === 1}
                       className="px-2.5 py-1.5 rounded-lg border border-slate-800 disabled:opacity-30 hover:bg-rose-600 hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
                       title="First Page"
@@ -1862,7 +1860,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                     </button>
 
                     <button
-                      onClick={() => { setCurrentPage(p => Math.max(1, p - 1)); window.scrollTo({ top: 300, behavior: 'smooth' }); }}
+                      onClick={() => { setCurrentPage(p => Math.max(1, p - 1)); }}
                       disabled={currentPage === 1}
                       className="px-3 py-1.5 rounded-lg border border-slate-800 disabled:opacity-30 hover:bg-rose-600 hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
                     >
@@ -1875,7 +1873,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                     </span>
 
                     <button
-                      onClick={() => { setCurrentPage(p => Math.min(Math.ceil(filteredPosts.length / POSTS_PER_PAGE), p + 1)); window.scrollTo({ top: 300, behavior: 'smooth' }); }}
+                      onClick={() => { setCurrentPage(p => Math.min(Math.ceil(filteredPosts.length / POSTS_PER_PAGE), p + 1)); }}
                       disabled={currentPage >= Math.ceil(filteredPosts.length / POSTS_PER_PAGE)}
                       className="px-3 py-1.5 rounded-lg border border-slate-800 disabled:opacity-30 hover:bg-rose-600 hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
                     >
@@ -1883,7 +1881,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                     </button>
 
                     <button
-                      onClick={() => { setCurrentPage(Math.ceil(filteredPosts.length / POSTS_PER_PAGE)); window.scrollTo({ top: 300, behavior: 'smooth' }); }}
+                      onClick={() => { setCurrentPage(Math.ceil(filteredPosts.length / POSTS_PER_PAGE)); }}
                       disabled={currentPage >= Math.ceil(filteredPosts.length / POSTS_PER_PAGE)}
                       className="px-2.5 py-1.5 rounded-lg border border-slate-800 disabled:opacity-30 hover:bg-rose-600 hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
                       title="Last Page"

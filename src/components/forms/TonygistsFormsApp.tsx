@@ -38,7 +38,6 @@ export const TonygistsFormsApp: React.FC = () => {
     window.history.pushState({}, '', url);
     setCurrentPath(url);
     setCurrentUser(getCurrentUser());
-    window.scrollTo(0, 0);
   };
 
   const path = currentPath.toLowerCase();

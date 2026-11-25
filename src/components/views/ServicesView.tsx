@@ -37,15 +37,10 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
 }) => {
   const [services, setServices] = useState<TechService[]>([]);
 
-  // Smooth scroll and highlight of targeted deep-linked services
+  // Deep-linked service selection
   useEffect(() => {
     if (selectedServiceId && services.length > 0) {
-      const element = document.getElementById(`service-card-${selectedServiceId}`);
-      if (element) {
-        setTimeout(() => {
-          element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }, 200);
-      }
+      // Stationary selection without automatic page movement
     }
   }, [selectedServiceId, services]);
   const [selectedService, setSelectedService] = useState<TechService | null>(null);

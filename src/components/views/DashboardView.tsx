@@ -4283,10 +4283,6 @@ const AdminDashboard: React.FC<{
           fetchNewsletterLogs();
           fetchActiveBroadcast(bcastData.broadcast?.id);
           reloadAllAdminData();
-          setTimeout(() => {
-            const el = document.getElementById('broadcast-progress-panel-anchor');
-            if (el) el.scrollIntoView({ behavior: 'smooth' });
-          }, 100);
           return;
         } else {
           setNewsletterErrorMsg(bcastData?.error || "Failed to start broadcast dispatch.");
