@@ -5547,6 +5547,11 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       const batchPlanPreview = parsedBatchSize && recipientEstimate > 0
         ? computeBatchDistributionPlan(recipientEstimate, parsedBatchSize, startSerialNum || undefined, endSerialNum || undefined)
         : null;
+      const finalRecipientEstimate = batchPlanPreview
+        ? batchPlanPreview.targetRecipientCount
+        : (startSerialNum && endSerialNum ? Math.max(0, endSerialNum - startSerialNum + 1) : recipientEstimate);
+      const finalTotalBatches = batchPlanPreview ? batchPlanPreview.totalBatches : 1;
+      const finalBatchSize = batchPlanPreview ? batchPlanPreview.batchSize : parsedBatchSize;
 
       const id = `nlcamp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const record: any = {
@@ -5578,14 +5583,14 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         status,
         retryCount: 0,
         maxRetries: parsedMaxRetries,
-        batchSize: parsedBatchSize,
+        batchSize: finalBatchSize,
         batchIntervalMinutes: parsedBatchInterval,
         startSerial: startSerialNum,
         endSerial: endSerialNum,
-        totalBatches: batchPlanPreview ? batchPlanPreview.totalBatches : 1,
+        totalBatches: finalTotalBatches,
         currentBatch: 0,
         dispatchedRunKeys: [],
-        recipientCountEstimate: recipientEstimate,
+        recipientCountEstimate: finalRecipientEstimate,
         stats: { totalSent: 0, delivered: 0, failed: 0, opened: 0, clicked: 0, unsubscribed: 0 },
         history: [],
         createdAt: nowIso,
@@ -5691,6 +5696,19 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         }
       }
 
+      const nextBatchSize = bodyData.batchSize !== undefined ? (bodyData.batchSize && Number(bodyData.batchSize) > 0 ? Number(bodyData.batchSize) : null) : (existing.batchSize ?? null);
+      const nextStartSerial = bodyData.startSerial !== undefined ? (bodyData.startSerial ? Number(bodyData.startSerial) : null) : (existing.startSerial ?? null);
+      const nextEndSerial = bodyData.endSerial !== undefined ? (bodyData.endSerial ? Number(bodyData.endSerial) : null) : (existing.endSerial ?? null);
+      const fallbackTotal = Number(bodyData.recipientCountEstimate || existing.recipientCountEstimate || 1362);
+      const batchPlanPreview = nextBatchSize && fallbackTotal > 0
+        ? computeBatchDistributionPlan(fallbackTotal, nextBatchSize, nextStartSerial || undefined, nextEndSerial || undefined)
+        : null;
+      const nextRecipientEstimate = batchPlanPreview
+        ? batchPlanPreview.targetRecipientCount
+        : (nextStartSerial && nextEndSerial ? Math.max(0, nextEndSerial - nextStartSerial + 1) : fallbackTotal);
+      const nextTotalBatches = batchPlanPreview ? batchPlanPreview.totalBatches : (existing.totalBatches ?? 1);
+      const nextFinalBatchSize = batchPlanPreview ? batchPlanPreview.batchSize : nextBatchSize;
+
       const updated = {
         ...existing,
         title: bodyData.title !== undefined ? String(bodyData.title).trim() : (existing.title || existing.subject),
@@ -5717,10 +5735,12 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         status,
         retryCount: 0,
         maxRetries: bodyData.maxRetries !== undefined ? Math.max(0, Math.min(5, Number(bodyData.maxRetries))) : (existing.maxRetries ?? 3),
-        batchSize: bodyData.batchSize !== undefined ? (bodyData.batchSize && Number(bodyData.batchSize) > 0 ? Number(bodyData.batchSize) : null) : (existing.batchSize ?? null),
+        batchSize: nextFinalBatchSize,
         batchIntervalMinutes: bodyData.batchIntervalMinutes !== undefined ? Math.max(0, Number(bodyData.batchIntervalMinutes || 0)) : (existing.batchIntervalMinutes ?? 0),
-        startSerial: bodyData.startSerial !== undefined ? (bodyData.startSerial ? Number(bodyData.startSerial) : null) : (existing.startSerial ?? null),
-        endSerial: bodyData.endSerial !== undefined ? (bodyData.endSerial ? Number(bodyData.endSerial) : null) : (existing.endSerial ?? null),
+        startSerial: nextStartSerial,
+        endSerial: nextEndSerial,
+        totalBatches: nextTotalBatches,
+        recipientCountEstimate: nextRecipientEstimate,
         nextRetryAtUtc: null,
         lastError: null,
         updatedAt: new Date().toISOString(),

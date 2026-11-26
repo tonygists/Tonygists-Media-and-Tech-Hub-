@@ -6296,9 +6296,16 @@ app.post('/api/newsletter/scheduled', async (req, res) => {
       : null;
     const parsedBatchInterval = Math.max(0, Number(batchIntervalMinutes || 0));
     const parsedMaxRetries = maxRetries !== undefined ? Math.max(0, Math.min(5, Number(maxRetries))) : 3;
+    const startSerialNum = startSerial ? Number(startSerial) : null;
+    const endSerialNum = endSerial ? Number(endSerial) : null;
     const batchPlanPreview = parsedBatchSize && audience.subscribers.length > 0
-      ? computeBatchDistributionPlan(audience.subscribers.length, parsedBatchSize, startSerial || undefined, endSerial || undefined)
+      ? computeBatchDistributionPlan(audience.subscribers.length, parsedBatchSize, startSerialNum || undefined, endSerialNum || undefined)
       : null;
+    const finalRecipientEstimate = batchPlanPreview
+      ? batchPlanPreview.targetRecipientCount
+      : (startSerialNum && endSerialNum ? Math.max(0, endSerialNum - startSerialNum + 1) : audience.subscribers.length);
+    const finalTotalBatches = batchPlanPreview ? batchPlanPreview.totalBatches : 1;
+    const finalBatchSize = batchPlanPreview ? batchPlanPreview.batchSize : parsedBatchSize;
 
     const id = `nlcamp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const record: any = {
@@ -6330,14 +6337,14 @@ app.post('/api/newsletter/scheduled', async (req, res) => {
       status,
       retryCount: 0,
       maxRetries: parsedMaxRetries,
-      batchSize: parsedBatchSize,
+      batchSize: finalBatchSize,
       batchIntervalMinutes: parsedBatchInterval,
-      startSerial: startSerial ? Number(startSerial) : null,
-      endSerial: endSerial ? Number(endSerial) : null,
-      totalBatches: batchPlanPreview ? batchPlanPreview.totalBatches : 1,
+      startSerial: startSerialNum,
+      endSerial: endSerialNum,
+      totalBatches: finalTotalBatches,
       currentBatch: 0,
       dispatchedRunKeys: [],
-      recipientCountEstimate: audience.subscribers.length,
+      recipientCountEstimate: finalRecipientEstimate,
       stats: { totalSent: 0, delivered: 0, failed: 0, opened: 0, clicked: 0, unsubscribed: 0 },
       history: [],
       createdAt: nowIso,
@@ -6446,6 +6453,11 @@ app.put('/api/newsletter/scheduled/:id', async (req, res) => {
     const batchPlanPreview = nextBatchSize && audience.subscribers.length > 0
       ? computeBatchDistributionPlan(audience.subscribers.length, nextBatchSize, nextStartSerial || undefined, nextEndSerial || undefined)
       : null;
+    const nextRecipientEstimate = batchPlanPreview
+      ? batchPlanPreview.targetRecipientCount
+      : (nextStartSerial && nextEndSerial ? Math.max(0, nextEndSerial - nextStartSerial + 1) : audience.subscribers.length);
+    const nextTotalBatches = batchPlanPreview ? batchPlanPreview.totalBatches : (existing.totalBatches ?? 1);
+    const nextFinalBatchSize = batchPlanPreview ? batchPlanPreview.batchSize : nextBatchSize;
 
     const updated = {
       ...existing,
@@ -6473,14 +6485,14 @@ app.put('/api/newsletter/scheduled/:id', async (req, res) => {
       status,
       retryCount: 0,
       maxRetries: nextMaxRetries,
-      batchSize: nextBatchSize,
+      batchSize: nextFinalBatchSize,
       batchIntervalMinutes: nextBatchInterval,
       startSerial: nextStartSerial,
       endSerial: nextEndSerial,
-      totalBatches: batchPlanPreview ? batchPlanPreview.totalBatches : (existing.totalBatches ?? 1),
+      totalBatches: nextTotalBatches,
       nextRetryAtUtc: null,
       lastError: null,
-      recipientCountEstimate: audience.subscribers.length,
+      recipientCountEstimate: nextRecipientEstimate,
       updatedAt: new Date().toISOString(),
     };
 

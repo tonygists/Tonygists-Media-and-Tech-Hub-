@@ -362,28 +362,64 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     return () => clearInterval(timer);
   }, [campaigns, loadData]);
 
+  // Helper to parse explicit ranges like "1359-1368", "1359 - 1368", "1359..1368", "1359 to 1368"
+  const parseRangeString = (val: string): { isRange: boolean; start?: number; end?: number } => {
+    if (!val) return { isRange: false };
+    const trimmed = val.trim();
+    const m = trimmed.match(/^(\d+)\s*(?:[-–—]|to|\.\.)\s*(\d+)$/i);
+    if (m) {
+      const s = parseInt(m[1], 10);
+      const e = parseInt(m[2], 10);
+      if (!isNaN(s) && !isNaN(e) && s > 0 && e > 0) {
+        return { isRange: true, start: Math.min(s, e), end: Math.max(s, e) };
+      }
+    }
+    return { isRange: false };
+  };
+
+  const detectedRange = useMemo(() => {
+    if (batchSizeMode === 'custom') {
+      const r = parseRangeString(customBatchSize);
+      if (r.isRange) return r;
+    }
+    if (subscriberScopeMode === 'custom') {
+      const sNum = parseInt(startSerialInput, 10);
+      const eNum = parseInt(endSerialInput, 10);
+      if (!isNaN(sNum) && sNum > 0) {
+        return { isRange: true, start: sNum, end: !isNaN(eNum) && eNum >= sNum ? eNum : undefined };
+      }
+    }
+    return { isRange: false };
+  }, [batchSizeMode, customBatchSize, subscriberScopeMode, startSerialInput, endSerialInput]);
+
+  const totalAudienceCount = useMemo(() => {
+    return getNewsletterSubscriberCount(subscribers, category);
+  }, [subscribers, category]);
+
   // Live recipient & batch plan calculation
   const estimatedRecipients = useMemo(() => {
     if (sendToMode === 'specificEmail') {
       return parseSpecificEmailList(specificRecipientEmail).eligible.length;
     }
-    const totalCount = getNewsletterSubscriberCount(subscribers, category);
-    if (subscriberScopeMode === 'custom') {
-      const sNum = parseInt(startSerialInput, 10) || 1;
-      const eNum = endSerialInput.trim() ? parseInt(endSerialInput, 10) || totalCount : totalCount;
-      return Math.max(0, Math.min(totalCount, eNum - sNum + 1));
+    if (detectedRange.isRange && detectedRange.start) {
+      const end = detectedRange.end ? Math.min(totalAudienceCount, detectedRange.end) : totalAudienceCount;
+      return Math.max(0, end - detectedRange.start + 1);
     }
-    return totalCount;
-  }, [sendToMode, specificRecipientEmail, subscribers, category, subscriberScopeMode, startSerialInput, endSerialInput]);
+    return totalAudienceCount;
+  }, [sendToMode, specificRecipientEmail, detectedRange, totalAudienceCount]);
 
   const resolvedBatchSize = useMemo(() => {
     if (batchSizeMode === 'all') return 0;
     if (batchSizeMode === 'custom') {
+      const r = parseRangeString(customBatchSize);
+      if (r.isRange && r.start && r.end) {
+        return Math.max(1, r.end - r.start + 1);
+      }
       const parsed = parseInt(customBatchSize, 10);
       if (isNaN(parsed) || customBatchSize.trim() === '') return 200;
       return Math.max(100, Math.min(1823, parsed));
     }
-    return parseInt(batchSizeMode, 10);
+    return parseInt(batchSizeMode, 10) || 200;
   }, [batchSizeMode, customBatchSize]);
 
   const resolvedBatchInterval = useMemo(() => {
@@ -395,12 +431,15 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   }, [resolvedBatchSize, batchIntervalMode, customBatchInterval]);
 
   const scheduleBatchPlan = useMemo(() => {
-    if (estimatedRecipients <= 0) {
+    const totalCount = totalAudienceCount;
+    if (estimatedRecipients <= 0 || totalCount <= 0) {
       return computeBatchDistributionPlan(0, resolvedBatchSize || 200);
     }
+    const startVal = detectedRange.isRange && detectedRange.start ? detectedRange.start : 1;
+    const endVal = detectedRange.isRange && detectedRange.end ? detectedRange.end : (detectedRange.isRange ? totalCount : undefined);
     const effectiveBatchSize = resolvedBatchSize > 0 ? resolvedBatchSize : estimatedRecipients;
-    return computeBatchDistributionPlan(estimatedRecipients, effectiveBatchSize);
-  }, [estimatedRecipients, resolvedBatchSize]);
+    return computeBatchDistributionPlan(totalCount, effectiveBatchSize, startVal, endVal);
+  }, [totalAudienceCount, estimatedRecipients, detectedRange, resolvedBatchSize]);
 
   // Computed scheduled UTC time
   const computedScheduledUtc = useMemo(() => {
@@ -835,14 +874,26 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setTimezone(c.timezone || DEFAULT_NEWSLETTER_TIMEZONE);
     setRecurrence(c.recurrence || 'none');
 
-    const bs = Number(c.batchSize || 0);
-    if (bs <= 0) {
-      setBatchSizeMode('all');
-    } else if (['100', '200', '300', '500'].includes(String(bs))) {
-      setBatchSizeMode(String(bs) as '100' | '200' | '300' | '500');
-    } else {
+    const hasRange = Boolean(c.startSerial && c.endSerial && c.endSerial >= c.startSerial);
+    if (hasRange) {
+      setSubscriberScopeMode('custom');
+      setStartSerialInput(String(c.startSerial));
+      setEndSerialInput(String(c.endSerial));
       setBatchSizeMode('custom');
-      setCustomBatchSize(String(bs));
+      setCustomBatchSize(`${c.startSerial}-${c.endSerial}`);
+    } else {
+      setSubscriberScopeMode(Boolean(c.startSerial && c.startSerial > 1) ? 'custom' : 'all');
+      setStartSerialInput(c.startSerial ? String(c.startSerial) : '1');
+      setEndSerialInput(c.endSerial ? String(c.endSerial) : '');
+      const bs = Number(c.batchSize || 0);
+      if (bs <= 0) {
+        setBatchSizeMode('all');
+      } else if (['100', '200', '300', '500'].includes(String(bs))) {
+        setBatchSizeMode(String(bs) as '100' | '200' | '300' | '500');
+      } else {
+        setBatchSizeMode('custom');
+        setCustomBatchSize(String(bs));
+      }
     }
 
     const bi = Number(c.batchIntervalMinutes ?? 5);
@@ -853,9 +904,6 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
       setCustomBatchInterval(String(bi));
     }
     setMaxRetries(Math.max(1, Math.min(5, Number(c.maxRetries || 3))));
-    setSubscriberScopeMode(c.startSerial && c.startSerial > 1 ? 'custom' : 'all');
-    setStartSerialInput(c.startSerial ? String(c.startSerial) : '1');
-    setEndSerialInput(c.endSerial ? String(c.endSerial) : '');
 
     setActiveTab('composer');
     setFeedbackError(null);
@@ -883,10 +931,13 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
     if (!saveAsDraft) {
       if (batchSizeMode === 'custom') {
-        const parsed = parseInt(customBatchSize, 10);
-        if (isNaN(parsed) || parsed < 100 || parsed > 1823 || !Number.isInteger(Number(customBatchSize))) {
-          setFeedbackError('Custom batch size must be an integer between 100 and 1,823 inclusive.');
-          return;
+        const r = parseRangeString(customBatchSize);
+        if (!r.isRange) {
+          const parsed = parseInt(customBatchSize, 10);
+          if (isNaN(parsed) || parsed < 100 || parsed > 1823 || !Number.isInteger(Number(customBatchSize))) {
+            setFeedbackError('Custom batch size must be an integer between 100 and 1,823 inclusive (or enter a range like 1359-1368).');
+            return;
+          }
         }
       }
       if (!subject.trim()) {
@@ -909,6 +960,12 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
     try {
       setIsSubmitting(true);
+      const isRange = Boolean(detectedRange.isRange && detectedRange.start);
+      const finalStartSerial = isRange ? detectedRange.start : (subscriberScopeMode === 'custom' ? parseInt(startSerialInput, 10) || 1 : undefined);
+      const finalEndSerial = isRange && detectedRange.end ? detectedRange.end : (subscriberScopeMode === 'custom' && endSerialInput.trim() ? parseInt(endSerialInput, 10) || undefined : undefined);
+      const finalRecipientCount = estimatedRecipients;
+      const finalBatchSize = isRange ? (detectedRange.end ? detectedRange.end - detectedRange.start! + 1 : resolvedBatchSize) : resolvedBatchSize;
+
       const payload = {
         title: title.trim() || subject.trim() || 'Untitled Newsletter',
         subject: subject.trim(),
@@ -929,11 +986,13 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         scheduledTime,
         timezone,
         recurrence,
-        batchSize: resolvedBatchSize,
+        batchSize: finalBatchSize,
         batchIntervalMinutes: resolvedBatchInterval,
-        subscriberScopeMode,
-        startSerial: subscriberScopeMode === 'custom' ? parseInt(startSerialInput, 10) || 1 : undefined,
-        endSerial: subscriberScopeMode === 'custom' && endSerialInput.trim() ? parseInt(endSerialInput, 10) || undefined : undefined,
+        subscriberScopeMode: isRange ? 'custom' : subscriberScopeMode,
+        startSerial: finalStartSerial,
+        endSerial: finalEndSerial,
+        recipientCountEstimate: finalRecipientCount,
+        totalBatches: scheduleBatchPlan.totalBatches,
         maxRetries,
         saveAsDraft,
         reschedule: !saveAsDraft && scheduleMode === 'scheduled',
@@ -2233,33 +2292,51 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   </div>
                   {batchSizeMode === 'custom' && (
                     <div className="mt-2 space-y-1.5">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-slate-400 font-mono">Subscribers/batch (100–1823):</span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] text-slate-400 font-mono">
+                          Subscribers/batch (100–1823 or Range):
+                        </span>
                         <input
                           type="text"
                           value={customBatchSize}
                           onChange={(e) => {
                             const val = e.target.value;
                             setCustomBatchSize(val);
-                            if (val.includes('-') || val.includes('–')) {
-                              const parts = val.split(/[-–]/);
-                              if (parts.length >= 2) {
-                                setSubscriberScopeMode('custom');
-                                setStartSerialInput(parts[0].trim());
-                                setEndSerialInput(parts[1].trim());
-                                setCustomBatchSize('200');
-                              }
+                            const r = parseRangeString(val);
+                            if (r.isRange && r.start && r.end) {
+                              setSubscriberScopeMode('custom');
+                              setStartSerialInput(String(r.start));
+                              setEndSerialInput(String(r.end));
                             }
                           }}
-                          className="w-32 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono font-bold tabular-nums focus:outline-none focus:border-rose-500"
-                          placeholder="e.g. 200 or 1359-1368"
+                          className="w-56 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-white font-mono font-bold tabular-nums focus:outline-none focus:border-rose-500"
+                          placeholder="e.g. 283 or 1359-1368"
                         />
                       </div>
-                      {customBatchSize.trim() !== '' && (isNaN(parseInt(customBatchSize, 10)) || parseInt(customBatchSize, 10) < 100 || parseInt(customBatchSize, 10) > 1823 || !Number.isInteger(Number(customBatchSize))) && (
-                        <p className="text-[11px] text-rose-400 font-medium">
-                          Custom batch size must be an integer between 100 and 1,823 inclusive (or enter a range like 1359-1368).
-                        </p>
-                      )}
+                      {customBatchSize.trim() !== '' && (() => {
+                        const r = parseRangeString(customBatchSize);
+                        if (r.isRange && r.start && r.end) {
+                          const rangeCount = r.end - r.start + 1;
+                          return (
+                            <p className="text-[11px] text-emerald-400 font-mono font-semibold">
+                              ✓ Range detected: Subscribers #{r.start} – #{r.end} ({rangeCount} {rangeCount === 1 ? 'recipient' : 'recipients'} in 1 batch).
+                            </p>
+                          );
+                        }
+                        const num = Number(customBatchSize);
+                        if (isNaN(num) || num < 100 || num > 1823 || !Number.isInteger(num)) {
+                          return (
+                            <p className="text-[11px] text-rose-400 font-medium">
+                              Custom batch size must be an integer between 100 and 1,823 inclusive (or enter a range like 1359-1368).
+                            </p>
+                          );
+                        }
+                        return (
+                          <p className="text-[11px] text-emerald-400/90 font-mono">
+                            ✓ {num} subscribers per batch.
+                          </p>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
@@ -2328,35 +2405,62 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
               {/* Delivery Summary */}
               <div
-                className={`p-3.5 rounded-xl border space-y-2 ${
+                className={`p-4 rounded-xl border space-y-2.5 ${
                   isScheduleInPast
                     ? 'bg-rose-950/50 border-rose-500/40 text-rose-200'
                     : 'bg-slate-900/90 border-slate-800 text-slate-200'
                 }`}
               >
-                <div className="font-mono text-[10px] uppercase font-bold tracking-wider text-sky-400">
-                  {isScheduleInPast ? 'Selected Schedule Time Is In The Past' : 'Delivery Summary'}
+                <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
+                  <div className="font-mono text-[11px] uppercase font-bold tracking-wider text-sky-400 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-sky-400" />
+                    <span>{isScheduleInPast ? 'Selected Schedule Time Is In The Past' : 'Delivery Summary & Batch Plan'}</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {scheduleMode === 'immediate' ? 'Immediate Send' : 'Scheduled Delivery'}
+                  </span>
                 </div>
+
                 <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] font-mono">
                   <dt className="text-slate-400">Subject:</dt>
                   <dd className="text-white font-semibold truncate text-right">{subject.trim() || '(Not set)'}</dd>
 
+                  <dt className="text-slate-400">Audience group:</dt>
+                  <dd className="text-slate-200 text-right truncate">
+                    {sendToMode === 'specificEmail' ? 'Specific Emails' : category}
+                  </dd>
+
+                  <dt className="text-slate-400">Subscriber scope:</dt>
+                  <dd className="text-sky-300 font-bold text-right">
+                    {detectedRange.isRange && detectedRange.start
+                      ? `Range: #${detectedRange.start} – #${detectedRange.end || 'end'}`
+                      : subscriberScopeMode === 'custom' && startSerialInput
+                      ? `Range: #${startSerialInput} – #${endSerialInput || 'end'}`
+                      : `All Active (#1 – #${totalAudienceCount})`}
+                  </dd>
+
                   <dt className="text-slate-400">Total recipients:</dt>
-                  <dd className="text-emerald-300 font-bold tabular-nums text-right">{estimatedRecipients.toLocaleString()}</dd>
+                  <dd className="text-emerald-300 font-bold tabular-nums text-right text-xs">
+                    {scheduleBatchPlan.targetRecipientCount.toLocaleString()}
+                  </dd>
 
                   <dt className="text-slate-400">Selected batch size:</dt>
                   <dd className="text-white tabular-nums text-right">
-                    {resolvedBatchSize > 0 ? `${resolvedBatchSize} / batch` : 'All at once'}
+                    {detectedRange.isRange && detectedRange.start
+                      ? `${scheduleBatchPlan.batchSize} / batch (Range Scope)`
+                      : resolvedBatchSize > 0
+                      ? `${resolvedBatchSize} / batch`
+                      : 'All at once'}
                   </dd>
 
                   <dt className="text-slate-400">Number of batches:</dt>
-                  <dd className="text-white tabular-nums text-right">
+                  <dd className="text-white tabular-nums text-right font-bold">
                     {scheduleBatchPlan.totalBatches} {scheduleBatchPlan.totalBatches === 1 ? 'batch' : 'batches'}
                   </dd>
 
                   <dt className="text-slate-400">Delivery interval:</dt>
                   <dd className="text-white tabular-nums text-right">
-                    {resolvedBatchSize > 0 ? `${resolvedBatchInterval} min` : 'Single dispatch'}
+                    {scheduleBatchPlan.totalBatches > 1 ? `${resolvedBatchInterval} min between batches` : 'Single dispatch (0 min)'}
                   </dd>
 
                   <dt className="text-slate-400">Scheduled start date:</dt>
@@ -2371,10 +2475,43 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
                   <dt className="text-slate-400">Time zone:</dt>
                   <dd className="text-slate-300 text-right truncate">{timezone}</dd>
+
+                  <dt className="text-slate-400">Retry limit:</dt>
+                  <dd className="text-slate-300 text-right">{maxRetries} retry attempts</dd>
                 </dl>
+
+                {/* Batch Breakdown List */}
+                {scheduleBatchPlan.batches.length > 0 && (
+                  <div className="pt-2 border-t border-slate-800/80 space-y-1">
+                    <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 font-bold">
+                      Batch Breakdown:
+                    </div>
+                    <div className="space-y-1 max-h-32 overflow-y-auto pr-1">
+                      {scheduleBatchPlan.batches.slice(0, 4).map((b) => (
+                        <div
+                          key={b.batchNumber}
+                          className="flex items-center justify-between text-[11px] font-mono px-2 py-1 rounded bg-slate-950/70 border border-slate-800/80"
+                        >
+                          <span className="text-sky-300 font-bold">Batch #{b.batchNumber}</span>
+                          <span className="text-slate-300">
+                            Subscribers #{b.startSerial} – #{b.endSerial}
+                          </span>
+                          <span className="text-emerald-400 font-bold">{b.recipientCount} recipients</span>
+                        </div>
+                      ))}
+                      {scheduleBatchPlan.batches.length > 4 && (
+                        <div className="text-[10px] font-mono text-slate-400 text-center italic">
+                          + {scheduleBatchPlan.batches.length - 4} more batches
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {scheduleMode === 'scheduled' && computedScheduledUtc && (
-                  <div className="pt-1.5 border-t border-slate-800 text-[10px] font-mono text-slate-400">
-                    Dispatch window: <span className="text-slate-200">{formatScheduledDateTime(computedScheduledUtc, timezone)}</span>
+                  <div className="pt-2 border-t border-slate-800 text-[10px] font-mono text-slate-400 flex items-center justify-between">
+                    <span>Dispatch window:</span>
+                    <span className="text-slate-200 font-bold">{formatScheduledDateTime(computedScheduledUtc, timezone)}</span>
                   </div>
                 )}
               </div>
@@ -2507,76 +2644,121 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   ? `${c.scheduledDate} ${c.scheduledTime} (${c.timezone || DEFAULT_NEWSLETTER_TIMEZONE})`
                   : 'Not scheduled';
 
+                // Reconcile and calculate scope details cleanly
+                const isRangeScope = Boolean(c.startSerial && c.endSerial && c.endSerial >= c.startSerial);
+                const targetRecipientCount = isRangeScope
+                  ? c.endSerial! - c.startSerial! + 1
+                  : (c.recipientCountEstimate || 0);
+
+                const effectiveBatchSize = c.batchSize && c.batchSize > 0
+                  ? Math.min(c.batchSize, targetRecipientCount > 0 ? targetRecipientCount : c.batchSize)
+                  : (targetRecipientCount > 0 ? targetRecipientCount : 200);
+
+                const calculatedTotalBatches = isRangeScope
+                  ? Math.max(1, Math.ceil(targetRecipientCount / effectiveBatchSize))
+                  : (c.totalBatches || 1);
+
                 return (
                   <div
                     key={c.id}
-                    className="p-4 bg-slate-900/70 border border-slate-800 rounded-2xl flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    className="p-5 bg-slate-900/80 hover:bg-slate-900 border border-slate-800 rounded-2xl transition-all shadow-sm space-y-3.5"
                   >
-                    <div className="space-y-1.5 min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-3">
-                        <span className={`inline-flex items-center gap-1.5 text-xs font-bold ${statusInfo.colorClass}`}>
-                          {c.status === 'sent' || c.status === 'completed' ? (
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                          ) : c.status === 'failed' || c.status === 'partially_failed' ? (
-                            <AlertTriangle className="w-3.5 h-3.5" />
-                          ) : c.status === 'sending' ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Clock className="w-3.5 h-3.5" />
-                          )}
-                          <span>{statusInfo.label}</span>
-                        </span>
-                        <span className="text-slate-600">·</span>
-                        <span className="text-slate-400 text-[11px] font-mono">
-                          {RECURRENCE_LABELS[c.recurrence || 'none']}
-                        </span>
-                        {(c.totalBatches || 0) > 1 && (
-                          <>
-                            <span className="text-slate-600">·</span>
-                            <span className="text-sky-300 text-[11px] font-mono tabular-nums font-bold">
-                              Batch {c.currentBatch || 0} of {c.totalBatches} ({c.batchSize}/batch · {c.batchIntervalMinutes ?? 0}m)
-                            </span>
-                          </>
+                    {/* TOP TIER: STATUS BADGES & SCOPE METADATA */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold border ${statusInfo.colorClass} bg-slate-950/80 border-slate-800`}>
+                        {c.status === 'sent' || c.status === 'completed' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : c.status === 'failed' || c.status === 'partially_failed' ? (
+                          <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                        ) : c.status === 'sending' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                        ) : (
+                          <Clock className="w-3.5 h-3.5 text-amber-400" />
                         )}
-                        <span className="text-slate-600">·</span>
-                        <span className="text-slate-400 text-[11px] font-mono tabular-nums">
-                          Audience: {c.sendToMode === 'specificEmail' ? 'Specific Emails' : c.category || 'allUpdates'} (
-                          {c.stats?.totalSent ? `${c.stats.totalSent} sent` : `~${c.recipientCountEstimate || 0} recipients`})
-                        </span>
-                      </div>
+                        <span>{statusInfo.label}</span>
+                      </span>
 
-                      <h5 className="text-white font-display font-bold text-sm truncate">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950/70 border border-slate-800 text-slate-300 text-[11px] font-mono">
+                        {RECURRENCE_LABELS[c.recurrence || 'none']}
+                      </span>
+
+                      {/* Subscriber Scope Badge */}
+                      {isRangeScope ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-950/70 border border-sky-600/40 text-sky-300 text-[11px] font-mono font-bold">
+                          <span>Range:</span>
+                          <span className="text-white">#{c.startSerial} – #{c.endSerial}</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950/70 border border-slate-800 text-slate-400 text-[11px] font-mono">
+                          <span>Scope: All Active</span>
+                        </span>
+                      )}
+
+                      {/* Target Recipients Count Badge */}
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-950/70 border border-emerald-600/40 text-emerald-300 text-[11px] font-mono font-bold tabular-nums">
+                        <span>{targetRecipientCount.toLocaleString()} {targetRecipientCount === 1 ? 'recipient' : 'recipients'}</span>
+                      </span>
+
+                      {/* Batch Plan Badge */}
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-950/60 border border-purple-600/40 text-purple-300 text-[11px] font-mono tabular-nums font-bold">
+                        <span>Batch {c.currentBatch || 0} of {calculatedTotalBatches} ({effectiveBatchSize}/batch · {c.batchIntervalMinutes ?? 0}m)</span>
+                      </span>
+
+                      {/* Audience Category */}
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950/70 border border-slate-800 text-slate-400 text-[11px] font-mono">
+                        Audience: <span className="text-slate-200">{c.sendToMode === 'specificEmail' ? 'Specific Emails' : c.category || 'allUpdates'}</span>
+                      </span>
+                    </div>
+
+                    {/* TITLE & SUBJECT (Full Width, crystal clear) */}
+                    <div className="space-y-1">
+                      <h4 className="text-white font-display font-bold text-base tracking-tight leading-snug">
                         {c.title || c.subject || 'Untitled Newsletter'}
-                      </h5>
-                      <p className="text-slate-400 text-xs truncate">
-                        Subject: <span className="text-slate-200">{c.subject || '(No subject)'}</span>
+                      </h4>
+                      <p className="text-slate-300 text-xs flex items-baseline gap-1.5">
+                        <span className="text-slate-500 font-mono text-[11px] uppercase font-bold">Subject:</span>
+                        <span className="text-slate-200 font-medium">{c.subject || '(No subject)'}</span>
                       </p>
+                    </div>
 
-                      <div className="flex flex-wrap items-center gap-4 text-[11px] font-mono text-slate-400 pt-1 tabular-nums">
-                        <span className="flex items-center gap-1">
-                          <Clock className="w-3.5 h-3.5 text-sky-400" />
-                          <span>Delivery: {scheduledText}</span>
-                        </span>
-                        {c.stats && (c.stats.totalSent > 0 || c.stats.failed > 0) && (
-                          <span>
-                            Delivered: {c.stats.delivered}/{c.stats.totalSent} · Failed: {c.stats.failed} · Opens: {c.stats.opened} · Clicks: {c.stats.clicked}
-                          </span>
-                        )}
+                    {/* DELIVERY & METADATA DETAILS */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px] font-mono text-slate-400 bg-slate-950/60 border border-slate-850 p-2.5 rounded-xl">
+                      <div className="flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                        <span className="truncate">Delivery: <strong className="text-slate-200">{scheduledText}</strong></span>
                       </div>
-
-                      {c.lastError && (
-                        <p className="text-[11px] text-rose-300 font-mono pt-1">Error: {c.lastError}</p>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-500 font-bold">ID:</span>
+                        <span className="text-slate-300 truncate">{c.id}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-500 font-bold">Retries:</span>
+                        <span className="text-slate-300">Max {c.maxRetries ?? 3}</span>
+                      </div>
+                      {c.stats && (c.stats.totalSent > 0 || c.stats.failed > 0) && (
+                        <div className="col-span-full pt-1 border-t border-slate-850 text-slate-300 flex flex-wrap items-center gap-3">
+                          <span>Delivered: <strong className="text-emerald-400">{c.stats.delivered}/{c.stats.totalSent}</strong></span>
+                          <span>Failed: <strong className="text-rose-400">{c.stats.failed}</strong></span>
+                          <span>Opens: <strong className="text-sky-400">{c.stats.opened}</strong></span>
+                          <span>Clicks: <strong className="text-amber-400">{c.stats.clicked}</strong></span>
+                        </div>
                       )}
                     </div>
 
-                    {/* CAMPAIGN CONTROLS */}
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {c.lastError && (
+                      <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-[11px] text-rose-300 font-mono">
+                        <strong>Delivery Error:</strong> {c.lastError}
+                      </div>
+                    )}
+
+                    {/* ACTION TOOLBAR (Dedicated Bottom Row with divider - NEVER squashing details) */}
+                    <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-end gap-1.5">
                       <button
                         type="button"
                         disabled={busy || c.status === 'sending'}
                         onClick={() => loadCampaignIntoComposer(c)}
-                        className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
-                        title="Edit newsletter"
+                        className="min-h-[38px] px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                        title="Edit newsletter in composer"
                       >
                         <Edit3 className="w-3.5 h-3.5 text-sky-400" />
                         <span>Edit</span>
@@ -2586,8 +2768,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                         type="button"
                         disabled={busy || c.status === 'sending'}
                         onClick={() => openRescheduleModal(c)}
-                        className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
-                        title="Reschedule delivery time"
+                        className="min-h-[38px] px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                        title="Reschedule delivery date & time"
                       >
                         <Calendar className="w-3.5 h-3.5 text-amber-400" />
                         <span>Reschedule</span>
@@ -2598,8 +2780,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'pause')}
-                          className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-amber-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
-                          title="Pause campaign"
+                          className="min-h-[38px] px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-amber-300 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                          title="Pause campaign dispatch"
                         >
                           <Pause className="w-3.5 h-3.5" />
                           <span>Pause</span>
@@ -2611,7 +2793,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'resume')}
-                          className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-emerald-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          className="min-h-[38px] px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-emerald-300 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                           title="Resume campaign"
                         >
                           <Play className="w-3.5 h-3.5" />
@@ -2624,7 +2806,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy || c.status === 'sending'}
                           onClick={() => handleCampaignAction(c, 'retry-failed')}
-                          className="min-h-[40px] px-2.5 py-2 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          className="min-h-[38px] px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                           title="Resend only to failed recipients"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
@@ -2637,7 +2819,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'cancel')}
-                          className="min-h-[40px] px-2.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          className="min-h-[38px] px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                           title="Cancel scheduled send"
                         >
                           <XCircle className="w-3.5 h-3.5 text-rose-400" />
@@ -2650,7 +2832,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'send-now')}
-                          className="min-h-[40px] px-2.5 py-2 bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                          className="min-h-[38px] px-3 py-1.5 bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                           title="Send campaign right now"
                         >
                           <Send className="w-3.5 h-3.5" />
@@ -2662,7 +2844,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                         type="button"
                         disabled={busy}
                         onClick={() => handleCampaignAction(c, 'duplicate')}
-                        className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer disabled:opacity-40 flex items-center justify-center"
+                        className="min-h-[38px] min-w-[38px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer disabled:opacity-40 flex items-center justify-center"
                         title="Duplicate newsletter"
                       >
                         <Copy className="w-3.5 h-3.5" />
@@ -2671,7 +2853,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                       <button
                         type="button"
                         onClick={() => handleOpenPreview(c)}
-                        className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer flex items-center justify-center"
+                        className="min-h-[38px] min-w-[38px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer flex items-center justify-center"
                         title="Preview rendered email"
                       >
                         <Eye className="w-3.5 h-3.5 text-sky-400" />
@@ -2683,7 +2865,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           setTestTargetCampaign(c);
                           setTestModalOpen(true);
                         }}
-                        className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-emerald-300 rounded-xl cursor-pointer flex items-center justify-center"
+                        className="min-h-[38px] min-w-[38px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-emerald-300 rounded-xl cursor-pointer flex items-center justify-center"
                         title="Send test email"
                       >
                         <Mail className="w-3.5 h-3.5" />
@@ -2692,7 +2874,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                       <button
                         type="button"
                         onClick={() => setHistoryCampaign(c)}
-                        className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer flex items-center justify-center"
+                        className="min-h-[38px] min-w-[38px] p-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 rounded-xl cursor-pointer flex items-center justify-center"
                         title="View delivery logs & run history"
                       >
                         <History className="w-3.5 h-3.5" />
@@ -2703,7 +2885,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => handleCampaignAction(c, 'delete')}
-                          className="min-h-[40px] px-2.5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold cursor-pointer"
+                          className="min-h-[38px] px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold cursor-pointer"
                         >
                           Confirm Delete
                         </button>
@@ -2712,7 +2894,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                           type="button"
                           disabled={busy}
                           onClick={() => setConfirmDeleteId(c.id)}
-                          className="min-h-[40px] min-w-[40px] p-2 bg-slate-950 hover:bg-rose-950 border border-slate-800 hover:border-rose-500/40 text-slate-400 hover:text-rose-400 rounded-xl cursor-pointer flex items-center justify-center"
+                          className="min-h-[38px] min-w-[38px] p-2 bg-slate-950 hover:bg-rose-950 border border-slate-800 hover:border-rose-500/40 text-slate-400 hover:text-rose-400 rounded-xl cursor-pointer flex items-center justify-center"
                           title="Delete newsletter"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
