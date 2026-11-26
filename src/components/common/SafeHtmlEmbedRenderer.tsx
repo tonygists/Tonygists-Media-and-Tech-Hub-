@@ -34,10 +34,18 @@ const SandboxedEmbedIframe: React.FC<{
   onRendered?: () => void;
 }> = ({ html, className, id, onRendered }) => {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const [frameHeight, setFrameHeight] = useState(180);
+  const initialHeight = useMemo(() => {
+    const match = html.match(/data-iframe-height=["'](\d+)["']/i);
+    if (match && match[1]) {
+      const parsed = parseInt(match[1], 10);
+      if (!isNaN(parsed) && parsed > 100) return parsed + 24;
+    }
+    return 180;
+  }, [html]);
+  const [frameHeight, setFrameHeight] = useState(initialHeight);
 
   const srcDoc = useMemo(() => {
-    let clean = normalizeAndDecodeHtml(html);
+    let clean = normalizeAndDecodeHtml(html).replace(/src=(["'])\/\/cdn\.credly\.com/gi, 'src=$1https://cdn.credly.com');
     const lowerClean = clean.toLowerCase();
     const isLiveTrafficFeed = lowerClean.includes('livetrafficfeed.com');
     const isFullDocument = /^\s*(<!doctype\s+html|<html[\s>])/i.test(clean);
@@ -175,6 +183,30 @@ const SandboxedEmbedIframe: React.FC<{
     }, 1500);
   </script>` : '';
 
+    const isCredlyBadge = lowerClean.includes('data-share-badge-id') || lowerClean.includes('credly.com');
+    const credlyFallbackScript = isCredlyBadge ? `
+  <script>
+    setTimeout(function() {
+      var badgeEl = document.querySelector('[data-share-badge-id]');
+      if (badgeEl && !badgeEl.querySelector('iframe') && badgeEl.innerHTML.trim() === '') {
+        var badgeId = badgeEl.getAttribute('data-share-badge-id') || '3220df8c-fede-46a1-ad0f-a729d342038e';
+        var verifyUrl = 'https://www.credly.com/badges/' + badgeId + '/public_url';
+        badgeEl.style.width = '100%';
+        badgeEl.innerHTML = \`
+          <div style="background:linear-gradient(145deg,#0f172a,#1e293b);border:1px solid rgba(56,189,248,0.35);border-radius:14px;padding:16px;text-align:center;color:#f8fafc;max-width:240px;margin:0 auto;box-shadow:0 8px 20px rgba(0,0,0,0.25);">
+            <div style="width:76px;height:76px;margin:0 auto 10px;border-radius:50%;background:radial-gradient(circle at 30% 30%,#0284c7,#0f172a);border:3px solid #38bdf8;display:flex;align-items:center;justify-content:center;flex-direction:column;box-shadow:0 0 0 4px rgba(56,189,248,0.12);">
+              <span style="font-size:10px;font-weight:700;letter-spacing:0.12em;color:#7dd3fc;">CISCO</span>
+              <span style="font-size:17px;font-weight:900;color:#ffffff;line-height:1.1;">CCNA</span>
+            </div>
+            <div style="font-size:12px;font-weight:700;color:#ffffff;margin-bottom:3px;">Cisco Certified Network Associate</div>
+            <div style="font-size:11px;color:#94a3b8;margin-bottom:10px;">Verified Credly Digital Credential</div>
+            <a href="\${verifyUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:7px 14px;border-radius:8px;background:#0284c7;color:#ffffff;font-size:11px;font-weight:700;text-decoration:none;">Verify on Credly &rarr;</a>
+          </div>
+        \`;
+      }
+    }, 2400);
+  </script>` : '';
+
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -194,6 +226,9 @@ const SandboxedEmbedIframe: React.FC<{
     }
     #tg-embed-container {
       width: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
     }
     img, video, iframe { max-width: 100%; height: auto; }
     a { color: #38bdf8; }
@@ -242,7 +277,7 @@ const SandboxedEmbedIframe: React.FC<{
 <body>
   <div id="tg-embed-container">
     ${clean}
-  </div>${ltfFallbackScript}${resizeObserverScript}
+  </div>${ltfFallbackScript}${credlyFallbackScript}${resizeObserverScript}
 </body>
 </html>`;
   }, [html, id]);

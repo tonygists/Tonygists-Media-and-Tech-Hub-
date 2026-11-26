@@ -141,9 +141,20 @@ export const BlogView: React.FC<BlogViewProps> = ({
 
   // Listen to category & search dispatch events from Header, Footer, Sidebar, and HomeView
   useEffect(() => {
+    try {
+      const pendingCat = sessionStorage.getItem('tonygists_pending_category');
+      if (pendingCat) {
+        sessionStorage.removeItem('tonygists_pending_category');
+        setActiveCategory(pendingCat);
+        setActiveTag(null);
+        setSelectedPostId(null);
+      }
+    } catch {}
+
     const handleCategoryEvent = (event: Event) => {
       const detail = (event as CustomEvent<{ category?: string }>).detail;
       if (detail?.category) {
+        try { sessionStorage.removeItem('tonygists_pending_category'); } catch {}
         setActiveCategory(detail.category);
         setActiveTag(null);
         setSelectedPostId(null);
@@ -822,7 +833,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10">
             
             {/* Blogger Right Sidebar on Desktop (col-span-4), Stacks Below on Mobile by default */}
-            <div className={`lg:col-span-4 space-y-6 self-start ${sidebarSettings.stickySidebar ? 'lg:sticky lg:top-24 lg:max-h-[calc(100vh-6.5rem)] lg:overflow-y-auto scrollbar-thin' : ''} ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
+            <div className={`lg:col-span-4 space-y-6 self-start ${sidebarSettings.stickySidebar ? 'lg:sticky lg:top-24' : ''} ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
               
               <div className="space-y-6 bg-slate-950/15 dark:bg-white/5 border border-slate-800/10 dark:border-white/10 rounded-2xl p-6">
               
@@ -1914,7 +1925,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
             </div>
 
             {/* Right sidebar listing Blogger gadgets, tag clouds and promos */}
-            <div className={`lg:col-span-4 space-y-6 self-start ${sidebarSettings.stickySidebar ? 'lg:sticky lg:top-24 lg:max-h-[calc(100vh-6.5rem)] lg:overflow-y-auto scrollbar-thin' : ''} ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
+            <div className={`lg:col-span-4 space-y-6 self-start ${sidebarSettings.stickySidebar ? 'lg:sticky lg:top-24' : ''} ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
 
               {/* Central Blogger Widget System */}
               <GlobalSidebar 
