@@ -152,6 +152,8 @@ export function useCustomHtmlInjections() {
           if (tag !== 'script' && tag !== 'style' && tag !== 'link' && tag !== 'meta') {
             const clone = child.cloneNode(true) as HTMLElement;
             clone.setAttribute('data-injected-snippet', snippet.id);
+            clone.style.overflowAnchor = 'none';
+            clone.style.contain = 'layout style';
             document.body.appendChild(clone);
             injectedElements.push(clone);
           }
@@ -208,7 +210,11 @@ export const CustomHtmlRenderer: React.FC<CustomHtmlRendererProps> = ({ placemen
   if (loading || snippets.length === 0) return null;
 
   return (
-    <div className={`space-y-4 ${className || ''}`} id={`placement-group-${placement}`}>
+    <div
+      className={`space-y-4 ${className || ''}`}
+      id={`placement-group-${placement}`}
+      style={{ overflowAnchor: 'none' }}
+    >
       {snippets.map(snippet => (
         <SafeHtmlEmbedRenderer
           key={`${snippet.id}-v${snippet.version || 1}-${snippet.updatedAt || ''}`}

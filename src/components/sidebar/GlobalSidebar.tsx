@@ -335,7 +335,7 @@ export const GlobalSidebar: React.FC<GlobalSidebarProps> = ({
       .slice(0, 5);
   }, [editorialPosts, currentPost, recentPosts]);
 
-  const isSticky = sticky !== undefined ? sticky : settings.stickySidebar;
+  const isSticky = sticky === true && settings.stickySidebar === false ? false : false;
 
   const getWidgetMetaInfo = (widget: SidebarWidget) => {
     if (isCcnaWidget(widget)) {
@@ -424,9 +424,9 @@ export const GlobalSidebar: React.FC<GlobalSidebarProps> = ({
 
   return (
     <aside
-      className={`tg-global-sidebar w-full flex flex-col space-y-3.5 text-left transition-all ${
-        isSticky ? 'lg:sticky lg:top-24' : ''
-      } ${className}`}
+      data-sticky={isSticky ? 'true' : 'false'}
+      style={{ overflowAnchor: 'none' }}
+      className={`tg-global-sidebar w-full flex flex-col space-y-3.5 text-left transition-colors ${className}`}
       aria-label="Sidebar Gadgets"
     >
       {activeWidgets.map((widget) => {

@@ -105,8 +105,7 @@ export default function App() {
   }, []);
   
   // Use custom background scripts and HTML block injections dynamically
-  const snippets = useCustomHtmlInjections();
-  const hasActiveSidebarWidgets = snippets.some(s => s.placement === 'sidebar');
+  useCustomHtmlInjections();
   
   // Theme context state (reads from local storage default light)
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
@@ -1222,12 +1221,7 @@ export default function App() {
         onAdminLogin={() => handleLogin(true)}
       />
 
-      {/* Floating Sidebar Gadget container for pages other than blog */}
-      {tab !== 'blog' && hasActiveSidebarWidgets && (
-        <div className="fixed bottom-6 right-6 z-40 max-w-[300px] flex flex-col items-end justify-end pointer-events-auto transition-all duration-300">
-          <CustomHtmlRenderer placement="sidebar" className="space-y-3" />
-        </div>
-      )}
+      {/* Sidebar HTML gadgets render inline inside GlobalSidebar instead of floating fixed over the viewport */}
 
       {/* Site-wide Body End Custom HTML Placement */}
       <CustomHtmlRenderer placement="body_end" className="w-full text-center py-2 bg-transparent z-10" />

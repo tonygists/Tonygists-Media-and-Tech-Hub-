@@ -671,6 +671,7 @@ export function sanitizeHtmlMarkup(html: string): string {
  */
 export async function processEmbedElements(container: HTMLElement): Promise<void> {
   if (!container) return;
+  container.style.overflowAnchor = 'none';
 
   // 1. Process all registered embed providers
   for (const provider of EMBED_PROVIDERS) {
@@ -685,6 +686,7 @@ export async function processEmbedElements(container: HTMLElement): Promise<void
     for (const el of matchedElements) {
       if (el.getAttribute('data-embed-initialized') === 'true') continue;
       el.setAttribute('data-embed-initialized', 'true');
+      el.style.overflowAnchor = 'none';
       try {
         await provider.init(el, container);
       } catch (err) {

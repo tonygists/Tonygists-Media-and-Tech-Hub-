@@ -28,14 +28,13 @@
   background: #10b981;
 }
 
-html {
-  font-family: var(--font-sans);
+html, body, #root {
+  overflow-anchor: none;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  html:not(.no-smooth-scroll) {
-    scroll-behavior: smooth;
-  }
+html {
+  font-family: var(--font-sans);
+  scroll-behavior: auto;
 }
 
 .font-display {

@@ -51,30 +51,118 @@ const SandboxedEmbedIframe: React.FC<{
     const isFullDocument = /^\s*(<!doctype\s+html|<html[\s>])/i.test(clean);
 
     const antiScrollScript = `
+  <style>
+    html, body, * {
+      overflow-anchor: none !important;
+      scroll-behavior: auto !important;
+    }
+  </style>
   <script>
     (function() {
       try {
+        var lastUserGesture = 0;
+        var markGesture = function(e) {
+          if (e && e.isTrusted) lastUserGesture = Date.now();
+        };
+        ['pointerdown', 'mousedown', 'click', 'touchstart', 'wheel', 'keydown'].forEach(function(evt) {
+          window.addEventListener(evt, markGesture, { passive: true, capture: true });
+        });
+        var isUserGesture = function() {
+          return (Date.now() - lastUserGesture) < 500;
+        };
         var noop = function() {};
+
+        // Never allow gadget scripts to programmatically scroll the gadget window
         window.scrollTo = noop;
         window.scrollBy = noop;
         window.scroll = noop;
-        if (window.Element && Element.prototype.scrollIntoView) {
-          Element.prototype.scrollIntoView = noop;
+
+        if (window.Element) {
+          var origScrollIntoView = Element.prototype.scrollIntoView;
+          Element.prototype.scrollIntoView = function() {
+            if (isUserGesture() && origScrollIntoView) {
+              try { return origScrollIntoView.apply(this, arguments); } catch(e) {}
+            }
+          };
+          var origElemScrollTo = Element.prototype.scrollTo;
+          if (origElemScrollTo) {
+            Element.prototype.scrollTo = function() {
+              if (isUserGesture()) {
+                try { return origElemScrollTo.apply(this, arguments); } catch(e) {}
+              }
+            };
+          }
+          var origElemScrollBy = Element.prototype.scrollBy;
+          if (origElemScrollBy) {
+            Element.prototype.scrollBy = function() {
+              if (isUserGesture()) {
+                try { return origElemScrollBy.apply(this, arguments); } catch(e) {}
+              }
+            };
+          }
+          var origElemScroll = Element.prototype.scroll;
+          if (origElemScroll) {
+            Element.prototype.scroll = function() {
+              if (isUserGesture()) {
+                try { return origElemScroll.apply(this, arguments); } catch(e) {}
+              }
+            };
+          }
+
+          // Block automatic scrollTop/scrollLeft ticker/marquee jumps inside gadgets unless user-initiated
+          try {
+            var scrollTopDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+            if (scrollTopDesc && scrollTopDesc.set && scrollTopDesc.get && scrollTopDesc.configurable) {
+              Object.defineProperty(Element.prototype, 'scrollTop', {
+                configurable: true,
+                enumerable: scrollTopDesc.enumerable,
+                get: function() { return scrollTopDesc.get.call(this); },
+                set: function(v) {
+                  if (isUserGesture()) {
+                    scrollTopDesc.set.call(this, v);
+                  }
+                }
+              });
+            }
+            var scrollLeftDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollLeft');
+            if (scrollLeftDesc && scrollLeftDesc.set && scrollLeftDesc.get && scrollLeftDesc.configurable) {
+              Object.defineProperty(Element.prototype, 'scrollLeft', {
+                configurable: true,
+                enumerable: scrollLeftDesc.enumerable,
+                get: function() { return scrollLeftDesc.get.call(this); },
+                set: function(v) {
+                  if (isUserGesture()) {
+                    scrollLeftDesc.set.call(this, v);
+                  }
+                }
+              });
+            }
+          } catch(se) {}
         }
-        try {
-          if (window.parent && window.parent !== window) {
-            window.parent.scrollTo = noop;
-            window.parent.scrollBy = noop;
-            window.parent.scroll = noop;
-          }
-        } catch(pe) {}
-        try {
-          if (window.top && window.top !== window) {
-            window.top.scrollTo = noop;
-            window.top.scrollBy = noop;
-            window.top.scroll = noop;
-          }
-        } catch(te) {}
+
+        // Prevent widget .focus() calls from scrolling the outer/parent webpage
+        if (window.HTMLElement && HTMLElement.prototype.focus) {
+          var origFocus = HTMLElement.prototype.focus;
+          HTMLElement.prototype.focus = function(opts) {
+            try {
+              var merged = Object.assign({}, opts || {}, { preventScroll: true });
+              return origFocus.call(this, merged);
+            } catch(fe) {
+              try { return origFocus.call(this, { preventScroll: true }); } catch(fe2) {}
+            }
+          };
+        }
+        if (window.SVGElement && SVGElement.prototype.focus) {
+          var origSvgFocus = SVGElement.prototype.focus;
+          SVGElement.prototype.focus = function(opts) {
+            try {
+              var merged = Object.assign({}, opts || {}, { preventScroll: true });
+              return origSvgFocus.call(this, merged);
+            } catch(fe) {
+              try { return origSvgFocus.call(this, { preventScroll: true }); } catch(fe2) {}
+            }
+          };
+        }
       } catch(e) {}
     })();
   </script>`;
@@ -82,29 +170,7 @@ const SandboxedEmbedIframe: React.FC<{
     const resizeObserverScript = `
   <script>
     (function() {
-      try {
-        var noop = function() {};
-        window.scrollTo = noop;
-        window.scrollBy = noop;
-        window.scroll = noop;
-        if (window.Element && Element.prototype.scrollIntoView) {
-          Element.prototype.scrollIntoView = noop;
-        }
-        try {
-          if (window.parent && window.parent !== window) {
-            window.parent.scrollTo = noop;
-            window.parent.scrollBy = noop;
-            window.parent.scroll = noop;
-          }
-        } catch(pe) {}
-        try {
-          if (window.top && window.top !== window) {
-            window.top.scrollTo = noop;
-            window.top.scrollBy = noop;
-            window.top.scroll = noop;
-          }
-        } catch(te) {}
-      } catch(e) {}
+      var lastReportedHeight = 0;
       function notifyHeight() {
         try {
           var h = Math.max(
@@ -112,7 +178,8 @@ const SandboxedEmbedIframe: React.FC<{
             document.documentElement ? document.documentElement.scrollHeight || 0 : 0,
             document.body ? document.body.offsetHeight || 0 : 0
           );
-          if (h > 40) {
+          if (h > 40 && Math.abs(h - lastReportedHeight) > 4) {
+            lastReportedHeight = h;
             window.parent.postMessage({ type: 'TG_EMBED_RESIZE', id: ${JSON.stringify(id || 'embed')}, height: h }, '*');
           }
         } catch(e) {}
@@ -120,8 +187,15 @@ const SandboxedEmbedIframe: React.FC<{
       window.addEventListener('load', notifyHeight);
       window.addEventListener('resize', notifyHeight);
       if (document.readyState === 'complete') notifyHeight();
-      var resizeInterval = setInterval(notifyHeight, 800);
-      setTimeout(function() { clearInterval(resizeInterval); }, 15000);
+      setTimeout(notifyHeight, 400);
+      setTimeout(notifyHeight, 1200);
+      try {
+        if (typeof ResizeObserver !== 'undefined' && document.body) {
+          var ro = new ResizeObserver(function() { notifyHeight(); });
+          ro.observe(document.body);
+          setTimeout(function() { try { ro.disconnect(); } catch(e) {} }, 10000);
+        }
+      } catch(e) {}
     })();
   </script>`;
 
@@ -222,6 +296,8 @@ const SandboxedEmbedIframe: React.FC<{
       color: #f1f5f9;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       overflow-x: hidden;
+      overflow-anchor: none;
+      scroll-behavior: auto;
       min-height: 60px;
     }
     #tg-embed-container {
@@ -287,7 +363,8 @@ const SandboxedEmbedIframe: React.FC<{
       if (e.data && e.data.type === 'TG_EMBED_RESIZE' && e.data.id === (id || 'embed')) {
         const newH = Number(e.data.height);
         if (newH > 40 && !isNaN(newH)) {
-          setFrameHeight(Math.max(newH + 16, 120));
+          const targetH = Math.max(newH + 16, 120);
+          setFrameHeight((prev) => (Math.abs(targetH - prev) > 4 ? targetH : prev));
         }
       }
     };
@@ -299,6 +376,8 @@ const SandboxedEmbedIframe: React.FC<{
   useEffect(() => {
     const frame = iframeRef.current;
     if (!frame) return;
+    let t1: ReturnType<typeof setTimeout> | null = null;
+    let t2: ReturnType<typeof setTimeout> | null = null;
 
     const updateHeightFromDoc = () => {
       try {
@@ -308,7 +387,8 @@ const SandboxedEmbedIframe: React.FC<{
             frame.contentWindow.document.documentElement?.scrollHeight || 0
           );
           if (scrollH > 40) {
-            setFrameHeight(Math.max(scrollH + 16, 120));
+            const targetH = Math.max(scrollH + 16, 120);
+            setFrameHeight((prev) => (Math.abs(targetH - prev) > 4 ? targetH : prev));
           }
         }
       } catch {
@@ -319,19 +399,24 @@ const SandboxedEmbedIframe: React.FC<{
     const onLoad = () => {
       updateHeightFromDoc();
       onRendered?.();
-      setTimeout(updateHeightFromDoc, 500);
-      setTimeout(updateHeightFromDoc, 1500);
-      setTimeout(updateHeightFromDoc, 3000);
+      t1 = setTimeout(updateHeightFromDoc, 450);
+      t2 = setTimeout(updateHeightFromDoc, 1300);
     };
 
     frame.addEventListener('load', onLoad);
     return () => {
       frame.removeEventListener('load', onLoad);
+      if (t1) clearTimeout(t1);
+      if (t2) clearTimeout(t2);
     };
   }, [srcDoc, onRendered]);
 
   return (
-    <div className={`tg-sandboxed-embed-wrapper w-full flex justify-center items-center ${className || ''}`} id={id}>
+    <div
+      className={`tg-sandboxed-embed-wrapper w-full flex justify-center items-center ${className || ''}`}
+      id={id}
+      style={{ overflowAnchor: 'none' }}
+    >
       <iframe
         ref={iframeRef}
         srcDoc={srcDoc}
@@ -343,7 +428,7 @@ const SandboxedEmbedIframe: React.FC<{
           overflow: 'hidden',
           background: 'transparent',
           display: 'block',
-          transition: 'height 0.2s ease-in-out'
+          overflowAnchor: 'none'
         }}
         title="Live Interactive Embed Preview"
         className="rounded-xl w-full"
@@ -455,10 +540,12 @@ export const SafeHtmlEmbedRenderer: React.FC<SafeHtmlEmbedRendererProps> = ({
     <div 
       id={id}
       className={`tg-safe-embed-container w-full ${className}`}
+      style={{ overflowAnchor: 'none' }}
     >
       <div 
         ref={containerRef}
         className="tg-safe-embed-body w-full max-w-full overflow-x-auto text-left"
+        style={{ overflowAnchor: 'none' }}
         dangerouslySetInnerHTML={{ __html: processedHtml }}
       />
 

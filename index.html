@@ -103,12 +103,8 @@
           } catch(e) {}
         }
         try {
-          document.documentElement.classList.add('no-smooth-scroll');
-          window.addEventListener('load', function() {
-            setTimeout(function() {
-              document.documentElement.classList.remove('no-smooth-scroll');
-            }, 1500);
-          });
+          document.documentElement.style.overflowAnchor = 'none';
+          document.documentElement.style.scrollBehavior = 'auto';
         } catch(e) {}
       })();
     </script>

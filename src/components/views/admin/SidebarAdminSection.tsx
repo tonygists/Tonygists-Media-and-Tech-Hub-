@@ -568,9 +568,9 @@ export const SidebarAdminSection: React.FC = () => {
             </p>
           </div>
           <div className="p-3 rounded-xl bg-slate-950/60 border border-white/5">
-            <span className="text-[10px] font-mono uppercase text-slate-400">Layout Sticky</span>
+            <span className="text-[10px] font-mono uppercase text-slate-400">Sidebar Behavior</span>
             <p className="text-sm font-bold text-white mt-1">
-              {settings.stickySidebar ? 'Enabled (Fixed Top)' : 'Standard Scroll'}
+              Stationary Flow
             </p>
           </div>
           <div className="p-3 rounded-xl bg-slate-950/60 border border-white/5">
@@ -1706,17 +1706,18 @@ export const SidebarAdminSection: React.FC = () => {
             </div>
 
             <div className="space-y-4">
-              {/* Sticky Sidebar */}
+              {/* Sticky Sidebar (disabled on live site to keep sidebar stationary) */}
               <div className="flex items-center justify-between p-3 rounded-xl bg-slate-950 border border-slate-800">
                 <div>
-                  <span className="font-bold text-xs text-white">Sticky Sidebar on Desktop</span>
-                  <p className="text-[11px] text-slate-400">Sidebar stays fixed in view as users scroll down long articles.</p>
+                  <span className="font-bold text-xs text-white">Sidebar Scrolling Mode</span>
+                  <p className="text-[11px] text-slate-400">Stationary normal flow is active so the sidebar never auto-scrolls or moves on its own.</p>
                 </div>
                 <input 
                   type="checkbox"
-                  checked={settings.stickySidebar}
+                  checked={false}
+                  disabled
                   onChange={(e) => setSettings({ ...settings, stickySidebar: e.target.checked })}
-                  className="rounded text-rose-600 focus:ring-rose-500 w-5 h-5"
+                  className="rounded text-rose-600 focus:ring-rose-500 w-5 h-5 opacity-50 cursor-not-allowed"
                 />
               </div>
 

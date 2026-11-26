@@ -7212,7 +7212,7 @@ export async function updateGalleryUploadSettings(userUploadsEnabled: boolean, m
 // ===================================================
 
 export const DEFAULT_SIDEBAR_SETTINGS: SidebarSettings = {
-  stickySidebar: true,
+  stickySidebar: false,
   sidebarWidthPx: 340,
   showOnMobile: true,
   mobilePlacement: 'bottom',

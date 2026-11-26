@@ -612,10 +612,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
       {/* 2.6 TonyGists Mail Official Email Service Banner / Card */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 text-left" id="tonygists-mail-banner">
         <motion.div 
-          initial={{ opacity: 0, y: 30 }}
-          whileInView={{ opacity: 1, y: 0 }}
+          initial={{ opacity: 0 }}
+          whileInView={{ opacity: 1 }}
           viewport={{ once: true, margin: "-50px" }}
-          transition={{ duration: 0.6, ease: "easeOut" }}
+          transition={{ duration: 0.45, ease: "easeOut" }}
           className={`relative rounded-3xl overflow-hidden transition-all duration-300 p-6 sm:p-8 border shadow-xl hover:shadow-2xl hover:-translate-y-1 group ${
             isDarkMode 
               ? 'bg-gradient-to-br from-emerald-950/80 via-slate-900/90 to-teal-950/80 border-emerald-500/30 shadow-emerald-950/40' 
@@ -695,10 +695,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
       {/* 2.6b Tonygists Copyright Platform Promotion Section */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 text-left" id="tonygists-copyright-section">
         <motion.div 
-          initial={{ opacity: 0, y: 30 }}
-          whileInView={{ opacity: 1, y: 0 }}
+          initial={{ opacity: 0 }}
+          whileInView={{ opacity: 1 }}
           viewport={{ once: true, margin: "-50px" }}
-          transition={{ duration: 0.6, ease: "easeOut" }}
+          transition={{ duration: 0.45, ease: "easeOut" }}
           className={`relative rounded-3xl overflow-hidden transition-all duration-300 p-6 sm:p-8 md:p-10 border shadow-xl hover:shadow-2xl ${
             isDarkMode 
               ? 'bg-gradient-to-br from-slate-900 via-indigo-950/60 to-slate-950 border-indigo-500/30 shadow-indigo-950/40' 
@@ -893,10 +893,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
               {/* Service: Tonygists Smart Test Hub (Dynamic Page Link) */}
               {showSthOnHome && isSthPublished && (
                 <motion.div 
-                  initial={{ opacity: 0, y: 30 }}
-                  whileInView={{ opacity: 1, y: 0 }}
+                  initial={{ opacity: 0 }}
+                  whileInView={{ opacity: 1 }}
                   viewport={{ once: true, margin: "-50px" }}
-                  transition={{ duration: 0.5, ease: "easeOut" }}
+                  transition={{ duration: 0.45, ease: "easeOut" }}
                   onClick={() => {
                     if (sthOpenInNewTab) {
                       window.open(sthUrl, '_blank', 'noopener,noreferrer');
@@ -982,10 +982,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
               {/* Service: Tony Odijie Portfolio */}
               <motion.div 
-                initial={{ opacity: 0, y: 30 }}
-                whileInView={{ opacity: 1, y: 0 }}
+                initial={{ opacity: 0 }}
+                whileInView={{ opacity: 1 }}
                 viewport={{ once: true, margin: "-50px" }}
-                transition={{ duration: 0.5, delay: 0.05, ease: "easeOut" }}
+                transition={{ duration: 0.45, delay: 0.05, ease: "easeOut" }}
                 onClick={() => window.open('https://www.tonyodijie.com.ng/', '_blank', 'noopener,noreferrer')}
                 className={`relative rounded-3xl overflow-hidden transition-all duration-300 p-6 sm:p-8 border shadow-xl hover:shadow-2xl hover:-translate-y-1 group flex flex-col justify-between cursor-pointer ${
                   isDarkMode 
@@ -1064,10 +1064,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
               {/* Service 1: TonyGists Forms */}
               <motion.div 
-                initial={{ opacity: 0, y: 30 }}
-                whileInView={{ opacity: 1, y: 0 }}
+                initial={{ opacity: 0 }}
+                whileInView={{ opacity: 1 }}
                 viewport={{ once: true, margin: "-50px" }}
-                transition={{ duration: 0.5, ease: "easeOut" }}
+                transition={{ duration: 0.45, ease: "easeOut" }}
                 onClick={() => window.open('https://www.tonygists.name.ng/forms/', '_blank', 'noopener,noreferrer')}
                 className={`relative rounded-3xl overflow-hidden transition-all duration-300 p-6 sm:p-8 border shadow-xl hover:shadow-2xl hover:-translate-y-1 group flex flex-col justify-between cursor-pointer ${
                   isDarkMode 
@@ -1146,10 +1146,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
               {/* Service 2: TonyGists Video Call */}
               <motion.div 
-                initial={{ opacity: 0, y: 30 }}
-                whileInView={{ opacity: 1, y: 0 }}
+                initial={{ opacity: 0 }}
+                whileInView={{ opacity: 1 }}
                 viewport={{ once: true, margin: "-50px" }}
-                transition={{ duration: 0.5, delay: 0.1, ease: "easeOut" }}
+                transition={{ duration: 0.45, delay: 0.1, ease: "easeOut" }}
                 onClick={() => window.open('https://videocall.tonygists.name.ng/', '_blank', 'noopener,noreferrer')}
                 className={`relative rounded-3xl overflow-hidden transition-all duration-300 p-6 sm:p-8 border shadow-xl hover:shadow-2xl hover:-translate-y-1 group flex flex-col justify-between cursor-pointer ${
                   isDarkMode 
@@ -1425,8 +1425,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   return (
                     <motion.article
                       key={post.id}
-                      initial={{ opacity: 0, y: 20 }}
-                      whileInView={{ opacity: 1, y: 0 }}
+                      initial={{ opacity: 0 }}
+                      whileInView={{ opacity: 1 }}
                       viewport={{ once: true }}
                       className={`group rounded-2xl overflow-hidden border transition-all duration-300 flex flex-col justify-between ${
                         isDarkMode
@@ -1536,12 +1536,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
 
             {/* Right Column: Global Blogger Sidebar (4 cols on desktop, stacks below on mobile) */}
-            <div className={`lg:col-span-4 w-full self-start ${sidebarSettings.stickySidebar ? 'lg:sticky lg:top-24' : ''} ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
+            <div className={`lg:col-span-4 w-full self-start ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
               <GlobalSidebar 
                 pageType="home"
                 onNavigate={setTab}
                 isDarkMode={isDarkMode}
-                sticky={sidebarSettings.stickySidebar}
+                sticky={false}
               />
             </div>
           </div>
@@ -1608,10 +1608,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
         }} />
 
         <motion.div 
-          initial={{ opacity: 0, y: 30 }}
-          whileInView={{ opacity: 1, y: 0 }}
+          initial={{ opacity: 0 }}
+          whileInView={{ opacity: 1 }}
           viewport={{ once: true, margin: "-50px" }}
-          transition={{ duration: 0.6, ease: "easeOut" }}
+          transition={{ duration: 0.45, ease: "easeOut" }}
           className={`relative rounded-3xl overflow-hidden transition-all duration-300 p-8 md:p-12 border shadow-xl hover:shadow-2xl hover:-translate-y-1 group ${
             isDarkMode 
               ? 'bg-gradient-to-br from-[#180830] via-slate-900/90 to-[#120524] border-purple-500/30 shadow-purple-950/40' 
