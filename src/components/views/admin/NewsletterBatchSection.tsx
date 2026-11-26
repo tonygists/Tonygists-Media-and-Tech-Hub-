@@ -198,8 +198,32 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
 
   // Delivery Strategy & Multi-Batch Campaign Plan State
   const [deliveryStrategy, setDeliveryStrategy] = useState<'multi_plan' | 'single_batch'>('multi_plan');
-  const [planBatchSizeMode, setPlanBatchSizeMode] = useState<'100' | '200' | '300' | '500' | 'custom'>('200');
-  const [planCustomBatchSize, setPlanCustomBatchSize] = useState<string>('250');
+  const [planBatchSizeMode, setPlanBatchSizeMode] = useState<'100' | '200' | '300' | '500' | 'custom'>(() => {
+    try {
+      return (localStorage.getItem('tonygists_plan_batch_size_mode') as any) || '200';
+    } catch {
+      return '200';
+    }
+  });
+  const [planCustomBatchSize, setPlanCustomBatchSize] = useState<string>(() => {
+    try {
+      return localStorage.getItem('tonygists_plan_custom_batch_size') || '283';
+    } catch {
+      return '283';
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tonygists_plan_batch_size_mode', planBatchSizeMode);
+    } catch {}
+  }, [planBatchSizeMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tonygists_plan_custom_batch_size', planCustomBatchSize);
+    } catch {}
+  }, [planCustomBatchSize]);
   const [planRangeMode, setPlanRangeMode] = useState<'all' | 'custom'>('all');
   const [planStartSerialInput, setPlanStartSerialInput] = useState<string>('1');
   const [planEndSerialInput, setPlanEndSerialInput] = useState<string>('');
@@ -260,7 +284,9 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
 
   const effectivePlanBatchSize = useMemo(() => {
     if (planBatchSizeMode === 'custom') {
-      return Math.max(1, Math.min(5000, parseInt(planCustomBatchSize || '200', 10) || 200));
+      const parsed = parseInt(planCustomBatchSize, 10);
+      if (isNaN(parsed) || planCustomBatchSize.trim() === '') return 200;
+      return Math.max(100, Math.min(1823, parsed));
     }
     return parseInt(planBatchSizeMode, 10) || 200;
   }, [planBatchSizeMode, planCustomBatchSize]);
@@ -768,6 +794,13 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
       setBatchNotice({ text: 'Please enter a newsletter subject and body in the composer above before starting.', isError: true });
       return;
     }
+    if (planBatchSizeMode === 'custom') {
+      const parsed = parseInt(planCustomBatchSize, 10);
+      if (isNaN(parsed) || parsed < 100 || parsed > 1823 || !Number.isInteger(Number(planCustomBatchSize))) {
+        setBatchNotice({ text: 'Custom batch size must be an integer between 100 and 1,823 inclusive.', isError: true });
+        return;
+      }
+    }
     if (liveDistributionPlan.totalBatches === 0 || liveDistributionPlan.targetRecipientCount === 0) {
       setBatchNotice({ text: 'No eligible subscribers match the selected range.', isError: true });
       return;
@@ -1141,16 +1174,24 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               ))}
             </div>
             {planBatchSizeMode === 'custom' && (
-              <div className="pt-1 flex items-center gap-3">
-                <label className="text-xs font-mono text-slate-400">Custom batch size:</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={5000}
-                  value={planCustomBatchSize}
-                  onChange={(e) => setPlanCustomBatchSize(e.target.value)}
-                  className="w-36 min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm font-bold tabular-nums focus:outline-none focus:border-rose-500"
-                />
+              <div className="pt-1 space-y-1.5">
+                <div className="flex items-center gap-3">
+                  <label className="text-xs font-mono text-slate-400">Custom batch size (100–1823):</label>
+                  <input
+                    type="number"
+                    min={100}
+                    max={1823}
+                    value={planCustomBatchSize}
+                    onChange={(e) => setPlanCustomBatchSize(e.target.value)}
+                    className="w-36 min-h-[44px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm font-bold tabular-nums focus:outline-none focus:border-rose-500"
+                  />
+                  <span className="text-xs font-mono text-slate-400">/ batch</span>
+                </div>
+                {planCustomBatchSize.trim() !== '' && (isNaN(parseInt(planCustomBatchSize, 10)) || parseInt(planCustomBatchSize, 10) < 100 || parseInt(planCustomBatchSize, 10) > 1823 || !Number.isInteger(Number(planCustomBatchSize))) && (
+                  <p className="text-[11px] text-rose-400 font-medium">
+                    Custom batch size must be an integer between 100 and 1,823 inclusive.
+                  </p>
+                )}
               </div>
             )}
           </div>

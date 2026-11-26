@@ -233,8 +233,32 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   const [scheduledTime, setScheduledTime] = useState(initialSlot.time);
   const [timezone, setTimezone] = useState(DEFAULT_NEWSLETTER_TIMEZONE);
   const [recurrence, setRecurrence] = useState<NewsletterScheduleRecurrence>('none');
-  const [batchSizeMode, setBatchSizeMode] = useState<'all' | '100' | '200' | '300' | '500' | 'custom'>('all');
-  const [customBatchSize, setCustomBatchSize] = useState<string>('200');
+  const [batchSizeMode, setBatchSizeMode] = useState<'all' | '100' | '200' | '300' | '500' | 'custom'>(() => {
+    try {
+      return (localStorage.getItem('tonygists_sched_batch_size_mode') as any) || 'all';
+    } catch {
+      return 'all';
+    }
+  });
+  const [customBatchSize, setCustomBatchSize] = useState<string>(() => {
+    try {
+      return localStorage.getItem('tonygists_sched_custom_batch_size') || '283';
+    } catch {
+      return '283';
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tonygists_sched_batch_size_mode', batchSizeMode);
+    } catch {}
+  }, [batchSizeMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('tonygists_sched_custom_batch_size', customBatchSize);
+    } catch {}
+  }, [customBatchSize]);
   const [batchIntervalMode, setBatchIntervalMode] = useState<'0' | '5' | '10' | '15' | '30' | 'custom'>('5');
   const [customBatchInterval, setCustomBatchInterval] = useState<string>('20');
   const [maxRetries, setMaxRetries] = useState<number>(3);
@@ -346,7 +370,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   const resolvedBatchSize = useMemo(() => {
     if (batchSizeMode === 'all') return 0;
     if (batchSizeMode === 'custom') {
-      return Math.max(1, Math.min(5000, parseInt(customBatchSize, 10) || 200));
+      const parsed = parseInt(customBatchSize, 10);
+      if (isNaN(parsed) || customBatchSize.trim() === '') return 200;
+      return Math.max(100, Math.min(1823, parsed));
     }
     return parseInt(batchSizeMode, 10);
   }, [batchSizeMode, customBatchSize]);
@@ -841,6 +867,13 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     }
 
     if (!saveAsDraft) {
+      if (batchSizeMode === 'custom') {
+        const parsed = parseInt(customBatchSize, 10);
+        if (isNaN(parsed) || parsed < 100 || parsed > 1823 || !Number.isInteger(Number(customBatchSize))) {
+          setFeedbackError('Custom batch size must be an integer between 100 and 1,823 inclusive.');
+          return;
+        }
+      }
       if (!subject.trim()) {
         setFeedbackError('Newsletter subject line is required.');
         return;
@@ -2122,16 +2155,23 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                     ))}
                   </div>
                   {batchSizeMode === 'custom' && (
-                    <div className="mt-2 flex items-center gap-2">
-                      <span className="text-[11px] text-slate-400 font-mono">Subscribers/batch:</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={5000}
-                        value={customBatchSize}
-                        onChange={(e) => setCustomBatchSize(e.target.value)}
-                        className="w-28 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono font-bold tabular-nums focus:outline-none focus:border-rose-500"
-                      />
+                    <div className="mt-2 space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] text-slate-400 font-mono">Subscribers/batch (100–1823):</span>
+                        <input
+                          type="number"
+                          min={100}
+                          max={1823}
+                          value={customBatchSize}
+                          onChange={(e) => setCustomBatchSize(e.target.value)}
+                          className="w-28 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono font-bold tabular-nums focus:outline-none focus:border-rose-500"
+                        />
+                      </div>
+                      {customBatchSize.trim() !== '' && (isNaN(parseInt(customBatchSize, 10)) || parseInt(customBatchSize, 10) < 100 || parseInt(customBatchSize, 10) > 1823 || !Number.isInteger(Number(customBatchSize))) && (
+                        <p className="text-[11px] text-rose-400 font-medium">
+                          Custom batch size must be an integer between 100 and 1,823 inclusive.
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
