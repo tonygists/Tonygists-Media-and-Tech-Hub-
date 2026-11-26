@@ -102,12 +102,6 @@ function isCcnaWidget(widget: SidebarWidget): boolean {
   );
 }
 
-function extractCredlyBadgeId(widget: SidebarWidget): string | null {
-  const html = widget.content?.htmlCode || (widget.content as any)?.code || '';
-  const match = html.match(/data-share-badge-id=["']([a-zA-Z0-9-]+)["']/i);
-  return match ? match[1] : null;
-}
-
 export const GlobalSidebar: React.FC<GlobalSidebarProps> = ({
   pageType,
   currentPageId = pageType,
@@ -568,67 +562,9 @@ function renderWidgetContent(widget: SidebarWidget, ctx: any) {
   const { isDarkMode, onNavigate } = ctx;
 
   switch (type) {
-    // 1. HTML / Custom Code (Supports Cisco CCNA Founder Badge & Details, AdSense, custom embeds)
+    // 1. HTML / Custom Code (Supports Cisco CCNA Founder Badge, AdSense, custom embeds)
     case 'html': {
-      const isCcna = isCcnaWidget(widget);
-      const badgeId = extractCredlyBadgeId(widget);
-      const verifyUrl = badgeId
-        ? `https://www.credly.com/badges/${badgeId}/public_url`
-        : 'https://www.credly.com/badges/3220df8c-fede-46a1-ad0f-a729d342038e/public_url';
-
-      return (
-        <div className="space-y-3">
-          <HtmlGadgetRenderer widget={widget} />
-          {isCcna && (
-            <div className={`pt-3 border-t space-y-2.5 text-left ${
-              isDarkMode ? 'border-slate-800/80' : 'border-slate-200/80'
-            }`}>
-              <div className="space-y-1">
-                <p className={`text-xs font-bold leading-snug ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
-                  Cisco Certified Network Associate (CCNA)
-                </p>
-                <p className={`text-[11px] leading-relaxed ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
-                  Credential Holder: <span className={`font-semibold ${isDarkMode ? 'text-slate-200' : 'text-slate-800'}`}>Tony Odijie</span> · Founder &amp; CEO, TonyGists Media &amp; Tech Hub
-                </p>
-                <p className={`text-[11px] leading-relaxed ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
-                  Verified networking, routing, switching, IP connectivity, and infrastructure security qualification issued by Cisco.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <a
-                  href={verifyUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold transition-colors shadow-sm cursor-pointer"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Verify on Credly</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-                {onNavigate && (
-                  <a
-                    href="/certifications"
-                    onClick={(e) => {
-                      if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
-                        e.preventDefault();
-                        onNavigate('certifications');
-                      }
-                    }}
-                    className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
-                      isDarkMode
-                        ? 'border-slate-700 text-slate-300 hover:text-white hover:border-slate-600 bg-slate-900/60'
-                        : 'border-slate-200 text-slate-700 hover:text-slate-900 hover:border-slate-300 bg-slate-50'
-                    }`}
-                  >
-                    <span>All Credentials</span>
-                    <ArrowRight className="w-3 h-3" />
-                  </a>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      );
+      return <HtmlGadgetRenderer widget={widget} />;
     }
 
     // 2. Text Widget

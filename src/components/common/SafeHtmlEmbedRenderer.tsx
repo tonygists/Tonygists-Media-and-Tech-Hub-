@@ -34,15 +34,41 @@ const SandboxedEmbedIframe: React.FC<{
   onRendered?: () => void;
 }> = ({ html, className, id, onRendered }) => {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const initialHeight = useMemo(() => {
+  const explicitIframeHeight = useMemo(() => {
     const match = html.match(/data-iframe-height=["'](\d+)["']/i);
     if (match && match[1]) {
       const parsed = parseInt(match[1], 10);
-      if (!isNaN(parsed) && parsed > 100) return parsed + 24;
+      if (!isNaN(parsed) && parsed > 40) return parsed;
     }
-    return 180;
+    return null;
   }, [html]);
+
+  const isCredlyEmbed = useMemo(() => {
+    const lower = html.toLowerCase();
+    return lower.includes('data-share-badge-id') || lower.includes('credly.com');
+  }, [html]);
+
+  const initialHeight = useMemo(() => {
+    if (explicitIframeHeight) return explicitIframeHeight + 16;
+    return 180;
+  }, [explicitIframeHeight]);
+
   const [frameHeight, setFrameHeight] = useState(initialHeight);
+
+  useEffect(() => {
+    setFrameHeight(initialHeight);
+  }, [initialHeight]);
+
+  const clampTargetHeight = useMemo(() => {
+    return (measuredHeight: number) => {
+      if (isCredlyEmbed && explicitIframeHeight) {
+        const minH = explicitIframeHeight + 16;
+        const maxH = explicitIframeHeight + 24;
+        return Math.min(Math.max(measuredHeight, minH), maxH);
+      }
+      return Math.max(Math.ceil(measuredHeight), 120);
+    };
+  }, [isCredlyEmbed, explicitIframeHeight]);
 
   const srcDoc = useMemo(() => {
     let clean = normalizeAndDecodeHtml(html).replace(/src=(["'])\/\/cdn\.credly\.com/gi, 'src=$1https://cdn.credly.com');
@@ -171,13 +197,21 @@ const SandboxedEmbedIframe: React.FC<{
   <script>
     (function() {
       var lastReportedHeight = 0;
+      function measureIntrinsicHeight() {
+        var container = document.getElementById('tg-embed-container');
+        if (container) {
+          var rectH = container.getBoundingClientRect ? container.getBoundingClientRect().height : 0;
+          return Math.ceil(Math.max(container.scrollHeight || 0, rectH || 0));
+        }
+        if (document.body) {
+          var bodyRectH = document.body.getBoundingClientRect ? document.body.getBoundingClientRect().height : 0;
+          return Math.ceil(Math.max(document.body.scrollHeight || 0, document.body.offsetHeight || 0, bodyRectH || 0));
+        }
+        return 0;
+      }
       function notifyHeight() {
         try {
-          var h = Math.max(
-            document.body ? document.body.scrollHeight || 0 : 0,
-            document.documentElement ? document.documentElement.scrollHeight || 0 : 0,
-            document.body ? document.body.offsetHeight || 0 : 0
-          );
+          var h = measureIntrinsicHeight();
           if (h > 40 && Math.abs(h - lastReportedHeight) > 4) {
             lastReportedHeight = h;
             window.parent.postMessage({ type: 'TG_EMBED_RESIZE', id: ${JSON.stringify(id || 'embed')}, height: h }, '*');
@@ -185,14 +219,14 @@ const SandboxedEmbedIframe: React.FC<{
         } catch(e) {}
       }
       window.addEventListener('load', notifyHeight);
-      window.addEventListener('resize', notifyHeight);
       if (document.readyState === 'complete') notifyHeight();
       setTimeout(notifyHeight, 400);
       setTimeout(notifyHeight, 1200);
       try {
-        if (typeof ResizeObserver !== 'undefined' && document.body) {
+        var observeTarget = document.getElementById('tg-embed-container') || document.body;
+        if (typeof ResizeObserver !== 'undefined' && observeTarget) {
           var ro = new ResizeObserver(function() { notifyHeight(); });
-          ro.observe(document.body);
+          ro.observe(observeTarget);
           setTimeout(function() { try { ro.disconnect(); } catch(e) {} }, 10000);
         }
       } catch(e) {}
@@ -267,14 +301,16 @@ const SandboxedEmbedIframe: React.FC<{
         var verifyUrl = 'https://www.credly.com/badges/' + badgeId + '/public_url';
         badgeEl.style.width = '100%';
         badgeEl.innerHTML = \`
-          <div style="background:linear-gradient(145deg,#0f172a,#1e293b);border:1px solid rgba(56,189,248,0.35);border-radius:14px;padding:16px;text-align:center;color:#f8fafc;max-width:240px;margin:0 auto;box-shadow:0 8px 20px rgba(0,0,0,0.25);">
-            <div style="width:76px;height:76px;margin:0 auto 10px;border-radius:50%;background:radial-gradient(circle at 30% 30%,#0284c7,#0f172a);border:3px solid #38bdf8;display:flex;align-items:center;justify-content:center;flex-direction:column;box-shadow:0 0 0 4px rgba(56,189,248,0.12);">
-              <span style="font-size:10px;font-weight:700;letter-spacing:0.12em;color:#7dd3fc;">CISCO</span>
-              <span style="font-size:17px;font-weight:900;color:#ffffff;line-height:1.1;">CCNA</span>
+          <div style="background:linear-gradient(145deg,#0f172a,#1e293b);border:1px solid rgba(56,189,248,0.35);border-radius:12px;padding:14px 12px;text-align:center;color:#f8fafc;width:150px;height:270px;display:flex;flex-direction:column;align-items:center;justify-content:space-between;margin:0 auto;box-shadow:0 8px 20px rgba(0,0,0,0.22);">
+            <div style="width:70px;height:70px;margin:4px auto 0;border-radius:50%;background:radial-gradient(circle at 30% 30%,#0284c7,#0f172a);border:3px solid #38bdf8;display:flex;align-items:center;justify-content:center;flex-direction:column;box-shadow:0 0 0 3px rgba(56,189,248,0.12);">
+              <span style="font-size:9px;font-weight:700;letter-spacing:0.12em;color:#7dd3fc;">CISCO</span>
+              <span style="font-size:16px;font-weight:900;color:#ffffff;line-height:1.1;">CCNA</span>
             </div>
-            <div style="font-size:12px;font-weight:700;color:#ffffff;margin-bottom:3px;">Cisco Certified Network Associate</div>
-            <div style="font-size:11px;color:#94a3b8;margin-bottom:10px;">Verified Credly Digital Credential</div>
-            <a href="\${verifyUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:7px 14px;border-radius:8px;background:#0284c7;color:#ffffff;font-size:11px;font-weight:700;text-decoration:none;">Verify on Credly &rarr;</a>
+            <div>
+              <div style="font-size:13px;font-weight:700;color:#ffffff;margin-bottom:4px;">CCNA</div>
+              <div style="font-size:10px;color:#94a3b8;line-height:1.3;">Issuer: Cisco<br/>Verified Credly Badge</div>
+            </div>
+            <a href="\${verifyUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:6px 10px;border-radius:6px;background:#0284c7;color:#ffffff;font-size:10px;font-weight:700;text-decoration:none;">Verify on Credly</a>
           </div>
         \`;
       }
@@ -291,22 +327,25 @@ const SandboxedEmbedIframe: React.FC<{
     *, *::before, *::after { box-sizing: border-box; }
     html, body {
       margin: 0;
-      padding: 8px;
+      padding: 0;
+      height: auto !important;
+      min-height: 0 !important;
       background: transparent;
       color: #f1f5f9;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       overflow-x: hidden;
       overflow-anchor: none;
       scroll-behavior: auto;
-      min-height: 60px;
     }
     #tg-embed-container {
       width: 100%;
+      padding: 8px;
       display: flex;
       flex-direction: column;
       align-items: center;
     }
-    img, video, iframe { max-width: 100%; height: auto; }
+    img, video { max-width: 100%; height: auto; }
+    iframe { max-width: 100%; }
     a { color: #38bdf8; }
     table { max-width: 100%; }
     .ltf-fallback-box {
@@ -363,7 +402,7 @@ const SandboxedEmbedIframe: React.FC<{
       if (e.data && e.data.type === 'TG_EMBED_RESIZE' && e.data.id === (id || 'embed')) {
         const newH = Number(e.data.height);
         if (newH > 40 && !isNaN(newH)) {
-          const targetH = Math.max(newH + 16, 120);
+          const targetH = clampTargetHeight(newH);
           setFrameHeight((prev) => (Math.abs(targetH - prev) > 4 ? targetH : prev));
         }
       }
@@ -371,7 +410,7 @@ const SandboxedEmbedIframe: React.FC<{
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [id]);
+  }, [id, clampTargetHeight]);
 
   useEffect(() => {
     const frame = iframeRef.current;
@@ -381,13 +420,14 @@ const SandboxedEmbedIframe: React.FC<{
 
     const updateHeightFromDoc = () => {
       try {
-        if (frame.contentWindow && frame.contentWindow.document.body) {
-          const scrollH = Math.max(
-            frame.contentWindow.document.body.scrollHeight || 0,
-            frame.contentWindow.document.documentElement?.scrollHeight || 0
-          );
-          if (scrollH > 40) {
-            const targetH = Math.max(scrollH + 16, 120);
+        const doc = frame.contentWindow?.document;
+        if (doc && doc.body) {
+          const containerEl = doc.getElementById('tg-embed-container');
+          const measuredH = containerEl
+            ? Math.ceil(Math.max(containerEl.scrollHeight || 0, containerEl.getBoundingClientRect().height || 0))
+            : Math.ceil(Math.max(doc.body.scrollHeight || 0, doc.body.offsetHeight || 0));
+          if (measuredH > 40) {
+            const targetH = clampTargetHeight(measuredH);
             setFrameHeight((prev) => (Math.abs(targetH - prev) > 4 ? targetH : prev));
           }
         }
@@ -409,7 +449,7 @@ const SandboxedEmbedIframe: React.FC<{
       if (t1) clearTimeout(t1);
       if (t2) clearTimeout(t2);
     };
-  }, [srcDoc, onRendered]);
+  }, [srcDoc, onRendered, clampTargetHeight]);
 
   return (
     <div
