@@ -262,6 +262,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   const [batchIntervalMode, setBatchIntervalMode] = useState<'0' | '5' | '10' | '15' | '30' | 'custom'>('5');
   const [customBatchInterval, setCustomBatchInterval] = useState<string>('20');
   const [maxRetries, setMaxRetries] = useState<number>(3);
+  const [subscriberScopeMode, setSubscriberScopeMode] = useState<'all' | 'custom'>('all');
+  const [startSerialInput, setStartSerialInput] = useState<string>('1');
+  const [endSerialInput, setEndSerialInput] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Upload & Editor Popovers
@@ -364,8 +367,14 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     if (sendToMode === 'specificEmail') {
       return parseSpecificEmailList(specificRecipientEmail).eligible.length;
     }
-    return getNewsletterSubscriberCount(subscribers, category);
-  }, [sendToMode, specificRecipientEmail, subscribers, category]);
+    const totalCount = getNewsletterSubscriberCount(subscribers, category);
+    if (subscriberScopeMode === 'custom') {
+      const sNum = parseInt(startSerialInput, 10) || 1;
+      const eNum = endSerialInput.trim() ? parseInt(endSerialInput, 10) || totalCount : totalCount;
+      return Math.max(0, Math.min(totalCount, eNum - sNum + 1));
+    }
+    return totalCount;
+  }, [sendToMode, specificRecipientEmail, subscribers, category, subscriberScopeMode, startSerialInput, endSerialInput]);
 
   const resolvedBatchSize = useMemo(() => {
     if (batchSizeMode === 'all') return 0;
@@ -797,6 +806,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setBatchIntervalMode('5');
     setCustomBatchInterval('20');
     setMaxRetries(3);
+    setSubscriberScopeMode('all');
+    setStartSerialInput('1');
+    setEndSerialInput('');
   };
 
   const loadCampaignIntoComposer = (c: ScheduledNewsletter) => {
@@ -841,6 +853,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
       setCustomBatchInterval(String(bi));
     }
     setMaxRetries(Math.max(1, Math.min(5, Number(c.maxRetries || 3))));
+    setSubscriberScopeMode(c.startSerial && c.startSerial > 1 ? 'custom' : 'all');
+    setStartSerialInput(c.startSerial ? String(c.startSerial) : '1');
+    setEndSerialInput(c.endSerial ? String(c.endSerial) : '');
 
     setActiveTab('composer');
     setFeedbackError(null);
@@ -916,6 +931,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         recurrence,
         batchSize: resolvedBatchSize,
         batchIntervalMinutes: resolvedBatchInterval,
+        subscriberScopeMode,
+        startSerial: subscriberScopeMode === 'custom' ? parseInt(startSerialInput, 10) || 1 : undefined,
+        endSerial: subscriberScopeMode === 'custom' && endSerialInput.trim() ? parseInt(endSerialInput, 10) || undefined : undefined,
         maxRetries,
         saveAsDraft,
         reschedule: !saveAsDraft && scheduleMode === 'scheduled',
@@ -2126,7 +2144,66 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               )}
 
               {/* Batch Size & Delivery Interval Options */}
-              <div className="space-y-3 pt-2 border-t border-slate-850">
+              <div className="space-y-4 pt-2 border-t border-slate-850">
+                {/* Target Subscriber Scope */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold">
+                      Target Subscriber Scope (Serial Range)
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setSubscriberScopeMode('all')}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold border cursor-pointer ${
+                          subscriberScopeMode === 'all'
+                            ? 'bg-sky-600 border-sky-500 text-white'
+                            : 'bg-slate-900 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        All Active
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSubscriberScopeMode('custom')}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold border cursor-pointer ${
+                          subscriberScopeMode === 'custom'
+                            ? 'bg-sky-600 border-sky-500 text-white'
+                            : 'bg-slate-900 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        Custom Range
+                      </button>
+                    </div>
+                  </div>
+                  {subscriberScopeMode === 'custom' && (
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <div>
+                        <label className="block text-[10px] font-mono text-slate-400 mb-1">Start Serial #</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={startSerialInput}
+                          onChange={(e) => setStartSerialInput(e.target.value)}
+                          className="w-full min-h-[38px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-white font-mono text-xs font-bold"
+                          placeholder="e.g. 1359"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-mono text-slate-400 mb-1">End Serial #</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={endSerialInput}
+                          onChange={(e) => setEndSerialInput(e.target.value)}
+                          className="w-full min-h-[38px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-white font-mono text-xs font-bold"
+                          placeholder="e.g. 1368"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div>
                   <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-1.5">
                     Batch Size
@@ -2159,17 +2236,28 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                       <div className="flex items-center gap-2">
                         <span className="text-[11px] text-slate-400 font-mono">Subscribers/batch (100–1823):</span>
                         <input
-                          type="number"
-                          min={100}
-                          max={1823}
+                          type="text"
                           value={customBatchSize}
-                          onChange={(e) => setCustomBatchSize(e.target.value)}
-                          className="w-28 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono font-bold tabular-nums focus:outline-none focus:border-rose-500"
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setCustomBatchSize(val);
+                            if (val.includes('-') || val.includes('–')) {
+                              const parts = val.split(/[-–]/);
+                              if (parts.length >= 2) {
+                                setSubscriberScopeMode('custom');
+                                setStartSerialInput(parts[0].trim());
+                                setEndSerialInput(parts[1].trim());
+                                setCustomBatchSize('200');
+                              }
+                            }
+                          }}
+                          className="w-32 min-h-[40px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono font-bold tabular-nums focus:outline-none focus:border-rose-500"
+                          placeholder="e.g. 200 or 1359-1368"
                         />
                       </div>
                       {customBatchSize.trim() !== '' && (isNaN(parseInt(customBatchSize, 10)) || parseInt(customBatchSize, 10) < 100 || parseInt(customBatchSize, 10) > 1823 || !Number.isInteger(Number(customBatchSize))) && (
                         <p className="text-[11px] text-rose-400 font-medium">
-                          Custom batch size must be an integer between 100 and 1,823 inclusive.
+                          Custom batch size must be an integer between 100 and 1,823 inclusive (or enter a range like 1359-1368).
                         </p>
                       )}
                     </div>
