@@ -122,8 +122,14 @@ const SandboxedEmbedIframe: React.FC<{
       let docHtml = clean;
       if (!/<base\b/i.test(docHtml)) {
         if (/<head[^>]*>/i.test(docHtml)) {
-          docHtml = docHtml.replace(/<head[^>]*>/i, (m) => `${m}\n<base target="_blank">`);
+          docHtml = docHtml.replace(/<head[^>]*>/i, (m) => `${m}\n<base target="_blank">\n${antiScrollScript}`);
+        } else {
+          docHtml = `${antiScrollScript}\n${docHtml}`;
         }
+      } else if (/<head[^>]*>/i.test(docHtml)) {
+        docHtml = docHtml.replace(/<head[^>]*>/i, (m) => `${m}\n${antiScrollScript}`);
+      } else {
+        docHtml = `${antiScrollScript}\n${docHtml}`;
       }
       if (/<\/body>/i.test(docHtml)) {
         return docHtml.replace(/<\/body>/i, `${resizeObserverScript}\n</body>`);
@@ -174,7 +180,7 @@ const SandboxedEmbedIframe: React.FC<{
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <base target="_blank">
+  <base target="_blank">${antiScrollScript}
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html, body {

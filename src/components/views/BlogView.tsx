@@ -819,10 +819,10 @@ export const BlogView: React.FC<BlogViewProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-start">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10">
             
-            {/* Blogger Right Sidebar on Desktop (col-span-4), Stacks Below on Mobile (order-2) */}
-            <div className="order-2 lg:order-2 lg:col-span-4 space-y-6">
+            {/* Blogger Right Sidebar on Desktop (col-span-4), Stacks Below on Mobile by default */}
+            <div className={`lg:col-span-4 space-y-6 self-start ${sidebarSettings.stickySidebar ? 'lg:sticky lg:top-24 lg:max-h-[calc(100vh-6.5rem)] lg:overflow-y-auto scrollbar-thin' : ''} ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
               
               <div className="space-y-6 bg-slate-950/15 dark:bg-white/5 border border-slate-800/10 dark:border-white/10 rounded-2xl p-6">
               
@@ -986,6 +986,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                 currentCategory={currentPost.category}
                 onNavigate={setTab}
                 isDarkMode={isDarkMode}
+                sticky={false}
               />
 
               {/* Side / Sidebar Column Banner Ads (Only when monetization is enabled) */}
@@ -1015,8 +1016,8 @@ export const BlogView: React.FC<BlogViewProps> = ({
 
             </div>
 
-            {/* Main content body (Left column on desktop: col-span-8, Top on mobile: order-1) */}
-            <div className="order-1 lg:order-1 lg:col-span-8 space-y-8">
+            {/* Main content body (Left column on desktop: col-span-8, Top on mobile by default) */}
+            <div className={`lg:col-span-8 space-y-8 ${sidebarSettings.mobilePlacement === 'top' ? 'order-2 lg:order-1' : 'order-1 lg:order-1'}`}>
               
               {/* Author Attribution Strip */}
               <AuthorBox 
@@ -1740,9 +1741,9 @@ export const BlogView: React.FC<BlogViewProps> = ({
 
 
           {/* Main Grid Content: 12-column responsive layout with Blogger Right Sidebar */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
             
-            <div className="lg:col-span-8 space-y-8">
+            <div className={`lg:col-span-8 space-y-8 ${sidebarSettings.mobilePlacement === 'top' ? 'order-2 lg:order-1' : 'order-1 lg:order-1'}`}>
               {isLoading ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   {[1, 2, 3, 4, 5, 6].map((idx) => (
@@ -1913,7 +1914,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
             </div>
 
             {/* Right sidebar listing Blogger gadgets, tag clouds and promos */}
-            <div className="lg:col-span-4 space-y-6">
+            <div className={`lg:col-span-4 space-y-6 self-start ${sidebarSettings.stickySidebar ? 'lg:sticky lg:top-24 lg:max-h-[calc(100vh-6.5rem)] lg:overflow-y-auto scrollbar-thin' : ''} ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
 
               {/* Central Blogger Widget System */}
               <GlobalSidebar 
@@ -1922,6 +1923,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                 currentTag={activeTag}
                 onNavigate={setTab}
                 isDarkMode={isDarkMode}
+                sticky={false}
               />
 
               {/* Tag Cloud */}

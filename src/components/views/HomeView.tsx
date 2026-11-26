@@ -1536,11 +1536,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
 
             {/* Right Column: Global Blogger Sidebar (4 cols on desktop, stacks below on mobile) */}
-            <div className={`lg:col-span-4 w-full self-start lg:sticky lg:top-24 ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
+            <div className={`lg:col-span-4 w-full self-start ${sidebarSettings.stickySidebar ? 'lg:sticky lg:top-24' : ''} ${sidebarSettings.mobilePlacement === 'top' ? 'order-1 lg:order-2' : 'order-2 lg:order-2'}`}>
               <GlobalSidebar 
                 pageType="home"
                 onNavigate={setTab}
                 isDarkMode={isDarkMode}
+                sticky={sidebarSettings.stickySidebar}
               />
             </div>
           </div>
