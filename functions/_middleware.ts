@@ -69,6 +69,29 @@ export const onRequest = async (context: {
     }
   }
 
+  const applyPublicCachePolicy = (res: Response, reqPath: string): Response => {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const isHtml = contentType.includes('text/html') || reqPath === '/' || reqPath === '/index.html';
+    const isServiceWorker = reqPath === '/sw.js';
+    const isHashedAsset = reqPath.startsWith('/assets/') && /-[a-zA-Z0-9_-]{6,}\.[a-z0-9]+$/i.test(reqPath);
+
+    if (!isHtml && !isServiceWorker && !isHashedAsset) {
+      return res;
+    }
+
+    const headers = new Headers(res.headers);
+    if (isHtml || isServiceWorker) {
+      headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    } else if (isHashedAsset) {
+      headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    }
+    return new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers
+    });
+  };
+
   const response = await context.next();
   if (response.status === 404) {
     const isAssetOrApi = path.startsWith('/api/') || 
@@ -84,10 +107,10 @@ export const onRequest = async (context: {
           headers: context.request.headers
         }));
         if (indexRes && indexRes.status === 200) {
-          return indexRes;
+          return applyPublicCachePolicy(indexRes, '/index.html');
         }
       } catch (e) {}
     }
   }
-  return response;
+  return applyPublicCachePolicy(response, path);
 };

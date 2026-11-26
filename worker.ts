@@ -8766,11 +8766,34 @@ export default {
     // ------------------------------------------------------------------------
     // 5. STATIC ASSETS & SPA ROUTING VIA ASSETS BINDING
     // ------------------------------------------------------------------------
+    const applyWorkerAssetCachePolicy = (res: Response, reqPath: string): Response => {
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const isHtml = contentType.includes('text/html') || reqPath === '/' || reqPath === '/index.html';
+      const isServiceWorker = reqPath === '/sw.js';
+      const isHashedAsset = reqPath.startsWith('/assets/') && /-[a-zA-Z0-9_-]{6,}\.[a-z0-9]+$/i.test(reqPath);
+
+      if (!isHtml && !isServiceWorker && !isHashedAsset) {
+        return res;
+      }
+
+      const headers = new Headers(res.headers);
+      if (isHtml || isServiceWorker) {
+        headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+      } else if (isHashedAsset) {
+        headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+      }
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers
+      });
+    };
+
     if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
       try {
         const assetResponse = await env.ASSETS.fetch(request);
         if (assetResponse.status !== 404) {
-          return assetResponse;
+          return applyWorkerAssetCachePolicy(assetResponse, path);
         }
 
         // Only rewrite page routes to index.html for SPA fallback (never static assets or API endpoints)
@@ -8789,7 +8812,7 @@ export default {
           });
           const indexResponse = await env.ASSETS.fetch(indexRequest);
           if (indexResponse && indexResponse.status !== 404) {
-            return indexResponse;
+            return applyWorkerAssetCachePolicy(indexResponse, '/index.html');
           }
         }
       } catch (assetErr) {

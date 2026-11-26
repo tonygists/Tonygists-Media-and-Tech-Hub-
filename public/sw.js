@@ -1,11 +1,11 @@
 /**
  * TonyGists Lightweight Progressive Web App (PWA) Service Worker
  * Clean Network-First strategy for pages to guarantee fresh content
- * Stale-While-Revalidate only for immutable static assets (images, fonts)
- * Never caches stale loading spinners or auth credentials
+ * Stale-While-Revalidate only for static media assets (images, fonts)
+ * Never caches JS/CSS entry bundles or stale HTML shells
  */
 
-const CACHE_NAME = 'tonygists-cache-v6';
+const CACHE_NAME = 'tonygists-cache-v7';
 const ASSETS_TO_CACHE = [
   '/favicon.ico',
   '/favicon.png',
@@ -47,9 +47,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Skip sensitive API, auth, and payment endpoints - always go network only
+  // 2. Skip sensitive API, auth, payment endpoints, and versioned JS/CSS bundles
   if (
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/assets/') ||
+    url.pathname === '/sw.js' ||
     url.hostname.includes('identitytoolkit') ||
     url.hostname.includes('securetoken') ||
     url.hostname.includes('firestore.googleapis.com')
@@ -57,8 +59,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. Stale-While-Revalidate for Static Assets (Images, fonts, CSS)
-  const isStaticMedia = 
+  // 3. Stale-While-Revalidate for Static Media (Images, fonts)
+  const isStaticMedia =
     url.pathname.match(/\.(png|jpg|jpeg|svg|webp|woff|woff2|ico)$/i) ||
     url.hostname.includes('fonts.googleapis.com') ||
     url.hostname.includes('fonts.gstatic.com');
@@ -80,11 +82,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 4. Network-First for HTML Navigation - Never freeze on a stale offline loading screen
+  // 4. Network-First with cache: 'no-store' for HTML Navigation - Never serve a stale shell
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request).catch(() => {
-        // Only if completely offline, fallback to cached index
+      fetch(request, { cache: 'no-store' }).catch(() => {
         return caches.match('/index.html') || caches.match('/');
       })
     );
