@@ -1,4 +1,5 @@
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -14492,13 +14493,56 @@ app.get('/sw.js', (req, res) => {
 
 // Start listening & mount Vite
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
+    const isHmrDisabled = process.env.DISABLE_HMR === 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: isHmrDisabled ? false : { server: httpServer },
+        ...(isHmrDisabled ? { ws: false } : {}),
+      },
       appType: 'spa',
     });
     viteInstance = vite;
+
+    // Prevent Vite 6 @vite/client from opening a failing WebSocket to :24678 or emitting unhandled rejections
+    app.get('/@vite/client', async (req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) return next();
+
+        const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || req.hostname || '');
+        const isProxiedPreview = /(^|\.)(run\.app|googleusercontent\.com)(:\d+)?$/i.test(rawHost);
+
+        let code = result.code;
+        if (isHmrDisabled || isProxiedPreview) {
+          code = code.replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled in preview environment */'
+          );
+        } else {
+          code = code
+            .replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              'Promise.resolve(transport.connect(createHMRHandler(handleMessage))).catch(() => {});'
+            )
+            .replace(
+              /console\.error\(`\[vite\] failed to connect to websocket \(\$\{e\}\)\. `\);\s*throw e;/,
+              'console.debug(`[vite] HMR websocket unavailable (${e?.message || e}).`); return;'
+            );
+        }
+
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.status(200).send(code);
+      } catch (err) {
+        return next(err);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
@@ -14567,7 +14611,7 @@ async function startServer() {
     console.warn("[Batch Store] Startup check warning:", err);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] TonyGists Fullstack listening at http://localhost:${PORT}`);
   });
 

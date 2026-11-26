@@ -115,6 +115,7 @@ if (typeof window !== 'undefined') {
       lower.includes('adsbygoogle') ||
       lower.includes('tagerror') ||
       lower.includes('script error') ||
+      lower.includes('websocket closed without opened') ||
       msg === 'Script error.'
     );
   };
