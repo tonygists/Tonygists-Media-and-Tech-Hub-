@@ -1713,14 +1713,21 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   contentEditable
                   suppressContentEditableWarning
                   onInput={(e) => setBodyHtml(sanitizeNewsletterRichHtml((e.target as HTMLDivElement).innerHTML))}
-                  className="min-h-[260px] w-full bg-slate-900/90 border border-slate-800 rounded-b-xl p-4 text-sm text-slate-100 leading-relaxed focus:outline-none focus:border-rose-500 prose prose-invert max-w-none [&_h2]:text-lg [&_h2]:font-bold [&_h2]:text-white [&_h2]:my-2 [&_h3]:text-base [&_h3]:font-bold [&_h3]:text-white [&_a]:text-rose-400 [&_a]:underline [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:border-rose-500 [&_blockquote]:pl-3 [&_blockquote]:text-slate-300"
+                  onPaste={(e) => {
+                    e.preventDefault();
+                    const html = e.clipboardData.getData('text/html');
+                    const text = e.clipboardData.getData('text/plain');
+                    const contentToInsert = html ? sanitizeNewsletterRichHtml(html) : text.replace(/\n/g, '<br/>');
+                    document.execCommand('insertHTML', false, contentToInsert);
+                  }}
+                  className="min-h-[260px] w-full bg-slate-900/95 border border-slate-800 rounded-b-xl p-4 text-sm text-slate-100 leading-relaxed focus:outline-none focus:border-rose-500 prose prose-invert max-w-none [&_*]:text-slate-100 [&_p]:text-slate-100 [&_h2]:text-lg [&_h2]:font-bold [&_h2]:text-white [&_h2]:my-2 [&_h3]:text-base [&_h3]:font-bold [&_h3]:text-white [&_a]:text-sky-400 [&_a]:underline [&_a]:font-semibold [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:border-rose-500 [&_blockquote]:pl-3 [&_blockquote]:text-slate-300 empty:before:content-['Hello_reader,\n\nHere_are_the_latest_technology_briefings_and_updates_from_TonyGists_Media_&_Tech_Hub...'] empty:before:text-slate-500 empty:before:pointer-events-none empty:before:block empty:before:whitespace-pre-line"
                 />
               ) : (
                 <textarea
                   rows={11}
                   value={bodyHtml}
                   onChange={(e) => setBodyHtml(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-800 rounded-xl p-3.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-rose-500"
+                  className="w-full bg-slate-900 border border-slate-800 rounded-xl p-3.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-rose-500 leading-relaxed"
                 />
               )}
             </div>

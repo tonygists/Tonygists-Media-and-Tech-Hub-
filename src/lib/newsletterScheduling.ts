@@ -273,6 +273,73 @@ export function sanitizeNewsletterRichHtml(input: string): string {
     // Neutralize javascript:/vbscript:/data:text/html URLs
     .replace(/(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi, '$1="#"');
 
+  // Strip dark inline text colors that make pasted text invisible on dark backgrounds
+  out = out
+    .replace(/style\s*=\s*"([^"]*)"/gi, (_m, styleContent: string) => {
+      const cleanedDecl = styleContent
+        .split(';')
+        .map((d) => d.trim())
+        .filter((d) => {
+          if (!d) return false;
+          const lower = d.toLowerCase();
+          if (lower.startsWith('color:')) {
+            const val = lower.replace('color:', '').trim();
+            if (
+              val === '#000' ||
+              val === '#000000' ||
+              val === 'black' ||
+              val === 'rgb(0,0,0)' ||
+              val === 'rgb(0, 0, 0)' ||
+              val === '#333' ||
+              val === '#333333' ||
+              val === '#222' ||
+              val === '#111' ||
+              val.startsWith('#0') ||
+              val.startsWith('#1') ||
+              val.startsWith('#2') ||
+              val.startsWith('#3')
+            ) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .join('; ');
+      return cleanedDecl ? `style="${cleanedDecl}"` : '';
+    })
+    .replace(/style\s*=\s*'([^']*)'/gi, (_m, styleContent: string) => {
+      const cleanedDecl = styleContent
+        .split(';')
+        .map((d) => d.trim())
+        .filter((d) => {
+          if (!d) return false;
+          const lower = d.toLowerCase();
+          if (lower.startsWith('color:')) {
+            const val = lower.replace('color:', '').trim();
+            if (
+              val === '#000' ||
+              val === '#000000' ||
+              val === 'black' ||
+              val === 'rgb(0,0,0)' ||
+              val === 'rgb(0, 0, 0)' ||
+              val === '#333' ||
+              val === '#333333' ||
+              val === '#222' ||
+              val === '#111' ||
+              val.startsWith('#0') ||
+              val.startsWith('#1') ||
+              val.startsWith('#2') ||
+              val.startsWith('#3')
+            ) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .join('; ');
+      return cleanedDecl ? `style="${cleanedDecl}"` : '';
+    });
+
   return out.trim();
 }
 
