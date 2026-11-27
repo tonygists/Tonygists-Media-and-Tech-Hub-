@@ -87,6 +87,7 @@ import {
   NEWSLETTER_TIMEZONES,
   computeBatchDistributionPlan,
   formatScheduledDateTime,
+  normalizePastedNewsletterHtml,
   sanitizeNewsletterRichHtml,
   utcIsoToZonedParts,
   zonedDateTimeToUtcIso,
@@ -509,7 +510,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         document.execCommand(
           'insertHTML',
           false,
-          `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:#e11d48;text-decoration:underline;">${text}</a>`
+          `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${text}</a>`
         );
       }
       setBodyHtml(sanitizeNewsletterRichHtml(editorRef.current.innerHTML));
@@ -1585,7 +1586,10 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                 <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-[11px]">
                   <button
                     type="button"
-                    onClick={() => setEditorMode('visual')}
+                    onClick={() => {
+                      setBodyHtml((prev) => sanitizeNewsletterRichHtml(prev));
+                      setEditorMode('visual');
+                    }}
                     className={`px-2.5 py-1 rounded-md font-bold cursor-pointer ${
                       editorMode === 'visual' ? 'bg-rose-600 text-white' : 'text-slate-400 hover:text-white'
                     }`}
@@ -1712,22 +1716,34 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   ref={editorRef}
                   contentEditable
                   suppressContentEditableWarning
+                  data-empty={(!bodyHtml.replace(/<[^>]+>/g, '').trim() && !/<img\b/i.test(bodyHtml)) ? 'true' : 'false'}
+                  data-placeholder={'Hello reader,\n\nHere are the latest technology briefings and updates...'}
                   onInput={(e) => setBodyHtml(sanitizeNewsletterRichHtml((e.target as HTMLDivElement).innerHTML))}
                   onPaste={(e) => {
                     e.preventDefault();
                     const html = e.clipboardData.getData('text/html');
                     const text = e.clipboardData.getData('text/plain');
-                    const contentToInsert = html ? sanitizeNewsletterRichHtml(html) : text.replace(/\n/g, '<br/>');
+                    const contentToInsert = html
+                      ? normalizePastedNewsletterHtml(html)
+                      : text
+                          .replace(/&/g, '&amp;')
+                          .replace(/</g, '&lt;')
+                          .replace(/>/g, '&gt;')
+                          .replace(/\n/g, '<br/>');
                     document.execCommand('insertHTML', false, contentToInsert);
+                    if (editorRef.current) {
+                      setBodyHtml(sanitizeNewsletterRichHtml(editorRef.current.innerHTML));
+                    }
                   }}
-                  className="min-h-[260px] w-full bg-slate-900/95 border border-slate-800 rounded-b-xl p-4 text-sm text-slate-100 leading-relaxed focus:outline-none focus:border-rose-500 prose prose-invert max-w-none [&_*]:text-slate-100 [&_p]:text-slate-100 [&_h2]:text-lg [&_h2]:font-bold [&_h2]:text-white [&_h2]:my-2 [&_h3]:text-base [&_h3]:font-bold [&_h3]:text-white [&_a]:text-sky-400 [&_a]:underline [&_a]:font-semibold [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:border-rose-500 [&_blockquote]:pl-3 [&_blockquote]:text-slate-300 empty:before:content-['Hello_reader,\n\nHere_are_the_latest_technology_briefings_and_updates_from_TonyGists_Media_&_Tech_Hub...'] empty:before:text-slate-500 empty:before:pointer-events-none empty:before:block empty:before:whitespace-pre-line"
+                  className="tg-newsletter-rich-editor min-h-[260px] w-full bg-[#0b1220] border border-slate-700/80 rounded-b-xl p-4 text-sm text-[#f3f4f6] caret-white leading-relaxed focus:outline-none focus:border-rose-500 max-w-none"
                 />
               ) : (
                 <textarea
                   rows={11}
                   value={bodyHtml}
                   onChange={(e) => setBodyHtml(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-800 rounded-xl p-3.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-rose-500 leading-relaxed"
+                  placeholder="<p>Hello reader,</p>"
+                  className="tg-newsletter-source-editor w-full bg-[#0b1220] border border-slate-700/80 rounded-xl p-3.5 text-xs font-mono text-[#f3f4f6] placeholder:text-slate-400 caret-white focus:outline-none focus:border-rose-500 leading-relaxed"
                 />
               )}
             </div>

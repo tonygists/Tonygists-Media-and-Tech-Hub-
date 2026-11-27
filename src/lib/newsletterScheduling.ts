@@ -258,89 +258,152 @@ export function computeNextRecurrenceRunUtc(options: {
   return { nextRunAtUtc: null, nextDateStr: '', nextTimeStr: '' };
 }
 
+function isDarkOrLowContrastCssColor(rawValue: string): boolean {
+  const val = String(rawValue || '').replace(/!important/gi, '').trim().toLowerCase();
+  if (!val) return true;
+
+  const darkNamedColors = new Set([
+    'black',
+    'navy',
+    'darkblue',
+    'mediumblue',
+    'midnightblue',
+    'darkslategray',
+    'darkslategrey',
+    'dimgray',
+    'dimgrey',
+    'gray',
+    'grey',
+    'slategray',
+    'slategrey',
+    'indigo',
+    'purple',
+    'maroon',
+    'brown',
+    'darkgreen',
+    'darkcyan',
+    'teal',
+    'windowtext',
+    'canvastext',
+    'buttontext',
+    'initial',
+    'inherit',
+    'unset',
+    'currentcolor',
+    'transparent',
+  ]);
+  if (darkNamedColors.has(val)) return true;
+
+  const hexMatch = val.match(/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+  if (hexMatch) {
+    let hex = hexMatch[1];
+    if (hex.length === 3) {
+      hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+    }
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return luminance < 160;
+  }
+
+  const rgbMatch = val.match(/^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)/i);
+  if (rgbMatch) {
+    const r = Number(rgbMatch[1]);
+    const g = Number(rgbMatch[2]);
+    const b = Number(rgbMatch[3]);
+    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return luminance < 160;
+  }
+
+  return false;
+}
+
+function cleanInlineStyleAttr(styleContent: string, stripAllColors: boolean): string {
+  return styleContent
+    .split(';')
+    .map((d) => d.trim())
+    .filter((d) => {
+      if (!d) return false;
+      const colonIdx = d.indexOf(':');
+      if (colonIdx === -1) return false;
+      const prop = d.slice(0, colonIdx).trim().toLowerCase();
+      const val = d.slice(colonIdx + 1).trim();
+      if (prop === 'background' || prop === 'background-color' || prop.startsWith('mso-')) {
+        return false;
+      }
+      if (prop === 'color') {
+        if (stripAllColors || isDarkOrLowContrastCssColor(val)) {
+          return false;
+        }
+      }
+      if (stripAllColors && (prop === 'font-family' || prop === 'font-size' || prop === 'line-height' || prop === 'letter-spacing')) {
+        return false;
+      }
+      return true;
+    })
+    .join('; ');
+}
+
 /**
  * Sanitizes rich-text HTML authored in the admin editor for safe rendering
- * in email templates and previews (removes script/iframe/event handlers/js URLs).
+ * in email templates and previews (removes script/style/iframe/event handlers/js URLs/unreadable dark colors).
  */
 export function sanitizeNewsletterRichHtml(input: string): string {
   if (!input || typeof input !== 'string') return '';
   let out = input
-    // Drop script, style, iframe, object, embed, form blocks completely
-    .replace(/<\s*(script|iframe|object|embed|form|svg|meta|link|base)[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
-    .replace(/<\s*(script|iframe|object|embed|form|meta|link|base)\b[^>]*\/?>/gi, '')
+    // Drop HTML comments and script, style, iframe, object, embed, form blocks completely
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\s*(script|style|iframe|object|embed|form|svg|meta|link|base)[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
+    .replace(/<\s*(script|style|iframe|object|embed|form|meta|link|base)\b[^>]*\/?>/gi, '')
     // Remove inline event handlers (onclick, onerror, onload, etc.)
     .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     // Neutralize javascript:/vbscript:/data:text/html URLs
-    .replace(/(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi, '$1="#"');
+    .replace(/(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi, '$1="#"')
+    // Normalize legacy <font color="..."> attributes
+    .replace(/<font\b[^>]*>/gi, '<span>')
+    .replace(/<\/font>/gi, '</span>');
 
-  // Strip dark inline text colors that make pasted text invisible on dark backgrounds
+  // Strip background colors and dark/low-contrast inline text colors
   out = out
-    .replace(/style\s*=\s*"([^"]*)"/gi, (_m, styleContent: string) => {
-      const cleanedDecl = styleContent
-        .split(';')
-        .map((d) => d.trim())
-        .filter((d) => {
-          if (!d) return false;
-          const lower = d.toLowerCase();
-          if (lower.startsWith('color:')) {
-            const val = lower.replace('color:', '').trim();
-            if (
-              val === '#000' ||
-              val === '#000000' ||
-              val === 'black' ||
-              val === 'rgb(0,0,0)' ||
-              val === 'rgb(0, 0, 0)' ||
-              val === '#333' ||
-              val === '#333333' ||
-              val === '#222' ||
-              val === '#111' ||
-              val.startsWith('#0') ||
-              val.startsWith('#1') ||
-              val.startsWith('#2') ||
-              val.startsWith('#3')
-            ) {
-              return false;
-            }
-          }
-          return true;
-        })
-        .join('; ');
-      return cleanedDecl ? `style="${cleanedDecl}"` : '';
+    .replace(/\s+style\s*=\s*"([^"]*)"/gi, (_m, styleContent: string) => {
+      const cleaned = cleanInlineStyleAttr(styleContent, false);
+      return cleaned ? ` style="${cleaned}"` : '';
     })
-    .replace(/style\s*=\s*'([^']*)'/gi, (_m, styleContent: string) => {
-      const cleanedDecl = styleContent
-        .split(';')
-        .map((d) => d.trim())
-        .filter((d) => {
-          if (!d) return false;
-          const lower = d.toLowerCase();
-          if (lower.startsWith('color:')) {
-            const val = lower.replace('color:', '').trim();
-            if (
-              val === '#000' ||
-              val === '#000000' ||
-              val === 'black' ||
-              val === 'rgb(0,0,0)' ||
-              val === 'rgb(0, 0, 0)' ||
-              val === '#333' ||
-              val === '#333333' ||
-              val === '#222' ||
-              val === '#111' ||
-              val.startsWith('#0') ||
-              val.startsWith('#1') ||
-              val.startsWith('#2') ||
-              val.startsWith('#3')
-            ) {
-              return false;
-            }
-          }
-          return true;
-        })
-        .join('; ');
-      return cleanedDecl ? `style="${cleanedDecl}"` : '';
+    .replace(/\s+style\s*=\s*'([^']*)'/gi, (_m, styleContent: string) => {
+      const cleaned = cleanInlineStyleAttr(styleContent, false);
+      return cleaned ? ` style="${cleaned}"` : '';
     });
 
   return out.trim();
+}
+
+/**
+ * Normalizes HTML pasted from Microsoft Word, Google Docs, Gmail, or websites
+ * so inherited dark text colors, white backgrounds, and proprietary CSS classes never make text unreadable.
+ */
+export function normalizePastedNewsletterHtml(input: string): string {
+  if (!input || typeof input !== 'string') return '';
+  let out = input
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\/?o:p\b[^>]*>/gi, '')
+    .replace(/<\/?w:[^>]*>/gi, '')
+    .replace(/<\/?m:[^>]*>/gi, '')
+    .replace(/<\s*(script|style|xml|iframe|object|embed|form|svg|meta|link|base)[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
+    .replace(/<\s*(script|style|xml|iframe|object|embed|form|meta|link|base)\b[^>]*\/?>/gi, '')
+    .replace(/\s+(?:class|id|bgcolor)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/<font\b[^>]*>/gi, '<span>')
+    .replace(/<\/font>/gi, '</span>')
+    .replace(/\s+style\s*=\s*"([^"]*)"/gi, (_m, styleContent: string) => {
+      const cleaned = cleanInlineStyleAttr(styleContent, true);
+      return cleaned ? ` style="${cleaned}"` : '';
+    })
+    .replace(/\s+style\s*=\s*'([^']*)'/gi, (_m, styleContent: string) => {
+      const cleaned = cleanInlineStyleAttr(styleContent, true);
+      return cleaned ? ` style="${cleaned}"` : '';
+    });
+
+  return sanitizeNewsletterRichHtml(out);
 }
 
 export function isRichHtmlContent(body: string): boolean {
