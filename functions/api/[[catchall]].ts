@@ -1952,18 +1952,64 @@ function generateNewsletterHtmlPages(options: {
 </html>`;
 }
 
+const DEFAULT_NEWSLETTER_SENDER_NAME_PAGES = 'Tonygists Digest';
+const DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES = 'Digest@tonygists.name.ng';
+
+function isGenericSystemSenderNamePages(name: string): boolean {
+  const cleaned = String(name || '').trim().replace(/^["']+|["']+$/g, '').trim().toLowerCase();
+  if (!cleaned || cleaned.includes('@')) return true;
+  return /^(system|mailer|mailer-daemon|postmaster|noreply|no-reply|donotreply|do-not-reply|root|admin|administrator|unknown|undefined|null|none)$/i.test(cleaned);
+}
+
+function parseSenderStringPages(raw: string): { name: string; email: string } {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { name: '', email: '' };
+  const angleMatch = trimmed.match(/^(.*?)<\s*([^<>\s]+@[^<>\s]+)\s*>\s*$/);
+  if (angleMatch) {
+    const rawName = (angleMatch[1] || '').trim().replace(/^["']+|["']+$/g, '').trim();
+    const rawEmail = (angleMatch[2] || '').trim();
+    return {
+      name: isGenericSystemSenderNamePages(rawName) ? '' : rawName,
+      email: rawEmail
+    };
+  }
+  if (/^[^\s<>]+@[^\s<>]+$/.test(trimmed)) {
+    return { name: '', email: trimmed };
+  }
+  return {
+    name: isGenericSystemSenderNamePages(trimmed) ? '' : trimmed.replace(/^["']+|["']+$/g, '').trim(),
+    email: ''
+  };
+}
+
 function resolveSenderAddressPages(env: any, customFrom?: string): string {
-  if (customFrom && customFrom.trim().length > 0) return customFrom.trim();
   const resendFrom = (env.RESEND_FROM_EMAIL || '').trim();
   const generalFrom = (env.FROM_EMAIL || '').trim();
-  const senderName = (env.FROM_NAME || 'Tonygists Digest').trim();
+  const senderName = (env.FROM_NAME || env.SENDER_NAME || '').trim();
 
-  if (resendFrom.includes('<') && resendFrom.includes('>')) return resendFrom;
-  if (generalFrom.includes('<') && generalFrom.includes('>')) return generalFrom;
+  const parsedCustom = parseSenderStringPages(customFrom || '');
+  const parsedResend = parseSenderStringPages(resendFrom);
+  const parsedGeneral = parseSenderStringPages(generalFrom);
+  const parsedSenderName = parseSenderStringPages(senderName);
 
-  const emailPart = resendFrom.includes('@') ? resendFrom : (generalFrom.includes('@') ? generalFrom : 'Digest@tonygists.name.ng');
-  const namePart = (!generalFrom.includes('@') && generalFrom.length > 0) ? generalFrom : senderName;
-  return `${namePart} <${emailPart}>`;
+  const emailPart =
+    parsedCustom.email ||
+    parsedResend.email ||
+    parsedGeneral.email ||
+    DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES;
+
+  const namePart =
+    parsedCustom.name ||
+    parsedResend.name ||
+    parsedGeneral.name ||
+    parsedSenderName.name ||
+    DEFAULT_NEWSLETTER_SENDER_NAME_PAGES;
+
+  const formattedName = /[,;<>]/.test(namePart)
+    ? `"${namePart.replace(/"/g, '\\"')}"`
+    : namePart;
+
+  return `${formattedName} <${emailPart}>`;
 }
 
 async function sendEmailViaResendPages(
@@ -2297,6 +2343,8 @@ async function runPagesBroadcastTask(
     subject: job.subject,
     heading: job.heading,
     body: job.body,
+    sender: parseSenderStringPages(resolveSenderAddressPages(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_PAGES,
+    fromEmail: parseSenderStringPages(resolveSenderAddressPages(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES,
     bannerUrl: normalizedBanner,
     emailImages: job.emailImages || [],
     imageDeliveryMethod: deliveryMethod,
@@ -2984,6 +3032,8 @@ async function runPagesBatchTask(
     subject: batchRecord.subject,
     heading: batchRecord.heading,
     body: batchRecord.body,
+    sender: parseSenderStringPages(resolveSenderAddressPages(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_PAGES,
+    fromEmail: parseSenderStringPages(resolveSenderAddressPages(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES,
     bannerUrl: normalizedBanner,
     emailImages: batchRecord.emailImages || [],
     imageDeliveryMethod: deliveryMethod,
@@ -5319,6 +5369,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         subject,
         heading,
         body: emailBody,
+        sender: parseSenderStringPages(resolveSenderAddressPages(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_PAGES,
+        fromEmail: parseSenderStringPages(resolveSenderAddressPages(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES,
         bannerUrl: preparedAssets.bannerUrl,
         emailImages: preparedAssets.emailImages,
         imageDeliveryMethod: deliveryMethod,
@@ -5560,8 +5612,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         subject: cleanSubject,
         heading: String(bodyData.heading || '').trim() || undefined,
         body: cleanBody,
-        sender: 'Tonygists Digest',
-        fromEmail: 'Digest@tonygists.name.ng',
+        sender: parseSenderStringPages(resolveSenderAddressPages(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_PAGES,
+        fromEmail: parseSenderStringPages(resolveSenderAddressPages(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES,
         replyTo: (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim(),
         category,
         sendToMode,

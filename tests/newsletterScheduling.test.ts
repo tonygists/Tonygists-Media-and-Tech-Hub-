@@ -514,7 +514,83 @@ async function runTests() {
     assert.equal(workerSrc.includes(route), true, `worker.ts missing ${route}`);
     assert.equal(pagesSrc.includes(route), true, `pages function missing ${route}`);
   }
+  assert.equal(serverSrc.includes('isGenericSystemSenderName'), true);
+  assert.equal(workerSrc.includes('isGenericSystemSenderNameWorker'), true);
+  assert.equal(pagesSrc.includes('isGenericSystemSenderNamePages'), true);
   console.log('✅ Test 6 passed: Express, Worker Cron, Pages Functions, and wrangler.worker.jsonc parity verified.');
+
+  // 7. Regression tests: Never send bare "<email>" or generic "System" display name in From header
+  {
+    const mockDb = createSchedulerMockD1();
+    const senderPayloads: any[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith('https://api.resend.com/emails')) {
+        senderPayloads.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(JSON.stringify({ id: `re_sender_${senderPayloads.length}` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const senderCases = [
+        {
+          envOverrides: { RESEND_FROM_EMAIL: '<news@tonygists.name.ng>', FROM_NAME: '' },
+          expectedFrom: 'Tonygists Digest <news@tonygists.name.ng>',
+        },
+        {
+          envOverrides: { RESEND_FROM_EMAIL: 'System <news@tonygists.name.ng>', FROM_NAME: 'System' },
+          expectedFrom: 'Tonygists Digest <news@tonygists.name.ng>',
+        },
+        {
+          envOverrides: { RESEND_FROM_EMAIL: 'news@tonygists.name.ng', FROM_NAME: 'System' },
+          expectedFrom: 'Tonygists Digest <news@tonygists.name.ng>',
+        },
+        {
+          envOverrides: { RESEND_FROM_EMAIL: 'Tonygists Media Hub <news@tonygists.name.ng>', FROM_NAME: '' },
+          expectedFrom: 'Tonygists Media Hub <news@tonygists.name.ng>',
+        },
+      ];
+
+      const ctx = { waitUntil: () => {} };
+      for (let i = 0; i < senderCases.length; i++) {
+        const sc = senderCases[i];
+        const caseEnv: any = {
+          DB: mockDb,
+          APPSTORE_SYNC_API_KEY: 'test_admin_key_123',
+          ADMIN_EMAIL: 'tonygists@gmail.com',
+          RESEND_API_KEY: 're_test_key',
+          ...sc.envOverrides,
+        };
+        const res = await worker.fetch(
+          new Request('https://tonygists-media-tech-hub.tonygiststv.workers.dev/api/newsletter/send', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-AppStore-API-Key': 'test_admin_key_123',
+            },
+            body: JSON.stringify({
+              subject: `Sender Check ${i + 1}`,
+              heading: 'TONYGISTS KEEP',
+              body: '<p>Hello reader</p>',
+              sendToMode: 'specificEmail',
+              specificRecipientEmail: 'tony@tonygists.name.ng',
+            }),
+          }),
+          caseEnv,
+          ctx
+        );
+        assert.equal(res.status, 200);
+        assert.equal(senderPayloads[i].from, sc.expectedFrom);
+      }
+      console.log('✅ Test 7 passed: Hardened sender resolution blocks missing/<email>-only/System display names.');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
 }
 
 runTests().catch((err) => {

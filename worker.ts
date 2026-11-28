@@ -1881,18 +1881,64 @@ function generateNewsletterHtmlWorker(options: {
 </html>`;
 }
 
+const DEFAULT_NEWSLETTER_SENDER_NAME_WORKER = 'Tonygists Digest';
+const DEFAULT_NEWSLETTER_SENDER_EMAIL_WORKER = 'Digest@tonygists.name.ng';
+
+function isGenericSystemSenderNameWorker(name: string): boolean {
+  const cleaned = String(name || '').trim().replace(/^["']+|["']+$/g, '').trim().toLowerCase();
+  if (!cleaned || cleaned.includes('@')) return true;
+  return /^(system|mailer|mailer-daemon|postmaster|noreply|no-reply|donotreply|do-not-reply|root|admin|administrator|unknown|undefined|null|none)$/i.test(cleaned);
+}
+
+function parseSenderStringWorker(raw: string): { name: string; email: string } {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { name: '', email: '' };
+  const angleMatch = trimmed.match(/^(.*?)<\s*([^<>\s]+@[^<>\s]+)\s*>\s*$/);
+  if (angleMatch) {
+    const rawName = (angleMatch[1] || '').trim().replace(/^["']+|["']+$/g, '').trim();
+    const rawEmail = (angleMatch[2] || '').trim();
+    return {
+      name: isGenericSystemSenderNameWorker(rawName) ? '' : rawName,
+      email: rawEmail
+    };
+  }
+  if (/^[^\s<>]+@[^\s<>]+$/.test(trimmed)) {
+    return { name: '', email: trimmed };
+  }
+  return {
+    name: isGenericSystemSenderNameWorker(trimmed) ? '' : trimmed.replace(/^["']+|["']+$/g, '').trim(),
+    email: ''
+  };
+}
+
 function resolveSenderAddressWorker(env: Env, customFrom?: string): string {
-  if (customFrom && customFrom.trim().length > 0) return customFrom.trim();
   const resendFrom = (env.RESEND_FROM_EMAIL || '').trim();
   const generalFrom = (env.FROM_EMAIL || '').trim();
-  const senderName = (env.FROM_NAME || 'Tonygists Digest').trim();
+  const senderName = (env.FROM_NAME || (env as any).SENDER_NAME || '').trim();
 
-  if (resendFrom.includes('<') && resendFrom.includes('>')) return resendFrom;
-  if (generalFrom.includes('<') && generalFrom.includes('>')) return generalFrom;
+  const parsedCustom = parseSenderStringWorker(customFrom || '');
+  const parsedResend = parseSenderStringWorker(resendFrom);
+  const parsedGeneral = parseSenderStringWorker(generalFrom);
+  const parsedSenderName = parseSenderStringWorker(senderName);
 
-  const emailPart = resendFrom.includes('@') ? resendFrom : (generalFrom.includes('@') ? generalFrom : 'Digest@tonygists.name.ng');
-  const namePart = (!generalFrom.includes('@') && generalFrom.length > 0) ? generalFrom : senderName;
-  return `${namePart} <${emailPart}>`;
+  const emailPart =
+    parsedCustom.email ||
+    parsedResend.email ||
+    parsedGeneral.email ||
+    DEFAULT_NEWSLETTER_SENDER_EMAIL_WORKER;
+
+  const namePart =
+    parsedCustom.name ||
+    parsedResend.name ||
+    parsedGeneral.name ||
+    parsedSenderName.name ||
+    DEFAULT_NEWSLETTER_SENDER_NAME_WORKER;
+
+  const formattedName = /[,;<>]/.test(namePart)
+    ? `"${namePart.replace(/"/g, '\\"')}"`
+    : namePart;
+
+  return `${formattedName} <${emailPart}>`;
 }
 
 async function sendEmailViaResendWorker(
@@ -2235,6 +2281,8 @@ async function runWorkerBroadcastTask(
     subject: job.subject,
     heading: job.heading,
     body: job.body,
+    sender: parseSenderStringWorker(resolveSenderAddressWorker(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_WORKER,
+    fromEmail: parseSenderStringWorker(resolveSenderAddressWorker(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_WORKER,
     bannerUrl: normalizedBanner,
     emailImages: job.emailImages || [],
     imageDeliveryMethod: deliveryMethod,
@@ -2892,6 +2940,8 @@ async function runWorkerBatchTask(
     subject: batchRecord.subject,
     heading: batchRecord.heading,
     body: batchRecord.body,
+    sender: parseSenderStringWorker(resolveSenderAddressWorker(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_WORKER,
+    fromEmail: parseSenderStringWorker(resolveSenderAddressWorker(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_WORKER,
     bannerUrl: normalizedBanner,
     emailImages: batchRecord.emailImages || [],
     imageDeliveryMethod: deliveryMethod,
@@ -5281,6 +5331,8 @@ export default {
           subject,
           heading,
           body: emailBody,
+          sender: parseSenderStringWorker(resolveSenderAddressWorker(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_WORKER,
+          fromEmail: parseSenderStringWorker(resolveSenderAddressWorker(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_WORKER,
           bannerUrl: preparedAssets.bannerUrl,
           emailImages: preparedAssets.emailImages,
           imageDeliveryMethod: deliveryMethod,
@@ -5512,8 +5564,8 @@ export default {
           subject: cleanSubject,
           heading: String(bodyData.heading || '').trim() || undefined,
           body: cleanBody,
-          sender: 'Tonygists Digest',
-          fromEmail: 'Digest@tonygists.name.ng',
+          sender: parseSenderStringWorker(resolveSenderAddressWorker(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_WORKER,
+          fromEmail: parseSenderStringWorker(resolveSenderAddressWorker(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_WORKER,
           replyTo: (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim(),
           category,
           sendToMode,

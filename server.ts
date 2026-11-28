@@ -2858,37 +2858,69 @@ function getResendApiKey(): string | null {
   return null;
 }
 
+const DEFAULT_NEWSLETTER_SENDER_NAME = 'Tonygists Digest';
+const DEFAULT_NEWSLETTER_SENDER_EMAIL = 'Digest@tonygists.name.ng';
+
+function isGenericSystemSenderName(name: string): boolean {
+  const cleaned = String(name || '').trim().replace(/^["']+|["']+$/g, '').trim().toLowerCase();
+  if (!cleaned || cleaned.includes('@')) return true;
+  return /^(system|mailer|mailer-daemon|postmaster|noreply|no-reply|donotreply|do-not-reply|root|admin|administrator|unknown|undefined|null|none)$/i.test(cleaned);
+}
+
+function parseSenderString(raw: string): { name: string; email: string } {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { name: '', email: '' };
+  const angleMatch = trimmed.match(/^(.*?)<\s*([^<>\s]+@[^<>\s]+)\s*>\s*$/);
+  if (angleMatch) {
+    const rawName = (angleMatch[1] || '').trim().replace(/^["']+|["']+$/g, '').trim();
+    const rawEmail = (angleMatch[2] || '').trim();
+    return {
+      name: isGenericSystemSenderName(rawName) ? '' : rawName,
+      email: rawEmail
+    };
+  }
+  if (/^[^\s<>]+@[^\s<>]+$/.test(trimmed)) {
+    return { name: '', email: trimmed };
+  }
+  return {
+    name: isGenericSystemSenderName(trimmed) ? '' : trimmed.replace(/^["']+|["']+$/g, '').trim(),
+    email: ''
+  };
+}
+
 // Unified email dispatch function using Resend API
 function resolveSenderAddress(customFrom?: string): string {
   try {
     dotenv.config();
   } catch (e) {}
 
-  if (customFrom && customFrom.trim().length > 0) {
-    return customFrom.trim();
-  }
-
   const resendFrom = (process.env.RESEND_FROM_EMAIL || '').trim();
   const generalFrom = (process.env.FROM_EMAIL || '').trim();
   const senderName = (process.env.FROM_NAME || process.env.SENDER_NAME || '').trim();
 
-  // If RESEND_FROM_EMAIL is already complete with angle brackets e.g. "Tonygists Digest <Digest@tonygists.name.ng>"
-  if (resendFrom.includes('<') && resendFrom.includes('>')) {
-    return resendFrom;
-  }
+  const parsedCustom = parseSenderString(customFrom || '');
+  const parsedResend = parseSenderString(resendFrom);
+  const parsedGeneral = parseSenderString(generalFrom);
+  const parsedSenderName = parseSenderString(senderName);
 
-  // If FROM_EMAIL is already complete with angle brackets
-  if (generalFrom.includes('<') && generalFrom.includes('>')) {
-    return generalFrom;
-  }
+  const emailPart =
+    parsedCustom.email ||
+    parsedResend.email ||
+    parsedGeneral.email ||
+    DEFAULT_NEWSLETTER_SENDER_EMAIL;
 
-  // Handle case where RESEND_FROM_EMAIL is the email ("Digest@tonygists.name.ng") and FROM_EMAIL or senderName is the name ("TonyGists Digest")
-  const emailPart = (resendFrom.includes('@') ? resendFrom : (generalFrom.includes('@') ? generalFrom : 'Digest@tonygists.name.ng'));
-  const namePart = (!generalFrom.includes('@') && generalFrom.length > 0)
-    ? generalFrom
-    : (senderName || (!resendFrom.includes('@') && resendFrom.length > 0 ? resendFrom : 'Tonygists Digest'));
+  const namePart =
+    parsedCustom.name ||
+    parsedResend.name ||
+    parsedGeneral.name ||
+    parsedSenderName.name ||
+    DEFAULT_NEWSLETTER_SENDER_NAME;
 
-  return `${namePart} <${emailPart}>`;
+  const formattedName = /[,;<>]/.test(namePart)
+    ? `"${namePart.replace(/"/g, '\\"')}"`
+    : namePart;
+
+  return `${formattedName} <${emailPart}>`;
 }
 
 async function sendEmailViaProvider(options: {
@@ -3398,8 +3430,9 @@ app.post('/api/newsletter/send', async (req, res) => {
     }
 
     // Save consolidated record to sentNewsletters for Super Admin history
-    const resolvedSender = req.body.sender || process.env.FROM_EMAIL || process.env.FROM_NAME || 'Tonygists Digest';
-    const resolvedFromEmail = req.body.fromEmail || process.env.RESEND_FROM_EMAIL || 'Digest@tonygists.name.ng';
+    const parsedResolvedSender = parseSenderString(resolveSenderAddress(req.body.fromEmail || req.body.sender));
+    const resolvedSender = parsedResolvedSender.name || DEFAULT_NEWSLETTER_SENDER_NAME;
+    const resolvedFromEmail = parsedResolvedSender.email || DEFAULT_NEWSLETTER_SENDER_EMAIL;
 
     const finalRecipientCount = eligibleSubscribers.length;
     const finalFailedCount = finalRecipientCount - sentCount;
@@ -4224,8 +4257,8 @@ async function runDurableBroadcastRunner(
         subject: job.subject,
         heading: job.heading || job.subject,
         body: job.body,
-        sender: 'Tonygists Digest',
-        fromEmail: 'Digest@tonygists.name.ng',
+        sender: parseSenderString(resolveSenderAddress()).name || DEFAULT_NEWSLETTER_SENDER_NAME,
+        fromEmail: parseSenderString(resolveSenderAddress()).email || DEFAULT_NEWSLETTER_SENDER_EMAIL,
         sentAt: job.startTime,
         recipientCount: job.totalRecipients,
         sentCount: job.acceptedCount,
@@ -6314,8 +6347,8 @@ app.post('/api/newsletter/scheduled', async (req, res) => {
       subject: cleanSubject,
       heading: String(heading || '').trim() || undefined,
       body: cleanBody,
-      sender: 'Tonygists Digest',
-      fromEmail: 'Digest@tonygists.name.ng',
+      sender: parseSenderString(resolveSenderAddress()).name || DEFAULT_NEWSLETTER_SENDER_NAME,
+      fromEmail: parseSenderString(resolveSenderAddress()).email || DEFAULT_NEWSLETTER_SENDER_EMAIL,
       replyTo: process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng',
       category: String(category || 'allUpdates'),
       sendToMode: sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
