@@ -55,7 +55,6 @@ const MyAdvertBookingsView = lazyWithRetry(() => import('./components/views/MyAd
 const InfoHubView = lazyWithRetry(() => import('./components/views/InfoHubView'), 'InfoHubView');
 const TonyGistsMailView = lazyWithRetry(() => import('./components/views/TonyGistsMailView'), 'TonyGistsMailView');
 const DonationsPaymentView = lazyWithRetry(() => import('./components/views/DonationsPaymentView'), 'DonationsPaymentView');
-const TonygistsFormsApp = lazyWithRetry(() => import('./components/forms/TonygistsFormsApp'), 'TonygistsFormsApp');
 const FaqFormsView = lazyWithRetry(() => import('./components/forms/FaqFormsView'), 'FaqFormsView');
 const DynamicPageView = lazyWithRetry(() => import('./components/views/DynamicPageView'), 'DynamicPageView');
 const CommunityGuidelinesView = lazyWithRetry(() => import('./components/views/CommunityGuidelinesView'), 'CommunityGuidelinesView');
@@ -155,7 +154,6 @@ export default function App() {
 
   const getPageIdForTab = (t: string): string => {
     switch (t) {
-      case 'forms': return 'forms';
       case 'tonygists-mail': return 'tonygists-mail';
       case 'downloads': return 'downloads';
       case 'research': return 'research';
@@ -235,8 +233,8 @@ export default function App() {
     let resolvedItemId: string | null = null;
     
     // Path-based pretty routing
-    if (path.startsWith('/forms')) {
-      resolvedTab = 'forms';
+    if (path === '/forms' || path.startsWith('/forms/') || params.get('tab') === 'forms') {
+      resolvedTab = 'not-found';
     } else if (path.startsWith('/blog/category/') || path.startsWith('/category/')) {
       resolvedTab = 'blog';
       const catSlug = originalPath.replace(/^\/(?:blog\/category|category)\//i, '').split('/')[0]?.trim();
@@ -944,15 +942,6 @@ export default function App() {
     setIsDarkMode(prev => !prev);
   };
 
-  // Render Tonygists Forms as a completely standalone application hosted under /forms
-  if (tab === 'forms' || window.location.pathname.toLowerCase().startsWith('/forms')) {
-    return (
-      <React.Suspense fallback={<ViewLoadingSkeleton />}>
-        <TonygistsFormsApp />
-      </React.Suspense>
-    );
-  }
-
   return (
     <div className={`min-h-screen flex flex-col transition-colors duration-300 ${
       isDarkMode ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900'
@@ -1176,10 +1165,25 @@ export default function App() {
             </ErrorBoundary>
           )}
 
+          {tab === 'not-found' && (
+            <div className="min-h-[60vh] flex flex-col items-center justify-center p-8 text-center my-12 mx-auto max-w-2xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl">
+              <h2 className="text-2xl font-bold mb-2 text-slate-900 dark:text-white">Page Not Found</h2>
+              <p className="text-slate-600 dark:text-slate-300 mb-6 text-sm">
+                This page is no longer available on TonyGists.
+              </p>
+              <button
+                onClick={() => handleNavigate('home')}
+                className="px-6 py-2.5 bg-rose-600 hover:bg-rose-500 text-white font-semibold rounded-xl transition-colors cursor-pointer"
+              >
+                Return to Homepage
+              </button>
+            </div>
+          )}
+
           {/* Dynamic Custom Pages Handler */}
           {(() => {
             const customPage = sitePages.find(p => p.pageId === tab || p.slug.replace(/^\/+|\/+$/g, '') === tab.replace(/^\/+|\/+$/g, ''));
-            if (customPage && !['home', 'blog', 'services', 'products', 'portfolio', 'about', 'contact', 'certifications', 'gallery-pictures', 'rss-feed', 'downloads', 'research', 'smart-test-hub', 'advert-booking', 'my-advert-bookings', 'tonygists-mail', 'donations-payment', 'dashboard', 'faq', 'info-hub', 'forms', 'community-guidelines', 'tonygists-money-transfer'].includes(tab)) {
+            if (customPage && !['home', 'blog', 'services', 'products', 'portfolio', 'about', 'contact', 'certifications', 'gallery-pictures', 'rss-feed', 'downloads', 'research', 'smart-test-hub', 'advert-booking', 'my-advert-bookings', 'tonygists-mail', 'donations-payment', 'dashboard', 'faq', 'info-hub', 'forms', 'not-found', 'community-guidelines', 'tonygists-money-transfer'].includes(tab)) {
               return renderViewWithPublishCheck(customPage.pageId, (
                 <DynamicPageView page={customPage} isDarkMode={isDarkMode} isAdmin={isAdmin} />
               ));

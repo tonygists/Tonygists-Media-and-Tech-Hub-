@@ -99,7 +99,6 @@ export const Header: React.FC<HeaderProps> = ({
     { id: 'smart-test-hub', label: 'Smart Test Hub', path: '/smart-test-hub' },
     { id: 'appstore', label: 'App Store', path: 'https://appstore.tonygists.name.ng/', external: true },
     { id: 'tonygists-mail', label: 'TonyGists Mail', path: '/tonygists-mail' },
-    { id: 'forms', label: 'TonyGists Forms', path: 'https://www.tonygists.name.ng/forms/', external: true },
     { id: 'videocall', label: 'Video Call', path: 'https://videocall.tonygists.name.ng/', external: true },
     { id: 'services', label: 'Tech Services', path: '/services' },
     { id: 'products', label: 'Applications Directory', path: '/products' },
@@ -121,7 +120,6 @@ export const Header: React.FC<HeaderProps> = ({
     }
     if (!sitePages) return true;
     const mapId: Record<string, string> = {
-      'forms': 'forms',
       'videocall': 'video-call',
       'video-call': 'video-call',
       'appstore': 'downloads',

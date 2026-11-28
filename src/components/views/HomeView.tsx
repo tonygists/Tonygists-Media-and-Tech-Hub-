@@ -3,7 +3,7 @@ import {
   Sparkles, TrendingUp, Cpu, Monitor, BookOpen, 
   ArrowRight, Users, CheckCircle, Mail, ExternalLink, HelpCircle, Link as LinkIcon,
   Download, FileText, GraduationCap, Calendar, Clock, Award,
-  Smartphone, Bot, Zap, ShieldCheck, RefreshCw, Star, Video, Plus, MessageSquare,
+  Smartphone, Bot, Zap, ShieldCheck, RefreshCw, Star, Video, MessageSquare,
   Heart, CreditCard, Globe, Briefcase, Copyright, FileCheck, BadgeCheck, Info, Lock
 } from 'lucide-react';
 import { BlogPost, AdPlacement, DownloadItem, SiteSettings, Comment, SitePage, SidebarSettings } from '../../types';
@@ -875,7 +875,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </motion.div>
       </section>
 
-      {/* 2.7 TonyGists Ecosystem Featured Services: TonyGists Smart Test Hub, Tony Odijie Portfolio, Forms & Video Call */}
+      {/* 2.7 TonyGists Ecosystem Featured Services: TonyGists Smart Test Hub, Tony Odijie Portfolio & Video Call */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 text-left" id="tonygists-featured-services">
         {(() => {
           const sthPage = sitePages.find(p => p.pageId === 'smart-test-hub');
@@ -888,7 +888,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           const sthOpenInNewTab = sthPage?.openInNewTab !== false;
 
           return (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-2 xl:grid-cols-4 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               
               {/* Service: Tonygists Smart Test Hub (Dynamic Page Link) */}
               {showSthOnHome && isSthPublished && (
@@ -1058,88 +1058,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   >
                     <span>View Studies</span>
                     <ArrowRight className="w-3.5 h-3.5" />
-                  </a>
-                </div>
-              </motion.div>
-
-              {/* Service 1: TonyGists Forms */}
-              <motion.div 
-                initial={{ opacity: 0 }}
-                whileInView={{ opacity: 1 }}
-                viewport={{ once: true, margin: "-50px" }}
-                transition={{ duration: 0.45, ease: "easeOut" }}
-                onClick={() => window.open('https://www.tonygists.name.ng/forms/', '_blank', 'noopener,noreferrer')}
-                className={`relative rounded-3xl overflow-hidden transition-all duration-300 p-6 sm:p-8 border shadow-xl hover:shadow-2xl hover:-translate-y-1 group flex flex-col justify-between cursor-pointer ${
-                  isDarkMode 
-                    ? 'bg-gradient-to-br from-purple-950/80 via-slate-900/90 to-indigo-950/80 border-purple-500/30 shadow-purple-950/40 hover:border-purple-400/60' 
-                    : 'bg-gradient-to-br from-purple-50/90 via-white to-indigo-50/80 border-purple-200 shadow-purple-900/10 hover:border-purple-300'
-                }`}
-              >
-                {/* Ambient Glow */}
-                <div className="absolute -top-16 -right-16 w-64 h-64 bg-purple-500/15 rounded-full blur-3xl pointer-events-none" />
-                <div className="absolute -bottom-16 -left-16 w-64 h-64 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none" />
-
-                <div className="relative z-10 space-y-4">
-                  <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-purple-500/15 border border-purple-500/30 text-purple-600 dark:text-purple-300 font-mono text-[11px] font-bold uppercase tracking-widest">
-                    <FileText className="w-3.5 h-3.5 text-purple-500" />
-                    <span>Online Form Builder</span>
-                    <button 
-                      onClick={(e) => { e.stopPropagation(); copySectionUrl('tonygists-featured-services'); }} 
-                      className="hover:text-purple-600 dark:hover:text-purple-200 text-purple-400 p-0.5 rounded transition-opacity cursor-pointer ml-1"
-                      title="Copy section link"
-                      aria-label="Copy section link"
-                    >
-                      <LinkIcon className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  <h2 className="text-2xl font-black font-display text-slate-900 dark:text-white tracking-tight leading-tight flex items-center gap-2 group-hover:text-purple-600 dark:group-hover:text-purple-300 transition-colors">
-                    <span>📋 TonyGists Forms</span>
-                  </h2>
-
-                  <p className="text-slate-700 dark:text-slate-300 text-sm leading-relaxed font-medium line-clamp-3">
-                    Create professional online forms, surveys, registrations, applications, quizzes, and data collection forms with instant response alerts.
-                  </p>
-
-                  <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-semibold">
-                    <span className="px-2.5 py-1 rounded-lg bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20 flex items-center gap-1">
-                      <Zap className="w-3.5 h-3.5" /> AI Architect
-                    </span>
-                    <span className="px-2.5 py-1 rounded-lg bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20 flex items-center gap-1">
-                      <ShieldCheck className="w-3.5 h-3.5" /> Email Alerts
-                    </span>
-                    <span className="px-2.5 py-1 rounded-lg bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20 flex items-center gap-1">
-                      <Smartphone className="w-3.5 h-3.5" /> Mobile UI
-                    </span>
-                  </div>
-                </div>
-
-                <div className="relative z-10 flex flex-wrap sm:flex-nowrap items-center gap-2.5 pt-6 mt-4 border-t border-purple-500/20">
-                  <a
-                    href="https://www.tonygists.name.ng/forms/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => e.stopPropagation()}
-                    className="flex-1 min-w-[120px] px-4 py-3 rounded-2xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-lg shadow-purple-900/20 transition-all duration-200 flex items-center justify-center space-x-1.5 cursor-pointer active:scale-97 font-mono uppercase tracking-wider text-center"
-                  >
-                    <FileText className="w-4 h-4" />
-                    <span>Open Forms</span>
-                    <ExternalLink className="w-3.5 h-3.5 ml-0.5" />
-                  </a>
-
-                  <a
-                    href="https://www.tonygists.name.ng/forms/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => e.stopPropagation()}
-                    className={`px-3.5 py-3 rounded-2xl font-bold text-xs border transition-all duration-200 flex items-center justify-center space-x-1 cursor-pointer font-mono uppercase tracking-wider text-center ${
-                      isDarkMode 
-                        ? 'border-purple-500/40 text-purple-200 hover:bg-purple-500/20 hover:border-purple-400' 
-                        : 'border-purple-300 text-purple-700 bg-white/90 hover:bg-purple-100 hover:border-purple-500'
-                    }`}
-                  >
-                    <Plus className="w-4 h-4 text-purple-500" />
-                    <span>Create</span>
                   </a>
                 </div>
               </motion.div>

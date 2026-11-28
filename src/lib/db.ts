@@ -6096,16 +6096,6 @@ export const DEFAULT_SITE_PAGES: SitePage[] = [
     createdAt: new Date().toISOString()
   },
   {
-    pageId: 'forms',
-    pageName: 'Forms',
-    slug: '/forms',
-    description: 'Interactive custom forms, questionnaires, and feedback collection tools.',
-    published: true,
-    updatedAt: new Date().toISOString(),
-    updatedBy: 'tonygiststv@tonygistsmail.name.ng',
-    createdAt: new Date().toISOString()
-  },
-  {
     pageId: 'tonygists-mail',
     pageName: 'TonyGists Mail',
     slug: '/tonygists-mail',
@@ -6354,7 +6344,7 @@ export async function fetchSitePages(): Promise<SitePage[]> {
             map.set(sp.pageId, { ...(map.get(sp.pageId) || {}), ...sp });
           }
         }
-        const merged = Array.from(map.values());
+        const merged = Array.from(map.values()).filter(p => p.pageId !== 'forms');
         try {
           localStorage.setItem('tonygists_site_pages', JSON.stringify(merged));
         } catch (e) {}
@@ -6382,7 +6372,7 @@ export async function fetchSitePages(): Promise<SitePage[]> {
           map.set(fsPage.pageId, { ...(map.get(fsPage.pageId) || {}), ...fsPage });
         }
       }
-      const merged = Array.from(map.values());
+      const merged = Array.from(map.values()).filter(p => p.pageId !== 'forms');
       try {
         localStorage.setItem('tonygists_site_pages', JSON.stringify(merged));
       } catch (e) {}
@@ -6402,7 +6392,7 @@ export async function fetchSitePages(): Promise<SitePage[]> {
       map.set(lp.pageId, lp);
     }
   }
-  const result = Array.from(map.values());
+  const result = Array.from(map.values()).filter(p => p.pageId !== 'forms');
   try {
     localStorage.setItem('tonygists_site_pages', JSON.stringify(result));
   } catch (e) {}
@@ -6579,7 +6569,7 @@ export function subscribeToSitePages(callback: (pages: SitePage[]) => void): () 
           map.set(p.pageId, { ...(map.get(p.pageId) || {}), ...p });
         }
       }
-      const merged = Array.from(map.values());
+      const merged = Array.from(map.values()).filter(p => p.pageId !== 'forms');
       localStorage.setItem('tonygists_site_pages', JSON.stringify(merged));
       callback(merged);
     }
