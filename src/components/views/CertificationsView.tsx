@@ -86,12 +86,12 @@ export const CertificationsView: React.FC<CertificationsViewProps> = ({ isDarkMo
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 text-left animate-fadeIn">
       {/* 1. Header Hero section */}
       <div className="text-center max-w-3xl mx-auto space-y-4 mb-12">
-        <span className="text-rose-600 font-mono text-xs uppercase tracking-widest font-bold">Verified Credentials Portal</span>
-        <h1 className="text-3xl md:text-5xl font-display font-medium text-slate-900 dark:text-white">
+        <span className="text-[#315BFF] dark:text-[#7FA0FF] font-mono text-xs uppercase tracking-widest font-bold">Verified Credentials Portal</span>
+        <h1 className="text-3xl md:text-5xl font-display font-extrabold text-[#10152B] dark:text-white">
           TonyGists Certifications
         </h1>
-        <p className="text-slate-650 text-slate-605 text-slate-600 dark:text-slate-400 text-sm md:text-base leading-relaxed">
-          Explore the official software engineering, technical systems administration, and cloud operations qualifications awarded to TonyGists' Founder & CEO, **{TONY_ODIJIE_AUTHOR.name}**. Each credential is securely indexed and verified.
+        <p className="text-slate-600 dark:text-slate-400 text-sm md:text-base leading-relaxed">
+          Explore the official software engineering, technical systems administration, and cloud operations qualifications awarded to TonyGists&apos; Founder &amp; CEO, <strong className="text-[#10152B] dark:text-white">{TONY_ODIJIE_AUTHOR.name}</strong>. Each credential is indexed and verified.
         </p>
       </div>
 
@@ -252,7 +252,7 @@ export const CertificationsView: React.FC<CertificationsViewProps> = ({ isDarkMo
 
           {/* Grid Layout of Filtered Certifications */}
           {isLoading ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 animate-pulse">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 opacity-75">
               {[1, 2, 3, 4].map(idx => (
                 <div key={idx} className="bg-white dark:bg-slate-900/60 border border-slate-200 dark:border-white/10 p-5 rounded-2xl space-y-4">
                   <div className="flex justify-between items-center">
@@ -283,12 +283,12 @@ export const CertificationsView: React.FC<CertificationsViewProps> = ({ isDarkMo
                     
                     {/* Issuer Header line */}
                     <div className="flex items-center justify-between">
-                      <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider ${
-                        item.issuer === 'Google' ? 'bg-blue-150/15 bg-blue-500/10 text-blue-500 border border-blue-500/20' :
-                        item.issuer === 'Oracle' ? 'bg-orange-150/15 bg-orange-500/10 text-orange-500 border border-orange-500/20' :
-                        item.issuer === 'AWS' ? 'bg-amber-150/15 bg-amber-500/10 text-yellow-500 border border-amber-500/20' :
-                        item.issuer === 'IBM' ? 'bg-indigo-150/15 bg-indigo-500/10 text-indigo-400 border border-indigo-500/20' :
-                        'bg-pink-150/15 bg-pink-500/10 text-pink-500 border border-pink-500/20'
+                      <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-lg uppercase tracking-wider ${
+                        item.issuer === 'Google' ? 'bg-blue-500/10 text-[#315BFF] border border-blue-500/20' :
+                        item.issuer === 'Oracle' ? 'bg-orange-500/10 text-[#F59A23] border border-orange-500/20' :
+                        item.issuer === 'AWS' ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20' :
+                        item.issuer === 'IBM' ? 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20' :
+                        'bg-purple-500/10 text-[#6C35D9] dark:text-[#B494FF] border border-purple-500/20'
                       }`}>
                         {item.issuer} Credentials
                       </span>
@@ -300,12 +300,12 @@ export const CertificationsView: React.FC<CertificationsViewProps> = ({ isDarkMo
 
                     {/* Title */}
                     <div className="space-y-1.5">
-                      <h3 className="font-display font-bold text-base text-slate-900 dark:text-white group-hover:text-rose-600 transition-colors leading-tight">
+                      <h3 className="font-display font-bold text-base text-[#10152B] dark:text-white group-hover:text-[#315BFF] transition-colors leading-tight">
                         {item.title}
                       </h3>
                       <div className="flex items-center space-x-1.5 text-[10px] font-mono text-slate-400 dark:text-slate-500">
                         <span className="font-bold">Credential ID:</span>
-                        <span className="font-bold py-0.5 px-1.5 rounded bg-slate-55/10 bg-slate-500/5 select-all border border-slate-100 dark:border-slate-800">{item.credentialId}</span>
+                        <span className="font-bold py-0.5 px-1.5 rounded bg-slate-500/5 select-all border border-slate-100 dark:border-slate-800">{item.credentialId}</span>
                         <button
                           onClick={() => handleCopyCredentialId(item.credentialId)}
                           id={`copy-btn-${item.id}`}

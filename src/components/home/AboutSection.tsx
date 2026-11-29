@@ -151,16 +151,16 @@ export const AboutSection: React.FC<AboutSectionProps> = ({
         </div>
       </section>
 
-      {/* Section 6: Why TonyGists? */}
+      {/* Section 6: Why Explore TonyGists? */}
       <section
         id="why-tonygists"
         className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8"
       >
         <div className="text-left max-w-2xl space-y-2 mb-8">
-          <p className="text-xs font-mono font-semibold uppercase tracking-[0.18em] text-indigo-600 dark:text-indigo-400">
-            Why TonyGists?
+          <p className="text-xs font-mono font-semibold uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF]">
+            Why Explore TonyGists?
           </p>
-          <h2 className="font-display font-extrabold text-3xl sm:text-4xl text-slate-950 dark:text-white tracking-tight">
+          <h2 className="font-display font-extrabold text-3xl sm:text-4xl text-[#10152B] dark:text-white tracking-tight">
             Built for clarity, reliability, and practical value
           </h2>
           <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
@@ -174,10 +174,10 @@ export const AboutSection: React.FC<AboutSectionProps> = ({
             return (
               <div
                 key={pillar.title}
-                className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 p-6 text-left space-y-3 shadow-xs hover:border-blue-300 dark:hover:border-blue-500/40 transition-colors"
+                className="rounded-2xl bg-white dark:bg-[#10152B] border border-slate-200/90 dark:border-slate-800 p-6 text-left space-y-3 shadow-xs hover:border-[#315BFF]/50 dark:hover:border-[#315BFF]/50 transition-colors"
               >
                 <div
-                  className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 text-blue-600 dark:text-blue-400 flex items-center justify-center"
+                  className="w-10 h-10 rounded-xl bg-[#EFF6FF] dark:bg-[#315BFF]/15 text-[#315BFF] dark:text-[#7FA0FF] flex items-center justify-center"
                   aria-hidden="true"
                 >
                   <Icon className="w-5 h-5" />

@@ -230,12 +230,12 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
             <span>/</span>
             <button 
               onClick={() => setTab ? setTab('services') : window.location.href = '/services'} 
-              className="hover:text-rose-500 transition-colors cursor-pointer"
+              className="hover:text-[#315BFF] transition-colors cursor-pointer"
             >
               Tech Services
             </button>
             <span>/</span>
-            <span className="text-rose-600 dark:text-rose-400 font-bold truncate max-w-[200px] sm:max-w-none">
+            <span className="text-[#315BFF] dark:text-blue-400 font-bold truncate max-w-[200px] sm:max-w-none">
               TonyGists Money Transfer
             </span>
           </div>
@@ -252,7 +252,7 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
 
             <button
               onClick={handleOpenNewTab}
-              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/30 transition-colors cursor-pointer font-bold"
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-[#315BFF]/10 hover:bg-[#315BFF]/20 text-[#315BFF] dark:text-blue-400 border border-[#315BFF]/30 transition-colors cursor-pointer font-bold"
               title="Open TonyGists Money Transfer in a new browser tab"
             >
               <span>Open in New Tab</span>
@@ -266,24 +266,24 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8">
         <div className={`relative rounded-3xl overflow-hidden border shadow-2xl p-6 sm:p-10 md:p-14 transition-all ${
           isDarkMode 
-            ? 'bg-gradient-to-br from-slate-900 via-slate-950 to-slate-900 border-slate-800 shadow-slate-950/80' 
-            : 'bg-gradient-to-br from-rose-50/50 via-white to-blue-50/40 border-slate-200 shadow-slate-900/5'
+            ? 'bg-gradient-to-br from-[#10152B] via-slate-950 to-slate-900 border-slate-800 shadow-slate-950/80' 
+            : 'bg-gradient-to-br from-[#EFF6FF] via-white to-[#F5F3FF] border-slate-200 shadow-slate-900/5'
         }`}>
           {/* Subtle Ambient Glow */}
-          <div className="absolute top-0 right-0 w-96 h-96 bg-rose-500/10 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20"></div>
-          <div className="absolute bottom-0 left-0 w-80 h-80 bg-blue-500/10 rounded-full blur-3xl pointer-events-none -ml-20 -mb-20"></div>
+          <div className="absolute top-0 right-0 w-96 h-96 bg-[#6C35D9]/10 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20"></div>
+          <div className="absolute bottom-0 left-0 w-80 h-80 bg-[#315BFF]/10 rounded-full blur-3xl pointer-events-none -ml-20 -mb-20"></div>
 
           <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
             {/* Left Column: Hero Copy */}
             <div className="lg:col-span-7 space-y-6">
-              <div className="inline-flex items-center space-x-2 px-3.5 py-1.5 rounded-full bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 font-mono text-xs font-bold uppercase tracking-wider">
-                <CreditCard className="w-4 h-4 text-rose-500" />
+              <div className="inline-flex items-center space-x-2 px-3.5 py-1.5 rounded-full bg-[#315BFF]/10 border border-[#315BFF]/30 text-[#315BFF] dark:text-blue-400 font-mono text-xs font-bold uppercase tracking-wider">
+                <CreditCard className="w-4 h-4 text-[#315BFF]" />
                 <span>Fintech & Payment Technology Solutions</span>
               </div>
 
               <div className="space-y-3">
                 <h1 className="text-3xl sm:text-5xl lg:text-6xl font-black font-display text-slate-900 dark:text-white tracking-tight leading-tight">
-                  TonyGists <span className="text-transparent bg-clip-text bg-gradient-to-r from-rose-600 to-blue-600">Money Transfer</span>
+                  TonyGists <span className="text-transparent bg-clip-text bg-gradient-to-r from-[#315BFF] to-[#6C35D9]">Money Transfer</span>
                 </h1>
                 <p className="text-lg sm:text-xl font-bold text-slate-700 dark:text-slate-200 font-display">
                   Fintech & Payment Technology Solutions
@@ -326,7 +326,7 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
               <div className="pt-4 flex flex-wrap items-center gap-4">
                 <button
                   onClick={() => setIsQuoteModalOpen(true)}
-                  className="px-6 py-3.5 rounded-xl bg-gradient-to-r from-rose-600 to-blue-600 hover:from-rose-700 hover:to-blue-700 text-white font-bold text-xs sm:text-sm shadow-lg shadow-rose-600/25 hover:shadow-rose-600/40 transition-all duration-200 flex items-center space-x-2 cursor-pointer active:scale-95 uppercase tracking-wider"
+                  className="px-6 py-3.5 rounded-xl bg-gradient-to-r from-[#315BFF] to-[#6C35D9] hover:from-[#254EDB] hover:to-[#5B28C4] text-white font-bold text-xs sm:text-sm shadow-lg shadow-blue-600/20 transition-all duration-200 flex items-center space-x-2 cursor-pointer active:scale-95 uppercase tracking-wider"
                 >
                   <Send className="w-4 h-4" />
                   <span>Request Fintech Integration</span>
@@ -340,7 +340,7 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
                       : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-100 shadow-sm'
                   }`}
                 >
-                  <Download className="w-4 h-4 text-rose-500" />
+                  <Download className="w-4 h-4 text-[#315BFF]" />
                   <span>Download Section</span>
                 </a>
               </div>
@@ -355,19 +355,18 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
               }`}>
                 <div className="flex items-center justify-between pb-4 border-b border-slate-100 dark:border-slate-800">
                   <div className="flex items-center space-x-3">
-                    <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-rose-600 to-blue-600 text-white flex items-center justify-center font-bold text-lg font-display">
+                    <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#315BFF] to-[#6C35D9] text-white flex items-center justify-center font-bold text-lg font-display">
                       TG
                     </div>
                     <div>
                       <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white">Fintech Engine Layer</h3>
-                      <p className="text-[10px] font-mono text-emerald-500 font-bold flex items-center space-x-1">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                        <span>API STATUS: ONLINE & HEALTHY</span>
+                      <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        Automated Payment Architecture
                       </p>
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-blue-500/10 text-blue-500 border border-blue-500/20">
-                    v1.4 API
+                  <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                    Active
                   </span>
                 </div>
 
@@ -415,7 +414,7 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
             onClick={() => setActiveTab('overview')}
             className={`px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'overview'
-                ? 'bg-rose-600 text-white shadow-md'
+                ? 'bg-[#315BFF] text-white shadow-md'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
@@ -427,7 +426,7 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
             onClick={() => setActiveTab('flow')}
             className={`px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'flow'
-                ? 'bg-rose-600 text-white shadow-md'
+                ? 'bg-[#315BFF] text-white shadow-md'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
@@ -439,7 +438,7 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
             onClick={() => setActiveTab('architecture')}
             className={`px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'architecture'
-                ? 'bg-rose-600 text-white shadow-md'
+                ? 'bg-[#315BFF] text-white shadow-md'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
@@ -451,7 +450,7 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
             onClick={() => setActiveTab('download')}
             className={`px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'download'
-                ? 'bg-rose-600 text-white shadow-md'
+                ? 'bg-[#315BFF] text-white shadow-md'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
@@ -465,7 +464,7 @@ export const TonyGistsMoneyTransferView: React.FC<TonyGistsMoneyTransferViewProp
       {(activeTab === 'overview' || activeTab === 'flow' || activeTab === 'architecture') && (
         <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-12 space-y-8">
           <div className="space-y-2">
-            <span className="text-rose-600 dark:text-rose-400 font-mono text-xs uppercase tracking-widest font-bold">
+            <span className="text-[#315BFF] dark:text-blue-400 font-mono text-xs uppercase tracking-widest font-bold">
               Core Fintech Capabilities
             </span>
             <h2 className="text-2xl sm:text-4xl font-black font-display text-slate-900 dark:text-white tracking-tight">

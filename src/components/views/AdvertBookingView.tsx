@@ -579,7 +579,7 @@ export const AdvertBookingView: React.FC<AdvertBookingViewProps> = ({ setTab, us
 
       {/* Error Alert */}
       {formError && (
-        <div className="bg-rose-50 dark:bg-rose-950/60 border-l-4 border-rose-500 p-4 rounded-2xl flex items-start gap-3 text-sm text-rose-800 dark:text-rose-200 animate-fade-in">
+        <div className="bg-rose-50 dark:bg-rose-950/60 border border-rose-500/30 p-4 rounded-2xl flex items-start gap-3 text-sm text-rose-800 dark:text-rose-200 animate-fade-in">
           <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
           <div className="flex-1">
             <p className="font-bold">Attention Required</p>
@@ -920,13 +920,13 @@ export const AdvertBookingView: React.FC<AdvertBookingViewProps> = ({ setTab, us
 
                 {/* Upload Progress Simulation */}
                 {isUploading && (
-                  <div className="space-y-1.5 p-3 rounded-xl bg-slate-100 dark:bg-slate-900 animate-pulse">
+                  <div className="space-y-1.5 p-3 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                     <div className="flex justify-between text-xs font-bold text-slate-600 dark:text-slate-400">
                       <span>Uploading media asset...</span>
                       <span>{uploadProgress}%</span>
                     </div>
                     <div className="w-full h-2 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                      <div className="h-full bg-blue-600 transition-all duration-300" style={{ width: `${uploadProgress}%` }} />
+                      <div className="h-full bg-[#315BFF] transition-all duration-300" style={{ width: `${uploadProgress}%` }} />
                     </div>
                   </div>
                 )}

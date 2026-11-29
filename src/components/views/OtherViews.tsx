@@ -56,16 +56,16 @@ const PortfolioCard: React.FC<{ item: PortfolioItem }> = ({ item }) => {
 
   return (
     <>
-      <div className="bg-white dark:bg-slate-900/60 border border-slate-200 dark:border-white/10 rounded-2xl overflow-hidden hover:border-rose-500/30 transition-all flex flex-col justify-between shadow-sm hover:shadow-md">
+      <div className="bg-white dark:bg-[#10152B] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden hover:border-[#315BFF]/40 transition-all flex flex-col justify-between shadow-sm hover:shadow-lg">
         <div className="space-y-4 text-left">
-          <div className="relative h-48 overflow-hidden bg-slate-950">
+          <div className="relative h-48 overflow-hidden bg-[#10152B]">
             <img 
               referrerPolicy="no-referrer" 
               src={displayImage || undefined} 
               alt={displayTitle} 
               className="w-full h-full object-cover transition-all duration-300" 
             />
-            <span className="absolute top-4 left-4 bg-slate-900/90 text-white font-mono text-[9px] uppercase font-bold tracking-wider px-2.5 py-1 rounded-md border border-slate-700">
+            <span className="absolute top-4 left-4 bg-[#10152B]/90 text-white font-mono text-[9px] uppercase font-bold tracking-wider px-2.5 py-1 rounded-md border border-slate-700">
               {displayCategory}
             </span>
           </div>
@@ -73,17 +73,17 @@ const PortfolioCard: React.FC<{ item: PortfolioItem }> = ({ item }) => {
           <div className="p-6 space-y-4">
             <div className="space-y-1.5">
               <div className="flex items-center space-x-1.5 text-xs text-slate-500 font-mono leading-none">
-                <Clock className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                <span>Completed: {item.completionDate || '2025'}</span>
+                <Clock className="w-3.5 h-3.5 text-[#315BFF] shrink-0" />
+                <span>Completed: {item.completionDate || 'Verified Build'}</span>
               </div>
-              <h3 className="font-display font-bold text-lg text-slate-900 dark:text-white leading-snug">{displayTitle}</h3>
+              <h3 className="font-display font-bold text-lg text-[#10152B] dark:text-white leading-snug">{displayTitle}</h3>
             </div>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed line-clamp-3">{displayDesc}</p>
             
             {displayTestimonial && (
-              <div className="border-l-2 border-rose-500 bg-rose-500/5 p-3 rounded-r-lg text-xs italic text-slate-600 dark:text-slate-300">
+              <div className="border border-[#315BFF]/20 bg-[#EFF6FF] dark:bg-[#315BFF]/10 p-3 rounded-xl text-xs italic text-slate-700 dark:text-slate-300">
                 "{displayTestimonial}"
-                <p className="not-italic text-[10px] font-bold text-rose-500 mt-1">&mdash; {item.clientName || 'Client Representative'}</p>
+                <p className="not-italic text-[10px] font-bold text-[#315BFF] dark:text-[#7FA0FF] mt-1">&mdash; {item.clientName || 'Client Representative'}</p>
               </div>
             )}
 
@@ -95,7 +95,7 @@ const PortfolioCard: React.FC<{ item: PortfolioItem }> = ({ item }) => {
                   <button
                     onClick={() => setActiveImage(item.featuredImageUrl || item.imageUrl || '')}
                     className={`w-12 h-10 rounded border overflow-hidden flex-shrink-0 cursor-pointer transition-all ${
-                      activeImage === (item.featuredImageUrl || item.imageUrl) ? 'border-rose-500 scale-102 ring-2 ring-rose-500/25' : 'border-slate-300 dark:border-slate-800'
+                      activeImage === (item.featuredImageUrl || item.imageUrl) ? 'border-[#315BFF] scale-102 ring-2 ring-[#315BFF]/25' : 'border-slate-300 dark:border-slate-800'
                     }`}
                   >
                     <img referrerPolicy="no-referrer" src={item.featuredImageUrl || item.imageUrl || undefined} alt="main" className="w-full h-full object-cover" />
@@ -105,7 +105,7 @@ const PortfolioCard: React.FC<{ item: PortfolioItem }> = ({ item }) => {
                       key={imgIdx}
                       onClick={() => setActiveImage(imgUrl)}
                       className={`w-12 h-10 rounded border overflow-hidden flex-shrink-0 cursor-pointer transition-all ${
-                        activeImage === imgUrl ? 'border-rose-500 scale-102 ring-2 ring-rose-500/25' : 'border-slate-300 dark:border-slate-800'
+                        activeImage === imgUrl ? 'border-[#315BFF] scale-102 ring-2 ring-[#315BFF]/25' : 'border-slate-300 dark:border-slate-800'
                       }`}
                     >
                       <img referrerPolicy="no-referrer" src={imgUrl || undefined} alt={`gallery-${imgIdx}`} className="w-full h-full object-cover" />
@@ -117,13 +117,13 @@ const PortfolioCard: React.FC<{ item: PortfolioItem }> = ({ item }) => {
           </div>
         </div>
 
-        <div className="p-6 border-t border-slate-200 dark:border-white/5 bg-slate-50 dark:bg-slate-950/20 text-left flex items-center justify-between">
+        <div className="p-6 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/20 text-left flex items-center justify-between">
           <div className="text-xs font-mono text-slate-500">
-            Client: <span className="text-slate-800 dark:text-slate-300 font-semibold">{item.clientName || 'Verified Corporate'}</span>
+            Client: <span className="text-slate-800 dark:text-slate-300 font-semibold">{item.clientName || 'Partner Institution'}</span>
           </div>
           <button
             onClick={() => setIsModalOpen(true)}
-            className="bg-gradient-to-r from-blue-600 to-rose-600 hover:from-blue-700 hover:to-rose-700 text-white font-bold text-xs px-3.5 py-1.5 rounded-lg flex items-center space-x-1 cursor-pointer transition-all active:scale-95 shadow-sm"
+            className="bg-gradient-to-r from-[#315BFF] to-[#6C35D9] hover:opacity-95 text-white font-bold text-xs px-3.5 py-1.5 rounded-lg flex items-center space-x-1 cursor-pointer transition-all active:scale-95 shadow-sm"
           >
             <span>View Case Study</span>
             <ChevronRight className="w-3.5 h-3.5" />
@@ -203,9 +203,9 @@ const PortfolioCard: React.FC<{ item: PortfolioItem }> = ({ item }) => {
 
             {/* Testimonial Quote */}
             {displayTestimonial && (
-              <div className="bg-rose-950/20 border-l-4 border-rose-500 p-4 rounded-r-2xl space-y-1">
+              <div className="bg-[#315BFF]/10 border border-[#315BFF]/25 p-4 rounded-2xl space-y-1">
                 <p className="text-sm italic text-slate-200">"{displayTestimonial}"</p>
-                <p className="text-xs font-bold font-mono text-rose-400">&mdash; Client Testimonial ({item.clientName || 'Official Board'})</p>
+                <p className="text-xs font-bold font-mono text-blue-300">&mdash; Client Testimonial ({item.clientName || 'Official Board'})</p>
               </div>
             )}
 
@@ -248,6 +248,7 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
     name: '',
     email: '',
     phone: '',
+    serviceRequested: 'TonyGists Mail',
     subject: '',
     message: ''
   });
@@ -300,7 +301,8 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
         name: contactData.name,
         email: contactData.email,
         phone: contactData.phone,
-        subject: contactData.subject || 'General Contact',
+        serviceRequested: contactData.serviceRequested || 'Other',
+        subject: contactData.subject || `${contactData.serviceRequested || 'General'} Inquiry`,
         message: contactData.message
       });
 
@@ -309,6 +311,7 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
         name: '',
         email: '',
         phone: '',
+        serviceRequested: 'TonyGists Mail',
         subject: '',
         message: ''
       });
@@ -327,18 +330,14 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
     contactPhone: settings?.contactPhone || '+234 705 801 6223',
     contactEmail: settings?.contactEmail || 'tonygists@gmail.com',
     whatsappNumber: settings?.whatsappNumber || '2347058016223',
-    aboutMission: settings?.aboutMission || 'To publish practical, original technology journalism and build dependable software and educational CBT assessment platforms tailored for Nigerian readers, developers, and schools.',
-    aboutVision: settings?.aboutVision || 'To serve as a trusted reference hub for digital skills, applied AI workflows, cybersecurity hygiene, software engineering, and school digitization across Africa.',
-    aboutEstablishedYear: settings?.aboutEstablishedYear || '2018',
-    aboutEstablishedDesc: settings?.aboutEstablishedDesc || 'Founded as a digital publication and expanded into software engineering and educational platforms.',
-    aboutLicensesCount: settings?.aboutLicensesCount || 'EdTech & Dev',
-    aboutLicensesDesc: settings?.aboutLicensesDesc || 'Web portals, Android utilities, and offline-capable CBT examination systems built in Nigeria.',
-    aboutHeroTitle: settings?.aboutHeroTitle || "Technology Journalism, Software Engineering & Educational Tools",
-    aboutHeroSubtitle: settings?.aboutHeroSubtitle || 'TonyGists Media & Tech Hub brings together original technical writing, practical digital skills guides, software products, and interactive CBT tools under clear editorial standards.',
+    aboutMission: settings?.aboutMission || 'To build connected, practical digital products, communication platforms, productivity tools, and educational software that make everyday collaboration and learning simpler and more reliable.',
+    aboutVision: settings?.aboutVision || 'To serve as an accessible technology ecosystem empowering students, creators, educators, and organizations with clear tools and dependable software.',
+    aboutHeroTitle: settings?.aboutHeroTitle || 'Building Technology for a Connected World.',
+    aboutHeroSubtitle: settings?.aboutHeroSubtitle || 'TonyGists brings together communication platforms, productivity applications, educational CBT tools, business portals, and creative documentation services inside one coherent digital hub.',
     aboutWhoWeAreTitle: settings?.aboutWhoWeAreTitle || 'Who We Are',
-    aboutWhoWeAreText: settings?.aboutWhoWeAreText || 'Founded and edited by Nigerian technology entrepreneur and software developer Tony Odijie, TonyGists Media & Tech Hub serves students, software developers, educators, and small businesses across Nigeria. We build Computer-Based Testing (CBT) software, Android applications, and institutional portals while publishing thoroughly reviewed articles across eight core technology topics.',
-    aboutSystemsCardTitle: settings?.aboutSystemsCardTitle || 'Practical Software & Accountable Technical Writing',
-    aboutSystemsCardText: settings?.aboutSystemsCardText || 'Every article and software guide we publish reflects real engineering experience—covering local bandwidth realities, offline LAN reliability, web security, and transparent operational guidance.',
+    aboutWhoWeAreText: settings?.aboutWhoWeAreText || 'Created and edited by software engineer Tony Odijie, TonyGists Media & Tech Hub connects web platforms, communication software, Android utilities, Computer-Based Testing (CBT) infrastructure, and original technology guides in one gateway at tonygists.name.ng.',
+    aboutSystemsCardTitle: settings?.aboutSystemsCardTitle || 'Connected Ecosystem Engineering',
+    aboutSystemsCardText: settings?.aboutSystemsCardText || 'Every platform in the TonyGists ecosystem focuses on speed, clean interfaces, straightforward workflows, and real operational value across mobile and desktop screens.',
     contactAddress: settings?.contactAddress || 'Lagos, Nigeria',
     contactBranches: settings?.contactBranches || 'Serving readers & institutions nationwide via digital channels',
     aboutPhoto: settings?.aboutPhoto || settings?.aboutImage || '',
@@ -425,11 +424,11 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
           </div>
 
           {/* Main Clean White Background Container */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-10 md:p-14 shadow-sm space-y-14">
+          <div className="bg-white dark:bg-[#10152B] border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-10 md:p-14 shadow-sm space-y-14">
             
             <div className="text-center max-w-3xl mx-auto space-y-4">
-              <span className="text-rose-600 dark:text-rose-400 font-mono text-xs uppercase tracking-widest font-bold bg-rose-500/10 px-3 py-1 rounded-full">About Tonygists</span>
-              <h1 className="text-3xl sm:text-4xl md:text-5xl font-display font-bold text-slate-900 dark:text-white tracking-tight">{currentSettings.aboutHeroTitle}</h1>
+              <span className="text-[#315BFF] dark:text-[#7FA0FF] font-mono text-xs uppercase tracking-widest font-bold">About TonyGists</span>
+              <h1 className="text-3xl sm:text-4xl md:text-5xl font-display font-extrabold text-[#10152B] dark:text-white tracking-tight">{currentSettings.aboutHeroTitle}</h1>
               <p className="text-slate-600 dark:text-slate-300 text-sm md:text-base leading-relaxed whitespace-pre-line">
                 {currentSettings.aboutHeroSubtitle}
               </p>
@@ -438,21 +437,21 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
             {/* Introduction & Overview */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-10 items-center border-t border-slate-100 dark:border-slate-800/80 pt-10">
               <div className="space-y-6">
-                <h2 className="font-display font-bold text-2xl text-slate-900 dark:text-white">{currentSettings.aboutWhoWeAreTitle}</h2>
+                <h2 className="font-display font-bold text-2xl text-[#10152B] dark:text-white">{currentSettings.aboutWhoWeAreTitle}</h2>
                 <p className="text-slate-600 dark:text-slate-300 text-sm leading-relaxed whitespace-pre-line">
                   {currentSettings.aboutWhoWeAreText}
                 </p>
                 
                 <div className="grid grid-cols-2 gap-4 pt-2">
-                  <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-1">
-                    <p className="font-display font-bold text-2xl text-rose-600 dark:text-rose-400">{currentSettings.aboutEstablishedYear}</p>
-                    <h4 className="text-slate-900 dark:text-white text-xs font-bold font-mono">ESTABLISHED</h4>
-                    <p className="text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">{currentSettings.aboutEstablishedDesc}</p>
+                  <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 space-y-1">
+                    <p className="font-display font-bold text-lg text-[#315BFF] dark:text-[#7FA0FF]">Connected Hub</p>
+                    <h4 className="text-[#10152B] dark:text-white text-xs font-bold font-mono uppercase">Ecosystem Architecture</h4>
+                    <p className="text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">Unified access across communication, productivity, CBT education, and enterprise tools.</p>
                   </div>
-                  <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-1">
-                    <p className="font-display font-bold text-2xl text-blue-600 dark:text-blue-400">{currentSettings.aboutLicensesCount}</p>
-                    <h4 className="text-slate-900 dark:text-white text-xs font-bold font-mono">DEPLOYED LICENSES</h4>
-                    <p className="text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">{currentSettings.aboutLicensesDesc}</p>
+                  <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 space-y-1">
+                    <p className="font-display font-bold text-lg text-[#11B7A4]">EdTech &amp; Dev</p>
+                    <h4 className="text-[#10152B] dark:text-white text-xs font-bold font-mono uppercase">Practical Platforms</h4>
+                    <p className="text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">Web portals, Android packages, workforce management, and editorial publications.</p>
                   </div>
                 </div>
               </div>
@@ -482,28 +481,57 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
 
             {/* Mission & Vision */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6 border-t border-slate-100 dark:border-slate-800/80 pt-10">
-              <div className="p-8 rounded-3xl bg-rose-50/50 dark:bg-rose-950/20 border border-rose-200/60 dark:border-rose-900/40 space-y-4">
+              <div className="p-8 rounded-3xl bg-[#EFF6FF] dark:bg-[#315BFF]/10 border border-[#315BFF]/20 space-y-4">
                 <div className="flex items-center space-x-3">
-                  <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+                  <div className="w-10 h-10 rounded-xl bg-[#315BFF] text-white flex items-center justify-center shrink-0 shadow-sm">
                     <Target className="w-5 h-5" />
                   </div>
-                  <h3 className="font-display font-bold text-xl text-slate-900 dark:text-white">Our Mission</h3>
+                  <h3 className="font-display font-bold text-xl text-[#10152B] dark:text-white">Our Mission</h3>
                 </div>
                 <p className="text-slate-700 dark:text-slate-300 text-sm leading-relaxed">
                   {currentSettings.aboutMission}
                 </p>
               </div>
 
-              <div className="p-8 rounded-3xl bg-blue-50/50 dark:bg-blue-950/20 border border-blue-200/60 dark:border-blue-900/40 space-y-4">
+              <div className="p-8 rounded-3xl bg-[#F5F3FF] dark:bg-[#6C35D9]/12 border border-[#6C35D9]/20 space-y-4">
                 <div className="flex items-center space-x-3">
-                  <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+                  <div className="w-10 h-10 rounded-xl bg-[#6C35D9] text-white flex items-center justify-center shrink-0 shadow-sm">
                     <Eye className="w-5 h-5" />
                   </div>
-                  <h3 className="font-display font-bold text-xl text-slate-900 dark:text-white">Our Vision</h3>
+                  <h3 className="font-display font-bold text-xl text-[#10152B] dark:text-white">Our Vision</h3>
                 </div>
                 <p className="text-slate-700 dark:text-slate-300 text-sm leading-relaxed">
                   {currentSettings.aboutVision}
                 </p>
+              </div>
+            </div>
+
+            {/* 7 Core Ecosystem Values */}
+            <div className="space-y-6 border-t border-slate-100 dark:border-slate-800/80 pt-10">
+              <div className="space-y-1">
+                <p className="text-xs font-mono uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF] font-semibold">
+                  Guiding Principles
+                </p>
+                <h2 className="font-display font-bold text-2xl text-[#10152B] dark:text-white">Our Core Values</h2>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                {[
+                  { title: 'Innovation', desc: 'Solving real everyday workflow challenges with purposeful software.' },
+                  { title: 'Accessibility', desc: 'Responsive, lightweight platforms across mobile, tablet, and desktop.' },
+                  { title: 'Creativity', desc: 'Encouraging independent authorship, expression, and modern engineering.' },
+                  { title: 'Productivity', desc: 'Focused interfaces that reduce clutter and speed up execution.' },
+                  { title: 'Integrity', desc: 'Transparent disclosures, clear legal notices, and honest product scope.' },
+                  { title: 'User Experience', desc: 'Consistent navigation, typography, and readability in every view.' },
+                  { title: 'Continuous Improvement', desc: 'Steady refinement of tools, guides, and ecosystem reliability.' },
+                ].map((val) => (
+                  <div
+                    key={val.title}
+                    className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 space-y-1.5"
+                  >
+                    <h4 className="font-display font-bold text-sm text-[#10152B] dark:text-white">{val.title}</h4>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{val.desc}</p>
+                  </div>
+                ))}
               </div>
             </div>
 
@@ -684,13 +712,13 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
           </div>
 
           {/* Main Clean White Background Container */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-10 md:p-14 shadow-sm space-y-12">
+          <div className="bg-white dark:bg-[#10152B] border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-10 md:p-14 shadow-sm space-y-12">
             
             <div className="text-center max-w-3xl mx-auto space-y-4">
-              <span className="text-blue-600 dark:text-blue-400 font-mono text-xs uppercase tracking-widest font-bold bg-blue-500/10 px-3 py-1 rounded-full">Contact Tonygists</span>
-              <h1 className="text-3xl sm:text-4xl md:text-5xl font-display font-bold text-slate-900 dark:text-white tracking-tight">Get In Touch With Our Team</h1>
+              <span className="text-[#315BFF] dark:text-[#7FA0FF] font-mono text-xs uppercase tracking-widest font-bold">Contact TonyGists</span>
+              <h1 className="text-3xl sm:text-4xl md:text-5xl font-display font-extrabold text-[#10152B] dark:text-white tracking-tight">Let&apos;s Connect.</h1>
               <p className="text-slate-600 dark:text-slate-300 text-sm md:text-base leading-relaxed">
-                Whether you need technical guidance on CBT examination software, require a customized school portal quotation, or wish to submit advertising inquiries, our support coordinators are ready to assist.
+                Whether you have questions about TonyGists Mail, Keep, Talkio, Admin Portal, Smart Test Hub, App Store, Copyright Verification, or custom engineering, our support coordinators are ready to assist.
               </p>
             </div>
 
@@ -858,26 +886,45 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                       <div className="space-y-1.5">
+                        <label className="text-slate-700 dark:text-slate-300 block">Service Selection *</label>
+                        <select
+                          value={contactData.serviceRequested}
+                          onChange={(e) => setContactData({ ...contactData, serviceRequested: e.target.value })}
+                          className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#315BFF]"
+                        >
+                          <option value="TonyGists Mail">TonyGists Mail</option>
+                          <option value="TonyGists Keep">TonyGists Keep</option>
+                          <option value="TonyGists Talkio">TonyGists Talkio</option>
+                          <option value="TonyGists Admin Portal">TonyGists Admin Portal</option>
+                          <option value="Smart Test Hub">Smart Test Hub</option>
+                          <option value="App Store">App Store</option>
+                          <option value="Copyright Services">Copyright Services</option>
+                          <option value="Research Services">Research Services</option>
+                          <option value="Other">Other</option>
+                        </select>
+                      </div>
+                      <div className="space-y-1.5">
                         <label className="text-slate-700 dark:text-slate-300 block">Phone Number</label>
                         <input 
                           type="text" 
                           value={contactData.phone}
                           onChange={(e) => setContactData({...contactData, phone: e.target.value})}
                           placeholder="+234 705 801 6223"
-                          className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-[#315BFF]"
                         />
                       </div>
-                      <div className="space-y-1.5">
-                        <label className="text-slate-700 dark:text-slate-300 block">Subject *</label>
-                        <input 
-                          type="text" 
-                          required
-                          value={contactData.subject}
-                          onChange={(e) => setContactData({...contactData, subject: e.target.value})}
-                          placeholder="e.g. Inquiry regarding CBT software license"
-                          className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                        />
-                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-slate-700 dark:text-slate-300 block">Subject *</label>
+                      <input 
+                        type="text" 
+                        required
+                        value={contactData.subject}
+                        onChange={(e) => setContactData({...contactData, subject: e.target.value})}
+                        placeholder="e.g. Inquiry regarding TonyGists platform deployment"
+                        className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-[#315BFF]"
+                      />
                     </div>
 
                     <div className="space-y-1.5">
@@ -888,7 +935,7 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
                         value={contactData.message}
                         onChange={(e) => setContactData({...contactData, message: e.target.value})}
                         placeholder="Detail your inquiry, software requirements, or questions here..."
-                        className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-[#315BFF]"
                       />
                     </div>
 

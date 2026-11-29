@@ -24,7 +24,7 @@ export const RssFeedView: React.FC<RssFeedViewProps> = ({ isDarkMode }) => {
     <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-12 space-y-12 animate-fadeIn selection:bg-rose-500/20">
       {/* Hero Header */}
       <div className="text-center space-y-4">
-        <div className="inline-flex items-center space-x-2 px-3 py-1 bg-rose-500/10 text-rose-500 border border-rose-500/20 rounded-full text-xs font-mono font-bold tracking-wider uppercase animate-pulse">
+        <div className="inline-flex items-center space-x-2 px-3 py-1 bg-[#315BFF]/10 text-[#315BFF] dark:text-blue-400 border border-[#315BFF]/20 rounded-full text-xs font-mono font-bold tracking-wider uppercase">
           <Rss className="w-3.5 h-3.5" />
           <span>Verified RSS Syndication</span>
         </div>
@@ -80,7 +80,7 @@ export const RssFeedView: React.FC<RssFeedViewProps> = ({ isDarkMode }) => {
               href={rssUrl1} 
               target="_blank" 
               rel="noopener noreferrer"
-              className="text-xs font-bold text-rose-500 hover:underline flex items-center gap-1 cursor-pointer font-mono"
+              className="text-xs font-bold text-[#315BFF] dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer font-mono"
             >
               <span>View Source</span>
               <ExternalLink className="w-3.5 h-3.5" />
@@ -96,7 +96,7 @@ export const RssFeedView: React.FC<RssFeedViewProps> = ({ isDarkMode }) => {
         }`}>
           <div className="space-y-4">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] uppercase font-mono font-bold tracking-wider text-rose-500 bg-rose-500/10 border border-rose-500/20 px-2.5 py-1 rounded-full">
+              <span className="text-[10px] uppercase font-mono font-bold tracking-wider text-[#6C35D9] dark:text-purple-400 bg-[#6C35D9]/10 border border-[#6C35D9]/20 px-2.5 py-1 rounded-full">
                 Applet Local Feed
               </span>
               <div className="flex items-center space-x-1.5 text-slate-400 text-xs font-mono">
@@ -130,7 +130,7 @@ export const RssFeedView: React.FC<RssFeedViewProps> = ({ isDarkMode }) => {
               href={rssUrl2} 
               target="_blank" 
               rel="noopener noreferrer"
-              className="text-xs font-bold text-rose-500 hover:underline flex items-center gap-1 cursor-pointer font-mono"
+              className="text-xs font-bold text-[#315BFF] dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer font-mono"
             >
               <span>Verify Feed XML</span>
               <ExternalLink className="w-3.5 h-3.5" />
@@ -141,18 +141,18 @@ export const RssFeedView: React.FC<RssFeedViewProps> = ({ isDarkMode }) => {
 
       {/* Educational Guide Card */}
       <div className={`p-8 rounded-3xl border relative overflow-hidden ${
-        isDarkMode ? 'bg-slate-950/20 border-slate-900' : 'bg-slate-100/50 border-slate-250'
+        isDarkMode ? 'bg-slate-950/20 border-slate-900' : 'bg-slate-100/50 border-slate-200'
       }`}>
-        <div className="absolute top-0 right-0 w-32 h-32 bg-rose-500/5 rounded-full blur-2xl pointer-events-none"></div>
+        <div className="absolute top-0 right-0 w-32 h-32 bg-[#315BFF]/5 rounded-full blur-2xl pointer-events-none"></div>
         <div className="flex flex-col md:flex-row gap-6 items-start">
-          <div className="p-3 bg-rose-500/10 text-rose-500 rounded-2xl flex-shrink-0">
-            <BookOpen className="w-6 h-6 animate-pulse" />
+          <div className="p-3 bg-[#315BFF]/10 text-[#315BFF] dark:text-blue-400 rounded-2xl flex-shrink-0">
+            <BookOpen className="w-6 h-6" />
           </div>
           <div className="space-y-3">
             <h4 className="font-display font-bold text-lg text-slate-900 dark:text-white">
               Why use TonyGists Syndicated RSS Feeds?
             </h4>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-slate-650 dark:text-slate-400 text-xs leading-relaxed">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-slate-600 dark:text-slate-400 text-xs leading-relaxed">
               <div className="space-y-1">
                 <span className="font-bold text-slate-800 dark:text-slate-200 block">Instant CBT Updates</span>
                 <p>Ensure that school management systems, CBT program nodes, and candidate notification lists remain instantly updated on changes.</p>

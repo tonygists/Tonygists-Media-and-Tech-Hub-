@@ -848,7 +848,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
 
                               <button 
                                 onClick={() => handleTriggerAppDownload(app)}
-                                className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[10px] uppercase tracking-wide flex items-center space-x-1.5 transition-all cursor-pointer shadow-md shadow-rose-600/10"
+                                className="px-3.5 py-2 rounded-lg bg-[#315BFF] hover:bg-[#254EDB] text-white font-bold text-[10px] uppercase tracking-wide flex items-center space-x-1.5 transition-all cursor-pointer shadow-md shadow-blue-600/10"
                               >
                                 <Download className="w-3 h-3" />
                                 <span>GET APK</span>
@@ -860,8 +860,8 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                       ))}
 
                       {filteredApps.length === 0 && (
-                        <div className="col-span-1 md:col-span-2 text-center py-20 bg-slate-50 dark:bg-slate-950/40 rounded-3xl border border-slate-150 dark:border-white/5">
-                          <Smartphone className="w-12 h-12 text-slate-400 mx-auto mb-3 animate-pulse" />
+                        <div className="col-span-1 md:col-span-2 text-center py-20 bg-slate-50 dark:bg-slate-950/40 rounded-3xl border border-slate-200 dark:border-white/5">
+                          <Smartphone className="w-12 h-12 text-slate-400 mx-auto mb-3" />
                           <p className="text-slate-500 text-xs font-mono font-bold">No Android apps found matching your query.</p>
                           <p className="text-[11px] text-slate-400 mt-1">Try resetting the category filter or changing your search terms.</p>
                         </div>
@@ -917,7 +917,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
 
                             <button 
                               onClick={() => handleTriggerSystemDownload(dl)}
-                              className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center space-x-1.5 transition-all cursor-pointer shadow-md shadow-rose-600/10 active:scale-95"
+                              className="px-4 py-2.5 rounded-xl bg-[#315BFF] hover:bg-[#254EDB] text-white font-bold text-xs flex items-center space-x-1.5 transition-all cursor-pointer shadow-md shadow-blue-600/10 active:scale-95"
                             >
                               <Download className="w-3.5 h-3.5" />
                               <span>GET FILE</span>
@@ -927,8 +927,8 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                       ))}
 
                       {filteredSystemDownloads.length === 0 && (
-                        <div className="col-span-1 md:col-span-2 text-center py-20 bg-slate-50 dark:bg-slate-950/40 rounded-3xl border border-slate-100 dark:border-slate-900">
-                          <FileText className="w-12 h-12 text-slate-400 mx-auto mb-3 animate-pulse" />
+                        <div className="col-span-1 md:col-span-2 text-center py-20 bg-slate-50 dark:bg-slate-950/40 rounded-3xl border border-slate-200 dark:border-slate-900">
+                          <FileText className="w-12 h-12 text-slate-400 mx-auto mb-3" />
                           <p className="text-slate-500 text-xs font-mono font-bold">No download entries found matching your query.</p>
                           <p className="text-[11px] text-slate-400 mt-1 font-normal">Try choosing a different system filter above.</p>
                         </div>

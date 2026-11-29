@@ -207,7 +207,7 @@ export const CommunityGuidelinesView: React.FC<CommunityGuidelinesViewProps> = (
               onClick={() => setShowShareModal(true)}
               title="Share Guidelines"
               id="guidelines-share-btn"
-              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold font-mono shadow-sm transition-all cursor-pointer"
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-[#315BFF] hover:bg-[#254EDB] text-white text-xs font-semibold font-mono shadow-sm transition-all cursor-pointer"
             >
               <Share2 className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Share</span>
@@ -232,12 +232,12 @@ export const CommunityGuidelinesView: React.FC<CommunityGuidelinesViewProps> = (
         {/* Header Hero Banner */}
         <div className={`relative rounded-3xl p-6 sm:p-10 md:p-12 mb-10 overflow-hidden border shadow-xl transition-all ${
           isDarkMode 
-            ? 'bg-gradient-to-br from-slate-900 via-slate-950 to-slate-900 border-slate-800 shadow-slate-950/60' 
-            : 'bg-gradient-to-br from-rose-50/70 via-white to-blue-50/70 border-slate-200 shadow-slate-900/5'
+            ? 'bg-gradient-to-br from-[#10152B] via-slate-950 to-slate-900 border-slate-800 shadow-slate-950/60' 
+            : 'bg-gradient-to-br from-[#EFF6FF] via-white to-[#F5F3FF] border-slate-200 shadow-slate-900/5'
         }`}>
           <div className="relative z-10 max-w-4xl">
-            <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-600 dark:text-rose-300 font-mono text-xs font-bold uppercase tracking-widest mb-4">
-              <ShieldCheck className="w-4 h-4 text-rose-500" />
+            <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-[#315BFF]/10 border border-[#315BFF]/30 text-[#315BFF] dark:text-blue-300 font-mono text-xs font-bold uppercase tracking-widest mb-4">
+              <ShieldCheck className="w-4 h-4 text-[#315BFF]" />
               <span>Safety, Ethics & Platform Trust</span>
             </div>
             
@@ -245,7 +245,7 @@ export const CommunityGuidelinesView: React.FC<CommunityGuidelinesViewProps> = (
               Community Guidelines
             </h1>
 
-            <p className="text-sm sm:text-base font-mono font-bold text-rose-600 dark:text-rose-400 mb-6">
+            <p className="text-sm sm:text-base font-mono font-bold text-[#315BFF] dark:text-blue-400 mb-6">
               Community Guidelines for Tonygists.name.ng
             </p>
 

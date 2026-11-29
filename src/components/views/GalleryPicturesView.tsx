@@ -472,10 +472,10 @@ export const GalleryPicturesView: React.FC<GalleryPicturesViewProps> = ({
       ) : isLoading && sections.length === 0 ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 max-w-5xl mx-auto py-8">
           {[1, 2, 3, 4, 5, 6].map(i => (
-            <div key={i} className="rounded-3xl border border-slate-800 bg-slate-900/50 p-4 space-y-3 animate-pulse">
-              <div className="aspect-video w-full rounded-2xl bg-slate-800" />
-              <div className="h-5 w-3/4 rounded-lg bg-slate-800" />
-              <div className="h-3.5 w-1/2 rounded bg-slate-800/60" />
+            <div key={i} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900/50 p-4 space-y-3 opacity-75">
+              <div className="aspect-video w-full rounded-2xl bg-slate-200 dark:bg-slate-800" />
+              <div className="h-5 w-3/4 rounded-lg bg-slate-200 dark:bg-slate-800" />
+              <div className="h-3.5 w-1/2 rounded bg-slate-200/70 dark:bg-slate-800/60" />
             </div>
           ))}
         </div>
@@ -487,13 +487,13 @@ export const GalleryPicturesView: React.FC<GalleryPicturesViewProps> = ({
               
               {/* Header Section Details */}
               <div className={`p-6 sm:p-8 rounded-3xl border ${
-                isDarkMode ? 'bg-slate-950/40 border-slate-900' : 'bg-white border-slate-250 shadow-sm'
+                isDarkMode ? 'bg-slate-950/40 border-slate-900' : 'bg-white border-slate-200 shadow-sm'
               } text-left space-y-4`}>
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
                     <div className="flex items-center space-x-2">
                       {activeSection.category && (
-                        <span className="text-[10px] uppercase font-mono tracking-wider text-rose-500 bg-rose-500/10 px-2.5 py-1 rounded-full font-bold">
+                        <span className="text-[10px] uppercase font-mono tracking-wider text-[#315BFF] dark:text-blue-400 bg-[#315BFF]/10 px-2.5 py-1 rounded-full font-bold">
                           {activeSection.category}
                         </span>
                       )}
@@ -507,7 +507,7 @@ export const GalleryPicturesView: React.FC<GalleryPicturesViewProps> = ({
                     </h2>
                   </div>
                   <div className="flex items-center space-x-1.5 bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-full text-[10px] font-mono text-slate-400 font-bold">
-                    <Images className="w-3.5 h-3.5 text-rose-500" />
+                    <Images className="w-3.5 h-3.5 text-[#315BFF]" />
                     <span>{activeSectionImages.length} Pictures ({activeSection.displayStyle.toUpperCase()})</span>
                   </div>
                 </div>
@@ -584,7 +584,7 @@ export const GalleryPicturesView: React.FC<GalleryPicturesViewProps> = ({
                               className="px-3 py-1.5 rounded-full bg-black/60 text-white text-xs font-bold flex items-center space-x-1.5 border border-white/10"
                             >
                               {isPlayingSlideshow ? (
-                                <><Pause className="w-3.5 h-3.5 text-rose-500 animate-pulse" /> <span>Pause</span></>
+                                <><Pause className="w-3.5 h-3.5 text-[#315BFF]" /> <span>Pause</span></>
                               ) : (
                                 <><Play className="w-3.5 h-3.5 text-emerald-400" /> <span>Auto Play</span></>
                               )}
@@ -606,7 +606,7 @@ export const GalleryPicturesView: React.FC<GalleryPicturesViewProps> = ({
                               setIsPlayingSlideshow(false);
                             }}
                             className={`w-14 h-14 rounded-xl overflow-hidden border-2 flex-shrink-0 transition-all ${
-                              currentSlideIndex === idx ? 'border-rose-600 scale-105' : 'border-slate-800 opacity-60 hover:opacity-100'
+                              currentSlideIndex === idx ? 'border-[#315BFF] scale-105' : 'border-slate-800 opacity-60 hover:opacity-100'
                             }`}
                           >
                             <img

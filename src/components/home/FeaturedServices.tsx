@@ -27,11 +27,11 @@ export const FeaturedServices: React.FC = () => {
       {/* Section Header */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-10 text-left">
         <div className="space-y-2 max-w-2xl">
-          <p className="text-xs font-mono font-semibold uppercase tracking-[0.18em] text-blue-600 dark:text-blue-400">
+          <p className="text-xs font-mono font-semibold uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF]">
             Featured Digital Solutions
           </p>
-          <h2 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-slate-950 dark:text-white">
-            Core platforms built for daily collaboration and work
+          <h2 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[#10152B] dark:text-white">
+            Discover Our Featured Platforms
           </h2>
         </div>
         <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md leading-relaxed">
@@ -47,11 +47,11 @@ export const FeaturedServices: React.FC = () => {
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: true, amount: 0.2 }}
           transition={{ duration: 0.35 }}
-          className="lg:col-span-7 relative overflow-hidden rounded-3xl bg-gradient-to-br from-slate-950 via-indigo-950 to-slate-900 text-white p-7 sm:p-8 border border-indigo-500/20 shadow-xl flex flex-col justify-between gap-7"
+          className="lg:col-span-7 relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#10152B] via-[#1B2246] to-[#10152B] text-white p-7 sm:p-8 border border-[#315BFF]/25 shadow-xl flex flex-col justify-between gap-7"
         >
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute -top-20 -right-20 w-72 h-72 rounded-full bg-indigo-500/20 blur-3xl"
+            className="pointer-events-none absolute -top-20 -right-20 w-72 h-72 rounded-full bg-[#315BFF]/20 blur-3xl"
           />
 
           <div className="relative space-y-4 text-left">

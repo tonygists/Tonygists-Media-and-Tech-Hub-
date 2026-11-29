@@ -134,7 +134,7 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
         <div className="flex items-center space-x-2 text-xs font-mono text-slate-500 dark:text-slate-400">
           <button 
             onClick={() => setTab('home')} 
-            className="hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
+            className="hover:text-[#315BFF] dark:hover:text-blue-400 transition-colors cursor-pointer"
           >
             Home
           </button>
@@ -142,7 +142,7 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
           <span className="text-slate-900 dark:text-slate-200 font-bold">{pageTitle}</span>
         </div>
 
-        <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full text-xs font-mono font-semibold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
+        <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full text-xs font-mono font-semibold bg-[#315BFF]/10 text-[#315BFF] dark:text-blue-400 border border-[#315BFF]/20">
           <ShieldCheck className="w-3.5 h-3.5" />
           <span>Verified Secure Gateway</span>
         </div>
@@ -150,15 +150,15 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
 
       {/* 2. Hero Header & Mission Overview */}
       <section className="text-center space-y-6 max-w-3xl mx-auto">
-        <div className="inline-flex items-center justify-center p-3 rounded-2xl bg-gradient-to-br from-rose-500/10 to-blue-500/10 border border-rose-500/20 mb-2">
-          <Heart className="w-8 h-8 text-rose-600 dark:text-rose-500 fill-rose-600/20" />
+        <div className="inline-flex items-center justify-center p-3 rounded-2xl bg-gradient-to-br from-[#315BFF]/10 to-[#6C35D9]/10 border border-[#315BFF]/20 mb-2">
+          <Heart className="w-8 h-8 text-[#315BFF] dark:text-blue-400 fill-[#315BFF]/15" />
         </div>
 
         <h1 className="font-display text-3xl sm:text-4xl lg:text-5xl font-bold tracking-tight text-slate-900 dark:text-white">
           {heroTitle}
         </h1>
 
-        <p className="font-display text-lg sm:text-xl font-medium text-rose-600 dark:text-rose-400">
+        <p className="font-display text-lg sm:text-xl font-medium text-[#315BFF] dark:text-blue-400">
           {heroSubtitle}
         </p>
 
@@ -190,7 +190,7 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
         {/* Dynamic Payment Options Grid */}
         {isLoading ? (
           <div className="py-16 text-center space-y-3">
-            <RefreshCw className="w-8 h-8 text-rose-500 animate-spin mx-auto" />
+            <RefreshCw className="w-8 h-8 text-[#315BFF] animate-spin mx-auto" />
             <p className="text-xs font-mono text-slate-400">Loading secure payment options...</p>
           </div>
         ) : activeOptions.length === 0 ? (
@@ -200,7 +200,7 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
             <p className="text-xs text-slate-400 mt-1">Please contact us directly for manual sponsorship or payment inquiries.</p>
             <button
               onClick={() => setTab('contact')}
-              className="mt-4 px-4 py-2 bg-rose-600 text-white rounded-xl font-mono text-xs font-bold hover:bg-rose-500 cursor-pointer"
+              className="mt-4 px-4 py-2 bg-[#315BFF] text-white rounded-xl font-mono text-xs font-bold hover:bg-[#254EDB] cursor-pointer"
             >
               Contact Support
             </button>

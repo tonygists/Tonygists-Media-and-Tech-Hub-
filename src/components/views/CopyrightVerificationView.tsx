@@ -232,35 +232,38 @@ export const CopyrightVerificationView: React.FC<Props> = ({
   };
 
   return (
-    <div className={`min-h-screen py-10 pb-32 sm:pb-36 px-4 sm:px-6 lg:px-8 ${isDarkMode ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900'}`}>
+    <div className="min-h-screen py-10 pb-32 sm:pb-36 px-4 sm:px-6 lg:px-8 bg-slate-50 dark:bg-[#10152B] text-[#10152B] dark:text-slate-100 transition-colors">
       <div className="max-w-4xl mx-auto space-y-8">
         
         {/* Navigation & Brand Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4 pb-6 border-b border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-6 border-b border-slate-200 dark:border-slate-800">
           <button
             onClick={() => setTab ? setTab('home') : window.location.href = '/'}
-            className="flex items-center space-x-2 text-xs font-semibold text-slate-400 hover:text-purple-400 transition-colors"
+            className="flex items-center space-x-2 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-[#6C35D9] dark:hover:text-[#B494FF] transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
-            <span>Return to Tonygists Hub</span>
+            <span>Return to TonyGists Hub</span>
           </button>
 
-          <div className="flex items-center space-x-2 text-xs font-mono text-slate-400">
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+          <div className="flex items-center space-x-2 text-xs font-mono text-slate-500 dark:text-slate-400">
+            <ShieldCheck className="w-4 h-4 text-[#11B7A4]" />
             <span>Public Document Verification Engine</span>
           </div>
         </div>
 
         {/* Hero Section */}
         <div className="text-center space-y-3 max-w-2xl mx-auto">
-          <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-purple-900/40 border border-purple-700/60 text-amber-400 shadow-inner">
+          <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-[#F5F3FF] dark:bg-[#6C35D9]/20 border border-[#6C35D9]/30 text-[#6C35D9] dark:text-[#B494FF] shadow-xs">
             <Award className="w-8 h-8" />
           </div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-white font-display tracking-tight">
-            Tonygists Copyright Verification Desk
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-[#10152B] dark:text-white font-display tracking-tight">
+            TonyGists Copyright Documentation &amp; Verification
           </h1>
-          <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-            Verify the authenticity, issuance details, cryptographic integrity, and status of official Tonygists Copyright Documentation Certificates.
+          <p className="text-xs font-semibold text-[#6C35D9] dark:text-[#B494FF]">
+            Certificate of Copyright Registration and Record of Claim — Issued by Tonygists.
+          </p>
+          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+            An independent copyright documentation and verification service. Verify the issuance details, document hash, and current record status below.
           </p>
         </div>
 
@@ -273,13 +276,13 @@ export const CopyrightVerificationView: React.FC<Props> = ({
               value={inputVal}
               onChange={e => setInputVal(e.target.value)}
               placeholder="Enter Document Number (e.g. TG-CR--2026-000001)"
-              className="w-full pl-10 pr-4 py-3 bg-slate-900 border border-slate-800 rounded-2xl text-xs sm:text-sm text-white font-mono placeholder-slate-500 focus:outline-none focus:border-purple-500 shadow-lg"
+              className="w-full pl-10 pr-4 py-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl text-xs sm:text-sm text-[#10152B] dark:text-white font-mono placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-[#6C35D9] shadow-sm"
             />
           </div>
           <button
             type="submit"
             disabled={isVerifying}
-            className="px-5 py-3 bg-gradient-to-r from-purple-600 to-rose-600 hover:from-purple-500 hover:to-rose-500 text-white font-bold rounded-2xl text-xs sm:text-sm shadow-lg transition-all cursor-pointer disabled:opacity-50 flex items-center space-x-1.5"
+            className="px-5 py-3 bg-[#6C35D9] hover:bg-[#5927BC] text-white font-bold rounded-2xl text-xs sm:text-sm shadow-md transition-all cursor-pointer disabled:opacity-50 flex items-center space-x-1.5"
           >
             {isVerifying ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
             <span>Verify</span>
@@ -288,9 +291,9 @@ export const CopyrightVerificationView: React.FC<Props> = ({
 
         {/* Verification Status Cards & Details */}
         {isVerifying && (
-          <div className="py-16 text-center space-y-3 font-mono text-xs text-slate-400">
-            <Loader2 className="w-8 h-8 animate-spin mx-auto text-purple-400" />
-            <p>Querying immutable Tonygists records ledger...</p>
+          <div className="py-16 text-center space-y-3 font-mono text-xs text-slate-500 dark:text-slate-400">
+            <Loader2 className="w-8 h-8 animate-spin mx-auto text-[#6C35D9] dark:text-[#B494FF]" />
+            <p>Querying TonyGists records ledger...</p>
           </div>
         )}
 
@@ -313,16 +316,16 @@ export const CopyrightVerificationView: React.FC<Props> = ({
                   </p>
                 </div>
               ) : (
-                <div className="p-5 bg-emerald-950/60 border border-emerald-700/80 rounded-3xl shadow-xl flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center space-x-3">
-                    <div className="p-2.5 bg-emerald-900/80 text-emerald-400 rounded-2xl">
+                <div className="p-5 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-700/80 rounded-3xl shadow-sm flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center space-x-3 text-left">
+                    <div className="p-2.5 bg-emerald-100 dark:bg-emerald-900/80 text-emerald-700 dark:text-emerald-400 rounded-2xl">
                       <CheckCircle2 className="w-6 h-6" />
                     </div>
                     <div>
-                      <h3 className="text-sm sm:text-base font-bold text-white">
-                        Official Tonygists Documentation Record Verified
+                      <h3 className="text-sm sm:text-base font-bold text-[#10152B] dark:text-white">
+                        Certificate of Copyright Registration and Record of Claim — Issued by Tonygists
                       </h3>
-                      <p className="text-xs text-emerald-300 font-mono">
+                      <p className="text-xs text-emerald-700 dark:text-emerald-300 font-mono">
                         Document Number: {record.documentNumber} • Version {record.version} • Status: {record.status}
                       </p>
                     </div>
@@ -330,7 +333,7 @@ export const CopyrightVerificationView: React.FC<Props> = ({
 
                   <a
                     href={`/api/copyright/certificate/${record.documentNumber}/download`}
-                    className="flex items-center space-x-1.5 px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs shadow transition-all cursor-pointer"
+                    className="flex items-center space-x-1.5 px-4 py-2.5 bg-[#F59A23] hover:bg-[#DC8614] text-white font-bold rounded-xl text-xs shadow transition-all cursor-pointer"
                   >
                     <Download className="w-4 h-4" />
                     <span>Download Certificate PDF</span>
@@ -338,26 +341,26 @@ export const CopyrightVerificationView: React.FC<Props> = ({
                 </div>
               )
             ) : (
-              <div className="p-6 bg-amber-950/40 border border-amber-800 rounded-3xl text-center space-y-2">
-                <AlertTriangle className="w-8 h-8 text-amber-400 mx-auto" />
-                <h3 className="text-base font-bold text-white">Record Not Found</h3>
-                <p className="text-xs text-slate-300">{verificationResult.message}</p>
+              <div className="p-6 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-3xl text-center space-y-2">
+                <AlertTriangle className="w-8 h-8 text-[#F59A23] mx-auto" />
+                <h3 className="text-base font-bold text-[#10152B] dark:text-white">Record Not Found</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300">{verificationResult.message}</p>
               </div>
             )}
 
             {/* Official Copyright Certificate Display & Actions */}
             {record && (
-              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 space-y-6 shadow-2xl">
-                <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-                  <h3 className="text-sm font-bold uppercase tracking-wider text-purple-400 font-display flex items-center space-x-2">
-                    <Award className="w-5 h-5 text-amber-400" />
-                    <span>Official Copyright Certificate</span>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-8 space-y-6 shadow-lg">
+                <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-4">
+                  <h3 className="text-sm font-bold uppercase tracking-wider text-[#6C35D9] dark:text-[#B494FF] font-display flex items-center space-x-2">
+                    <Award className="w-5 h-5 text-[#F59A23]" />
+                    <span>Certificate of Copyright Registration and Record of Claim — Issued by Tonygists</span>
                   </h3>
                 </div>
 
                 <div className="space-y-6">
                   {/* Live Certificate Preview Card */}
-                  <div className="bg-slate-950 p-2 sm:p-4 rounded-2xl border border-slate-800 shadow-inner overflow-x-auto">
+                  <div className="bg-slate-100 dark:bg-slate-950 p-2 sm:p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-inner overflow-x-auto">
                     <div className="min-w-[320px] max-w-[850px] mx-auto">
                       <CertificatePreview record={record} />
                     </div>

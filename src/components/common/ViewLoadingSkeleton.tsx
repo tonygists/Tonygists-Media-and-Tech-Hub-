@@ -10,7 +10,7 @@ export const ViewLoadingSkeleton: React.FC<ViewLoadingSkeletonProps> = ({
   isDarkMode = false 
 }) => {
   return (
-    <div className="max-w-6xl mx-auto px-4 py-8 space-y-6 animate-pulse">
+    <div className="max-w-6xl mx-auto px-4 py-8 space-y-6 opacity-80">
       {/* Skeleton Header */}
       <div className="space-y-3">
         <div className={`h-8 w-48 rounded-xl ${isDarkMode ? 'bg-slate-800' : 'bg-slate-200'}`} />

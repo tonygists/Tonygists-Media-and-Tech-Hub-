@@ -44,6 +44,8 @@ import { TestimonialCarousel } from '../TestimonialCarousel';
 import { BulkSubscriberModal } from '../common/BulkSubscriberModal';
 import { GlobalSidebar } from '../sidebar/GlobalSidebar';
 import {
+  ACCENT_TOKENS,
+  ECOSYSTEM_CATEGORY_HUBS,
   ECOSYSTEM_SERVICES,
   EcosystemCategory,
   filterEcosystemServices,
@@ -291,8 +293,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
       {/* 1. HERO SECTION */}
       <HeroSection
-        onExploreEcosystem={() => scrollToSection('featured-solutions')}
+        onExploreEcosystem={() => scrollToSection('ecosystem-overview')}
         onDiscoverServices={() => scrollToSection('ecosystem-services')}
+        onContactClick={() => setTab('contact')}
         onOpenEditorial={() => setTab('blog')}
         heroTitleOverride={siteSettings?.heroTitle}
         heroSubtitleOverride={siteSettings?.heroSubtitle}
@@ -320,10 +323,67 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         )}
 
-        {/* 2. FEATURED DIGITAL SOLUTIONS (BENTO GRID) */}
+        {/* 2. ECOSYSTEM OVERVIEW / 6 SOLUTION CATEGORY HUBS */}
+        <section
+          id="ecosystem-overview"
+          className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-10 text-left"
+        >
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-8">
+            <div className="space-y-2 max-w-2xl">
+              <p className="text-xs font-mono font-semibold uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF]">
+                Ecosystem Overview
+              </p>
+              <h2 className="font-display font-extrabold text-3xl sm:text-4xl text-[#10152B] dark:text-white tracking-tight">
+                One Ecosystem. Endless Possibilities.
+              </h2>
+            </div>
+            <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md leading-relaxed">
+              Navigate directly into each TonyGists technology pillar across communication, productivity, education, enterprise operations, and creative tools.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+            {ECOSYSTEM_CATEGORY_HUBS.map((hub) => {
+              const token = ACCENT_TOKENS[hub.accent];
+              return (
+                <a
+                  key={hub.id}
+                  href={hub.path}
+                  onClick={(e) => {
+                    if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
+                      e.preventDefault();
+                      setTab(hub.tabId);
+                    }
+                  }}
+                  className={`group rounded-2xl bg-white dark:bg-[#10152B] border border-slate-200/90 dark:border-slate-800 ${token.borderHover} p-6 shadow-xs hover:shadow-lg transition-all flex flex-col justify-between gap-4`}
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`text-[11px] font-mono uppercase tracking-wider font-semibold ${token.badgeText}`}>
+                        {hub.title}
+                      </span>
+                      <ArrowRight className={`w-4 h-4 ${token.iconText} transition-transform group-hover:translate-x-0.5`} />
+                    </div>
+                    <h3 className="font-display font-extrabold text-lg text-[#10152B] dark:text-white group-hover:text-[#315BFF] dark:group-hover:text-[#7FA0FF] transition-colors">
+                      {hub.headline}
+                    </h3>
+                    <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {hub.summary}
+                    </p>
+                  </div>
+                  <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800/80 truncate">
+                    {hub.platforms.join(' · ')}
+                  </p>
+                </a>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* 3. FEATURED DIGITAL SOLUTIONS (BENTO GRID) */}
         <FeaturedServices />
 
-        {/* 3 & 4. COMPLETE SERVICE DIRECTORY WITH LIVE SEARCH & CATEGORIES */}
+        {/* 4 & 5. COMPLETE SERVICE DIRECTORY WITH LIVE SEARCH & CATEGORIES */}
         <section
           id="ecosystem-services"
           className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 text-left"
@@ -331,11 +391,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div className="space-y-6 mb-8">
             <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
               <div className="space-y-2 max-w-2xl">
-                <p className="text-xs font-mono font-semibold uppercase tracking-[0.18em] text-blue-600 dark:text-blue-400">
+                <p className="text-xs font-mono font-semibold uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF]">
                   Complete Ecosystem Directory
                 </p>
-                <h2 className="font-display font-extrabold text-3xl sm:text-4xl text-slate-950 dark:text-white tracking-tight">
-                  Every TonyGists platform and service in one place
+                <h2 className="font-display font-extrabold text-3xl sm:text-4xl text-[#10152B] dark:text-white tracking-tight">
+                  Explore the TonyGists Ecosystem
                 </h2>
                 <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
                   Filter by discipline or search directly across communication, productivity, CBT education, workforce administration, and independent creative records.

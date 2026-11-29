@@ -25,8 +25,8 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         type="search"
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        placeholder="Search TonyGists products and services..."
-        className="w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 pl-11 pr-24 py-3 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 shadow-xs focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 transition-all"
+        placeholder="Search products, platforms, and services..."
+        className="w-full rounded-xl bg-white dark:bg-[#10152B] border border-slate-200 dark:border-slate-700/80 pl-11 pr-24 py-3 text-sm text-[#10152B] dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 shadow-xs focus:outline-none focus:ring-2 focus:ring-[#315BFF]/30 focus:border-[#315BFF] transition-all"
       />
       <div className="absolute right-3 top-1/2 -translate-y-1/2 flex items-center gap-2">
         {value.trim() ? (

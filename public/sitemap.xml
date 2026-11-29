@@ -139,7 +139,43 @@
     <priority>0.6</priority>
   </url>
 
-  <!-- Platform Tools & Services -->
+  <!-- Ecosystem Category Hubs & Platform Tools -->
+  <url>
+    <loc>https://www.tonygists.name.ng/communication</loc>
+    <lastmod>2026-11-28</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://www.tonygists.name.ng/productivity</loc>
+    <lastmod>2026-11-28</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://www.tonygists.name.ng/business</loc>
+    <lastmod>2026-11-28</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://www.tonygists.name.ng/education</loc>
+    <lastmod>2026-11-28</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://www.tonygists.name.ng/creative-tech</loc>
+    <lastmod>2026-11-28</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://www.tonygists.name.ng/app-store</loc>
+    <lastmod>2026-11-28</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.85</priority>
+  </url>
   <url>
     <loc>https://www.tonygists.name.ng/smart-test-hub</loc>
     <lastmod>2026-11-16</lastmod>

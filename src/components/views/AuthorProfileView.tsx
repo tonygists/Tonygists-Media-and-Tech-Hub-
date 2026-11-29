@@ -192,7 +192,7 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
             <ChevronRight className="w-3.5 h-3.5" />
             <span className="font-semibold text-slate-900 dark:text-white">Author Profile</span>
             <ChevronRight className="w-3.5 h-3.5" />
-            <span className="text-rose-600 dark:text-rose-400 font-bold">{author.name}</span>
+            <span className="text-[#315BFF] dark:text-blue-400 font-bold">{author.name}</span>
           </nav>
 
           <div className="flex items-center space-x-2">
@@ -211,16 +211,16 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
       <div className="max-w-6xl mx-auto px-4 sm:px-6 pt-8 space-y-10">
 
         {/* 1. Author Hero Profile Card */}
-        <div className="relative rounded-3xl overflow-hidden bg-gradient-to-br from-slate-900 via-slate-900 to-slate-950 text-white border border-slate-800 shadow-2xl p-6 sm:p-10">
+        <div className="relative rounded-3xl overflow-hidden bg-gradient-to-br from-[#10152B] via-[#131B3A] to-[#10152B] text-white border border-slate-800 shadow-2xl p-6 sm:p-10">
           {/* Subtle decorative background gradient */}
-          <div className="absolute top-0 right-0 w-96 h-96 bg-rose-600/10 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20" />
-          <div className="absolute bottom-0 left-0 w-96 h-96 bg-blue-600/10 rounded-full blur-3xl pointer-events-none -ml-20 -mb-20" />
+          <div className="absolute top-0 right-0 w-96 h-96 bg-[#6C35D9]/15 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20" />
+          <div className="absolute bottom-0 left-0 w-96 h-96 bg-[#315BFF]/15 rounded-full blur-3xl pointer-events-none -ml-20 -mb-20" />
 
           <div className="relative z-10 flex flex-col md:flex-row items-center md:items-start gap-6 md:gap-8 text-center md:text-left">
             {/* Author Avatar / Monogram with Verified Badge */}
             <div className="relative flex-shrink-0">
               <div 
-                className="w-28 h-28 sm:w-32 sm:h-32 rounded-3xl bg-gradient-to-tr from-rose-600 via-rose-500 to-blue-600 text-white font-bold flex items-center justify-center font-display text-4xl sm:text-5xl shadow-2xl border-4 border-slate-800/80"
+                className="w-28 h-28 sm:w-32 sm:h-32 rounded-3xl bg-gradient-to-tr from-[#315BFF] via-[#6C35D9] to-[#11B7A4] text-white font-bold flex items-center justify-center font-display text-4xl sm:text-5xl shadow-2xl border-4 border-slate-800/80"
                 aria-label="Tony Odijie verified author avatar"
                 role="img"
               >
@@ -234,10 +234,10 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
             {/* Author Identity Details */}
             <div className="space-y-3 flex-1">
               <div className="flex flex-wrap items-center justify-center md:justify-start gap-2">
-                <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-[#6C35D9]/25 text-purple-200 border border-[#6C35D9]/40">
                   Verified Publisher & Author
                 </span>
-                <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-blue-500/20 text-blue-300 border border-blue-500/30 flex items-center space-x-1">
+                <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-[#315BFF]/25 text-blue-200 border border-[#315BFF]/40 flex items-center space-x-1">
                   <ShieldCheck className="w-3.5 h-3.5" />
                   <span>E-E-A-T Verified</span>
                 </span>
@@ -247,7 +247,7 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
                 <h1 className="text-3xl sm:text-4xl lg:text-5xl font-display font-extrabold tracking-tight text-white">
                   {author.name}
                 </h1>
-                <p className="text-sm sm:text-base text-rose-400 font-semibold mt-1">
+                <p className="text-sm sm:text-base text-blue-300 font-semibold mt-1">
                   {author.jobTitle}
                 </p>
               </div>
@@ -260,7 +260,7 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
               <div className="pt-3 flex flex-wrap items-center justify-center md:justify-start gap-3">
                 <a
                   href="#articles"
-                  className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs sm:text-sm flex items-center space-x-2 transition-all shadow-lg hover:shadow-rose-600/30 active:scale-95 cursor-pointer"
+                  className="px-4 py-2.5 rounded-xl bg-[#315BFF] hover:bg-[#254EDB] text-white font-bold text-xs sm:text-sm flex items-center space-x-2 transition-all shadow-lg hover:shadow-blue-600/30 active:scale-95 cursor-pointer"
                 >
                   <BookOpen className="w-4 h-4" />
                   <span>Articles by Tony ({authorArticles.length})</span>
@@ -306,9 +306,9 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
                 }}
                 className={`px-4 py-2.5 rounded-xl text-xs font-bold whitespace-nowrap flex items-center space-x-2 transition-all cursor-pointer ${
                   isActive
-                    ? 'bg-rose-600 text-white shadow-md'
+                    ? 'bg-[#315BFF] text-white shadow-md'
                     : isDarkMode
-                      ? 'bg-slate-900 text-slate-400 hover:text-white hover:bg-slate-850 border border-slate-800'
+                      ? 'bg-slate-900 text-slate-400 hover:text-white hover:bg-slate-800 border border-slate-800'
                       : 'bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-slate-200'
                 }`}
               >

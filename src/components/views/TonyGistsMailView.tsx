@@ -182,8 +182,8 @@ export const TonyGistsMailView: React.FC<TonyGistsMailViewProps> = ({ isDarkMode
                     </p>
                   </div>
                 </div>
-                <span className="px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+                <span className="px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold uppercase tracking-wider bg-[#10B981]/10 text-[#059669] dark:text-[#10B981] border border-[#10B981]/25 flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-[#10B981]"></span>
                   Active Gateway
                 </span>
               </div>

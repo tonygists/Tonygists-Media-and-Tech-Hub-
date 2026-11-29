@@ -316,8 +316,7 @@ export const SmartTestHubView: React.FC<SmartTestHubViewProps> = ({ isDarkMode, 
           isDarkMode ? 'bg-slate-950/70 border-slate-850/80' : 'bg-white border-slate-200'
         }`}>
           <div className="relative mx-auto w-24 h-24 flex items-center justify-center">
-            <div className="absolute inset-0 bg-rose-500/10 rounded-full animate-ping opacity-60"></div>
-            <div className="relative w-20 h-20 rounded-2xl bg-gradient-to-tr from-rose-500 to-amber-500 text-white flex items-center justify-center shadow-lg">
+            <div className="relative w-20 h-20 rounded-2xl bg-gradient-to-tr from-[#315BFF] to-[#11B7A4] text-white flex items-center justify-center shadow-lg">
               <Lock className="w-10 h-10" />
             </div>
           </div>

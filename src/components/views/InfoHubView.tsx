@@ -693,7 +693,7 @@ export const InfoHubView: React.FC<InfoHubViewProps> = ({ isDarkMode, initialSub
                 <p className="text-xs text-slate-400">Last updated: June 21, 2026 | Legal Clarifications</p>
               </div>
 
-              <div className="bg-amber-500/10 border-l-4 border-amber-500 p-4 rounded-r-xl text-xs text-amber-800 dark:text-amber-400">
+              <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-xl text-xs text-amber-800 dark:text-amber-300">
                 <strong>Notice:</strong> Technical guides, tutorials, software summaries, and educational practice modules published on TonyGists are provided for general educational and informational purposes.
               </div>
 

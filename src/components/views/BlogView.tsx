@@ -983,7 +983,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                   onClick={() => handleSocialShare('copy')}
                   className="w-full p-2 mt-1 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-850 dark:bg-white/5 dark:border-white/5 dark:hover:bg-white/10 text-slate-300 dark:text-slate-100 hover:text-white transition-all text-[11px] flex items-center justify-center space-x-1.5 font-bold cursor-pointer active:scale-95"
                 >
-                  {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-500 animate-pulse" /> : <Link className="w-3.5 h-3.5 text-rose-500" />}
+                  {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Link className="w-3.5 h-3.5 text-[#315BFF]" />}
                   <span>{copiedLink ? 'Story Link Copied!' : 'Copy Direct Link'}</span>
                 </button>
               </div>
@@ -1525,40 +1525,40 @@ export const BlogView: React.FC<BlogViewProps> = ({
         /* High-fidelity single-post skeleton loading state (prevents blog listing flash) */
         <div className="space-y-8 animate-fadeIn max-w-4xl mx-auto py-6">
           {/* Breadcrumb skeleton */}
-          <div className="flex items-center space-x-2">
-            <div className="h-4 w-16 bg-slate-200 dark:bg-slate-800 rounded animate-pulse"></div>
+          <div className="flex items-center space-x-2 opacity-75">
+            <div className="h-4 w-16 bg-slate-200 dark:bg-slate-800 rounded"></div>
             <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
-            <div className="h-4 w-24 bg-slate-200 dark:bg-slate-800 rounded animate-pulse"></div>
+            <div className="h-4 w-24 bg-slate-200 dark:bg-slate-800 rounded"></div>
             <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
-            <div className="h-4 w-32 bg-slate-200 dark:bg-slate-800 rounded animate-pulse"></div>
+            <div className="h-4 w-32 bg-slate-200 dark:bg-slate-800 rounded"></div>
           </div>
 
           {/* Banner placeholder */}
-          <div className="rounded-2xl h-64 md:h-[380px] bg-slate-200 dark:bg-slate-800 animate-pulse flex items-center justify-center">
+          <div className="rounded-2xl h-64 md:h-[380px] bg-slate-200 dark:bg-slate-800 flex items-center justify-center">
             <div className="flex flex-col items-center space-y-3">
-              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-rose-600"></div>
+              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-[#315BFF]"></div>
               <p className="text-xs font-mono text-slate-500">Loading Article...</p>
             </div>
           </div>
 
           {/* Title & meta skeleton */}
-          <div className="space-y-3">
-            <div className="h-8 bg-slate-200 dark:bg-slate-800 rounded-lg w-3/4 animate-pulse"></div>
-            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-1/2 animate-pulse"></div>
+          <div className="space-y-3 opacity-75">
+            <div className="h-8 bg-slate-200 dark:bg-slate-800 rounded-lg w-3/4"></div>
+            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-1/2"></div>
           </div>
 
           {/* Body lines skeleton */}
-          <div className="space-y-3 pt-4">
-            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-full animate-pulse"></div>
-            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-full animate-pulse"></div>
-            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-5/6 animate-pulse"></div>
-            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-4/6 animate-pulse"></div>
+          <div className="space-y-3 pt-4 opacity-75">
+            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-full"></div>
+            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-full"></div>
+            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-5/6"></div>
+            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-4/6"></div>
           </div>
         </div>
       ) : (
         /* Post not found state */
         <div className="max-w-xl mx-auto my-16 p-8 text-center space-y-4 bg-slate-50 dark:bg-slate-900/50 rounded-2xl border border-slate-200 dark:border-slate-800 animate-fadeIn">
-          <div className="w-12 h-12 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center mx-auto">
+          <div className="w-12 h-12 rounded-2xl bg-[#315BFF]/10 text-[#315BFF] flex items-center justify-center mx-auto">
             <AlertCircle className="w-6 h-6" />
           </div>
           <h3 className="text-lg font-bold font-display text-slate-900 dark:text-white">Article Not Found</h3>
@@ -1570,7 +1570,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
               setSelectedPostId(null);
               setTab('blog', null, null);
             }}
-            className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-all shadow cursor-pointer active:scale-95 inline-flex items-center space-x-2"
+            className="px-5 py-2.5 bg-[#315BFF] hover:bg-[#254EDB] text-white rounded-xl text-xs font-bold transition-all shadow cursor-pointer active:scale-95 inline-flex items-center space-x-2"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Return to All Blog Posts</span>
@@ -1583,7 +1583,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
           {/* Header section with page focus */}
           <div className="text-center max-w-2xl mx-auto space-y-4">
             <h1 className="text-3xl md:text-4xl font-display font-medium text-slate-900 dark:text-white tracking-tight">
-              TonyGists Editorial <span className="text-rose-600">&amp;</span> Tech Hub
+              TonyGists Editorial <span className="text-[#315BFF]">&amp;</span> Tech Hub
             </h1>
             <p className="text-slate-600 dark:text-slate-400 text-sm">
               Original analysis and practical guides across Technology, Artificial Intelligence, Software Development, Cybersecurity, Digital Skills, and Nigerian Tech.
@@ -1601,7 +1601,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                   onClick={() => { setActiveCategory(cat); setActiveTag(null); }}
                   className={`px-3 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all ${
                     activeCategory === cat && !activeTag
-                      ? 'bg-rose-600 text-white shadow'
+                      ? 'bg-[#315BFF] text-white shadow'
                       : isDarkMode 
                         ? 'bg-slate-900 text-slate-300 hover:bg-slate-800' 
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
@@ -1758,7 +1758,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
               {isLoading ? (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   {[1, 2, 3, 4, 5, 6].map((idx) => (
-                    <div key={idx} className="animate-pulse bg-slate-900/10 dark:bg-white/5 border border-slate-800/15 dark:border-white/10 rounded-2xl h-80 p-5 space-y-4 flex flex-col justify-between">
+                    <div key={idx} className="opacity-75 bg-slate-900/10 dark:bg-white/5 border border-slate-800/15 dark:border-white/10 rounded-2xl h-80 p-5 space-y-4 flex flex-col justify-between">
                       <div className="bg-slate-300 dark:bg-slate-800 h-44 rounded-xl w-full" />
                       <div className="space-y-2">
                         <div className="bg-slate-300 dark:bg-slate-800 h-4 rounded w-3/4" />
@@ -1877,14 +1877,14 @@ export const BlogView: React.FC<BlogViewProps> = ({
               {filteredPosts.length > POSTS_PER_PAGE && (
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-6 border-t border-slate-800/20 dark:border-white/10 font-mono text-xs">
                   <div className="text-slate-500 text-[11px]">
-                    Showing <span className="text-rose-500 font-bold">{Math.min(filteredPosts.length, (currentPage - 1) * POSTS_PER_PAGE + 1)}</span>–<span className="text-rose-500 font-bold">{Math.min(filteredPosts.length, currentPage * POSTS_PER_PAGE)}</span> of <span className="font-bold">{filteredPosts.length}</span> articles (Page {currentPage} of {Math.ceil(filteredPosts.length / POSTS_PER_PAGE)})
+                    Showing <span className="text-[#315BFF] dark:text-blue-400 font-bold">{Math.min(filteredPosts.length, (currentPage - 1) * POSTS_PER_PAGE + 1)}</span>–<span className="text-[#315BFF] dark:text-blue-400 font-bold">{Math.min(filteredPosts.length, currentPage * POSTS_PER_PAGE)}</span> of <span className="font-bold">{filteredPosts.length}</span> articles (Page {currentPage} of {Math.ceil(filteredPosts.length / POSTS_PER_PAGE)})
                   </div>
 
                   <div className="flex items-center space-x-1.5">
                     <button
                       onClick={() => { setCurrentPage(1); }}
                       disabled={currentPage === 1}
-                      className="px-2.5 py-1.5 rounded-lg border border-slate-800 disabled:opacity-30 hover:bg-rose-600 hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-800 disabled:opacity-30 hover:bg-[#315BFF] hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
                       title="First Page"
                     >
                       « First
@@ -1893,20 +1893,20 @@ export const BlogView: React.FC<BlogViewProps> = ({
                     <button
                       onClick={() => { setCurrentPage(p => Math.max(1, p - 1)); }}
                       disabled={currentPage === 1}
-                      className="px-3 py-1.5 rounded-lg border border-slate-800 disabled:opacity-30 hover:bg-rose-600 hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-800 disabled:opacity-30 hover:bg-[#315BFF] hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
                     >
                       ‹ Prev
                     </button>
 
                     {/* Active Page Indicator */}
-                    <span className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold text-xs shadow">
+                    <span className="px-3 py-1.5 rounded-lg bg-[#315BFF] text-white font-bold text-xs shadow">
                       {currentPage}
                     </span>
 
                     <button
                       onClick={() => { setCurrentPage(p => Math.min(Math.ceil(filteredPosts.length / POSTS_PER_PAGE), p + 1)); }}
                       disabled={currentPage >= Math.ceil(filteredPosts.length / POSTS_PER_PAGE)}
-                      className="px-3 py-1.5 rounded-lg border border-slate-800 disabled:opacity-30 hover:bg-rose-600 hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-800 disabled:opacity-30 hover:bg-[#315BFF] hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
                     >
                       Next ›
                     </button>
@@ -1914,7 +1914,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                     <button
                       onClick={() => { setCurrentPage(Math.ceil(filteredPosts.length / POSTS_PER_PAGE)); }}
                       disabled={currentPage >= Math.ceil(filteredPosts.length / POSTS_PER_PAGE)}
-                      className="px-2.5 py-1.5 rounded-lg border border-slate-800 disabled:opacity-30 hover:bg-rose-600 hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-800 disabled:opacity-30 hover:bg-[#315BFF] hover:text-white transition-all cursor-pointer disabled:cursor-not-allowed"
                       title="Last Page"
                     >
                       Last »
@@ -1953,7 +1953,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                       onClick={() => { setActiveTag(activeTag === tag ? null : tag); }}
                       className={`px-2.5 py-1 rounded-md text-[10px] font-mono font-semibold transition-all ${
                         activeTag === tag
-                          ? 'bg-rose-600 text-white'
+                          ? 'bg-[#315BFF] text-white'
                           : isDarkMode
                             ? 'bg-slate-900 text-slate-300 hover:bg-slate-800'
                             : 'bg-slate-100 text-slate-600 hover:bg-slate-200 border border-transparent'

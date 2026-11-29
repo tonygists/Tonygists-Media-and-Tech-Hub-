@@ -273,7 +273,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                       onClick={() => setSelectedCategory(category)}
                       className={`w-full flex items-center justify-between text-left text-xs p-2.5 px-3 rounded-xl transition-all cursor-pointer font-medium ${
                         isActive 
-                          ? 'bg-rose-600 text-white font-bold shadow-md' 
+                          ? 'bg-[#315BFF] text-white font-bold shadow-md' 
                           : 'bg-slate-50 dark:bg-slate-950/25 hover:bg-slate-100 dark:hover:bg-slate-950/50 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-100 dark:border-transparent'
                       }`}
                     >
@@ -281,7 +281,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                         <Tag className="w-3.5 h-3.5 opacity-70" />
                         <span className="truncate">{category}</span>
                       </div>
-                      <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full ${isActive ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-800 text-slate-650 dark:text-slate-400'}`}>
+                      <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full ${isActive ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'}`}>
                         {count}
                       </span>
                     </button>
@@ -294,7 +294,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <label className="text-[10px] uppercase font-mono text-slate-500 dark:text-slate-400 font-bold block">Price range (₦)</label>
-                <span className="text-[10px] text-rose-500 font-bold font-mono">
+                <span className="text-[10px] text-[#315BFF] dark:text-blue-400 font-bold font-mono">
                   ₦{minPrice.toLocaleString()} - ₦{maxPrice.toLocaleString()}
                 </span>
               </div>
@@ -308,7 +308,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                   step="5000"
                   value={maxPrice}
                   onChange={(e) => setMaxPrice(parseInt(e.target.value))}
-                  className="w-full accent-rose-500 bg-slate-200 dark:bg-slate-900 cursor-pointer h-1 rounded-lg"
+                  className="w-full accent-[#315BFF] bg-slate-200 dark:bg-slate-900 cursor-pointer h-1 rounded-lg"
                 />
                 <div className="flex justify-between text-[8px] font-mono text-slate-500">
                   <span>₦0</span>
@@ -393,7 +393,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                               setSelectedFeatures(selectedFeatures.filter(f => f !== feat));
                             }
                           }}
-                          className="mt-0.5 rounded text-rose-600 bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-800 focus:ring-rose-500 w-3 h-3 cursor-pointer"
+                          className="mt-0.5 rounded text-[#315BFF] bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-800 focus:ring-[#315BFF] w-3 h-3 cursor-pointer"
                         />
                         <span className="flex-1 truncate" title={feat}>{feat}</span>
                         <span className="font-mono text-[8px] text-slate-500 font-bold">({matchingCount})</span>
@@ -411,9 +411,9 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
         <div className="lg:col-span-3 space-y-6">
           
           {/* Active Filter Indicators / Quick Result Counters */}
-          <div className="flex flex-wrap items-center justify-between gap-4 bg-white dark:bg-slate-900 border border-slate-205 dark:border-slate-800 rounded-2xl p-4 px-6 text-xs text-slate-600 dark:text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 px-6 text-xs text-slate-600 dark:text-slate-400">
             <div>
-              Showing <span className="text-rose-500 font-bold font-mono text-sm">{filteredProducts.length}</span> of <span className="font-mono font-bold">{products.length}</span> premium applications
+              Showing <span className="text-[#315BFF] dark:text-blue-400 font-bold font-mono text-sm">{filteredProducts.length}</span> of <span className="font-mono font-bold">{products.length}</span> premium applications
             </div>
             
             {(searchQuery || selectedCategory !== 'All' || selectedFeatures.length > 0 || minPrice > 0 || maxPrice < 150000) && (
@@ -421,7 +421,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                 <span className="text-[10px] text-slate-500 uppercase font-mono">Filters active:</span>
                 <button
                   onClick={handleResetFilters}
-                  className="bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 hover:bg-rose-505 hover:bg-rose-500 hover:text-white text-[10px] font-bold p-1 px-2.5 rounded-lg transition-all cursor-pointer"
+                  className="bg-[#315BFF]/10 border border-[#315BFF]/20 text-[#315BFF] dark:text-blue-400 hover:bg-[#315BFF] hover:text-white text-[10px] font-bold p-1 px-2.5 rounded-lg transition-all cursor-pointer"
                 >
                   Clear Active Filters
                 </button>
@@ -432,17 +432,17 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           {filteredProducts.length === 0 ? (
             <div className="py-20 text-center rounded-3xl bg-white dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800 space-y-4">
               <div className="w-16 h-16 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-full flex items-center justify-center mx-auto text-slate-500">
-                <Filter className="w-8 h-8 text-rose-500/60" />
+                <Filter className="w-8 h-8 text-[#315BFF]/70" />
               </div>
               <div className="space-y-1">
                 <h3 className="font-display font-bold text-lg text-slate-900 dark:text-white">No Products Found</h3>
-                <p className="text-[11px] text-slate-500 dark:text-slate-450 max-w-sm mx-auto leading-relaxed">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
                   We couldn't find any premium applications matching your keyword search, category bounds, price values, or specific features checklists.
                 </p>
               </div>
               <button
                 onClick={handleResetFilters}
-                className="bg-rose-600 hover:bg-rose-700 text-white font-bold p-2.5 px-6 rounded-xl transition cursor-pointer text-xs uppercase hover:scale-102"
+                className="bg-[#315BFF] hover:bg-[#254EDB] text-white font-bold p-2.5 px-6 rounded-xl transition cursor-pointer text-xs uppercase hover:scale-102"
               >
                 Reset Search Parameters
               </button>
@@ -515,7 +515,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                       </button>
                       <button
                         onClick={() => handleOpenCheckout(product)}
-                        className="bg-rose-600 hover:bg-rose-700 text-white font-bold py-3 rounded-xl transition-all flex items-center justify-center space-x-1.5 cursor-pointer shadow shadow-rose-900/20 active:scale-95"
+                        className="bg-[#315BFF] hover:bg-[#254EDB] text-white font-bold py-3 rounded-xl transition-all flex items-center justify-center space-x-1.5 cursor-pointer shadow shadow-blue-900/20 active:scale-95"
                       >
                         <ShoppingBag className="w-3.5 h-3.5" />
                         <span>Buy Now</span>
@@ -786,9 +786,9 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                   type="button"
                   onClick={handleSimulatePayment}
                   disabled={isProcessingPayment}
-                  className="w-full bg-gradient-to-r from-rose-600 to-blue-600 hover:from-rose-700 hover:to-blue-700 disabled:opacity-50 text-white font-bold py-3 px-4 rounded-xl flex items-center justify-center space-x-2 cursor-pointer shadow-md"
+                  className="w-full bg-gradient-to-r from-[#315BFF] to-[#6C35D9] hover:from-[#254EDB] hover:to-[#5B28C4] disabled:opacity-50 text-white font-bold py-3 px-4 rounded-xl flex items-center justify-center space-x-2 cursor-pointer shadow-md"
                 >
-                  <CreditCard className="w-4 h-4 animate-pulse" />
+                  <CreditCard className="w-4 h-4" />
                   <span>{isProcessingPayment ? 'Connecting Paystack checkout...' : `Complete simulated purchase of ${checkoutProduct.price}`}</span>
                 </button>
 

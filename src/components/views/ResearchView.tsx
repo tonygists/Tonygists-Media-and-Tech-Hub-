@@ -51,13 +51,13 @@ export const ResearchView: React.FC<ResearchViewProps> = ({ isDarkMode }) => {
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
           <div className="space-y-3">
             <div className="flex items-center space-x-2">
-              <span className="w-2 h-2 rounded-full bg-rose-600 animate-ping"></span>
-              <span className="font-mono font-bold text-[10px] text-rose-600 dark:text-rose-450 uppercase tracking-widest bg-rose-500/10 px-2 py-0.5 rounded-full">
+              <span className="w-2 h-2 rounded-full bg-[#EC4899]"></span>
+              <span className="font-mono font-bold text-[10px] text-[#DB2777] dark:text-[#F472B6] uppercase tracking-widest bg-[#EC4899]/10 px-2.5 py-0.5 rounded-lg">
                 Interactive Portal
               </span>
             </div>
-            <h2 className="font-display font-black text-2xl md:text-3xl text-slate-900 dark:text-white tracking-tight leading-tight">
-              Tonygists Research & Assignment Assistance!
+            <h2 className="font-display font-black text-2xl md:text-3xl text-[#10152B] dark:text-white tracking-tight leading-tight">
+              TonyGists Research &amp; Assignment Assistance
             </h2>
             <p className="text-xs md:text-sm text-slate-600 dark:text-slate-400 max-w-2xl font-normal leading-relaxed">
               Your trusted study partner. Acquire scholarly source files, structured templates, Turnitin-compliant write-ups, and step-by-step assistance for academic coursework.
@@ -202,9 +202,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({ isDarkMode }) => {
               <div className="flex items-start space-x-3">
                 <CheckCircle className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
                 <div className="space-y-1">
-                  <h5 className="font-display font-bold text-xs text-slate-900 dark:text-white">Strict Originality Guarantee</h5>
+                  <h5 className="font-display font-bold text-xs text-[#10152B] dark:text-white">Structured Originality &amp; Citation Support</h5>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-normal font-normal">
-                    Every delivered guide is fully drafted from scratch, compliant with modern formatting styles (APA, MLA, Harvard, Chicago), and vetted for zero AI-generated text.
+                    Provides structured topic guidance, original reference drafting support, and formatting assistance aligned with APA, MLA, Harvard, and Chicago standards. Outcomes depend on institutional review.
                   </p>
                 </div>
               </div>

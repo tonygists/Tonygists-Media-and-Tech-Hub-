@@ -130,7 +130,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
       
       {/* Page Header */}
       <div className="text-center max-w-3xl mx-auto space-y-4">
-        <span className="text-rose-500 font-mono text-xs uppercase tracking-widest font-bold">Solutions Portfolio</span>
+        <span className="text-[#315BFF] dark:text-blue-400 font-mono text-xs uppercase tracking-widest font-bold">Solutions Portfolio</span>
         <h1 className="text-3xl md:text-5xl font-display font-bold text-slate-900 dark:text-white tracking-tight">
           Professional Tech Services
         </h1>
@@ -147,23 +147,23 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
             <div 
               id={`service-card-${service.id}`}
               key={service.id} 
-              className={`bg-white dark:bg-slate-900/60 border rounded-3xl p-6 flex flex-col justify-between hover:border-rose-500/30 hover:shadow-xl hover:shadow-rose-950/5 transition-all duration-300 ${
+              className={`bg-white dark:bg-slate-900/60 border rounded-3xl p-6 flex flex-col justify-between hover:border-[#315BFF]/40 hover:shadow-xl hover:shadow-blue-950/5 transition-all duration-300 ${
                 service.id === selectedServiceId 
-                  ? 'border-rose-500 ring-4 ring-rose-500/20 shadow-[0_0_25px_rgba(244,63,94,0.15)] scale-[1.01]' 
+                  ? 'border-[#315BFF] ring-4 ring-[#315BFF]/20 shadow-[0_0_25px_rgba(49,91,255,0.15)] scale-[1.01]' 
                   : 'border-slate-200 dark:border-white/10'
               }`}
             >
               <div className="space-y-5">
                 {/* Visual Header */}
                 <div className="flex items-center space-x-4">
-                  <div className="w-12 h-12 bg-rose-600/10 border border-rose-500/25 rounded-2xl flex items-center justify-center text-rose-500">
+                  <div className="w-12 h-12 bg-[#315BFF]/10 border border-[#315BFF]/25 rounded-2xl flex items-center justify-center text-[#315BFF] dark:text-blue-400">
                     <IconComp className="w-6 h-6" />
                   </div>
                   <div>
-                    <h3 className="font-display font-bold text-lg text-slate-900 dark:text-white group-hover:text-rose-500 leading-snug">
+                    <h3 className="font-display font-bold text-lg text-slate-900 dark:text-white group-hover:text-[#315BFF] leading-snug">
                       {service.title}
                     </h3>
-                    <p className="text-xs font-mono font-bold text-slate-550 dark:text-slate-400">Base Cost: {service.price}</p>
+                    <p className="text-xs font-mono font-bold text-slate-500 dark:text-slate-400">Base Cost: {service.price}</p>
                   </div>
                 </div>
 
@@ -176,7 +176,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                   <p className="text-[10px] font-mono uppercase text-slate-500">Service Deliverables:</p>
                   <ul className="space-y-2">
                     {service.features.map((feat) => (
-                      <li key={feat} className="text-xs text-slate-705 text-slate-700 dark:text-slate-300 flex items-start space-x-2">
+                      <li key={feat} className="text-xs text-slate-700 dark:text-slate-300 flex items-start space-x-2">
                         <CheckCircle className="w-3.5 h-3.5 text-emerald-500 mt-0.5 flex-shrink-0" />
                         <span>{feat}</span>
                       </li>
@@ -190,7 +190,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                 <div className="pt-3 border-t border-slate-100 dark:border-white/5 flex items-center justify-between gap-2 text-xs">
                   <a
                     href="/services/tonygists-money-transfer"
-                    className="font-bold text-rose-600 dark:text-rose-400 hover:underline flex items-center space-x-1"
+                    className="font-bold text-[#315BFF] dark:text-blue-400 hover:underline flex items-center space-x-1"
                   >
                     <span>View Dedicated Fintech Page</span>
                     <ArrowRight className="w-3.5 h-3.5" />
@@ -199,7 +199,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                     href="/services/tonygists-money-transfer"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/30 transition-colors"
+                    className="p-1.5 rounded-lg bg-[#315BFF]/10 hover:bg-[#315BFF]/20 text-[#315BFF] dark:text-blue-400 border border-[#315BFF]/30 transition-colors"
                     title="Open Fintech Page in New Tab"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
@@ -213,12 +213,12 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                   onClick={() => handleOpenDemo(service)}
                   className="bg-slate-100 hover:bg-slate-200 dark:bg-slate-950 dark:hover:bg-slate-900 text-slate-800 dark:text-slate-200 font-bold py-3 rounded-xl transition-all border border-slate-200 dark:border-slate-800 flex items-center justify-center space-x-1 cursor-pointer"
                 >
-                  <Play className="w-3.5 h-3.5 text-rose-500" />
+                  <Play className="w-3.5 h-3.5 text-[#315BFF]" />
                   <span>Preview Demo</span>
                 </button>
                 <button 
                   onClick={() => handleOpenQuote(service)}
-                  className="bg-rose-600 hover:bg-rose-700 text-white font-bold py-3 rounded-xl transition-all flex items-center justify-center space-x-1 cursor-pointer active:scale-95"
+                  className="bg-[#315BFF] hover:bg-[#254EDB] text-white font-bold py-3 rounded-xl transition-all flex items-center justify-center space-x-1 cursor-pointer active:scale-95"
                 >
                   <PhoneCall className="w-3.5 h-3.5" />
                   <span>Get Quote</span>
@@ -231,10 +231,10 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
       </div>
 
       {/* Embedded Quote trigger box */}
-      <section className="bg-gradient-to-r from-blue-900/40 to-rose-900/40 rounded-3xl border border-slate-800 p-8 md:p-12 text-left space-y-6">
+      <section className="bg-gradient-to-r from-[#10152B] via-[#1B2552] to-[#315BFF]/90 rounded-3xl border border-slate-800 p-8 md:p-12 text-left space-y-6 shadow-xl">
         <div className="max-w-2xl">
           <h3 className="font-display font-medium text-xl md:text-2xl text-white">Need a dynamic or highly custom tech solution?</h3>
-          <p className="text-slate-300 text-sm mt-2 leading-relaxed">
+          <p className="text-slate-200 text-sm mt-2 leading-relaxed">
             From regional CBT complexes with local servers to custom report gradebooks with automated card print structures—we configure architectures matched strictly to your scaling targets.
           </p>
           <button 
@@ -247,7 +247,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
               }));
               setIsQuoteOpen(true);
             }}
-            className="mt-6 bg-white text-slate-950 hover:bg-rose-600 hover:text-white font-bold text-sm px-6 py-3 rounded-xl transition-all active:scale-95 flex items-center space-x-2 cursor-pointer"
+            className="mt-6 bg-white text-[#10152B] hover:bg-[#315BFF] hover:text-white font-bold text-sm px-6 py-3 rounded-xl transition-all active:scale-95 flex items-center space-x-2 cursor-pointer"
           >
             <span>Contact Tech Integrators</span>
             <ChevronRight className="w-4 h-4" />
@@ -268,14 +268,14 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
             </button>
 
             <div className="space-y-4 mb-6">
-              <div className="inline-flex items-center space-x-1 border border-rose-500/30 bg-rose-500/10 text-rose-500 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full uppercase">
+              <div className="inline-flex items-center space-x-1 border border-[#315BFF]/30 bg-[#315BFF]/10 text-blue-400 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full uppercase">
                 Secure Invoice Ticket
               </div>
               <h3 className="font-display font-bold text-xl text-white">
                 Request Service Quotation
               </h3>
               {selectedService && (
-                <p className="text-xs text-rose-500 font-mono">Service Selection: {selectedService.title}</p>
+                <p className="text-xs text-blue-400 font-mono">Service Selection: {selectedService.title}</p>
               )}
             </div>
 
@@ -361,7 +361,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                 <button 
                   type="submit" 
                   disabled={isSubmitting}
-                  className="w-full bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold py-3 rounded-lg flex items-center justify-center space-x-1.5 active:scale-95 transition-all cursor-pointer"
+                  className="w-full bg-[#315BFF] hover:bg-[#254EDB] disabled:opacity-50 text-white text-xs font-bold py-3 rounded-lg flex items-center justify-center space-x-1.5 active:scale-95 transition-all cursor-pointer"
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>{isSubmitting ? 'Submitting request...' : 'Submit Inquiry Ticket'}</span>
@@ -412,7 +412,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
               </button>
 
               <div className="space-y-4 text-xs font-semibold mb-6">
-                <span className="text-rose-500 font-mono tracking-widest text-[9px] uppercase border border-rose-500/20 bg-rose-500/10 px-2 py-0.5 rounded-full">Interactive Service Preview</span>
+                <span className="text-blue-400 font-mono tracking-widest text-[9px] uppercase border border-[#315BFF]/25 bg-[#315BFF]/10 px-2 py-0.5 rounded-full">Interactive Service Preview</span>
                 <h3 className="font-display font-bold text-xl text-white leading-tight">
                   {demoService.title} &mdash; Portfolio Gallery
                 </h3>
@@ -464,12 +464,12 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                         setDemoScreenshotIndex(idx);
                       }}
                       className={`w-16 h-12 rounded-lg overflow-hidden border transition-all flex-shrink-0 relative ${
-                        demoScreenshotIndex === idx ? 'border-rose-500 scale-95' : 'border-slate-800 hover:border-slate-700'
+                        demoScreenshotIndex === idx ? 'border-[#315BFF] scale-95' : 'border-slate-800 hover:border-slate-700'
                       }`}
                     >
                       {item.type === 'video' ? (
                         <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900 text-slate-300">
-                          <Play className="w-4 h-4 text-rose-500" />
+                          <Play className="w-4 h-4 text-[#315BFF]" />
                           <span className="text-[7px] font-mono mt-0.5 uppercase tracking-widest text-slate-400">VID</span>
                         </div>
                       ) : (

@@ -181,8 +181,7 @@ export const DynamicPageView: React.FC<DynamicPageViewProps> = ({ page, isDarkMo
           }`}>
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 border-b border-slate-800/40 pb-3 px-2">
               <div className="flex items-center space-x-2">
-                <span className="w-2.5 h-2.5 rounded-full bg-blue-500 animate-pulse"></span>
-                <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400 uppercase">
+                <span className="font-mono text-xs font-bold text-[#315BFF] dark:text-blue-400 uppercase">
                   Embedded Live Preview
                 </span>
               </div>

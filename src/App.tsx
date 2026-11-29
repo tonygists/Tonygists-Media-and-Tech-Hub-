@@ -55,12 +55,18 @@ const MyAdvertBookingsView = lazyWithRetry(() => import('./components/views/MyAd
 const InfoHubView = lazyWithRetry(() => import('./components/views/InfoHubView'), 'InfoHubView');
 const TonyGistsMailView = lazyWithRetry(() => import('./components/views/TonyGistsMailView'), 'TonyGistsMailView');
 const DonationsPaymentView = lazyWithRetry(() => import('./components/views/DonationsPaymentView'), 'DonationsPaymentView');
-const FaqFormsView = lazyWithRetry(() => import('./components/forms/FaqFormsView'), 'FaqFormsView');
 const DynamicPageView = lazyWithRetry(() => import('./components/views/DynamicPageView'), 'DynamicPageView');
 const CommunityGuidelinesView = lazyWithRetry(() => import('./components/views/CommunityGuidelinesView'), 'CommunityGuidelinesView');
 const TonyGistsMoneyTransferView = lazyWithRetry(() => import('./components/views/TonyGistsMoneyTransferView'), 'TonyGistsMoneyTransferView');
 const CopyrightVerificationView = lazyWithRetry(() => import('./components/views/CopyrightVerificationView'), 'CopyrightVerificationView');
 const AuthorProfileView = lazyWithRetry(() => import('./components/views/AuthorProfileView'), 'AuthorProfileView');
+const CommunicationView = lazyWithRetry(() => import('./components/views/ecosystem/CommunicationView'), 'CommunicationView');
+const ProductivityView = lazyWithRetry(() => import('./components/views/ecosystem/ProductivityView'), 'ProductivityView');
+const BusinessSolutionsView = lazyWithRetry(() => import('./components/views/ecosystem/BusinessSolutionsView'), 'BusinessSolutionsView');
+const EducationView = lazyWithRetry(() => import('./components/views/ecosystem/EducationView'), 'EducationView');
+const CreativeTechView = lazyWithRetry(() => import('./components/views/ecosystem/CreativeTechView'), 'CreativeTechView');
+const AppStoreView = lazyWithRetry(() => import('./components/views/ecosystem/AppStoreView'), 'AppStoreView');
+const SupportView = lazyWithRetry(() => import('./components/views/ecosystem/SupportView'), 'SupportView');
 const LoginModal = lazyWithRetry(() => import('./components/LoginModal'), 'LoginModal');
 
 export default function App() {
@@ -166,6 +172,13 @@ export default function App() {
       case 'portfolio': return 'portfolio';
       case 'about': return 'about';
       case 'faq': return 'faq';
+      case 'support': return 'support';
+      case 'communication': return 'communication';
+      case 'productivity': return 'productivity';
+      case 'business': case 'business-solutions': case 'solutions': return 'business';
+      case 'education': return 'education';
+      case 'creative-tech': return 'creative-tech';
+      case 'app-store': return 'app-store';
       case 'contact': return 'contact';
       case 'community-guidelines': case 'guidelines': return 'community-guidelines';
       case 'info-hub': case 'privacy': case 'terms': case 'disclaimer': case 'cookies': return 'info-hub';
@@ -314,6 +327,20 @@ export default function App() {
       }
     } else if (path === '/about' || path === '/about-us') {
       resolvedTab = 'about';
+    } else if (path === '/communication') {
+      resolvedTab = 'communication';
+    } else if (path === '/productivity') {
+      resolvedTab = 'productivity';
+    } else if (path === '/business' || path === '/business-solutions' || path === '/solutions') {
+      resolvedTab = 'business';
+    } else if (path === '/education') {
+      resolvedTab = 'education';
+    } else if (path === '/creative-tech' || path === '/creative') {
+      resolvedTab = 'creative-tech';
+    } else if (path === '/app-store' || path === '/apps') {
+      resolvedTab = 'app-store';
+    } else if (path === '/support' || path === '/help' || path === '/help-support') {
+      resolvedTab = 'support';
     } else if (path === '/faq' || path === '/frequently-asked-questions' || path === '/help-faq') {
       resolvedTab = 'faq';
     } else if (path === '/contact' || path === '/contact-us') {
@@ -350,9 +377,6 @@ export default function App() {
     } else if (path === '/accessibility' || path === '/accessibility-statement') {
       resolvedTab = 'info-hub';
       resolvedItemId = 'accessibility';
-    } else if (path === '/support') {
-      resolvedTab = 'info-hub';
-      resolvedItemId = 'support';
     } else if (path === '/sitemap') {
       resolvedTab = 'info-hub';
       resolvedItemId = 'sitemap';
@@ -403,47 +427,62 @@ export default function App() {
   }, []);
 
   const handleNavigate = (newTab: string, itemId?: string | null, postId?: string | null) => {
-    setTab(newTab);
+    const normalizedTab = (newTab === 'business-solutions' || newTab === 'solutions') ? 'business' : newTab;
+    setTab(normalizedTab);
     setSelectedPostId(postId || null);
     setSelectedItemId(itemId || null);
     
     // Generate beautiful pretty URLs
     let newPath = '/';
-    if (newTab === 'author') {
+    if (normalizedTab === 'author') {
       newPath = itemId ? `/author/${itemId}` : '/author/tony-odijie';
-    } else if (newTab === 'about') {
+    } else if (normalizedTab === 'about') {
       newPath = '/about';
-    } else if (newTab === 'contact') {
+    } else if (normalizedTab === 'contact') {
       newPath = '/contact';
-    } else if (newTab === 'blog') {
+    } else if (normalizedTab === 'blog') {
       newPath = postId ? `/blog/${postId}` : '/blog';
-    } else if (newTab === 'services') {
+    } else if (normalizedTab === 'services') {
       newPath = itemId ? `/services/${itemId}` : '/services';
-    } else if (newTab === 'products') {
+    } else if (normalizedTab === 'products') {
       newPath = itemId ? `/products/${itemId}` : '/products';
-    } else if (newTab === 'portfolio') {
+    } else if (normalizedTab === 'portfolio') {
       newPath = '/portfolio';
-    } else if (newTab === 'certifications') {
+    } else if (normalizedTab === 'certifications') {
       newPath = '/certifications';
-    } else if (newTab === 'donations-payment' || newTab === 'donations' || newTab === 'donate') {
+    } else if (normalizedTab === 'donations-payment' || normalizedTab === 'donations' || normalizedTab === 'donate') {
       newPath = '/donations-payment';
-    } else if (newTab === 'gallery-pictures') {
+    } else if (normalizedTab === 'gallery-pictures') {
       newPath = itemId ? `/gallery-pictures/${itemId}` : '/gallery-pictures';
-    } else if (newTab === 'rss-feed') {
+    } else if (normalizedTab === 'rss-feed') {
       newPath = '/rss';
-    } else if (newTab === 'downloads') {
+    } else if (normalizedTab === 'downloads') {
       newPath = itemId ? `/downloads/${itemId}` : '/downloads';
-    } else if (newTab === 'research') {
+    } else if (normalizedTab === 'research') {
       newPath = '/research';
-    } else if (newTab === 'smart-test-hub') {
+    } else if (normalizedTab === 'smart-test-hub') {
       newPath = '/smart-test-hub';
-    } else if (newTab === 'community-guidelines') {
+    } else if (normalizedTab === 'communication') {
+      newPath = '/communication';
+    } else if (normalizedTab === 'productivity') {
+      newPath = '/productivity';
+    } else if (normalizedTab === 'business') {
+      newPath = '/business';
+    } else if (normalizedTab === 'education') {
+      newPath = '/education';
+    } else if (normalizedTab === 'creative-tech') {
+      newPath = '/creative-tech';
+    } else if (normalizedTab === 'app-store') {
+      newPath = '/app-store';
+    } else if (normalizedTab === 'support') {
+      newPath = '/support';
+    } else if (normalizedTab === 'community-guidelines') {
       newPath = '/community-guidelines';
-    } else if (newTab === 'tonygists-money-transfer') {
+    } else if (normalizedTab === 'tonygists-money-transfer') {
       newPath = '/services/tonygists-money-transfer';
-    } else if (newTab === 'dashboard') {
+    } else if (normalizedTab === 'dashboard') {
       newPath = '/dashboard';
-    } else if (newTab === 'info-hub') {
+    } else if (normalizedTab === 'info-hub') {
       newPath = itemId ? `/${itemId}` : '/privacy';
       if (itemId === 'cookies') newPath = '/cookie-policy';
       if (itemId === 'editorial') newPath = '/editorial-policy';
@@ -451,11 +490,14 @@ export default function App() {
       if (itemId === 'corrections') newPath = '/corrections';
       if (itemId === 'fact-checking') newPath = '/fact-checking';
       if (itemId === 'accessibility') newPath = '/accessibility';
-    } else if (newTab !== 'home') {
-      newPath = `/${newTab}`;
+    } else if (normalizedTab !== 'home') {
+      newPath = `/${normalizedTab}`;
     }
     
     window.history.pushState(null, '', newPath);
+    if (normalizedTab !== tab && typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
   };
 
   // Sync Class-list changes to root HTML elements for complete Tailwind retro-fitting
@@ -686,6 +728,41 @@ export default function App() {
         pageTitle = "Fintech & Payment Integration Solutions | TonyGists";
         pageDesc = "Payment workflow and institutional billing integration services from TonyGists Media & Tech Hub.";
         pageUrl = `${canonicalOrigin}/services/tonygists-money-transfer`;
+      } else if (tab === 'communication') {
+        pageTitle = "Communication Platforms | TonyGists Talkio & Mail";
+        pageDesc = "Connect teams, classrooms, and communities with TonyGists Talkio video meetings, TonyGists Mail, and browser video calling.";
+        pageUrl = `${canonicalOrigin}/communication`;
+      } else if (tab === 'productivity') {
+        pageTitle = "Productivity Tools | TonyGists Keep Digital Notes";
+        pageDesc = "Organize ideas, pinned notes, task checklists, and digital reminders cleanly across your devices with TonyGists Keep.";
+        pageUrl = `${canonicalOrigin}/productivity`;
+      } else if (tab === 'business') {
+        pageTitle = "Business Solutions & Admin Portal | TonyGists";
+        pageDesc = "Smarter workforce management, employee onboarding, attendance, payroll coordination, and enterprise systems via TonyGists Admin Portal.";
+        pageUrl = `${canonicalOrigin}/business`;
+      } else if (tab === 'education') {
+        pageTitle = "Education Platforms | Smart Test Hub & Research";
+        pageDesc = "Interactive Computer-Based Test (CBT) exam preparation, progress review, and structured research support tools on TonyGists.";
+        pageUrl = `${canonicalOrigin}/education`;
+      } else if (tab === 'creative-tech') {
+        pageTitle = "Creative & Tech Solutions | Copyright & Portfolio";
+        pageDesc = "Explore independent copyright documentation and verification alongside Tony Odijie's software development portfolio.";
+        pageUrl = `${canonicalOrigin}/creative-tech`;
+      } else if (tab === 'app-store') {
+        pageTitle = "TonyGists App Store | Digital Products & Downloads";
+        pageDesc = "Discover and download mobile applications, software tools, and desktop utilities built across the TonyGists ecosystem.";
+        pageUrl = `${canonicalOrigin}/app-store`;
+      } else if (tab === 'support' || tab === 'faq') {
+        pageTitle = "Help & Support Center | TonyGists Media & Tech Hub";
+        pageDesc = "Search frequently asked questions across TonyGists communication tools, apps, education systems, business portals, and access.";
+        pageUrl = `${canonicalOrigin}/${tab === 'faq' ? 'faq' : 'support'}`;
+        schemaMarkup = {
+          "@context": "https://schema.org",
+          "@type": "WebPage",
+          "name": pageTitle,
+          "url": pageUrl,
+          "description": pageDesc
+        };
       }
 
       if (!schemaMarkup) {
@@ -966,7 +1043,7 @@ export default function App() {
 
       {/* Main viewport Container with fade routing */}
       <main className="flex-1 w-full relative">
-        <div className="mx-auto">
+        <div key={tab} className="mx-auto tg-page-transition">
           
           {tab === 'home' && (
             <ErrorBoundary inline onReset={() => handleNavigate('home')}>
@@ -1101,7 +1178,7 @@ export default function App() {
                 <p className="text-sm text-slate-500">The donations and payment portal is currently undergoing scheduled updates. Please check back shortly.</p>
                 <button 
                   onClick={() => handleNavigate('home')} 
-                  className="px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs"
+                  className="px-6 py-2.5 rounded-xl bg-[#315BFF] hover:bg-[#254EDB] text-white font-bold text-xs cursor-pointer"
                 >
                   Return Home
                 </button>
@@ -1126,8 +1203,32 @@ export default function App() {
             </ErrorBoundary>
           )}
 
-          {tab === 'faq' && renderViewWithPublishCheck('faq', (
-            <FaqFormsView />
+          {tab === 'communication' && renderViewWithPublishCheck('communication', (
+            <CommunicationView setTab={handleNavigate} />
+          ))}
+
+          {tab === 'productivity' && renderViewWithPublishCheck('productivity', (
+            <ProductivityView setTab={handleNavigate} />
+          ))}
+
+          {tab === 'business' && renderViewWithPublishCheck('business', (
+            <BusinessSolutionsView setTab={handleNavigate} />
+          ))}
+
+          {tab === 'education' && renderViewWithPublishCheck('education', (
+            <EducationView setTab={handleNavigate} />
+          ))}
+
+          {tab === 'creative-tech' && renderViewWithPublishCheck('creative-tech', (
+            <CreativeTechView setTab={handleNavigate} />
+          ))}
+
+          {tab === 'app-store' && renderViewWithPublishCheck('app-store', (
+            <AppStoreView setTab={handleNavigate} />
+          ))}
+
+          {(tab === 'support' || tab === 'faq') && renderViewWithPublishCheck(tab, (
+            <SupportView setTab={handleNavigate} />
           ))}
 
           {tab === 'info-hub' && renderViewWithPublishCheck('info-hub', (
@@ -1173,7 +1274,7 @@ export default function App() {
               </p>
               <button
                 onClick={() => handleNavigate('home')}
-                className="px-6 py-2.5 bg-rose-600 hover:bg-rose-500 text-white font-semibold rounded-xl transition-colors cursor-pointer"
+                className="px-6 py-2.5 bg-[#315BFF] hover:bg-[#254EDB] text-white font-semibold rounded-xl transition-colors cursor-pointer"
               >
                 Return to Homepage
               </button>
@@ -1183,7 +1284,7 @@ export default function App() {
           {/* Dynamic Custom Pages Handler */}
           {(() => {
             const customPage = sitePages.find(p => p.pageId === tab || p.slug.replace(/^\/+|\/+$/g, '') === tab.replace(/^\/+|\/+$/g, ''));
-            if (customPage && !['home', 'blog', 'services', 'products', 'portfolio', 'about', 'contact', 'certifications', 'gallery-pictures', 'rss-feed', 'downloads', 'research', 'smart-test-hub', 'advert-booking', 'my-advert-bookings', 'tonygists-mail', 'donations-payment', 'dashboard', 'faq', 'info-hub', 'forms', 'not-found', 'community-guidelines', 'tonygists-money-transfer'].includes(tab)) {
+            if (customPage && !['home', 'blog', 'services', 'products', 'portfolio', 'about', 'contact', 'author', 'certifications', 'gallery-pictures', 'rss-feed', 'downloads', 'research', 'smart-test-hub', 'advert-booking', 'my-advert-bookings', 'tonygists-mail', 'donations-payment', 'dashboard', 'faq', 'support', 'communication', 'productivity', 'business', 'education', 'creative-tech', 'app-store', 'info-hub', 'forms', 'not-found', 'community-guidelines', 'tonygists-money-transfer', 'copyright-verify'].includes(tab)) {
               return renderViewWithPublishCheck(customPage.pageId, (
                 <DynamicPageView page={customPage} isDarkMode={isDarkMode} isAdmin={isAdmin} />
               ));
