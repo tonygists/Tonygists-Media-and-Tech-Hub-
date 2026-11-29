@@ -31,6 +31,8 @@ import {
   computeBatchDistributionPlan,
   computeNewsletterAnalyticsSummary,
 } from '../../src/lib/newsletterScheduling';
+import { handlePaystackWebRoutes } from '../../src/lib/paystackWebRouter';
+import { sanitizeOrderForClient } from '../../src/lib/paystackHelpers';
 
 const PAGES_ADMIN_EMAILS = new Set([
   'tonygists@gmail.com',
@@ -102,6 +104,9 @@ interface Env {
   CLOUDFLARES3_API_TOKEN?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
   CLOUDFLARE_D1_DATABASE_ID?: string;
+  PAYSTACK_SECRET_KEY?: string;
+  PAYSTACK_PUBLIC_KEY?: string;
+  VITE_PAYSTACK_PUBLIC_KEY?: string;
 }
 
 const PAGES_D1_ACCOUNT_ID = '819aea26e95319aae7d7a5599015350e';
@@ -3621,7 +3626,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     'posts', 'services', 'products', 'portfolio', 'ads', 'advertisements', 'certifications',
     'downloads', 'info_pages', 'payment_methods', 'apps', 'about_members', 'testimonials',
     'contact_hubs', 'copyright_records', 'pageAuditLogs', 'payment_audit_logs',
-    'community_guidelines', 'ai_training_faq', 'blog_categories', 'comment_moderation_rules'
+    'community_guidelines', 'ai_training_faq', 'blog_categories', 'comment_moderation_rules', 'orders'
   ]);
   const dataCollectionSegment = path.startsWith('/api/data/')
     ? (path.replace('/api/data/', '').split('/').filter(Boolean)[0] || '')
@@ -8421,6 +8426,38 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
   }
 
   // --------------------------------------------------------------------------
+  // 2.5 PAYSTACK PAYMENT API ROUTES (/api/paystack/*)
+  // --------------------------------------------------------------------------
+  if (path.startsWith('/api/paystack/')) {
+    const paystackResponse = await handlePaystackWebRoutes({
+      request,
+      path,
+      method,
+      env,
+      corsHeaders,
+      getAuth: () => getAuthorizedPagesAdmin(request, env),
+      ensureTables: async () => {
+        if (env.DB && env.DB.prepare) {
+          await ensureD1Tables(env.DB);
+        }
+      },
+      getCollectionDocs: async (collection: string) => {
+        if (!env.DB || !env.DB.prepare) return [];
+        return getAllD1CollectionDocs(env.DB, collection);
+      },
+      saveDocument: async (collection: string, id: string, doc: any) => {
+        if (!env.DB || !env.DB.prepare) return;
+        await env.DB.prepare(`
+          INSERT INTO documents (collection, id, data, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+        `).bind(collection, id, JSON.stringify(doc), new Date().toISOString()).run();
+      },
+    });
+    if (paystackResponse) return paystackResponse;
+  }
+
+  // --------------------------------------------------------------------------
   // 3. GENERIC /api/data/* ENDPOINTS
   // --------------------------------------------------------------------------
   if (path.startsWith('/api/data/')) {
@@ -8434,11 +8471,31 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       : 'private, no-cache, no-store, must-revalidate';
 
     if (method === 'GET') {
+      const ordersAuth = collectionName === 'orders' ? await getAuthorizedPagesAdmin(request, env) : null;
+      if (collectionName === 'orders' && ordersAuth && !ordersAuth.isAdmin && !ordersAuth.uid) {
+        return new Response(JSON.stringify({ error: 'Authentication required to access orders.' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+        });
+      }
+
       if (docId) {
         if (env.DB && env.DB.prepare) {
           try {
             const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind(collectionName, docId).first();
             if (row && row.data) {
+              if (collectionName === 'orders' && ordersAuth && !ordersAuth.isAdmin) {
+                const parsed = JSON.parse(row.data);
+                if (!ordersAuth.uid || parsed?.userId !== ordersAuth.uid) {
+                  return new Response(JSON.stringify({ error: 'Forbidden' }), {
+                    status: 403,
+                    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+                  });
+                }
+                return new Response(JSON.stringify(sanitizeOrderForClient(parsed)), {
+                  headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
+                });
+              }
               return new Response(row.data, {
                 headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
               });
@@ -8493,6 +8550,12 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           items = collectionName === 'subscribers'
             ? await getAllD1SubscribersUnified(env.DB)
             : await getAllD1CollectionDocs(env.DB, collectionName);
+        }
+
+        if (collectionName === 'orders' && ordersAuth && !ordersAuth.isAdmin) {
+          items = items
+            .filter((item: any) => item && ordersAuth.uid && item.userId === ordersAuth.uid)
+            .map((item: any) => sanitizeOrderForClient(item));
         }
 
         if (collectionName === 'subscribers') {

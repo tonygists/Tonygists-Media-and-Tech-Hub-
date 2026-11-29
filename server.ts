@@ -49,6 +49,20 @@ import {
   PRIORITY_EDITORIAL_CATEGORIES,
 } from './src/lib/blogAutomation';
 import { authorizeAdminRequestWeb, AdminAuthorizationResult } from './src/lib/firebaseTokenVerifier';
+import { DEFAULT_TECH_PRODUCTS } from './src/lib/defaultProducts';
+import {
+  getPaystackSecrets,
+  isValidEmailAddress,
+  parseNairaPrice,
+  resolveAuthoritativeProduct,
+  generatePaystackReference,
+  generateOrderId,
+  resolveSafePaystackCallbackUrl,
+  buildPendingPaystackOrder,
+  applyVerifiedPaystackPayment,
+  sanitizeOrderForClient,
+  verifyPaystackWebhookSignatureWeb,
+} from './src/lib/paystackHelpers';
 
 // Load environment variables
 dotenv.config();
@@ -303,19 +317,17 @@ function setNoCacheHeaders(res: express.Response): void {
 }
 
 async function isCollectionAuthorized(req: express.Request, collection: string, docId: string | undefined, isWrite: boolean): Promise<boolean> {
-  const { isAdmin } = await getExpressAdminCheck(req);
-  if (isAdmin) return true;
+  const authResult = await getExpressAdminCheck(req);
+  if (authResult.isAdmin) return true;
 
   if (collection === 'users' && docId) {
-    const reqUserId = req.headers['x-user-id'] || req.body?.userId || req.query?.userId || '';
-    if (reqUserId && String(reqUserId) === String(docId)) {
+    if (authResult.uid && String(authResult.uid) === String(docId)) {
       return true;
     }
   }
 
   if (collection === 'orders' && !isWrite) {
-    const reqUserId = req.headers['x-user-id'] || req.body?.userId || req.query?.userId || '';
-    if (reqUserId) {
+    if (authResult.uid) {
       return true;
     }
   }
@@ -352,11 +364,12 @@ app.get('/api/data/:collection', async (req, res) => {
     list = readLocalCollection(collection);
   }
 
-  const reqUserId = req.headers['x-user-id'] || req.body?.userId || req.query?.userId || '';
-  const { isAdmin } = await getExpressAdminCheck(req);
+  const authResult = await getExpressAdminCheck(req);
 
-  if (collection === 'orders' && !isAdmin && reqUserId) {
-    list = list.filter((item: any) => item.userId === reqUserId);
+  if (collection === 'orders' && !authResult.isAdmin) {
+    list = list
+      .filter((item: any) => item && authResult.uid && item.userId === authResult.uid)
+      .map((item: any) => sanitizeOrderForClient(item));
   }
 
   res.json(list);
@@ -383,6 +396,15 @@ app.get('/api/data/:collection/:id', async (req, res) => {
   const item = list.find((d: any) => d.id === id || (collection === 'subscribers' && d.email?.toLowerCase() === id.toLowerCase()));
   if (!item) {
     return res.status(404).json({ error: 'Document not found.' });
+  }
+  if (collection === 'orders') {
+    const authResult = await getExpressAdminCheck(req);
+    if (!authResult.isAdmin) {
+      if (!authResult.uid || item.userId !== authResult.uid) {
+        return res.status(403).json({ error: 'Unauthorized access to this order.' });
+      }
+      return res.json(sanitizeOrderForClient(item));
+    }
   }
   res.json(item);
 });
@@ -9862,47 +9884,183 @@ app.delete('/api/gallery/images/:id', async (req, res) => {
 });
 
 // ==================== PAYSTACK LIVE API ROUTES ====================
-app.get('/api/paystack/config', (req, res) => {
-  const secretKey = process.env.PAYSTACK_SECRET_KEY || '';
-  const publicKey = process.env.PAYSTACK_PUBLIC_KEY || process.env.VITE_PAYSTACK_PUBLIC_KEY || '';
+app.get('/api/paystack/config', (_req, res) => {
+  setNoCacheHeaders(res);
+  const secrets = getPaystackSecrets(process.env);
   return res.json({
-    hasSecretKey: secretKey.trim().length > 0,
-    publicKey: publicKey.trim()
+    configured: secrets.configured,
+    hasSecretKey: secrets.hasSecretKey,
+    hasPublicKey: secrets.hasPublicKey,
+    publicKey: secrets.publicKey,
+    missingSecrets: secrets.missingSecrets,
   });
 });
 
-app.post('/api/paystack/initialize', async (req, res) => {
+app.get('/api/paystack/orders', async (req, res) => {
+  setNoCacheHeaders(res);
   try {
-    const { email, amount, reference, callbackUrl, metadata } = req.body;
-    const secretKey = process.env.PAYSTACK_SECRET_KEY || '';
+    const authResult = await getExpressAdminCheck(req);
+    if (!authResult.uid) {
+      return res.status(401).json({ status: false, message: 'Sign in with your Google account to view your purchased applications.' });
+    }
+    const allOrders = readLocalCollection('orders');
+    const userOrders = allOrders
+      .filter((o: any) => o && (o.userId === authResult.uid || (authResult.actor && String(o.userEmail || '').toLowerCase() === authResult.actor.toLowerCase())))
+      .map((o: any) => sanitizeOrderForClient(o))
+      .sort((a: any, b: any) => String(b.purchasedAt || '').localeCompare(String(a.purchasedAt || '')));
+    return res.json({ status: true, orders: userOrders });
+  } catch (err: any) {
+    return res.status(500).json({ status: false, message: err?.message || 'Failed to load purchases.' });
+  }
+});
 
-    if (!email || !amount) {
-      return res.status(400).json({ status: false, message: 'Email and amount are required fields.' });
+app.post('/api/paystack/initialize', async (req, res) => {
+  setNoCacheHeaders(res);
+  try {
+    const { productId, email, amount, reference, callbackUrl, metadata } = req.body || {};
+    const secrets = getPaystackSecrets(process.env);
+    const requestOrigin = `${req.protocol}://${req.get('host')}`;
+
+    // Mode A: Application Directory Product Purchase (server-authoritative pricing & order record)
+    if (productId) {
+      const authResult = await getExpressAdminCheck(req);
+      if (!authResult.uid) {
+        return res.status(401).json({
+          status: false,
+          code: 'AUTH_REQUIRED',
+          message: 'Please sign in with your Google account before purchasing an application.'
+        });
+      }
+
+      const storedProducts = readLocalCollection('products');
+      const product = resolveAuthoritativeProduct(String(productId), storedProducts, DEFAULT_TECH_PRODUCTS);
+      if (!product) {
+        return res.status(404).json({ status: false, message: 'Selected application was not found.' });
+      }
+
+      const amountNaira = parseNairaPrice(product);
+      if (!amountNaira || amountNaira <= 0) {
+        return res.status(400).json({ status: false, message: 'Application price is invalid for online checkout.' });
+      }
+
+      const buyerEmail = String(authResult.actor || email || '').trim().toLowerCase();
+      if (!isValidEmailAddress(buyerEmail)) {
+        return res.status(400).json({ status: false, message: 'A valid customer email address is required for Paystack checkout.' });
+      }
+
+      if (!secrets.hasSecretKey) {
+        return res.status(200).json({
+          status: false,
+          isConfigMissing: true,
+          missingSecrets: secrets.missingSecrets,
+          message: `Paystack secrets are not configured yet (${secrets.missingSecrets.join(', ')}). Add them in Google AI Studio Secrets to activate live payments.`
+        });
+      }
+
+      const amountInKobo = Math.round(amountNaira * 100);
+      const orderId = generateOrderId();
+      const finalReference = generatePaystackReference('TGT_APP');
+      const safeCallbackUrl = resolveSafePaystackCallbackUrl(callbackUrl, requestOrigin, finalReference);
+
+      const paystackResponse = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${secrets.secretKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          email: buyerEmail,
+          amount: amountInKobo,
+          currency: 'NGN',
+          reference: finalReference,
+          callback_url: safeCallbackUrl,
+          metadata: {
+            purchaseType: 'application_directory',
+            orderId,
+            productId: product.id,
+            productTitle: product.title,
+            userId: authResult.uid,
+            userEmail: buyerEmail,
+            custom_fields: [
+              { display_name: 'Application', variable_name: 'application_title', value: product.title },
+              { display_name: 'Order ID', variable_name: 'order_id', value: orderId }
+            ]
+          }
+        })
+      });
+
+      const data: any = await paystackResponse.json().catch(() => ({}));
+      if (!paystackResponse.ok || !data?.status || !data?.data?.authorization_url) {
+        return res.status(paystackResponse.ok ? 400 : paystackResponse.status).json({
+          status: false,
+          message: data?.message || 'Paystack rejected the transaction initialization request.'
+        });
+      }
+
+      const pendingOrder = buildPendingPaystackOrder({
+        orderId,
+        reference: data.data.reference || finalReference,
+        userId: authResult.uid,
+        userEmail: buyerEmail,
+        product,
+        amountNaira,
+        amountKobo: amountInKobo
+      });
+
+      const ordersList = readLocalCollection('orders');
+      ordersList.push(pendingOrder);
+      writeLocalCollection('orders', ordersList);
+      await d1Database.saveDocument('orders', pendingOrder.id, pendingOrder);
+
+      return res.json({
+        status: true,
+        data: data.data,
+        orderId: pendingOrder.id,
+        reference: pendingOrder.paymentReference,
+        amountNaira,
+        publicKey: secrets.publicKey,
+        missingPublicKey: !secrets.hasPublicKey,
+        product: {
+          id: product.id,
+          title: product.title,
+          price: product.price
+        }
+      });
     }
 
-    if (!secretKey.trim()) {
+    // Mode B: Generic / Advert Booking Paystack initialization
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const numericAmount = Number(amount);
+    if (!isValidEmailAddress(cleanEmail) || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ status: false, message: 'Valid email and positive amount are required fields.' });
+    }
+
+    if (!secrets.hasSecretKey) {
       return res.status(200).json({
         status: false,
         isConfigMissing: true,
+        missingSecrets: secrets.missingSecrets,
         message: 'PAYSTACK_SECRET_KEY is not defined in AI Studio environment secrets yet. Please add PAYSTACK_SECRET_KEY in AI Studio secrets to activate live Paystack payments.'
       });
     }
 
-    // Convert Naira amount to Kobo (Paystack requires amount in lowest currency unit, kobo)
-    const amountInKobo = Math.round(Number(amount) * 100);
+    const amountInKobo = Math.round(numericAmount * 100);
+    const finalReference = (typeof reference === 'string' && reference.trim()) ? reference.trim() : generatePaystackReference('TGT_ADV');
+    const safeCallbackUrl = resolveSafePaystackCallbackUrl(callbackUrl, requestOrigin, finalReference);
 
     const paystackResponse = await fetch('https://api.paystack.co/transaction/initialize', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${secretKey.trim()}`,
+        'Authorization': `Bearer ${secrets.secretKey}`,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        email: email.trim(),
+        email: cleanEmail,
         amount: amountInKobo,
-        reference: reference || `TGT_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-        callback_url: callbackUrl || `${req.protocol}://${req.get('host')}/payment-complete`,
-        metadata: metadata || {}
+        currency: 'NGN',
+        reference: finalReference,
+        callback_url: safeCallbackUrl,
+        metadata: (metadata && typeof metadata === 'object') ? metadata : {}
       })
     });
 
@@ -9917,31 +10075,141 @@ app.post('/api/paystack/initialize', async (req, res) => {
   }
 });
 
-app.get('/api/paystack/verify/:reference', async (req, res) => {
+async function handleExpressPaystackVerify(req: express.Request, res: express.Response) {
+  setNoCacheHeaders(res);
   try {
-    const { reference } = req.params;
-    const secretKey = process.env.PAYSTACK_SECRET_KEY || '';
+    const rawRef = req.params?.reference || req.body?.reference || req.query?.reference || '';
+    const reference = String(rawRef).trim();
+    if (!reference || reference.length > 160) {
+      return res.status(400).json({ status: false, verified: false, message: 'A valid Paystack transaction reference is required.' });
+    }
 
-    if (!secretKey.trim()) {
-      return res.status(400).json({ status: false, message: 'PAYSTACK_SECRET_KEY is missing.' });
+    const secrets = getPaystackSecrets(process.env);
+    if (!secrets.hasSecretKey) {
+      return res.status(400).json({ status: false, verified: false, isConfigMissing: true, message: 'PAYSTACK_SECRET_KEY is missing in environment secrets.' });
     }
 
     const paystackResponse = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
       method: 'GET',
       headers: {
-        'Authorization': `Bearer ${secretKey.trim()}`,
+        'Authorization': `Bearer ${secrets.secretKey}`,
         'Content-Type': 'application/json'
       }
     });
 
-    const data = await paystackResponse.json();
-    return res.json(data);
+    const data: any = await paystackResponse.json().catch(() => ({}));
+    if (!paystackResponse.ok || !data?.status) {
+      return res.status(paystackResponse.ok ? 400 : paystackResponse.status).json({
+        status: false,
+        verified: false,
+        message: data?.message || 'Unable to verify Paystack transaction.',
+        data: data?.data || null
+      });
+    }
+
+    const txData = data.data || {};
+    const metaOrderId = txData?.metadata?.orderId ? String(txData.metadata.orderId) : '';
+    const ordersList = readLocalCollection('orders');
+    const orderIdx = ordersList.findIndex(
+      (o: any) => o && (o.paymentReference === reference || (metaOrderId && o.id === metaOrderId))
+    );
+
+    if (orderIdx === -1) {
+      return res.json({
+        status: true,
+        verified: String(txData.status || '').toLowerCase() === 'success',
+        data: txData
+      });
+    }
+
+    const existingOrder = ordersList[orderIdx];
+    const storedProducts = readLocalCollection('products');
+    const authProduct = resolveAuthoritativeProduct(existingOrder.productId, storedProducts, DEFAULT_TECH_PRODUCTS);
+    const applyResult = applyVerifiedPaystackPayment(existingOrder, txData, authProduct);
+
+    ordersList[orderIdx] = applyResult.order;
+    writeLocalCollection('orders', ordersList);
+    await d1Database.saveDocument('orders', applyResult.order.id, applyResult.order);
+
+    const authResult = await getExpressAdminCheck(req);
+    const isOwnerOrAdmin = Boolean(
+      authResult.isAdmin ||
+      (authResult.uid && applyResult.order.userId === authResult.uid)
+    );
+
+    return res.json({
+      status: applyResult.ok,
+      verified: applyResult.verified,
+      message: applyResult.reason || (applyResult.verified ? 'Payment verified and application license activated.' : 'Transaction pending verification.'),
+      orderId: applyResult.order.id,
+      reference,
+      paymentStatus: applyResult.order.paymentStatus,
+      productTitle: applyResult.order.productTitle,
+      price: applyResult.order.price,
+      order: isOwnerOrAdmin ? sanitizeOrderForClient(applyResult.order) : undefined,
+      data: {
+        reference: txData.reference,
+        status: txData.status,
+        amount: txData.amount,
+        currency: txData.currency,
+        channel: txData.channel,
+        paid_at: txData.paid_at,
+      }
+    });
   } catch (err: any) {
     console.error('[Paystack Verify Error]:', err);
     return res.status(500).json({
       status: false,
+      verified: false,
       message: 'Failed to verify transaction with Paystack: ' + (err?.message || String(err))
     });
+  }
+}
+
+app.get('/api/paystack/verify/:reference', handleExpressPaystackVerify);
+app.post('/api/paystack/verify', handleExpressPaystackVerify);
+
+app.post('/api/paystack/webhook', async (req: any, res) => {
+  setNoCacheHeaders(res);
+  try {
+    const secrets = getPaystackSecrets(process.env);
+    if (!secrets.hasSecretKey) {
+      return res.status(503).json({ received: false, message: 'PAYSTACK_SECRET_KEY is not configured.' });
+    }
+
+    const rawBody = req.rawBody ? Buffer.from(req.rawBody).toString('utf8') : JSON.stringify(req.body || {});
+    const sigHeader = String(req.headers['x-paystack-signature'] || '').trim();
+    const isValidSig = await verifyPaystackWebhookSignatureWeb(rawBody, sigHeader, secrets.secretKey);
+    if (!isValidSig) {
+      return res.status(401).json({ received: false, message: 'Invalid Paystack webhook signature.' });
+    }
+
+    const event = typeof req.body === 'object' && req.body ? req.body : JSON.parse(rawBody);
+    if (event?.event === 'charge.success' && event?.data) {
+      const txData = event.data;
+      const reference = String(txData.reference || '').trim();
+      const metaOrderId = txData?.metadata?.orderId ? String(txData.metadata.orderId) : '';
+      if (reference || metaOrderId) {
+        const ordersList = readLocalCollection('orders');
+        const orderIdx = ordersList.findIndex(
+          (o: any) => o && ((reference && o.paymentReference === reference) || (metaOrderId && o.id === metaOrderId))
+        );
+        if (orderIdx !== -1) {
+          const existingOrder = ordersList[orderIdx];
+          const storedProducts = readLocalCollection('products');
+          const authProduct = resolveAuthoritativeProduct(existingOrder.productId, storedProducts, DEFAULT_TECH_PRODUCTS);
+          const applyResult = applyVerifiedPaystackPayment(existingOrder, txData, authProduct);
+          ordersList[orderIdx] = applyResult.order;
+          writeLocalCollection('orders', ordersList);
+          await d1Database.saveDocument('orders', applyResult.order.id, applyResult.order);
+        }
+      }
+    }
+
+    return res.status(200).json({ received: true });
+  } catch (err: any) {
+    console.error('[Paystack Webhook Error]:', err);
+    return res.status(500).json({ received: false, message: err?.message || 'Webhook error.' });
   }
 });
 
