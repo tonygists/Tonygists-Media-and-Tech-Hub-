@@ -1,19 +1,36 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { 
-  Menu, X, LogIn, LogOut, ShieldCheck, 
-  User, Mail, Phone, ExternalLink, Globe, LayoutGrid, ChevronDown, Smartphone,
-  Facebook, Twitter, Linkedin, Youtube, Instagram, Share2, FileText, Video,
-  Send, MessageSquare
+import {
+  Menu,
+  X,
+  LogIn,
+  LogOut,
+  ShieldCheck,
+  User,
+  Mail,
+  Phone,
+  ExternalLink,
+  ChevronDown,
+  Search,
+  Sun,
+  Moon,
+  ArrowRight,
+  BookOpen,
 } from 'lucide-react';
 import { User as FirebaseUser } from 'firebase/auth';
 import { fetchContactHubs, fetchSiteSettings, subscribeToContactHubs } from '../lib/db';
 import { resolveAllSocialLinks, SocialIcon } from '../lib/socialUtils';
 import { ContactHub, SiteSettings, SitePage } from '../types';
+import { CustomHtmlRenderer } from './CustomHtmlInjections';
+import {
+  ECOSYSTEM_SERVICES,
+  filterEcosystemServices,
+} from './home/ecosystemData';
+import { ServiceIconBadge } from './home/ServiceIconBadge';
 
 interface HeaderProps {
   currentTab?: string;
   tab?: string;
-  setTab: (tab: string, itemId?: string) => void;
+  setTab: (tab: string, itemId?: string | null, postId?: string | null) => void;
   user: FirebaseUser | null;
   isAdmin: boolean;
   onLogin: (forAdmin?: boolean) => void;
@@ -37,38 +54,46 @@ export const Header: React.FC<HeaderProps> = ({
   setDarkMode,
   toggleTheme,
   sitePages,
-  siteSettings
+  siteSettings,
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [portalsDropdownOpen, setPortalsDropdownOpen] = useState(false);
-  const [policiesDropdownOpen, setPoliciesDropdownOpen] = useState(false);
-  const [moreDropdownOpen, setMoreDropdownOpen] = useState(false);
-  const [mobilePortalsOpen, setMobilePortalsOpen] = useState(false);
-  const [mobilePoliciesOpen, setMobilePoliciesOpen] = useState(false);
-  const activeTab = currentTab || tab || 'home';
+  const [openDropdown, setOpenDropdown] = useState<'services' | 'products' | 'solutions' | null>(null);
+  const [mobileAccordion, setMobileAccordion] = useState<'products' | 'solutions' | 'policies' | null>(null);
+  const [searchModalOpen, setSearchModalOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
 
-  const portalsRef = useRef<HTMLDivElement>(null);
-  const policiesRef = useRef<HTMLDivElement>(null);
-  const moreRef = useRef<HTMLDivElement>(null);
+  const activeTab = currentTab || tab || 'home';
+  const navContainerRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const handleOutsideClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      if (
-        portalsRef.current && !portalsRef.current.contains(target) &&
-        policiesRef.current && !policiesRef.current.contains(target) &&
-        moreRef.current && !moreRef.current.contains(target)
-      ) {
-        setPortalsDropdownOpen(false);
-        setPoliciesDropdownOpen(false);
-        setMoreDropdownOpen(false);
+      if (navContainerRef.current && !navContainerRef.current.contains(e.target as Node)) {
+        setOpenDropdown(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchModalOpen((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setSearchModalOpen(false);
+        setOpenDropdown(null);
       }
     };
     window.addEventListener('click', handleOutsideClick);
+    window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('click', handleOutsideClick);
+      window.removeEventListener('keydown', handleKeyDown);
     };
   }, []);
+
+  useEffect(() => {
+    if (searchModalOpen) {
+      setTimeout(() => searchInputRef.current?.focus(), 40);
+    }
+  }, [searchModalOpen]);
 
   const handleDarkModeToggle = () => {
     if (setDarkMode) {
@@ -78,40 +103,6 @@ export const Header: React.FC<HeaderProps> = ({
     }
   };
 
-  const handleNavClick = (e: React.MouseEvent<HTMLAnchorElement>, targetTab: string, external?: boolean) => {
-    if (external) {
-      setMobileOpen(false);
-      return;
-    }
-    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
-      return;
-    }
-    e.preventDefault();
-    setTab(targetTab);
-    setMobileOpen(false);
-  };
-
-  const primaryNavItems = [
-    { id: 'home', label: 'Home', path: '/' },
-    { id: 'blog', label: 'Editorial', path: '/blog' },
-    { id: 'about', label: 'About Us', path: '/about' },
-    { id: 'contact', label: 'Contact', path: '/contact' },
-    { id: 'smart-test-hub', label: 'Smart Test Hub', path: '/smart-test-hub' },
-    { id: 'appstore', label: 'App Store', path: 'https://appstore.tonygists.name.ng/', external: true },
-    { id: 'tonygists-mail', label: 'TonyGists Mail', path: '/tonygists-mail' },
-    { id: 'videocall', label: 'Video Call', path: 'https://videocall.tonygists.name.ng/', external: true },
-    { id: 'services', label: 'Tech Services', path: '/services' },
-    { id: 'products', label: 'Applications Directory', path: '/products' },
-    { id: 'downloads', label: 'Downloads', path: '/downloads' },
-    { id: 'portfolio', label: 'Portfolio', path: '/portfolio' },
-    { id: 'certifications', label: 'Certifications', path: '/certifications' },
-    { id: 'gallery-pictures', label: 'Gallery', path: '/gallery-pictures' },
-    { id: 'tonygists-money-transfer', label: 'Payment Systems', path: '/services/tonygists-money-transfer' },
-    { id: 'donations-payment', label: siteSettings?.donationPageTitle || 'Donations / Payment', path: '/donations-payment' },
-    { id: 'research', label: 'Research & Notes', path: '/research' },
-    { id: 'rss-feed', label: 'Feed', path: '/rss' },
-  ];
-
   const checkPublished = (id: string) => {
     if (id === 'donations-payment') {
       if (siteSettings?.donationPageEnabled === false || siteSettings?.donationShowInNav === false) {
@@ -120,662 +111,752 @@ export const Header: React.FC<HeaderProps> = ({
     }
     if (!sitePages) return true;
     const mapId: Record<string, string> = {
-      'videocall': 'video-call',
+      videocall: 'video-call',
       'video-call': 'video-call',
-      'appstore': 'downloads',
-      'downloads': 'downloads',
+      appstore: 'downloads',
+      downloads: 'downloads',
       'tonygists-mail': 'tonygists-mail',
       'donations-payment': 'donations-payment',
-      'blog': 'blog',
-      'services': 'services',
+      blog: 'blog',
+      services: 'services',
       'tonygists-money-transfer': 'tonygists-money-transfer',
-      'products': 'products',
-      'portfolio': 'portfolio',
+      products: 'products',
+      portfolio: 'portfolio',
       'rss-feed': 'rss-feed',
-      'research': 'research',
+      research: 'research',
       'smart-test-hub': 'smart-test-hub',
       'advert-booking': 'advert-booking',
-      'about': 'about',
-      'faq': 'faq',
-      'contact': 'contact'
+      about: 'about',
+      faq: 'faq',
+      contact: 'contact',
     };
     const pageKey = mapId[id] || id;
-    const sp = sitePages.find(p => p.pageId === pageKey);
+    const sp = sitePages.find((p) => p.pageId === pageKey);
     return sp ? sp.published : true;
   };
 
-  const filteredPrimary = primaryNavItems.filter(item => {
-    return isAdmin || checkPublished(item.id);
-  });
-  const academicNavItemsRaw = [
-    { id: 'smart-test-hub', label: 'Smart Test Hub', path: '/smart-test-hub' },
-    { id: 'advert-booking', label: 'Book Advert', path: '/advert-booking' },
-    { id: 'about', label: 'About Us', path: '/about' },
-    { id: 'contact', label: 'Contact Us', path: '/contact' }
-  ];
-  const academicNavItems = academicNavItemsRaw.filter(item => isAdmin || checkPublished(item.id));
+  const scrollToHomeSection = (sectionId: string) => {
+    setOpenDropdown(null);
+    setMobileOpen(false);
+    if (activeTab !== 'home') {
+      setTab('home');
+      setTimeout(() => {
+        document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 120);
+    } else {
+      document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
-  const visibleNavItems = filteredPrimary.slice(0, 6);
-  const moreNavItems = filteredPrimary.slice(6);
+  const handleInternalLink = (
+    e: React.MouseEvent<HTMLAnchorElement>,
+    targetTab: string,
+    itemId?: string | null,
+    pushPath?: string
+  ) => {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    setOpenDropdown(null);
+    setMobileOpen(false);
+    setTab(targetTab, itemId ?? undefined);
+    if (pushPath && typeof window !== 'undefined' && window.history) {
+      window.history.pushState(null, '', pushPath);
+    }
+  };
+
+  const sthPage = sitePages?.find((p) => p.pageId === 'smart-test-hub');
+
+  const productLinks = [
+    {
+      id: 'talkio',
+      label: 'TonyGists Talkio',
+      sub: 'Video meetings & collaboration',
+      href: 'https://talkio.tonygists.name.ng',
+      external: true,
+    },
+    {
+      id: 'keep',
+      label: 'TonyGists Keep',
+      sub: 'Notes, ideas & checklists',
+      href: 'https://keep.tonygists.name.ng',
+      external: true,
+    },
+    {
+      id: 'admin-portal',
+      label: 'TonyGists Admin Portal',
+      sub: 'Workforce & HR portal',
+      href: 'https://hrm.tonygists.name.ng',
+      external: true,
+    },
+    {
+      id: 'appstore',
+      label: 'TonyGists App Store',
+      sub: 'Android & utility builds',
+      href: 'https://appstore.tonygists.name.ng/',
+      external: true,
+    },
+    {
+      id: 'mail',
+      label: 'TonyGists Mail',
+      sub: 'Webmail & messaging',
+      href: 'https://www.tonygistsmail.name.ng/',
+      external: true,
+    },
+    {
+      id: 'smart-test-hub',
+      label: 'Smart Test Hub',
+      sub: 'CBT assessment platform',
+      href: sthPage?.externalUrl || 'https://sth.tonygists.name.ng/',
+      external: true,
+    },
+    {
+      id: 'video-call',
+      label: 'TonyGists Video Call',
+      sub: 'Quick browser calls',
+      href: 'https://videocall.tonygists.name.ng/',
+      external: true,
+    },
+  ];
+
+  const serviceSubLinks = [
+    { id: 'services', label: 'Tech & Software Services', path: '/services', external: false },
+    { id: 'products', label: 'Applications Directory', path: '/products', external: false },
+    { id: 'copyright-verify', label: 'Copyright Documentation', path: '/copyright/', external: false, pushPath: '/copyright/' },
+    { id: 'research', label: 'Research & Assignment Portal', path: '/research', external: false },
+    { id: 'smart-test-hub', label: 'Smart Test Hub Overview', path: '/smart-test-hub', external: false },
+    { id: 'tonygists-mail', label: 'TonyGists Mail Overview', path: '/tonygists-mail', external: false },
+    { id: 'portfolio', label: 'Tony Odijie Portfolio', path: '/portfolio', external: false },
+    { id: 'downloads', label: 'Software Downloads', path: '/downloads', external: false },
+    { id: 'advert-booking', label: 'Book Advert Slot', path: '/advert-booking', external: false },
+    { id: 'donations-payment', label: siteSettings?.donationPageTitle || 'Donations / Payment', path: '/donations-payment', external: false },
+  ].filter((item) => isAdmin || checkPublished(item.id));
+
+  const solutionSubLinks = [
+    { id: 'blog', label: 'Editorial Tech Journal', path: '/blog', type: 'tab' as const },
+    { id: 'featured-solutions', label: 'Featured Digital Solutions', path: '/#featured-solutions', type: 'scroll' as const },
+    { id: 'ecosystem-services', label: 'All Ecosystem Platforms', path: '/#ecosystem-services', type: 'scroll' as const },
+    { id: 'certifications', label: 'Certifications & Credentials', path: '/certifications', type: 'tab' as const },
+    { id: 'tonygists-money-transfer', label: 'Payment Integrations', path: '/services/tonygists-money-transfer', type: 'tab' as const },
+    { id: 'rss-feed', label: 'RSS Feed', path: '/rss', type: 'tab' as const },
+  ];
 
   const policyNavItems = [
-    { id: 'about', label: 'About Us' },
-    { id: 'contact', label: 'Contact Us' },
-    { id: 'author', label: 'Author: Tony Odijie' },
-    { id: 'privacy', label: 'Privacy Policy' },
-    { id: 'terms', label: 'Terms and Conditions' },
-    { id: 'editorial', label: 'Editorial Policy' },
-    { id: 'disclaimer', label: 'Disclaimer' },
-    { id: 'dmca', label: 'Copyright & DMCA Policy' },
-    { id: 'corrections', label: 'Corrections Policy' },
-    { id: 'fact-checking', label: 'Fact-Checking Policy' },
-    { id: 'cookies', label: 'Cookie Policy' },
-    { id: 'community-guidelines', label: 'Community Guidelines' },
-    { id: 'accessibility', label: 'Accessibility Statement' },
-    { id: 'support', label: 'Helpdesk & Support' },
-    { id: 'sitemap', label: 'Visual Sitemap' }
+    { id: 'author', label: 'Author: Tony Odijie', href: '/author/tony-odijie' },
+    { id: 'privacy', label: 'Privacy Policy', href: '/privacy' },
+    { id: 'terms', label: 'Terms and Conditions', href: '/terms' },
+    { id: 'editorial', label: 'Editorial Policy', href: '/editorial-policy' },
+    { id: 'disclaimer', label: 'Disclaimer', href: '/disclaimer' },
+    { id: 'dmca', label: 'Copyright & DMCA Policy', href: '/copyright-policy' },
+    { id: 'corrections', label: 'Corrections Policy', href: '/corrections' },
+    { id: 'cookies', label: 'Cookie Policy', href: '/cookie-policy' },
+    { id: 'community-guidelines', label: 'Community Guidelines', href: '/community-guidelines' },
+    { id: 'sitemap', label: 'Visual Sitemap', href: '/sitemap' },
   ];
 
-  const navItems = [...primaryNavItems, ...academicNavItems];
+  const searchResults = filterEcosystemServices(ECOSYSTEM_SERVICES, 'All Services', searchQuery);
 
   return (
-    <header className={`sticky top-0 z-50 backdrop-blur-md border-b ${
-      isDarkMode 
-        ? 'bg-slate-950/90 border-slate-800 text-slate-100' 
-        : 'bg-white/90 border-slate-200 text-slate-900'
-    } transition-all duration-300`}>
-      <div className="w-full max-w-full mx-auto px-4 sm:px-6 lg:px-8 xl:pr-12 overflow-visible">
-        <div className="flex items-center justify-between h-20 overflow-visible">
-          
-          {/* Logo Brand */}
-          <a href="/" className="flex items-center space-x-3 cursor-pointer shrink-0" onClick={(e) => { e.preventDefault(); setTab('home'); }}>
-            <div className="relative flex items-center justify-center w-12 h-12 rounded-xl bg-gradient-to-br from-rose-600 to-blue-600 shadow-md transition-all">
-              <span className="font-display font-bold text-white text-xl">TG</span>
-            </div>
-            <div>
-              <h1 className="font-display font-bold text-lg md:text-xl tracking-tight flex items-center">
-                Tony<span className="text-rose-600">Gists</span>
-              </h1>
-              <p className="text-[10px] font-mono text-slate-500 tracking-widest uppercase">Media & Tech Hub</p>
-            </div>
-          </a>
+    <>
+      <header
+        ref={navContainerRef}
+        className="sticky top-0 z-50 backdrop-blur-md bg-white/92 dark:bg-slate-950/92 border-b border-slate-200/80 dark:border-slate-800/80 text-slate-900 dark:text-slate-100 transition-colors duration-200"
+      >
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex items-center justify-between h-16 sm:h-[72px] gap-4">
+            {/* Brand Logo */}
+            <a
+              href="/"
+              onClick={(e) => handleInternalLink(e, 'home')}
+              className="flex items-center gap-3 shrink-0 group"
+            >
+              <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-600 shadow-sm text-white font-display font-extrabold text-sm tracking-tight group-hover:scale-105 transition-transform">
+                TG
+              </div>
+              <div className="text-left">
+                <span className="font-display font-extrabold text-lg tracking-tight text-slate-950 dark:text-white block leading-none">
+                  Tony<span className="text-blue-600 dark:text-blue-400">Gists</span>
+                </span>
+                <span className="text-[10px] font-mono uppercase tracking-[0.16em] text-slate-500 dark:text-slate-400 block mt-1 leading-none">
+                  Media &amp; Tech Hub
+                </span>
+              </div>
+            </a>
 
-          {/* Desktop Navigation */}
-          <nav className="hidden lg:flex items-center justify-center space-x-0.5 xl:space-x-1 2xl:space-x-2 flex-nowrap py-1 z-[100] overflow-visible flex-1 px-1 lg:px-2 xl:px-4">
-            {visibleNavItems.map((item) => (
+            {/* Desktop Primary Navigation */}
+            <nav
+              aria-label="Primary navigation"
+              className="hidden lg:flex items-center gap-1"
+            >
               <a
-                key={item.id}
-                id={`nav-item-${item.id}`}
-                href={item.path}
-                target={item.external ? "_blank" : undefined}
-                rel={item.external ? "noopener noreferrer" : undefined}
-                onClick={(e) => handleNavClick(e, item.id, item.external)}
-                className={`px-1 py-1 xl:px-1.5 xl:py-1.5 2xl:px-3 2xl:py-2 rounded-lg text-[10px] xl:text-[11px] 2xl:text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
-                  item.id === 'appstore'
-                    ? 'bg-purple-600 text-white shadow-sm font-bold hover:bg-purple-700 flex items-center space-x-1'
-                    : item.id === 'tonygists-mail'
-                      ? 'bg-emerald-600 text-white shadow-sm font-bold hover:bg-emerald-700 flex items-center space-x-1'
-                      : activeTab === item.id 
-                        ? 'bg-rose-600 text-white shadow-sm font-bold' 
-                        : isDarkMode 
-                          ? 'hover:bg-slate-800 hover:text-slate-100 text-slate-300' 
-                          : 'hover:bg-slate-100 hover:text-slate-900 text-slate-600'
+                href="/"
+                onClick={(e) => handleInternalLink(e, 'home')}
+                className={`px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap transition-colors ${
+                  activeTab === 'home'
+                    ? 'bg-slate-100 dark:bg-slate-800 text-blue-600 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
                 }`}
               >
-                {item.id === 'appstore' && <Smartphone className="w-3 h-3 text-white inline-block mr-1" />}
-                {item.id === 'tonygists-mail' && <Mail className="w-3 h-3 text-white inline-block mr-1" />}
-                <span>{item.label}</span>
+                Home
               </a>
-            ))}
 
-            {/* More Dropdown */}
-            <div 
-              ref={moreRef}
-              className="relative overflow-visible"
-              onMouseEnter={() => setMoreDropdownOpen(true)}
-              onMouseLeave={() => setMoreDropdownOpen(false)}
-            >
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setMoreDropdownOpen(!moreDropdownOpen);
-                  setPortalsDropdownOpen(false);
-                  setPoliciesDropdownOpen(false);
-                }}
-                className={`px-1.5 py-1.5 xl:px-2 xl:py-2 2xl:px-3 2xl:py-2 rounded-lg text-[10px] xl:text-[11px] 2xl:text-xs font-bold transition-all whitespace-nowrap flex items-center space-x-1 cursor-pointer shrink-0 ${
-                  moreNavItems.some(i => activeTab === i.id)
-                    ? 'bg-rose-600 text-white shadow-sm' 
-                    : isDarkMode 
-                      ? 'hover:bg-slate-800 hover:text-slate-100 text-slate-300' 
-                      : 'hover:bg-slate-100 hover:text-slate-900 text-slate-600'
-                }`}
+              {/* Our Services Dropdown */}
+              <div
+                className="relative"
+                onMouseEnter={() => setOpenDropdown('services')}
+                onMouseLeave={() => setOpenDropdown(null)}
               >
-                <span>More</span>
-                <ChevronDown className="w-3.5 h-3.5" />
-              </button>
-              
-              {moreDropdownOpen && (
-                <div className="absolute left-0 top-full pt-2 w-56 z-[110] overflow-visible">
-                  <div className={`w-full rounded-xl border shadow-xl py-2 ${
-                    isDarkMode 
-                      ? 'bg-slate-950 border-slate-800 text-slate-200 shadow-slate-950/80' 
-                      : 'bg-white border-slate-200 text-slate-800 shadow-slate-200/50'
-                  } animate-fadeIn`}>
-                    {moreNavItems.map((sub) => (
-                      <a
-                        key={sub.id}
-                        href={sub.path}
-                        onClick={(e) => {
-                          handleNavClick(e, sub.id);
-                          setMoreDropdownOpen(false);
-                        }}
-                        className={`block w-full text-left px-4 py-2 text-xs font-semibold hover:bg-rose-600 hover:text-white transition-colors ${
-                          activeTab === sub.id 
-                            ? 'text-rose-600 bg-rose-500/10 dark:bg-rose-500/5' 
-                            : 'text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        {sub.label}
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Portals Dropdown */}
-            <div 
-              ref={portalsRef}
-              className="relative overflow-visible"
-              onMouseEnter={() => setPortalsDropdownOpen(true)}
-              onMouseLeave={() => setPortalsDropdownOpen(false)}
-            >
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setPortalsDropdownOpen(!portalsDropdownOpen);
-                  setPoliciesDropdownOpen(false);
-                  setMoreDropdownOpen(false);
-                }}
-                className={`px-1 py-1 xl:px-1.5 xl:py-1.5 2xl:px-3 2xl:py-2 rounded-lg text-[10px] xl:text-[11px] 2xl:text-xs font-bold transition-all whitespace-nowrap flex items-center space-x-1 cursor-pointer shrink-0 ${
-                  academicNavItems.some(i => activeTab === i.id)
-                    ? 'bg-rose-600 text-white shadow-sm font-bold' 
-                    : isDarkMode 
-                      ? 'hover:bg-slate-800 hover:text-slate-100 text-slate-300' 
-                      : 'hover:bg-slate-100 hover:text-slate-900 text-slate-600'
-                }`}
-              >
-                <span>Portal Services</span>
-                <ChevronDown className="w-3.5 h-3.5" />
-              </button>
-              
-              {portalsDropdownOpen && (
-                <div className="absolute right-0 top-full pt-2 w-56 z-[110] overflow-visible">
-                  <div className={`w-full rounded-xl border shadow-xl py-2 ${
-                    isDarkMode 
-                      ? 'bg-slate-950 border-slate-800 text-slate-200 shadow-slate-950/80' 
-                      : 'bg-white border-slate-200 text-slate-800 shadow-slate-200/50'
-                  } animate-fadeIn`}>
-                    {academicNavItems.map((sub) => (
-                      <a
-                        key={sub.id}
-                        href={sub.path}
-                        onClick={(e) => {
-                          handleNavClick(e, sub.id);
-                          setPortalsDropdownOpen(false);
-                        }}
-                        className={`block w-full text-left px-4 py-2 text-xs font-semibold hover:bg-rose-600 hover:text-white transition-colors ${
-                          activeTab === sub.id 
-                            ? 'text-rose-600 bg-rose-500/10 dark:bg-rose-500/5' 
-                            : 'text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        {sub.label}
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Policies Dropdown */}
-            <div 
-              ref={policiesRef}
-              className="relative overflow-visible"
-              onMouseEnter={() => setPoliciesDropdownOpen(true)}
-              onMouseLeave={() => setPoliciesDropdownOpen(false)}
-            >
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setPoliciesDropdownOpen(!policiesDropdownOpen);
-                  setPortalsDropdownOpen(false);
-                  setMoreDropdownOpen(false);
-                }}
-                className={`px-1 py-1 xl:px-1.5 xl:py-1.5 2xl:px-3 2xl:py-2 rounded-lg text-[10px] xl:text-[11px] 2xl:text-xs font-bold transition-all whitespace-nowrap flex items-center space-x-1 cursor-pointer shrink-0 ${
-                  activeTab === 'info-hub'
-                    ? 'bg-rose-600 text-white shadow-sm font-bold' 
-                    : isDarkMode 
-                      ? 'hover:bg-slate-800 hover:text-slate-100 text-slate-300' 
-                      : 'hover:bg-slate-100 hover:text-slate-900 text-slate-600'
-                }`}
-              >
-                <span>Policies & Info</span>
-                <ChevronDown className="w-3.5 h-3.5" />
-              </button>
-              
-              {policiesDropdownOpen && (
-                <div className="absolute right-0 top-full pt-2 w-56 z-[110] overflow-visible">
-                  <div className={`w-full rounded-xl border shadow-xl py-2 ${
-                    isDarkMode 
-                      ? 'bg-slate-950 border-slate-800 text-slate-200 shadow-slate-950/80' 
-                      : 'bg-white border-slate-200 text-slate-800 shadow-slate-200/50'
-                  } animate-fadeIn`}>
-                    {policyNavItems.map((sub) => {
-                      const href = sub.id === 'community-guidelines'
-                        ? '/community-guidelines'
-                        : sub.id === 'about'
-                          ? '/about'
-                          : sub.id === 'contact'
-                            ? '/contact'
-                            : sub.id === 'author'
-                              ? '/author/tony-odijie'
-                              : sub.id === 'dmca'
-                                ? '/copyright-policy'
-                                : sub.id === 'editorial'
-                                  ? '/editorial-policy'
-                                  : sub.id === 'cookies'
-                                    ? '/cookie-policy'
-                                    : `/${sub.id}`;
-                      return (
-                      <a
-                        key={sub.id}
-                        href={href}
-                        onClick={(e) => {
-                          if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
-                            e.preventDefault();
-                            if (sub.id === 'community-guidelines') {
-                              setTab('community-guidelines');
-                            } else if (sub.id === 'about') {
-                              setTab('about');
-                            } else if (sub.id === 'contact') {
-                              setTab('contact');
-                            } else if (sub.id === 'author') {
-                              setTab('author', 'tony-odijie');
-                            } else {
-                              setTab('info-hub', sub.id);
-                            }
-                            setPoliciesDropdownOpen(false);
-                          }
-                        }}
-                        className="block w-full text-left px-4 py-2 text-xs font-semibold hover:bg-rose-600 hover:text-white transition-colors cursor-pointer text-slate-600 dark:text-slate-300"
-                      >
-                        {sub.label}
-                      </a>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          </nav>
-
-          {/* Controls: Mode, Auth & Dashboard */}
-          <div className="hidden lg:flex items-center space-x-2 2xl:space-x-3 shrink-0">
-            {/* Dark Mode Switcher (placed immediately before Admin Login on desktop) */}
-            <button
-              onClick={handleDarkModeToggle}
-              title="Toggle Theme"
-              className={`p-2 rounded-lg border flex items-center justify-center shrink-0 cursor-pointer hover:scale-105 duration-200 ${
-                isDarkMode 
-                  ? 'border-slate-800 bg-slate-900 text-yellow-400 hover:bg-slate-800' 
-                  : 'border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200'
-              } transition-colors`}
-            >
-              {isDarkMode ? '☀️' : '🌙'}
-            </button>
-
-            {/* Google Authentication Section / Admin Login */}
-            {user ? (
-              <div className="flex items-center space-x-2 bg-slate-950/20 dark:bg-white/5 border border-slate-800/10 dark:border-white/10 rounded-xl p-1 pr-2.5 shrink-0">
-                <button 
-                  onClick={() => setTab('dashboard')}
-                  className="flex items-center space-x-1.5 max-w-[130px] 2xl:max-w-xs focus:outline-none"
-                >
-                  {user.photoURL ? (
-                    <img 
-                      referrerPolicy="no-referrer"
-                      className="h-7 w-7 2xl:h-8 2xl:w-8 rounded-lg object-cover border border-rose-500" 
-                      src={user.photoURL || undefined} 
-                      alt="avatar" 
-                    />
-                  ) : (
-                    <div className="h-7 w-7 2xl:h-8 2xl:w-8 rounded-lg bg-blue-600 flex items-center justify-center text-white text-[10px] font-bold font-mono">
-                      {user.displayName?.substr(0, 2).toUpperCase() || 'US'}
-                    </div>
-                  )}
-                  <div className="text-left max-w-[70px] 2xl:max-w-[100px] truncate">
-                    <p className="text-[10px] 2xl:text-xs font-semibold leading-3 truncate">{user.displayName || 'Admin'}</p>
-                    <p className="text-[8px] 2xl:text-[9px] text-slate-400 leading-none truncate mt-0.5">{user.email}</p>
-                  </div>
-                </button>
                 <button
-                  onClick={onLogout}
-                  title="Sign Out"
-                  className="p-1 px-1.5 rounded-md hover:bg-rose-600 hover:text-white text-[10px] 2xl:text-xs font-medium font-mono text-slate-400 transition-all flex items-center space-x-0.5"
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpenDropdown(openDropdown === 'services' ? null : 'services');
+                  }}
+                  className={`px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
+                    serviceSubLinks.some((s) => s.id === activeTab)
+                      ? 'bg-slate-100 dark:bg-slate-800 text-blue-600 dark:text-blue-400'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
+                  }`}
                 >
-                  <LogOut className="w-2.5 h-2.5 2xl:w-3 2xl:h-3" />
-                  <span>Out</span>
+                  <span>Our Services</span>
+                  <ChevronDown className="w-3.5 h-3.5" />
                 </button>
-              </div>
-            ) : (
-              <button
-                onClick={() => onLogin(true)}
-                className="flex items-center space-x-1.5 bg-gradient-to-r from-blue-600 to-rose-600 hover:from-blue-700 hover:to-rose-700 text-white font-semibold text-xs 2xl:text-sm px-3.5 py-2 rounded-xl shadow-md transition-all active:scale-95 whitespace-nowrap cursor-pointer hover:shadow-lg hover:scale-105 duration-200"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Admin Login</span>
-              </button>
-            )}
 
-            {/* Admin Shield Badge */}
-            {isAdmin && (
-              <div 
-                onClick={() => setTab('dashboard')}
-                className="flex items-center space-x-1 border border-rose-500/30 bg-rose-500/10 text-rose-500 text-[10px] 2xl:text-xs font-mono font-bold px-2 py-1 rounded-full cursor-pointer shrink-0"
-              >
-                <ShieldCheck className="w-3 h-3 2xl:w-3.5 2xl:h-3.5" />
-                <span>ADMIN</span>
-              </div>
-            )}
-          </div>
-
-          {/* Mobile hamburger menu */}
-          <div className="flex lg:hidden items-center space-x-2 sm:space-x-3">
-            {/* Tablet-friendly Admin Login Button in the header */}
-            {!user ? (
-              <button
-                onClick={() => onLogin(true)}
-                className="hidden md:flex items-center space-x-1 bg-gradient-to-r from-blue-600 to-rose-600 text-white font-semibold text-xs px-2.5 py-1.5 rounded-lg shadow-sm transition-all active:scale-95 whitespace-nowrap cursor-pointer"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Admin Login</span>
-              </button>
-            ) : (
-              <button
-                onClick={() => setTab('dashboard')}
-                className="hidden md:flex items-center space-x-1.5 bg-slate-950/20 dark:bg-white/5 border border-slate-800/10 dark:border-white/10 rounded-lg p-1 shrink-0"
-              >
-                {user.photoURL ? (
-                  <img referrerPolicy="no-referrer" className="h-6 w-6 rounded-md object-cover border border-rose-500" src={user.photoURL || undefined} alt="avatar" />
-                ) : (
-                  <div className="h-6 w-6 rounded-md bg-blue-600 flex items-center justify-center text-white text-[9px] font-bold font-mono">
-                    {user.displayName?.substr(0, 2).toUpperCase() || 'AD'}
+                {openDropdown === 'services' && (
+                  <div className="absolute left-0 top-full pt-2 w-64 z-50">
+                    <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl py-2">
+                      <button
+                        type="button"
+                        onClick={() => scrollToHomeSection('ecosystem-services')}
+                        className="w-full text-left px-4 py-2 text-xs font-bold text-blue-600 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                      >
+                        Browse All Ecosystem Services
+                      </button>
+                      <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                      {serviceSubLinks.map((sub) => (
+                        <a
+                          key={sub.id}
+                          href={sub.path}
+                          onClick={(e) => handleInternalLink(e, sub.id, null, sub.pushPath)}
+                          className={`block px-4 py-2 text-xs font-semibold transition-colors ${
+                            activeTab === sub.id
+                              ? 'text-blue-600 dark:text-blue-400 bg-blue-50/70 dark:bg-blue-500/10'
+                              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-950 dark:hover:text-white'
+                          }`}
+                        >
+                          {sub.label}
+                        </a>
+                      ))}
+                    </div>
                   </div>
                 )}
-                {isAdmin && <ShieldCheck className="w-3 h-3 text-rose-500" />}
-              </button>
-            )}
+              </div>
 
-            <button
-              onClick={handleDarkModeToggle}
-              title="Toggle Theme"
-              className={`p-2 rounded-lg border flex items-center justify-center shrink-0 cursor-pointer hover:scale-105 duration-200 ${
-                isDarkMode 
-                  ? 'border-slate-800 bg-slate-900 text-yellow-400 hover:bg-slate-800' 
-                  : 'border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              {isDarkMode ? '☀️' : '🌙'}
-            </button>
+              {/* Products Dropdown */}
+              <div
+                className="relative"
+                onMouseEnter={() => setOpenDropdown('products')}
+                onMouseLeave={() => setOpenDropdown(null)}
+              >
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpenDropdown(openDropdown === 'products' ? null : 'products');
+                  }}
+                  className="px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+                >
+                  <span>Products</span>
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
 
-            <button
-              onClick={() => setMobileOpen(!mobileOpen)}
-              className={`p-2.5 rounded-lg border focus:outline-none ${
-                isDarkMode 
-                  ? 'border-slate-800 text-slate-200 hover:bg-slate-800' 
-                  : 'border-slate-200 text-slate-800 hover:bg-slate-100'
-              }`}
-            >
-              {mobileOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
-            </button>
-          </div>
+                {openDropdown === 'products' && (
+                  <div className="absolute left-0 top-full pt-2 w-72 z-50">
+                    <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl py-2">
+                      {productLinks.map((prod) => (
+                        <a
+                          key={prod.id}
+                          href={prod.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => setOpenDropdown(null)}
+                          className="flex items-center justify-between px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors"
+                        >
+                          <div className="text-left">
+                            <p className="text-xs font-bold text-slate-900 dark:text-white">
+                              {prod.label}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {prod.sub}
+                            </p>
+                          </div>
+                          <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
 
-        </div>
-      </div>
+              {/* Solutions Dropdown */}
+              <div
+                className="relative"
+                onMouseEnter={() => setOpenDropdown('solutions')}
+                onMouseLeave={() => setOpenDropdown(null)}
+              >
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpenDropdown(openDropdown === 'solutions' ? null : 'solutions');
+                  }}
+                  className={`px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
+                    activeTab === 'blog' || activeTab === 'info-hub'
+                      ? 'bg-slate-100 dark:bg-slate-800 text-blue-600 dark:text-blue-400'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  <span>Solutions</span>
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
 
-      {/* Mobile Drawer Menu */}
-      {mobileOpen && (
-        <div className={`lg:hidden border-t max-h-[calc(100vh-5rem)] overflow-y-auto ${
-          isDarkMode ? 'bg-slate-950 border-slate-800 text-slate-100' : 'bg-white border-slate-200 text-slate-900'
-        } py-4 px-4 space-y-4 animate-fadeIn`}>
-          
-          {/* Top Authentication and Theme Block for Quick Mobile Access */}
-          <div className={`pb-4 border-b ${isDarkMode ? 'border-slate-850' : 'border-slate-150'} flex flex-col space-y-3`}>
-            <div className="flex items-center justify-between gap-3">
-              {/* Theme Toggle inside the mobile navigation menu at the top */}
-              <button
-                onClick={handleDarkModeToggle}
-                className={`flex-1 flex items-center justify-between px-4 py-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
-                  isDarkMode 
-                    ? 'bg-slate-900 border-slate-800 text-yellow-400 hover:bg-slate-800' 
-                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                {openDropdown === 'solutions' && (
+                  <div className="absolute right-0 top-full pt-2 w-64 z-50">
+                    <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl py-2 max-h-[75vh] overflow-y-auto">
+                      {solutionSubLinks.map((sub) =>
+                        sub.type === 'scroll' ? (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            onClick={() => scrollToHomeSection(sub.id)}
+                            className="w-full text-left px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-950 dark:hover:text-white transition-colors cursor-pointer"
+                          >
+                            {sub.label}
+                          </button>
+                        ) : (
+                          <a
+                            key={sub.id}
+                            href={sub.path}
+                            onClick={(e) => handleInternalLink(e, sub.id)}
+                            className="block px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-950 dark:hover:text-white transition-colors"
+                          >
+                            {sub.label}
+                          </a>
+                        )
+                      )}
+                      <div className="my-1.5 border-t border-slate-100 dark:border-slate-800" />
+                      <p className="px-4 py-1 text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                        Policies &amp; Legal
+                      </p>
+                      {policyNavItems.map((pol) => (
+                        <a
+                          key={pol.id}
+                          href={pol.href}
+                          onClick={(e) => {
+                            if (pol.id === 'community-guidelines') {
+                              handleInternalLink(e, 'community-guidelines');
+                            } else if (pol.id === 'author') {
+                              handleInternalLink(e, 'author', 'tony-odijie');
+                            } else {
+                              handleInternalLink(e, 'info-hub', pol.id);
+                            }
+                          }}
+                          className="block px-4 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-950 dark:hover:text-white transition-colors"
+                        >
+                          {pol.label}
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <a
+                href="/about"
+                onClick={(e) => handleInternalLink(e, 'about')}
+                className={`px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap transition-colors ${
+                  activeTab === 'about'
+                    ? 'bg-slate-100 dark:bg-slate-800 text-blue-600 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
                 }`}
               >
-                <span className="flex items-center space-x-1.5">
-                  <span>Theme: {isDarkMode ? 'Dark' : 'Light'}</span>
-                </span>
-                <span className="text-sm">{isDarkMode ? '☀️' : '🌙'}</span>
+                About
+              </a>
+
+              <a
+                href="/contact"
+                onClick={(e) => handleInternalLink(e, 'contact')}
+                className={`px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap transition-colors ${
+                  activeTab === 'contact'
+                    ? 'bg-slate-100 dark:bg-slate-800 text-blue-600 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                Contact
+              </a>
+            </nav>
+
+            {/* Right Controls */}
+            <div className="flex items-center gap-2 shrink-0">
+              {/* Quick Search Trigger */}
+              <button
+                type="button"
+                onClick={() => setSearchModalOpen(true)}
+                aria-label="Search TonyGists ecosystem"
+                title="Search TonyGists products and services (Ctrl+K)"
+                className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
+              >
+                <Search className="w-4 h-4" />
               </button>
-              
-              {/* Admin Badge if admin */}
-              {user && isAdmin && (
-                <div 
-                  onClick={() => { setTab('dashboard'); setMobileOpen(false); }}
-                  className="flex items-center space-x-1 border border-rose-500/30 bg-rose-500/10 text-rose-500 text-[10px] font-mono font-bold px-2.5 py-2.5 rounded-xl cursor-pointer animate-pulse shrink-0"
+
+              {/* Dark / Light Mode Toggle */}
+              <button
+                type="button"
+                onClick={handleDarkModeToggle}
+                aria-label={isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+                title={isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+                className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 text-slate-600 dark:text-amber-400 transition-colors cursor-pointer"
+              >
+                {isDarkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+
+              {/* Admin / Auth Actions */}
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setTab('dashboard')}
+                  className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-xs shadow-sm transition-colors cursor-pointer"
                 >
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>ADMIN</span>
-                </div>
+                  <span>Admin</span>
+                </button>
               )}
-            </div>
 
-            {user ? (
-              <div className={`flex items-center justify-between p-3 rounded-xl border ${
-                isDarkMode ? 'bg-slate-900/60 border-slate-800' : 'bg-slate-50 border-slate-200'
-              }`}>
-                <div 
-                  onClick={() => { setTab('dashboard'); setMobileOpen(false); }}
-                  className="flex items-center space-x-3 cursor-pointer"
-                >
-                  {user.photoURL ? (
-                    <img referrerPolicy="no-referrer" className="h-9 w-9 rounded-lg object-cover border border-rose-500" src={user.photoURL || undefined} alt="avatar" />
-                  ) : (
-                    <div className="h-9 w-9 rounded-lg bg-blue-600 flex items-center justify-center text-white text-xs font-mono font-bold">
-                      {user.displayName?.substr(0, 2).toUpperCase() || 'US'}
-                    </div>
-                  )}
-                  <div className="text-left">
-                    <p className="text-xs font-bold leading-tight">{user.displayName || 'Client'}</p>
-                    <p className="text-[10px] text-slate-400 leading-none truncate max-w-[140px] mt-0.5">{user.email}</p>
+              {user ? (
+                <div className="flex items-center gap-1.5">
+                  <div className="hidden xl:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 max-w-[140px]">
+                    <User className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <span className="truncate">{user.displayName || user.email?.split('@')[0]}</span>
                   </div>
-                </div>
-
-                <div className="flex items-center space-x-1.5">
                   <button
-                    onClick={() => { onLogout?.(); setMobileOpen(false); }}
-                    className="p-1 px-2 bg-rose-650/10 hover:bg-rose-600 hover:text-white rounded text-[10px] font-bold font-mono text-rose-500 transition-all flex items-center space-x-1 cursor-pointer"
+                    type="button"
+                    onClick={onLogout}
+                    aria-label="Sign out"
+                    className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                   >
-                    <LogOut className="w-2.5 h-2.5" />
-                    <span>Out</span>
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Out</span>
                   </button>
                 </div>
-              </div>
-            ) : (
-              <button
-                onClick={() => { onLogin(true); setMobileOpen(false); }}
-                className="w-full py-3 bg-gradient-to-r from-blue-600 via-purple-600 to-rose-600 hover:from-blue-700 hover:to-rose-750 text-white rounded-xl text-center font-bold text-xs flex items-center justify-center space-x-2 shadow-md active:scale-95 transition-all cursor-pointer"
-              >
-                <LogIn className="w-4 h-4 animate-pulse" />
-                <span>Admin Login Portal</span>
-              </button>
-            )}
-          </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onLogin(true)}
+                  className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-950 hover:bg-blue-700 dark:bg-blue-600 dark:hover:bg-blue-500 text-white font-display font-bold text-xs shadow-sm transition-colors cursor-pointer"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Admin Login</span>
+                </button>
+              )}
 
-          {/* Navigation Links */}
-          <div className="space-y-1">
-            {primaryNavItems.map((item) => (
+              {/* Mobile Menu Button */}
+              <button
+                type="button"
+                onClick={() => setMobileOpen(!mobileOpen)}
+                aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
+                className="lg:hidden p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Mobile Drawer */}
+        {mobileOpen && (
+          <div className="lg:hidden border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 max-h-[82vh] overflow-y-auto px-4 py-4 space-y-3">
+            <div className="space-y-1">
               <a
-                key={item.id}
-                href={item.path}
-                onClick={(e) => handleNavClick(e, item.id)}
-                className={`block w-full text-left px-4 py-2.5 rounded-xl text-sm font-semibold transition-all ${
-                  activeTab === item.id 
-                    ? 'bg-rose-600 text-white shadow-sm font-bold' 
-                    : isDarkMode 
-                      ? 'hover:bg-slate-800 text-slate-300 hover:text-white' 
-                      : 'hover:bg-slate-100 text-slate-700 hover:text-slate-900'
-                }`}
+                href="/"
+                onClick={(e) => handleInternalLink(e, 'home')}
+                className="block px-3.5 py-2.5 rounded-xl text-sm font-display font-bold text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-900"
               >
-                {item.label}
+                Home
               </a>
-            ))}
-
-            {/* Mobile Portals Accordion */}
-            <div className="space-y-1">
               <button
-                onClick={() => setMobilePortalsOpen(!mobilePortalsOpen)}
-                className={`flex items-center justify-between w-full px-4 py-2.5 rounded-xl text-sm font-semibold transition-all cursor-pointer ${
-                  academicNavItems.some(i => activeTab === i.id)
-                    ? 'bg-rose-600/10 text-rose-500 font-bold' 
-                    : isDarkMode 
-                      ? 'hover:bg-slate-800 text-slate-300' 
-                      : 'hover:bg-slate-100 text-slate-700'
-                }`}
+                type="button"
+                onClick={() => scrollToHomeSection('ecosystem-services')}
+                className="w-full text-left px-3.5 py-2.5 rounded-xl text-sm font-display font-bold text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer"
               >
-                <span>Portal Services</span>
-                <ChevronDown className={`w-4 h-4 transition-transform duration-200 ${mobilePortalsOpen ? 'rotate-180' : ''}`} />
+                Our Services
               </button>
-              {mobilePortalsOpen && (
-                <div className="pl-4 space-y-1 border-l border-slate-200 dark:border-slate-800 ml-4">
-                  {academicNavItems.map((sub) => (
+
+              {/* Mobile Products Accordion */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setMobileAccordion(mobileAccordion === 'products' ? null : 'products')}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-display font-bold text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer"
+                >
+                  <span>Products</span>
+                  <ChevronDown
+                    className={`w-4 h-4 transition-transform ${
+                      mobileAccordion === 'products' ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {mobileAccordion === 'products' && (
+                  <div className="pl-3 space-y-1 py-1">
+                    {productLinks.map((prod) => (
+                      <a
+                        key={prod.id}
+                        href={prod.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => setMobileOpen(false)}
+                        className="flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900"
+                      >
+                        <span>{prod.label}</span>
+                        <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+                      </a>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Mobile Solutions Accordion */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setMobileAccordion(mobileAccordion === 'solutions' ? null : 'solutions')}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-display font-bold text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer"
+                >
+                  <span>Solutions &amp; Journal</span>
+                  <ChevronDown
+                    className={`w-4 h-4 transition-transform ${
+                      mobileAccordion === 'solutions' ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {mobileAccordion === 'solutions' && (
+                  <div className="pl-3 space-y-1 py-1">
+                    {serviceSubLinks.map((sub) => (
+                      <a
+                        key={sub.id}
+                        href={sub.path}
+                        onClick={(e) => handleInternalLink(e, sub.id, null, sub.pushPath)}
+                        className="block px-3 py-2 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900"
+                      >
+                        {sub.label}
+                      </a>
+                    ))}
                     <a
-                      key={sub.id}
-                      href={sub.path}
-                      onClick={(e) => {
-                        handleNavClick(e, sub.id);
-                        setMobileOpen(false);
-                      }}
-                      className={`block w-full text-left px-4 py-2 rounded-lg text-xs font-semibold ${
-                        activeTab === sub.id
-                          ? 'text-rose-500 font-bold'
-                          : isDarkMode ? 'text-slate-400 hover:text-white' : 'text-slate-500 hover:text-slate-800'
-                      }`}
+                      href="/blog"
+                      onClick={(e) => handleInternalLink(e, 'blog')}
+                      className="block px-3 py-2 rounded-lg text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-900"
                     >
-                      {sub.label}
+                      Editorial Journal
                     </a>
-                  ))}
-                </div>
-              )}
-            </div>
+                  </div>
+                )}
+              </div>
 
-            {/* Mobile Policies Accordion */}
-            <div className="space-y-1">
-              <button
-                onClick={() => setMobilePoliciesOpen(!mobilePoliciesOpen)}
-                className={`flex items-center justify-between w-full px-4 py-2.5 rounded-xl text-sm font-semibold transition-all cursor-pointer ${
-                  activeTab === 'info-hub'
-                    ? 'bg-rose-600/10 text-rose-500 font-bold' 
-                    : isDarkMode 
-                      ? 'hover:bg-slate-800 text-slate-300' 
-                      : 'hover:bg-slate-100 text-slate-700'
-                }`}
+              <a
+                href="/about"
+                onClick={(e) => handleInternalLink(e, 'about')}
+                className="block px-3.5 py-2.5 rounded-xl text-sm font-display font-bold text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-900"
               >
-                <span>Policies & Info</span>
-                <ChevronDown className={`w-4 h-4 transition-transform duration-200 ${mobilePoliciesOpen ? 'rotate-180' : ''}`} />
-              </button>
-              {mobilePoliciesOpen && (
-                <div className="pl-4 space-y-1 border-l border-slate-200 dark:border-slate-800 ml-4">
-                  {policyNavItems.map((sub) => {
-                    const href = sub.id === 'community-guidelines'
-                      ? '/community-guidelines'
-                      : sub.id === 'about'
-                        ? '/about'
-                        : sub.id === 'contact'
-                          ? '/contact'
-                          : sub.id === 'author'
-                            ? '/author/tony-odijie'
-                            : sub.id === 'dmca'
-                              ? '/copyright-policy'
-                              : sub.id === 'editorial'
-                                ? '/editorial-policy'
-                                : sub.id === 'cookies'
-                                  ? '/cookie-policy'
-                                  : `/${sub.id}`;
-                    return (
-                    <a
-                      key={sub.id}
-                      href={href}
-                      onClick={(e) => {
-                        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
-                          e.preventDefault();
-                          if (sub.id === 'community-guidelines') {
-                            setTab('community-guidelines');
-                          } else if (sub.id === 'about') {
-                            setTab('about');
-                          } else if (sub.id === 'contact') {
-                            setTab('contact');
-                          } else if (sub.id === 'author') {
-                            setTab('author', 'tony-odijie');
+                About
+              </a>
+              <a
+                href="/contact"
+                onClick={(e) => handleInternalLink(e, 'contact')}
+                className="block px-3.5 py-2.5 rounded-xl text-sm font-display font-bold text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-900"
+              >
+                Contact
+              </a>
+
+              {/* Policies Accordion */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setMobileAccordion(mobileAccordion === 'policies' ? null : 'policies')}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer"
+                >
+                  <span>Policies &amp; Legal</span>
+                  <ChevronDown
+                    className={`w-4 h-4 transition-transform ${
+                      mobileAccordion === 'policies' ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {mobileAccordion === 'policies' && (
+                  <div className="pl-3 space-y-1 py-1">
+                    {policyNavItems.map((pol) => (
+                      <a
+                        key={pol.id}
+                        href={pol.href}
+                        onClick={(e) => {
+                          if (pol.id === 'community-guidelines') {
+                            handleInternalLink(e, 'community-guidelines');
+                          } else if (pol.id === 'author') {
+                            handleInternalLink(e, 'author', 'tony-odijie');
                           } else {
-                            setTab('info-hub', sub.id);
+                            handleInternalLink(e, 'info-hub', pol.id);
                           }
-                          setMobileOpen(false);
+                        }}
+                        className="block px-3 py-1.5 rounded-lg text-xs text-slate-500 dark:text-slate-400"
+                      >
+                        {pol.label}
+                      </a>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2">
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTab('dashboard');
+                    setMobileOpen(false);
+                  }}
+                  className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white font-display font-bold text-xs cursor-pointer"
+                >
+                  Admin Dashboard
+                </button>
+              )}
+              {!user && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onLogin(true);
+                    setMobileOpen(false);
+                  }}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-950 dark:bg-blue-600 text-white font-display font-bold text-xs cursor-pointer"
+                >
+                  Admin Login
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </header>
+
+      {/* Global Ecosystem & Journal Search Modal */}
+      {searchModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Search TonyGists products, services, and guides"
+          className="fixed inset-0 z-[120] bg-slate-950/60 backdrop-blur-xs flex items-start justify-center p-4 sm:pt-20"
+          onClick={() => setSearchModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3 px-4 py-3.5 border-b border-slate-200 dark:border-slate-800">
+              <Search className="w-4 h-4 text-slate-400 shrink-0" />
+              <input
+                ref={searchInputRef}
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search TonyGists products and services..."
+                className="flex-1 bg-transparent text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setSearchModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                aria-label="Close search"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
+              {searchResults.length > 0 ? (
+                searchResults.map((item) => (
+                  <a
+                    key={item.id}
+                    href={item.externalUrl}
+                    target={item.id === 'copyright' ? undefined : '_blank'}
+                    rel={item.id === 'copyright' ? undefined : 'noopener noreferrer'}
+                    onClick={(e) => {
+                      if (item.id === 'copyright' || item.id === 'research') {
+                        e.preventDefault();
+                        setSearchModalOpen(false);
+                        setTab(item.internalTab || 'services');
+                        if (item.internalUrlPush && window.history) {
+                          window.history.pushState(null, '', item.internalUrlPush);
                         }
-                      }}
-                      className={`block w-full text-left px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
-                        isDarkMode ? 'text-slate-400 hover:text-white' : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      {sub.label}
-                    </a>
-                    );
-                  })}
+                      } else {
+                        setSearchModalOpen(false);
+                      }
+                    }}
+                    className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0 text-left">
+                      <ServiceIconBadge serviceId={item.id} accent={item.accent} size="sm" />
+                      <div className="min-w-0">
+                        <p className="font-display font-bold text-xs sm:text-sm text-slate-900 dark:text-white truncate">
+                          {item.name}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {item.primaryCategory} &middot; {item.tagline}
+                        </p>
+                      </div>
+                    </div>
+                    <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  </a>
+                ))
+              ) : (
+                <div className="p-6 text-center text-sm text-slate-500 dark:text-slate-400">
+                  No ecosystem service matched "{searchQuery}".
                 </div>
               )}
             </div>
 
-            {/* Mobile Theme Toggle Option */}
-            <div className="pt-3 border-t border-slate-200 dark:border-slate-800/80 mt-2">
+            <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Looking for tutorials or news?
+              </span>
               <button
+                type="button"
                 onClick={() => {
-                  handleDarkModeToggle();
+                  const q = searchQuery.trim();
+                  setSearchModalOpen(false);
+                  setTab('blog');
+                  if (q) {
+                    setTimeout(() => {
+                      window.dispatchEvent(new CustomEvent('tonygists:search', { detail: { query: q } }));
+                    }, 60);
+                  }
                 }}
-                className={`flex items-center justify-between w-full px-4 py-2.5 rounded-xl text-sm font-semibold transition-all cursor-pointer ${
-                  isDarkMode ? 'text-slate-300 hover:bg-slate-800/60' : 'text-slate-700 hover:bg-slate-100/60'
-                }`}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
               >
-                <span>{isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}</span>
-                <span className="text-base">{isDarkMode ? '☀️' : '🌙'}</span>
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Search Editorial Journal</span>
+                <ArrowRight className="w-3 h-3" />
               </button>
             </div>
           </div>
-
         </div>
       )}
-    </header>
+    </>
   );
 };
 
-import { CustomHtmlRenderer } from './CustomHtmlInjections';
-
 interface FooterProps {
-  setTab: (tab: string, itemId?: string) => void;
+  setTab: (tab: string, itemId?: string | null, postId?: string | null) => void;
   isDarkMode: boolean;
   siteSettings?: SiteSettings | null;
 }
 
-export const Footer: React.FC<FooterProps> = ({ setTab, isDarkMode, siteSettings }) => {
+export const Footer: React.FC<FooterProps> = ({ setTab, siteSettings }) => {
   const [hubs, setHubs] = useState<ContactHub[]>([]);
   const [settings, setSettings] = useState<SiteSettings | null>(siteSettings || null);
 
@@ -785,12 +866,20 @@ export const Footer: React.FC<FooterProps> = ({ setTab, isDarkMode, siteSettings
     }
   }, [siteSettings]);
 
-  const handleFooterNavClick = (e: React.MouseEvent<HTMLAnchorElement>, targetTab: string) => {
+  const handleFooterNavClick = (
+    e: React.MouseEvent<HTMLAnchorElement>,
+    targetTab: string,
+    itemId?: string,
+    pushPath?: string
+  ) => {
     if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
       return;
     }
     e.preventDefault();
-    setTab(targetTab);
+    setTab(targetTab, itemId);
+    if (pushPath && typeof window !== 'undefined' && window.history) {
+      window.history.pushState(null, '', pushPath);
+    }
   };
 
   useEffect(() => {
@@ -805,7 +894,7 @@ export const Footer: React.FC<FooterProps> = ({ setTab, isDarkMode, siteSettings
         const list = await fetchContactHubs();
         if (list && list.length > 0) setHubs(list);
       } catch (err) {
-        console.warn("Failed to load footer hubs:", err);
+        console.warn('Failed to load footer hubs:', err);
       }
 
       if (!siteSettings) {
@@ -813,37 +902,39 @@ export const Footer: React.FC<FooterProps> = ({ setTab, isDarkMode, siteSettings
           const siteSet = await fetchSiteSettings();
           setSettings(siteSet);
         } catch (err) {
-          console.warn("Failed to load footer settings:", err);
+          console.warn('Failed to load footer settings:', err);
         }
       }
     }
     loadData();
 
     return () => unsubscribeHubs();
-  }, []);
+  }, [siteSettings]);
 
   const socialLinks = resolveAllSocialLinks(settings);
+  const currentYear = new Date().getFullYear();
 
   return (
-    <footer className={`${
-      isDarkMode ? 'bg-slate-950 text-slate-400 border-t border-slate-900' : 'bg-slate-900 text-slate-300'
-    } pt-16 pb-8 transition-colors duration-300`}>
+    <footer className="bg-slate-950 text-slate-300 border-t border-slate-800/90 pt-16 pb-10">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-8 mb-16">
-          
-          {/* Column 1: Brand Info & Social Media Links */}
-          <div className="space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-10 mb-14 text-left">
+          {/* Column 1: Brand Info, Verified Contact & Social */}
+          <div className="lg:col-span-4 space-y-5">
             {hubs.length > 0 ? (
-              hubs.map((hub) => (
-                <div key={hub.id} className="space-y-3 pb-4 border-b border-slate-800 last:border-b-0">
-                  <div className="flex items-center space-x-3">
-                    <div className="flex items-center justify-center w-11 h-11 rounded-xl bg-gradient-to-br from-rose-600 to-blue-600 shadow text-white font-bold font-display text-lg">
+              hubs.slice(0, 1).map((hub) => (
+                <div key={hub.id} className="space-y-3">
+                  <div className="flex items-center gap-3">
+                    <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 to-violet-600 text-white font-display font-extrabold text-sm">
                       {hub.initials || 'TG'}
                     </div>
                     <div>
-                      <h3 className="font-display font-medium text-lg text-white leading-tight">{hub.title}</h3>
+                      <h3 className="font-display font-bold text-base text-white leading-tight">
+                        {hub.title}
+                      </h3>
                       {hub.subtitle && (
-                        <p className="text-[10px] uppercase font-mono tracking-wider text-rose-500">{hub.subtitle}</p>
+                        <p className="text-[10px] uppercase font-mono tracking-wider text-blue-400">
+                          {hub.subtitle}
+                        </p>
                       )}
                     </div>
                   </div>
@@ -851,46 +942,55 @@ export const Footer: React.FC<FooterProps> = ({ setTab, isDarkMode, siteSettings
                     {hub.description}
                   </p>
                   {hub.phone && (
-                    <div className="flex items-center space-x-3 text-sm text-slate-400">
-                      <Phone className="w-4 h-4 text-rose-500" />
+                    <div className="flex items-center gap-2.5 text-sm text-slate-400">
+                      <Phone className="w-4 h-4 text-blue-400 shrink-0" />
                       <span>{hub.phone}</span>
                     </div>
                   )}
                   {hub.email && (
-                    <div className="flex items-center space-x-3 text-sm text-slate-400">
-                      <Mail className="w-4 h-4 text-blue-500" />
+                    <div className="flex items-center gap-2.5 text-sm text-slate-400">
+                      <Mail className="w-4 h-4 text-emerald-400 shrink-0" />
                       <span>{hub.email}</span>
                     </div>
                   )}
                 </div>
               ))
             ) : (
-              <div className="space-y-4">
-                <div className="flex items-center space-x-3">
-                  <div className="flex items-center justify-center w-11 h-11 rounded-xl bg-gradient-to-br from-rose-600 to-blue-600 shadow text-white font-bold font-display text-lg">TG</div>
+              <div className="space-y-3.5">
+                <div className="flex items-center gap-3">
+                  <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 to-violet-600 text-white font-display font-extrabold text-sm">
+                    TG
+                  </div>
                   <div>
-                    <h3 className="font-display font-medium text-lg text-white">{settings?.heroTitle || 'TonyGists Media'}</h3>
-                    <p className="text-[10px] uppercase font-mono tracking-wider text-rose-500">Tech Hub Integration</p>
+                    <h3 className="font-display font-bold text-lg text-white leading-tight">
+                      TonyGists
+                    </h3>
+                    <p className="text-[10px] uppercase font-mono tracking-wider text-blue-400">
+                      Media &amp; Tech Hub
+                    </p>
                   </div>
                 </div>
                 <p className="text-sm leading-relaxed text-slate-400">
-                  {settings?.heroSubtitle || "Nigeria's tier-one digital technology hub. We build premium, localized CBT examination complexes, report portals, websites, and deliver professional technology solutions."}
+                  A growing digital technology ecosystem connecting communication, productivity, education, workforce management, and software tools at tonygists.name.ng.
                 </p>
-                <div className="flex items-center space-x-3 text-sm text-slate-400">
-                  <Phone className="w-4 h-4 text-rose-500" />
-                  <span>{settings?.contactPhone || '+234 705 801 6223'}</span>
+                <div className="space-y-2 pt-1">
+                  <div className="flex items-center gap-2.5 text-sm text-slate-400">
+                    <Phone className="w-4 h-4 text-blue-400 shrink-0" />
+                    <span>{settings?.contactPhone || '+234 705 801 6223'}</span>
+                  </div>
+                  <div className="flex items-center gap-2.5 text-sm text-slate-400">
+                    <Mail className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span>{settings?.contactEmail || 'tonygists@gmail.com'}</span>
+                  </div>
                 </div>
-                <div className="flex items-center space-x-3 text-sm text-slate-400">
-                  <Mail className="w-4 h-4 text-blue-500" />
-                  <span>{settings?.contactEmail || 'tonygists@gmail.com'}</span>
-                </div>
-                </div>
+              </div>
             )}
 
-            {/* Always Render Global Social Media Links */}
             {socialLinks.length > 0 && (
-              <div className="pt-2 border-t border-slate-800/80">
-                <p className="text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-2.5 font-bold">Connect On Social Media</p>
+              <div className="pt-4 border-t border-slate-800/80">
+                <p className="text-[10px] font-mono text-slate-400 uppercase tracking-wider mb-2.5 font-semibold">
+                  Connect
+                </p>
                 <div className="flex flex-wrap items-center gap-2">
                   {socialLinks.map((link) => (
                     <a
@@ -898,7 +998,7 @@ export const Footer: React.FC<FooterProps> = ({ setTab, isDarkMode, siteSettings
                       href={link.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-600 text-slate-300 hover:text-white transition-all text-xs font-mono flex items-center gap-1.5 border border-slate-700/50 shadow-sm"
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-blue-600 text-slate-300 hover:text-white transition-colors text-xs font-mono flex items-center gap-1.5 border border-slate-800"
                       title={link.platform}
                     >
                       <SocialIcon platform={link.platform} url={link.url} emoji={link.iconEmoji} className="w-3.5 h-3.5" />
@@ -910,125 +1010,181 @@ export const Footer: React.FC<FooterProps> = ({ setTab, isDarkMode, siteSettings
             )}
           </div>
 
-          {/* Column 2: Editorial Categories & Platform */}
-          <div>
-            <h4 className="font-display font-semibold text-white tracking-wide mb-5 uppercase text-sm">Editorial Sections &amp; Platform</h4>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2.5 text-sm text-left">
-              {[
-                'Technology and Innovation',
-                'Artificial Intelligence',
-                'Software Development',
-                'Cybersecurity',
-                'Mobile Applications',
-                'Digital Skills and Tutorials',
-                'Nigerian Technology and Business',
-                'Education and Digital Learning',
-              ].map((cat) => {
-                const catSlug = cat.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-                return (
-                  <a
-                    key={cat}
-                    href={`/blog/category/${catSlug}`}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      setTab('blog');
-                      window.dispatchEvent(new CustomEvent('tonygists:category', { detail: { category: cat } }));
-                    }}
-                    className="hover:text-rose-400 text-slate-400 transition-colors block text-left truncate"
-                  >
-                    {cat}
-                  </a>
-                );
-              })}
-            </div>
-            <div className="mt-6 pt-5 border-t border-slate-800/80 grid grid-cols-2 gap-2.5 text-xs">
-              <a href="/about" onClick={(e) => { e.preventDefault(); setTab('about'); }} className="text-slate-300 hover:text-rose-400 font-semibold transition-colors">About Us</a>
-              <a href="/contact" onClick={(e) => { e.preventDefault(); setTab('contact'); }} className="text-slate-300 hover:text-rose-400 font-semibold transition-colors">Contact Us</a>
-              <a href="/author/tony-odijie" onClick={(e) => { e.preventDefault(); setTab('author', 'tony-odijie'); }} className="text-slate-300 hover:text-rose-400 font-semibold transition-colors">Author: Tony Odijie</a>
-              <a href="/smart-test-hub" onClick={(e) => { e.preventDefault(); setTab('smart-test-hub'); }} className="text-slate-300 hover:text-rose-400 font-semibold transition-colors">Smart Test Hub</a>
-              <a href="/services" onClick={(e) => { e.preventDefault(); setTab('services'); }} className="text-slate-300 hover:text-rose-400 font-semibold transition-colors">Tech Services</a>
-              <a href="/downloads" onClick={(e) => { e.preventDefault(); setTab('downloads'); }} className="text-slate-300 hover:text-rose-400 font-semibold transition-colors">Software Downloads</a>
-            </div>
-          </div>
-
-          {/* Column 3: Legal, Trust & Editorial Policies */}
-          <div>
-            <h4 className="font-display font-semibold text-white tracking-wide mb-5 uppercase text-sm">Editorial Standards &amp; Legal</h4>
-            <ul className="space-y-2.5 text-sm text-left">
+          {/* Column 2: Explore */}
+          <div className="lg:col-span-2">
+            <h4 className="font-display font-bold text-white text-sm tracking-wide mb-4">
+              Explore
+            </h4>
+            <ul className="space-y-2.5 text-sm text-slate-400">
               <li>
-                <a href="/about" onClick={(e) => { e.preventDefault(); setTab('about'); }} className="hover:text-rose-400 text-slate-300 font-semibold transition-colors block text-left">
+                <a href="/" onClick={(e) => handleFooterNavClick(e, 'home')} className="hover:text-white transition-colors">
+                  Home
+                </a>
+              </li>
+              <li>
+                <a href="/services" onClick={(e) => handleFooterNavClick(e, 'services')} className="hover:text-white transition-colors">
+                  Our Services
+                </a>
+              </li>
+              <li>
+                <a href="/products" onClick={(e) => handleFooterNavClick(e, 'products')} className="hover:text-white transition-colors">
+                  Products Directory
+                </a>
+              </li>
+              <li>
+                <a href="/blog" onClick={(e) => handleFooterNavClick(e, 'blog')} className="hover:text-white transition-colors">
+                  Editorial Journal
+                </a>
+              </li>
+              <li>
+                <a href="/about" onClick={(e) => handleFooterNavClick(e, 'about')} className="hover:text-white transition-colors">
                   About Us
                 </a>
               </li>
               <li>
-                <a href="/contact" onClick={(e) => { e.preventDefault(); setTab('contact'); }} className="hover:text-rose-400 text-slate-300 font-semibold transition-colors block text-left">
+                <a href="/contact" onClick={(e) => handleFooterNavClick(e, 'contact')} className="hover:text-white transition-colors">
                   Contact Us
                 </a>
               </li>
               <li>
-                <a href="/privacy" onClick={(e) => { e.preventDefault(); setTab('info-hub', 'privacy'); }} className="hover:text-rose-400 text-slate-400 transition-colors block text-left">
-                  Privacy Policy
-                </a>
-              </li>
-              <li>
-                <a href="/terms" onClick={(e) => { e.preventDefault(); setTab('info-hub', 'terms'); }} className="hover:text-rose-400 text-slate-400 transition-colors block text-left">
-                  Terms and Conditions
-                </a>
-              </li>
-              <li>
-                <a href="/editorial-policy" onClick={(e) => { e.preventDefault(); setTab('info-hub', 'editorial'); }} className="hover:text-rose-400 text-slate-400 transition-colors block text-left">
-                  Editorial Policy
-                </a>
-              </li>
-              <li>
-                <a href="/disclaimer" onClick={(e) => { e.preventDefault(); setTab('info-hub', 'disclaimer'); }} className="hover:text-rose-400 text-slate-400 transition-colors block text-left">
-                  Disclaimer
-                </a>
-              </li>
-              <li>
-                <a href="/copyright-policy" onClick={(e) => { e.preventDefault(); setTab('info-hub', 'dmca'); }} className="hover:text-rose-400 text-slate-400 transition-colors block text-left">
-                  Copyright &amp; DMCA Policy
-                </a>
-              </li>
-              <li>
-                <a href="/corrections" onClick={(e) => { e.preventDefault(); setTab('info-hub', 'corrections'); }} className="hover:text-rose-400 text-slate-400 transition-colors block text-left">
-                  Corrections Policy
-                </a>
-              </li>
-              <li>
-                <a href="/cookie-policy" onClick={(e) => { e.preventDefault(); setTab('info-hub', 'cookies'); }} className="hover:text-rose-400 text-slate-400 transition-colors block text-left">
-                  Cookie Policy
-                </a>
-              </li>
-              <li>
-                <a href="/sitemap" onClick={(e) => { e.preventDefault(); setTab('info-hub', 'sitemap'); }} className="hover:text-rose-400 text-slate-400 font-semibold transition-colors block text-left">
-                  Visual Sitemap
+                <a href="/author/tony-odijie" onClick={(e) => handleFooterNavClick(e, 'author', 'tony-odijie')} className="hover:text-white transition-colors">
+                  Tony Odijie
                 </a>
               </li>
             </ul>
           </div>
 
+          {/* Column 3: Platforms */}
+          <div className="lg:col-span-3">
+            <h4 className="font-display font-bold text-white text-sm tracking-wide mb-4">
+              Platforms
+            </h4>
+            <ul className="space-y-2.5 text-sm text-slate-400">
+              <li>
+                <a href="https://talkio.tonygists.name.ng" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors inline-flex items-center gap-1.5">
+                  <span>TonyGists Talkio</span>
+                  <ExternalLink className="w-3 h-3 text-slate-500" />
+                </a>
+              </li>
+              <li>
+                <a href="https://keep.tonygists.name.ng" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors inline-flex items-center gap-1.5">
+                  <span>TonyGists Keep</span>
+                  <ExternalLink className="w-3 h-3 text-slate-500" />
+                </a>
+              </li>
+              <li>
+                <a href="https://hrm.tonygists.name.ng" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors inline-flex items-center gap-1.5">
+                  <span>TonyGists Admin Portal</span>
+                  <ExternalLink className="w-3 h-3 text-slate-500" />
+                </a>
+              </li>
+              <li>
+                <a href="https://www.tonygistsmail.name.ng/" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors inline-flex items-center gap-1.5">
+                  <span>TonyGists Mail</span>
+                  <ExternalLink className="w-3 h-3 text-slate-500" />
+                </a>
+              </li>
+              <li>
+                <a href="https://appstore.tonygists.name.ng/" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors inline-flex items-center gap-1.5">
+                  <span>TonyGists App Store</span>
+                  <ExternalLink className="w-3 h-3 text-slate-500" />
+                </a>
+              </li>
+              <li>
+                <a href="https://videocall.tonygists.name.ng/" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors inline-flex items-center gap-1.5">
+                  <span>TonyGists Video Call</span>
+                  <ExternalLink className="w-3 h-3 text-slate-500" />
+                </a>
+              </li>
+            </ul>
+          </div>
+
+          {/* Column 4: Services & Support */}
+          <div className="lg:col-span-3">
+            <h4 className="font-display font-bold text-white text-sm tracking-wide mb-4">
+              Services &amp; Support
+            </h4>
+            <ul className="space-y-2.5 text-sm text-slate-400">
+              <li>
+                <a href="/smart-test-hub" onClick={(e) => handleFooterNavClick(e, 'smart-test-hub')} className="hover:text-white transition-colors">
+                  TonyGists Smart Test Hub
+                </a>
+              </li>
+              <li>
+                <a href="/copyright/" onClick={(e) => handleFooterNavClick(e, 'copyright-verify', undefined, '/copyright/')} className="hover:text-white transition-colors">
+                  TonyGists Copyright
+                </a>
+              </li>
+              <li>
+                <a href="/research" onClick={(e) => handleFooterNavClick(e, 'research')} className="hover:text-white transition-colors">
+                  Research &amp; Assignment
+                </a>
+              </li>
+              <li>
+                <a href="https://www.tonyodijie.com.ng/" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors inline-flex items-center gap-1.5">
+                  <span>Tony Odijie Portfolio</span>
+                  <ExternalLink className="w-3 h-3 text-slate-500" />
+                </a>
+              </li>
+              <li>
+                <a href="/privacy" onClick={(e) => handleFooterNavClick(e, 'info-hub', 'privacy')} className="hover:text-white transition-colors">
+                  Privacy Policy
+                </a>
+              </li>
+              <li>
+                <a href="/terms" onClick={(e) => handleFooterNavClick(e, 'info-hub', 'terms')} className="hover:text-white transition-colors">
+                  Terms &amp; Conditions
+                </a>
+              </li>
+              <li>
+                <a href="/editorial-policy" onClick={(e) => handleFooterNavClick(e, 'info-hub', 'editorial')} className="hover:text-white transition-colors">
+                  Editorial Policy
+                </a>
+              </li>
+              <li>
+                <a href="/copyright-policy" onClick={(e) => handleFooterNavClick(e, 'info-hub', 'dmca')} className="hover:text-white transition-colors">
+                  Copyright &amp; DMCA Policy
+                </a>
+              </li>
+            </ul>
+          </div>
         </div>
 
         {/* Dynamic Custom HTML Widget Placement */}
         <CustomHtmlRenderer placement="footer" className="my-6" />
 
-        {/* Bottom Bar */}
+        {/* Bottom Legal Bar */}
         <div className="pt-8 border-t border-slate-800/80 flex flex-col md:flex-row items-center justify-between gap-4 text-xs text-slate-400">
-          <p>© {new Date().getFullYear()} TonyGists Media &amp; Tech Hub (www.tonygists.name.ng). All rights reserved.</p>
-          <div className="flex items-center space-x-5">
-            <a href="/sitemap" onClick={(e) => { e.preventDefault(); setTab('info-hub', 'sitemap'); }} className="hover:text-white transition-colors">
+          <p>&copy; {currentYear} TonyGists. All rights reserved.</p>
+          <div className="flex flex-wrap items-center gap-4">
+            <a
+              href="/disclaimer"
+              onClick={(e) => handleFooterNavClick(e, 'info-hub', 'disclaimer')}
+              className="hover:text-white transition-colors"
+            >
+              Disclaimer
+            </a>
+            <span className="text-slate-700">&middot;</span>
+            <a
+              href="/sitemap"
+              onClick={(e) => handleFooterNavClick(e, 'info-hub', 'sitemap')}
+              className="hover:text-white transition-colors"
+            >
               Sitemap Index
             </a>
-            <span className="text-slate-700">|</span>
-            <a href="/sitemap.xml" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors font-mono">
+            <span className="text-slate-700">&middot;</span>
+            <a
+              href="/sitemap.xml"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-white transition-colors font-mono"
+            >
               XML Sitemap
             </a>
-            <span className="text-slate-700">|</span>
-            <span className="font-mono text-slate-400">Lagos, Nigeria</span>
+            <span className="text-slate-700">&middot;</span>
+            <span className="font-mono text-slate-400">tonygists.name.ng</span>
           </div>
         </div>
-
       </div>
     </footer>
   );
