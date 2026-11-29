@@ -178,18 +178,8 @@ export interface Order {
   productId: string;
   productTitle: string;
   price: string;
-  numericPrice?: number;
-  expectedAmountKobo?: number;
-  currency?: string;
-  paymentReference?: string;
-  gateway?: 'paystack' | 'manual';
-  paystackTransactionId?: string;
-  paystackChannel?: string;
-  paystackStatus?: string;
   paymentStatus: 'pending' | 'completed' | 'failed';
   purchasedAt: any;
-  paidAt?: any;
-  updatedAt?: any;
   downloadUrl?: string; // Assigned resource link after activation
 }
 
