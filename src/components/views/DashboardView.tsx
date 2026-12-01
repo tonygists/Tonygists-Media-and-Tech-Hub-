@@ -60,6 +60,7 @@ import {
   getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBatchHistory as fetchBroadcastHistory, fetchNewsletterBatchDetail as fetchBroadcastById
 } from '../../lib/db';
 import { parseSpecificEmailList } from '../../lib/newsletterHelpers';
+import { renderNewsletterEmailHtml } from '../../lib/newsletterScheduling';
 import {
   NewsletterEmailImageItem,
   validateNewsletterImageFile,
@@ -1385,6 +1386,7 @@ const AdminDashboard: React.FC<{
   const [previewDeviceMode, setPreviewDeviceMode] = useState<'desktop' | 'mobile'>('desktop');
   const [previewThemeMode, setPreviewThemeMode] = useState<'light' | 'dark'>('light');
   const [previewHtml, setPreviewHtml] = useState('');
+  const [previewWarning, setPreviewWarning] = useState('');
   const [isLoadingPreviewHtml, setIsLoadingPreviewHtml] = useState(false);
   const [copiedSubscriberEmail, setCopiedSubscriberEmail] = useState<string | null>(null);
   const [copiedAllSubsStatus, setCopiedAllSubsStatus] = useState<boolean>(false);
@@ -1502,7 +1504,8 @@ const AdminDashboard: React.FC<{
   useEffect(() => {
     if (activeAdminSection === 'subscribers' || activeAdminSection === 'newsletter_batch') {
       fetchActiveBroadcast();
-      const isBroadcasting = activeBroadcast && (activeBroadcast.status === 'Sending' || activeBroadcast.status === 'Preparing' || activeBroadcast.status === 'Queued');
+      const statusLower = String(activeBroadcast?.status || '').toLowerCase();
+      const isBroadcasting = statusLower === 'sending' || statusLower === 'preparing' || statusLower === 'queued';
       if (!isBroadcasting) {
         return; // Don't run repeating interval if nothing is actively broadcasting
       }
@@ -2033,24 +2036,47 @@ const AdminDashboard: React.FC<{
   };
 
   const handleOpenPreview = async (themeOverride?: 'light' | 'dark') => {
-    const imgCheckError = validateEmailImagesReady();
-    if (imgCheckError) {
-      setNewsletterErrorMsg(imgCheckError);
-      return;
-    }
-
     const activeTheme = themeOverride || previewThemeMode;
     setPreviewThemeMode(activeTheme);
-    setIsLoadingPreviewHtml(true);
     setNewsletterErrorMsg('');
+    const imgCheckError = validateEmailImagesReady();
+
+    const embeddedPreviewImages = (emailImages || []).map((img) => ({
+      url: img.publicUrl || img.dataUrl || '',
+      publicUrl: img.publicUrl || img.dataUrl || '',
+      filename: img.filename,
+      cid: img.cid,
+      mimeType: img.mimeType,
+    }));
+
+    const localFallbackHtml = renderNewsletterEmailHtml({
+      subject: newsletterSubject.trim() || 'Newsletter Preview',
+      heading: newsletterHeading.trim() || newsletterSubject.trim() || 'TonyGists Briefing',
+      body: newsletterBody || 'Your email message body will appear here.',
+      bannerUrl: newsletterBannerUrl.trim() || undefined,
+      buttonLabel: newsletterButtonLabel.trim() || undefined,
+      buttonUrl: newsletterButtonUrl.trim() || undefined,
+      unsubscribeUrl: 'https://www.tonygists.name.ng/unsubscribe?email=preview%40example.com&token=preview_token',
+      embeddedImages: embeddedPreviewImages,
+      imagePosition,
+      imageDeliveryMethod,
+      useCidForEmail: false,
+      theme: activeTheme,
+    });
+
+    setPreviewWarning(imgCheckError || '');
+    setPreviewHtml(localFallbackHtml);
+    setIsEmailPreviewOpen(true);
+    setIsLoadingPreviewHtml(true);
+
     try {
       const payloadImages = serializeEmailImagesForPayload(emailImages);
       const res = await fetchAdminApi('/api/newsletter/preview', {
         method: 'POST',
         body: JSON.stringify({
-          subject: newsletterSubject,
+          subject: newsletterSubject.trim() || 'Newsletter Preview',
           heading: newsletterHeading,
-          body: newsletterBody,
+          body: newsletterBody || 'Your email message body will appear here.',
           bannerUrl: newsletterBannerUrl,
           buttonLabel: newsletterButtonLabel,
           buttonUrl: newsletterButtonUrl,
@@ -2060,10 +2086,12 @@ const AdminDashboard: React.FC<{
           theme: activeTheme
         })
       });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success && data?.html) {
         setPreviewHtml(data.html);
-        setIsEmailPreviewOpen(true);
+        if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+          setPreviewWarning(data.warnings.join(' '));
+        }
         if (payloadImages.length > 0) {
           setEmailImages((prev) =>
             prev.map((img) =>
@@ -2071,11 +2099,13 @@ const AdminDashboard: React.FC<{
             )
           );
         }
-      } else {
-        setNewsletterErrorMsg(data.error || "Banner or recipient image could not be prepared for email delivery.");
+      } else if (data?.error) {
+        setPreviewWarning(imgCheckError ? `${imgCheckError} (${data.error})` : data.error);
       }
     } catch (err: any) {
-      setNewsletterErrorMsg("Error rendering preview: " + (err.message || "Network error."));
+      if (!imgCheckError) {
+        setPreviewWarning(`Showing instant local preview (server renderer unreachable: ${err?.message || 'network error'}).`);
+      }
     } finally {
       setIsLoadingPreviewHtml(false);
     }
@@ -9008,12 +9038,25 @@ const AdminDashboard: React.FC<{
 
                 {/* Live HTML Email Preview Modal */}
                 {isEmailPreviewOpen && (
-                  <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-                    <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+                  <div
+                    className="fixed inset-0 z-[9999] bg-slate-950/85 backdrop-blur-sm flex items-start sm:items-center justify-center p-2 sm:p-4 overflow-y-auto"
+                    onClick={() => setIsEmailPreviewOpen(false)}
+                  >
+                    <div
+                      className="bg-slate-900 border border-slate-800 rounded-2xl max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl my-auto"
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <div className="p-4 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center space-x-2">
-                          <Eye className="w-4 h-4 text-rose-500" />
-                          <h3 className="text-white font-bold text-sm">Live Email Template Preview</h3>
+                        <div className="min-w-0">
+                          <div className="flex items-center space-x-2">
+                            <Eye className="w-4 h-4 text-rose-500 shrink-0" />
+                            <h3 className="text-white font-bold text-sm truncate">
+                              {newsletterSubject.trim() || 'Newsletter Preview'}
+                            </h3>
+                          </div>
+                          <p className="text-[11px] text-slate-400 font-mono truncate mt-0.5">
+                            From: Tonygists Digest &lt;Digest@tonygists.name.ng&gt;
+                          </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
@@ -9052,14 +9095,22 @@ const AdminDashboard: React.FC<{
                             type="button"
                             onClick={() => setIsEmailPreviewOpen(false)}
                             className="p-1.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
+                            aria-label="Close email preview"
                           >
                             <X className="w-5 h-5" />
                           </button>
                         </div>
                       </div>
 
-                      <div className={`p-6 overflow-y-auto flex flex-col items-center flex-1 ${previewThemeMode === 'dark' ? 'bg-slate-950' : 'bg-slate-200'}`}>
-                        <div className={`transition-all rounded-xl shadow-xl overflow-hidden ${previewThemeMode === 'dark' ? 'bg-slate-950 border border-slate-800' : 'bg-white border border-slate-300'} ${previewDeviceMode === 'mobile' ? 'w-[360px]' : 'w-full max-w-[600px]'}`}>
+                      {previewWarning && (
+                        <div className="px-4 py-2.5 bg-amber-950/60 border-b border-amber-500/30 text-amber-200 text-xs flex items-center gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                          <span>{previewWarning}</span>
+                        </div>
+                      )}
+
+                      <div className={`p-3 sm:p-6 overflow-y-auto flex flex-col items-center flex-1 ${previewThemeMode === 'dark' ? 'bg-slate-950' : 'bg-slate-200'}`}>
+                        <div className={`transition-all rounded-xl shadow-xl overflow-hidden ${previewThemeMode === 'dark' ? 'bg-slate-950 border border-slate-800' : 'bg-white border border-slate-300'} ${previewDeviceMode === 'mobile' ? 'w-full max-w-[360px]' : 'w-full max-w-[600px]'}`}>
                           <iframe
                             srcDoc={previewHtml}
                             className={`w-full h-[520px] rounded-xl border-0 ${previewThemeMode === 'dark' ? 'bg-slate-950' : 'bg-white'}`}

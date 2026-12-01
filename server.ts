@@ -2938,7 +2938,7 @@ async function sendEmailViaProvider(options: {
   }>;
   maxRetries?: number;
   maxAttempts?: number;
-}): Promise<{ success: boolean; provider: string; messageId?: string; error?: string; nonRetryable?: boolean; attemptsMade?: number }> {
+}): Promise<{ success: boolean; provider: string; messageId?: string; error?: string; nonRetryable?: boolean; attemptsMade?: number; statusCode?: number; code?: string }> {
   const { to, subject, html, text, from, attachments } = options;
 
   // 1. Strict recipient format check
@@ -2961,7 +2961,8 @@ async function sendEmailViaProvider(options: {
       provider: 'resend',
       error: 'Newsletter email delivery is not configured. Add RESEND_API_KEY to the project secrets.',
       nonRetryable: true,
-      attemptsMade: 0
+      attemptsMade: 0,
+      code: 'RESEND_KEY_MISSING'
     };
   }
 
@@ -3059,7 +3060,9 @@ async function sendEmailViaProvider(options: {
         error: errorMsg,
         messageId: data?.id || undefined,
         nonRetryable: is4xxClientError,
-        attemptsMade
+        attemptsMade,
+        statusCode: res.status,
+        code: (res.status === 401 || res.status === 403) ? 'RESEND_AUTH_OR_DOMAIN_ERROR' : undefined
       };
     } catch (err: any) {
       const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError' || String(err).includes('timed out');
@@ -3094,17 +3097,16 @@ app.post('/api/newsletter/preview', async (req, res) => {
 
     let resolvedBannerUrl: string | undefined = undefined;
     let bannerHostname: string | null = null;
+    const previewWarnings: string[] = [];
 
     if (bannerUrl && String(bannerUrl).trim().length > 0) {
       const bannerRes = await resolvePublicImageUrl(bannerUrl, req);
       if (bannerRes.error || !bannerRes.resolvedUrl) {
-        return res.status(400).json({
-          success: false,
-          error: "Banner image could not be prepared for email delivery. Please upload the image again."
-        });
+        previewWarnings.push(bannerRes.error || "Banner image could not be prepared for email delivery. Please upload the image again.");
+      } else {
+        resolvedBannerUrl = bannerRes.resolvedUrl;
+        bannerHostname = bannerRes.hostname;
       }
-      resolvedBannerUrl = bannerRes.resolvedUrl;
-      bannerHostname = bannerRes.hostname;
     }
 
     // Process additional recipient email images
@@ -3147,6 +3149,7 @@ app.post('/api/newsletter/preview', async (req, res) => {
     return res.json({
       success: true,
       html: htmlContent,
+      warnings: previewWarnings,
       resolvedBannerUrl: resolvedBannerUrl || null,
       bannerHostname: bannerHostname || null,
       attachmentsCount: normalizedAttachments.length,
@@ -4111,13 +4114,19 @@ async function runDurableBroadcastRunner(
           return;
         }
 
-        // 3. Skip conditions
+        // 3. Skip conditions & duplicate dispatch guard
         if (options?.retryOnlyFailed) {
           if (rec.status !== 'Failed' && rec.status !== 'Bounced') {
             continue;
           }
         } else {
-          if (rec.status === 'Accepted by Resend' || rec.status === 'Delivered') {
+          if (
+            rec.status === 'Accepted by Resend' ||
+            rec.status === 'Delivered' ||
+            rec.status === 'Delivery delayed' ||
+            rec.status === 'Suppressed' ||
+            Boolean(rec.resendMessageId)
+          ) {
             continue;
           }
         }
@@ -4218,6 +4227,24 @@ async function runDurableBroadcastRunner(
               contentType: 'newsletter'
             };
             saveCloudflareD1Doc('newsletterLogs', logEntry.id, logEntry).catch(() => {});
+
+            const isGlobalDispatchBlocker =
+              sendRes.code === 'RESEND_KEY_MISSING' ||
+              sendRes.statusCode === 401 ||
+              (sendRes.statusCode === 403 && (job.acceptedCount || 0) === 0);
+            if (isGlobalDispatchBlocker) {
+              recomputeBroadcastCounters(job);
+              job.status = 'Failed';
+              job.errorMessage = sendRes.error || 'Resend API authentication or domain verification failed.';
+              job.currentEmail = undefined;
+              job.lastUpdatedAt = new Date().toISOString();
+              await saveBroadcastDurable(job);
+              if (job.scheduledNewsletterId) {
+                syncScheduledCampaignWithBroadcast(job.scheduledNewsletterId, job).catch(() => {});
+              }
+              console.error(`[Broadcast Worker ABORT] Global Resend error on ${broadcastId}: ${job.errorMessage}`);
+              return;
+            }
           }
         } catch (err: any) {
           rec.attempts = (rec.attempts || 0) + 1;
@@ -4245,8 +4272,13 @@ async function runDurableBroadcastRunner(
 
       if (finalCounts.failedCount > 0 || finalCounts.bouncedCount > 0 || finalCounts.complainedCount > 0) {
         job.status = finalCounts.acceptedCount > 0 || finalCounts.deliveredCount > 0 ? 'Completed with Errors' : 'Failed';
+        if (job.status === 'Failed' && !job.errorMessage) {
+          const firstFailedRec = recipients.find((r) => r.lastError);
+          job.errorMessage = firstFailedRec?.lastError || 'All recipients failed to dispatch via Resend.';
+        }
       } else {
         job.status = 'Completed';
+        delete job.errorMessage;
       }
 
       await saveBroadcastDurable(job);
@@ -4529,6 +4561,15 @@ app.get('/api/newsletter/broadcast/active', async (req, res) => {
     }
     recomputeBroadcastCounters(job);
 
+    if (
+      (job.status === 'Sending' || job.status === 'Queued') &&
+      (job.pendingCount || 0) > 0 &&
+      !activeBroadcastWorkers.has(job.id) &&
+      getResendApiKey()
+    ) {
+      runDurableBroadcastRunner(job.id, { appBaseUrl: getPublicAppOrigin(req) });
+    }
+
     return res.json({
       success: true,
       broadcast: job
@@ -4590,9 +4631,12 @@ app.post('/api/newsletter/broadcast/:id/resume', async (req, res) => {
     const job = getBroadcastById(broadcastId);
     if (!job) return res.status(404).json({ success: false, error: "Broadcast not found." });
 
+    activeBroadcastCancelControllers.set(broadcastId, false);
     activeBroadcastAbortControllers.set(broadcastId, false);
+    delete job.errorMessage;
     job.status = 'Sending';
     job.lastUpdatedAt = new Date().toISOString();
+    recomputeBroadcastCounters(job);
     await saveBroadcastDurable(job);
 
     const appBaseUrl = getPublicAppOrigin(req);

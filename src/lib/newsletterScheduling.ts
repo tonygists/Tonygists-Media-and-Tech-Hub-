@@ -715,3 +715,207 @@ export function computeNewsletterAnalyticsSummary(input: {
     unsubscribedSubscribers,
   };
 }
+
+function escapeEmailHtmlAttr(val: string): string {
+  return String(val || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export interface RenderNewsletterEmailOptions {
+  subject: string;
+  heading?: string;
+  body: string;
+  bannerUrl?: string;
+  buttonLabel?: string;
+  buttonUrl?: string;
+  unsubscribeUrl?: string;
+  embeddedImages?: Array<{ url?: string; publicUrl?: string; filename?: string; cid?: string; base64Content?: string; mimeType?: string }>;
+  imagePosition?: 'top' | 'middle' | 'bottom' | string;
+  imageDeliveryMethod?: 'embed' | 'attach' | 'both' | string;
+  useCidForEmail?: boolean;
+  theme?: 'light' | 'dark';
+}
+
+/**
+ * Renders the full responsive HTML newsletter layout used across live previews and dispatchers.
+ * Ensures subject, headings, formatted content, images, links, CTA button, and unsubscribe footer render reliably on desktop and mobile.
+ */
+export function renderNewsletterEmailHtml(options: RenderNewsletterEmailOptions): string {
+  const {
+    subject,
+    heading,
+    body,
+    bannerUrl,
+    buttonLabel,
+    buttonUrl,
+    unsubscribeUrl = 'https://www.tonygists.name.ng/unsubscribe?email=preview%40example.com&token=preview_token',
+    embeddedImages = [],
+    imagePosition = 'top',
+    imageDeliveryMethod = 'embed',
+    useCidForEmail = false,
+    theme = 'light',
+  } = options;
+
+  const isDark = theme === 'dark';
+  const outerBg = isDark ? '#020617' : '#f8fafc';
+  const cardBg = isDark ? '#0f172a' : '#ffffff';
+  const cardBorder = isDark ? '#334155' : '#e2e8f0';
+  const headingColor = isDark ? '#f8fafc' : '#0f172a';
+  const bodyTextColor = isDark ? '#e2e8f0' : '#1e293b';
+  const footerBg = isDark ? '#1e293b' : '#f1f5f9';
+  const footerBorder = isDark ? '#334155' : '#e2e8f0';
+  const footerHeadingColor = isDark ? '#e2e8f0' : '#334155';
+  const footerTextColor = isDark ? '#cbd5e1' : '#475569';
+  const linkColor = isDark ? '#fb7185' : '#e11d48';
+
+  const shouldEmbedInline = imageDeliveryMethod !== 'attach';
+  let imagesHtml = '';
+  if (shouldEmbedInline && Array.isArray(embeddedImages) && embeddedImages.length > 0) {
+    imagesHtml = embeddedImages
+      .map((img) => {
+        if (!img) return '';
+        let imgSrc = '';
+        if (useCidForEmail && img.cid && img.base64Content) {
+          imgSrc = `cid:${img.cid}`;
+        } else if (img.url && String(img.url).trim()) {
+          imgSrc = String(img.url).trim();
+        } else if (img.publicUrl && String(img.publicUrl).trim()) {
+          imgSrc = String(img.publicUrl).trim();
+        } else if (img.base64Content) {
+          imgSrc = `data:${img.mimeType || 'image/jpeg'};base64,${img.base64Content}`;
+        }
+        if (!imgSrc) return '';
+        return `
+      <div style="margin: 20px 0; text-align: center;">
+        <img src="${escapeEmailHtmlAttr(imgSrc)}" alt="${escapeEmailHtmlAttr(img.filename || 'Embedded Newsletter Image')}" width="550" style="width: 100%; max-width: 100%; height: auto; border-radius: 10px; display: block; border: 0; outline: none; text-decoration: none; margin: 0 auto; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);" />
+      </div>`;
+      })
+      .join('');
+  }
+
+  const cleanBodyInput = String(body || '').trim() || 'Your newsletter message body will appear here.';
+  const richContentDetected = isRichHtmlContent(cleanBodyInput);
+  const bodyHtml = formatNewsletterBodyForEmail(cleanBodyInput, { theme: isDark ? 'dark' : 'light' });
+
+  let formattedBody = '';
+  if (imagesHtml) {
+    if (imagePosition === 'bottom') {
+      formattedBody = bodyHtml + imagesHtml;
+    } else if (imagePosition === 'middle') {
+      if (richContentDetected) {
+        const closingParagraphMatches = Array.from(bodyHtml.matchAll(/<\/p>/gi));
+        if (closingParagraphMatches.length > 1) {
+          const midMatch = closingParagraphMatches[Math.floor((closingParagraphMatches.length - 1) / 2)];
+          const splitAt = (midMatch.index ?? 0) + midMatch[0].length;
+          formattedBody = bodyHtml.slice(0, splitAt) + imagesHtml + bodyHtml.slice(splitAt);
+        } else {
+          formattedBody = bodyHtml + imagesHtml;
+        }
+      } else {
+        const rawParagraphs = cleanBodyInput.split(/\n\s*\n/).filter((p) => p.trim().length > 0);
+        if (rawParagraphs.length > 1) {
+          const midIndex = Math.ceil(rawParagraphs.length / 2);
+          formattedBody =
+            formatNewsletterBodyForEmail(rawParagraphs.slice(0, midIndex).join('\n\n'), { theme: isDark ? 'dark' : 'light' }) +
+            imagesHtml +
+            formatNewsletterBodyForEmail(rawParagraphs.slice(midIndex).join('\n\n'), { theme: isDark ? 'dark' : 'light' });
+        } else {
+          formattedBody = bodyHtml + imagesHtml;
+        }
+      }
+    } else {
+      formattedBody = imagesHtml + bodyHtml;
+    }
+  } else {
+    formattedBody = bodyHtml;
+  }
+
+  const safeSubject = escapeEmailHtmlAttr(subject || 'TonyGists Media and Technology Hub Broadcast');
+  const cleanBannerUrl = String(bannerUrl || '').trim();
+  const safeBannerUrl =
+    cleanBannerUrl &&
+    cleanBannerUrl !== 'Newsletter Banner' &&
+    cleanBannerUrl !== 'undefined' &&
+    cleanBannerUrl !== 'null'
+      ? cleanBannerUrl
+      : '';
+  const safeButtonLabel = String(buttonLabel || '').trim();
+  const safeButtonUrl = String(buttonUrl || '').trim();
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="supported-color-schemes" content="light dark">
+  <title>${safeSubject}</title>
+  <style>
+    :root { color-scheme: light dark; supported-color-schemes: light dark; }
+    .nl-body-content { font-size: 16px !important; line-height: 1.7 !important; color: ${bodyTextColor} !important; word-break: break-word; }
+    .nl-body-content a { color: ${linkColor}; text-decoration: underline; }
+    .nl-body-content img { max-width: 100% !important; height: auto !important; }
+    @media (prefers-color-scheme: dark) {
+      .nl-adaptive-outer { background-color: #020617 !important; }
+      .nl-adaptive-card { background-color: #0f172a !important; border-color: #334155 !important; }
+      .nl-adaptive-heading { color: #f8fafc !important; }
+      .nl-adaptive-body, .nl-adaptive-body p, .nl-adaptive-body li, .nl-adaptive-body span, .nl-adaptive-body div { color: #e2e8f0 !important; }
+      .nl-adaptive-body h1, .nl-adaptive-body h2, .nl-adaptive-body h3, .nl-adaptive-body strong { color: #f8fafc !important; }
+      .nl-adaptive-footer { background-color: #1e293b !important; border-top-color: #334155 !important; color: #cbd5e1 !important; }
+    }
+  </style>
+</head>
+<body class="${isDark ? '' : 'nl-adaptive-outer'}" style="margin: 0; padding: 0; background-color: ${outerBg}; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: ${bodyTextColor};">
+  <table class="${isDark ? '' : 'nl-adaptive-outer'}" width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: ${outerBg}; padding: 16px 8px;">
+    <tr>
+      <td align="center">
+        <table class="${isDark ? '' : 'nl-adaptive-card'}" width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 600px; background-color: ${cardBg}; border-radius: 12px; overflow: hidden; border: 1px solid ${cardBorder}; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);">
+          <tr>
+            <td style="background-color: #0f172a; padding: 24px; text-align: center; border-bottom: 3px solid #e11d48;">
+              <h1 style="color: #ffffff; margin: 0; font-size: 20px; font-weight: 800; letter-spacing: -0.5px;">TonyGists <span style="color: #f43f5e;">Media and Technology Hub</span></h1>
+              <p style="color: #94a3b8; margin: 4px 0 0 0; font-size: 11px; text-transform: uppercase; letter-spacing: 1px;">Official Broadcast Newsletter</p>
+            </td>
+          </tr>
+          ${safeBannerUrl ? `
+          <tr>
+            <td style="padding: 0; margin: 0; text-align: center; background-color: #0f172a;">
+              <img src="${escapeEmailHtmlAttr(safeBannerUrl)}" alt="TonyGists Media and Technology Hub Newsletter Banner" width="600" style="width: 100%; max-width: 100%; height: auto; max-height: 320px; object-fit: cover; display: block; border: 0; outline: none; text-decoration: none; margin: 0 auto;" />
+            </td>
+          </tr>
+          ` : ''}
+          <tr>
+            <td style="padding: 28px 22px;">
+              ${heading && String(heading).trim() ? `<h2 class="${isDark ? '' : 'nl-adaptive-heading'}" style="margin: 0 0 18px 0; color: ${headingColor}; font-size: 22px; font-weight: 700; line-height: 1.35;">${escapeEmailHtmlAttr(String(heading).trim())}</h2>` : ''}
+              <div class="nl-body-content ${isDark ? '' : 'nl-adaptive-body'}" style="font-size: 16px; color: ${bodyTextColor}; line-height: 1.7;">
+                ${formattedBody}
+              </div>
+              ${safeButtonLabel && safeButtonUrl ? `
+              <div style="margin: 28px 0 12px 0; text-align: center;">
+                <a href="${escapeEmailHtmlAttr(safeButtonUrl)}" style="background-color: #e11d48; color: #ffffff; padding: 13px 28px; border-radius: 8px; font-weight: 700; text-decoration: none; display: inline-block; font-size: 15px;">
+                  ${escapeEmailHtmlAttr(safeButtonLabel)}
+                </a>
+              </div>
+              ` : ''}
+            </td>
+          </tr>
+          <tr>
+            <td class="${isDark ? '' : 'nl-adaptive-footer'}" style="background-color: ${footerBg}; padding: 20px 22px; text-align: center; border-top: 1px solid ${footerBorder}; font-size: 13px; color: ${footerTextColor}; line-height: 1.6;">
+              <p style="margin: 0 0 8px 0; font-weight: 600; color: ${footerHeadingColor};">TonyGists Media and Technology Hub &bull; West Africa Digital Publishing</p>
+              <p style="margin: 0 0 12px 0;">You are receiving this broadcast because you subscribed at <a href="https://tonygists.name.ng" style="color: ${linkColor}; text-decoration: none;">tonygists.name.ng</a>.</p>
+              <p style="margin: 0;">
+                <a href="${escapeEmailHtmlAttr(unsubscribeUrl)}" style="color: ${linkColor}; text-decoration: underline; font-weight: 600;">Unsubscribe from updates</a>
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+

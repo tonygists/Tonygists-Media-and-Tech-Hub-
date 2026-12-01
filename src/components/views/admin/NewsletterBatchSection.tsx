@@ -40,6 +40,7 @@ import {
   computeBatchDistributionPlan,
   formatNewsletterBodyForEmail,
   formatScheduledDateTime,
+  renderNewsletterEmailHtml,
   DEFAULT_NEWSLETTER_TIMEZONE
 } from '../../../lib/newsletterScheduling';
 import {
@@ -192,6 +193,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
   const [inlinePreviewTheme, setInlinePreviewTheme] = useState<'light' | 'dark'>('light');
   const [fullPreviewOpen, setFullPreviewOpen] = useState<boolean>(false);
   const [fullPreviewHtml, setFullPreviewHtml] = useState<string>('');
+  const [fullPreviewWarning, setFullPreviewWarning] = useState<string | null>(null);
   const [fullPreviewTheme, setFullPreviewTheme] = useState<'light' | 'dark'>('light');
   const [fullPreviewDevice, setFullPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
   const [isLoadingFullPreview, setIsLoadingFullPreview] = useState<boolean>(false);
@@ -874,6 +876,30 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
   const handleOpenFullPreview = async (themeOverride?: 'light' | 'dark') => {
     const targetTheme = themeOverride || fullPreviewTheme;
     setFullPreviewTheme(targetTheme);
+
+    const localFallbackHtml = renderNewsletterEmailHtml({
+      subject: subject.trim() || 'Newsletter Preview',
+      heading: heading.trim() || subject.trim() || 'TonyGists Briefing',
+      body: body || 'No newsletter body entered yet.',
+      bannerUrl: bannerUrl || undefined,
+      buttonLabel: buttonLabel || undefined,
+      buttonUrl: buttonUrl || undefined,
+      unsubscribeUrl: 'https://www.tonygists.name.ng/unsubscribe?email=preview%40example.com&token=preview_token',
+      embeddedImages: (emailImages || []).map((img: any) => ({
+        url: img.publicUrl || img.dataUrl || '',
+        publicUrl: img.publicUrl || img.dataUrl || '',
+        filename: img.filename,
+        cid: img.cid,
+        mimeType: img.mimeType,
+      })),
+      imageDeliveryMethod,
+      imagePosition,
+      useCidForEmail: false,
+      theme: targetTheme,
+    });
+
+    setFullPreviewWarning(null);
+    setFullPreviewHtml(localFallbackHtml);
     setFullPreviewOpen(true);
     setIsLoadingFullPreview(true);
     try {
@@ -895,11 +921,14 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.html) {
         setFullPreviewHtml(data.html);
-      } else {
-        setFullPreviewHtml(sanitizedInlinePreviewHtml);
+        if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+          setFullPreviewWarning(data.warnings.join(' '));
+        }
+      } else if (data?.error) {
+        setFullPreviewWarning(data.error);
       }
-    } catch {
-      setFullPreviewHtml(sanitizedInlinePreviewHtml);
+    } catch (err: any) {
+      setFullPreviewWarning(`Showing instant local preview (${err?.message || 'server unavailable'}).`);
     } finally {
       setIsLoadingFullPreview(false);
     }
@@ -2800,20 +2829,20 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
       {/* 12. FULL HIGH-CONTRAST NEWSLETTER PREVIEW MODAL (LIGHT/DARK + DESKTOP/MOBILE) */}
       {fullPreviewOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
+          className="fixed inset-0 z-[9999] bg-slate-950/85 backdrop-blur-sm flex items-start sm:items-center justify-center p-2 sm:p-6 overflow-y-auto"
           onClick={() => setFullPreviewOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-4 sm:p-5 space-y-4 shadow-2xl max-h-[92vh] flex flex-col"
+            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-4 sm:p-5 space-y-4 shadow-2xl max-h-[92vh] flex flex-col my-auto"
           >
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
-              <div>
-                <h4 className="text-white font-display font-bold text-sm">
+              <div className="min-w-0">
+                <h4 className="text-white font-display font-bold text-sm truncate">
                   Newsletter Content Preview — {subject || 'Untitled Newsletter'}
                 </h4>
-                <p className="text-[11px] text-slate-400 font-mono">
-                  High-contrast subscriber email preview ({fullPreviewTheme === 'dark' ? 'Dark Background' : 'Light Background'})
+                <p className="text-[11px] text-slate-400 font-mono truncate">
+                  From: Tonygists Digest &lt;Digest@tonygists.name.ng&gt; &bull; {fullPreviewTheme === 'dark' ? 'Dark Background' : 'Light Background'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -2865,18 +2894,26 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                   type="button"
                   onClick={() => setFullPreviewOpen(false)}
                   className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer"
+                  aria-label="Close full newsletter preview"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
+            {fullPreviewWarning && (
+              <div className="px-3.5 py-2.5 bg-amber-950/60 border border-amber-500/30 rounded-xl text-amber-200 text-xs flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>{fullPreviewWarning}</span>
+              </div>
+            )}
+
             <div
-              className={`flex-1 overflow-auto rounded-xl p-4 flex justify-center ${
+              className={`flex-1 overflow-auto rounded-xl p-2 sm:p-4 flex justify-center ${
                 fullPreviewTheme === 'dark' ? 'bg-slate-950' : 'bg-slate-200'
               }`}
             >
-              {isLoadingFullPreview ? (
+              {isLoadingFullPreview && !fullPreviewHtml ? (
                 <div className="py-20 text-slate-400 text-xs flex items-center gap-2">
                   <RefreshCw className="w-4 h-4 animate-spin text-rose-400" />
                   <span>Rendering email template preview...</span>
@@ -2887,7 +2924,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                   srcDoc={fullPreviewHtml}
                   className={`rounded-xl border transition-all ${
                     fullPreviewTheme === 'dark' ? 'bg-slate-950 border-slate-700' : 'bg-white border-slate-300'
-                  } ${fullPreviewDevice === 'mobile' ? 'w-[375px] h-[640px]' : 'w-full max-w-[660px] h-[640px]'}`}
+                  } ${fullPreviewDevice === 'mobile' ? 'w-full max-w-[375px] h-[640px]' : 'w-full max-w-[660px] h-[640px]'}`}
                 />
               )}
             </div>

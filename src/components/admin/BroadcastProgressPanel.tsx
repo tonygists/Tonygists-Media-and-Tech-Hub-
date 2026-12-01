@@ -134,6 +134,19 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
     return broadcast?.recipients || [];
   }, [broadcast?.recipients]);
 
+  const firstFailureDetail = useMemo(() => {
+    return broadcast?.errorMessage || recipients.find((r) => r?.lastError)?.lastError || '';
+  }, [broadcast?.errorMessage, recipients]);
+
+  const isQueueStalled = useMemo(() => {
+    if (!broadcast) return false;
+    if (broadcast.status !== 'Sending' && broadcast.status !== 'Queued') return false;
+    if ((broadcast.pendingCount || 0) <= 0) return false;
+    if (!broadcast.lastUpdatedAt) return true;
+    const ageMs = Date.now() - new Date(broadcast.lastUpdatedAt).getTime();
+    return Number.isNaN(ageMs) || ageMs > 20000;
+  }, [broadcast]);
+
   const filteredRecipients = useMemo(() => {
     let list = recipients;
     if (recipientSearch.trim()) {
@@ -151,6 +164,11 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
     }
     return list;
   }, [recipients, recipientSearch, statusFilter]);
+
+  const paginatedRecipients = useMemo(() => {
+    const start = (page - 1) * pageSize;
+    return filteredRecipients.slice(start, start + pageSize);
+  }, [filteredRecipients, page, pageSize]);
 
   if (!broadcast) return null;
 
@@ -183,11 +201,6 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
       console.error('Failed to copy message ID:', err);
     }
   };
-
-  const paginatedRecipients = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredRecipients.slice(start, start + pageSize);
-  }, [filteredRecipients, page, pageSize]);
 
   const totalPages = Math.ceil(filteredRecipients.length / pageSize) || 1;
 
@@ -406,6 +419,52 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
         </div>
       </div>
 
+      {/* Surface Dispatch Errors & Stalled Queue Recovery Banners */}
+      {firstFailureDetail && (broadcast.status === 'Failed' || broadcast.status === 'Completed with Errors' || broadcast.failedCount > 0) && (
+        <div className="p-4 bg-rose-950/50 border border-rose-500/40 rounded-xl flex items-start justify-between gap-3 relative z-10">
+          <div className="flex items-start space-x-2.5">
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="text-xs font-bold text-rose-200 uppercase tracking-wider">Resend Dispatch Error Detected</p>
+              <p className="text-xs text-rose-100/90 leading-relaxed break-words">{firstFailureDetail}</p>
+            </div>
+          </div>
+          {broadcast.pendingCount > 0 && (
+            <button
+              type="button"
+              onClick={() => onResume(broadcast.id)}
+              disabled={isActionLoading}
+              className="shrink-0 px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
+            >
+              Resume Remaining
+            </button>
+          )}
+        </div>
+      )}
+
+      {isQueueStalled && (
+        <div className="p-4 bg-amber-950/40 border border-amber-500/40 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 relative z-10">
+          <div className="flex items-start space-x-2.5">
+            <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="text-xs font-bold text-amber-200 uppercase tracking-wider">Queue Waiting for Worker Continuation</p>
+              <p className="text-xs text-amber-100/80">
+                Dispatch progress has not synced for over 20s ({broadcast.pendingCount.toLocaleString()} recipients remaining). Click Resume Dispatch Now to advance immediately without duplicates.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onResume(broadcast.id)}
+            disabled={isActionLoading}
+            className="shrink-0 px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-bold flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>Resume Dispatch Now</span>
+          </button>
+        </div>
+      )}
+
       {/* Primary Live Progress Counter & Bar */}
       <div className="bg-slate-900/90 border border-slate-800 p-5 rounded-2xl space-y-4 relative z-10 shadow-inner">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -550,7 +609,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
             </button>
           )}
 
-          {broadcast.status === 'Paused' && (
+          {(broadcast.status === 'Paused' || isQueueStalled || (broadcast.status === 'Failed' && broadcast.pendingCount > 0)) && (
             <button
               type="button"
               onClick={() => onResume(broadcast.id)}
@@ -558,7 +617,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
               className="px-3.5 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 rounded-xl text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
             >
               <Play className="w-3.5 h-3.5" />
-              <span>Resume Broadcast</span>
+              <span>{isQueueStalled ? 'Resume Stalled Broadcast' : 'Resume Broadcast'}</span>
             </button>
           )}
 

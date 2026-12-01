@@ -88,6 +88,7 @@ import {
   computeBatchDistributionPlan,
   formatScheduledDateTime,
   normalizePastedNewsletterHtml,
+  renderNewsletterEmailHtml,
   sanitizeNewsletterRichHtml,
   utcIsoToZonedParts,
   zonedDateTimeToUtcIso,
@@ -288,6 +289,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   const [previewDevice, setPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
   const [previewTheme, setPreviewTheme] = useState<'light' | 'dark'>('light');
   const [previewSourceCampaign, setPreviewSourceCampaign] = useState<ScheduledNewsletter | null>(null);
+  const [previewWarning, setPreviewWarning] = useState<string | null>(null);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
 
   const [testModalOpen, setTestModalOpen] = useState(false);
@@ -913,7 +915,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
   const getCurrentEditorHtml = (): string => {
     if (editorMode === 'visual' && editorRef.current) {
-      return sanitizeNewsletterRichHtml(editorRef.current.innerHTML);
+      return sanitizeNewsletterRichHtml(editorRef.current.innerHTML || bodyHtml);
     }
     return sanitizeNewsletterRichHtml(bodyHtml);
   };
@@ -1030,66 +1032,92 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     const activeTheme = themeOverride || previewTheme;
     setPreviewSourceCampaign(activeCampaign);
     setPreviewTheme(activeTheme);
+    setFeedbackError(null);
 
-    if (!activeCampaign) {
-      const imgErr = validateImagesReady();
-      if (imgErr) {
-        setFeedbackError(imgErr);
-        return;
-      }
-    }
+    const imgErr = !activeCampaign ? validateImagesReady() : null;
+    const rawEmbedded = activeCampaign
+      ? normalizePersistedEmailImages(activeCampaign.emailImages || [])
+      : emailImages;
+    const payloadImages = serializeEmailImagesForPayload(rawEmbedded);
+
+    const payload = activeCampaign
+      ? {
+          subject: activeCampaign.subject || 'Newsletter Preview',
+          heading: activeCampaign.heading || activeCampaign.title || activeCampaign.subject,
+          body: activeCampaign.body || 'Your email message body will appear here.',
+          bannerUrl: activeCampaign.bannerUrl || '',
+          buttonLabel: activeCampaign.buttonLabel || '',
+          buttonUrl: activeCampaign.buttonUrl || '',
+          emailImages: payloadImages,
+          attachments: activeCampaign.attachments || [],
+          imageDeliveryMethod: activeCampaign.imageDeliveryMethod || 'embed',
+          imagePosition: activeCampaign.imagePosition || 'top',
+          theme: activeTheme,
+        }
+      : {
+          subject: subject.trim() || 'Newsletter Preview',
+          heading: heading.trim() || title.trim() || subject.trim(),
+          body: getCurrentEditorHtml() || 'Your email message body will appear here.',
+          bannerUrl: bannerUrl.trim(),
+          buttonLabel: buttonLabel.trim(),
+          buttonUrl: buttonUrl.trim(),
+          emailImages: payloadImages,
+          attachments,
+          imageDeliveryMethod,
+          imagePosition,
+          theme: activeTheme,
+        };
+
+    const localFallbackHtml = renderNewsletterEmailHtml({
+      subject: payload.subject,
+      heading: payload.heading,
+      body: payload.body,
+      bannerUrl: payload.bannerUrl || undefined,
+      buttonLabel: payload.buttonLabel || undefined,
+      buttonUrl: payload.buttonUrl || undefined,
+      unsubscribeUrl: 'https://www.tonygists.name.ng/unsubscribe?email=preview%40example.com&token=preview_token',
+      embeddedImages: rawEmbedded.map((img) => ({
+        url: img.publicUrl || img.dataUrl || '',
+        publicUrl: img.publicUrl || img.dataUrl || '',
+        filename: img.filename,
+        cid: img.cid,
+        mimeType: img.mimeType,
+      })),
+      imageDeliveryMethod: payload.imageDeliveryMethod,
+      imagePosition: payload.imagePosition,
+      useCidForEmail: false,
+      theme: activeTheme,
+    });
+
+    setPreviewTitle(payload.subject || 'Newsletter Preview');
+    setPreviewWarning(imgErr);
+    setPreviewHtml(localFallbackHtml);
+    setPreviewModalOpen(true);
+    setIsLoadingPreview(true);
+
     try {
-      setIsLoadingPreview(true);
-      setPreviewModalOpen(true);
-      const payloadImages = activeCampaign
-        ? serializeEmailImagesForPayload(normalizePersistedEmailImages(activeCampaign.emailImages || []))
-        : serializeEmailImagesForPayload(emailImages);
-      const payload = activeCampaign
-        ? {
-            subject: activeCampaign.subject,
-            heading: activeCampaign.heading || activeCampaign.title || activeCampaign.subject,
-            body: activeCampaign.body,
-            bannerUrl: activeCampaign.bannerUrl || '',
-            buttonLabel: activeCampaign.buttonLabel || '',
-            buttonUrl: activeCampaign.buttonUrl || '',
-            emailImages: payloadImages,
-            attachments: activeCampaign.attachments || [],
-            imageDeliveryMethod: activeCampaign.imageDeliveryMethod || 'embed',
-            imagePosition: activeCampaign.imagePosition || 'top',
-            theme: activeTheme,
-          }
-        : {
-            subject: subject.trim() || 'Newsletter Preview',
-            heading: heading.trim() || title.trim() || subject.trim(),
-            body: getCurrentEditorHtml(),
-            bannerUrl: bannerUrl.trim(),
-            buttonLabel: buttonLabel.trim(),
-            buttonUrl: buttonUrl.trim(),
-            emailImages: payloadImages,
-            attachments,
-            imageDeliveryMethod,
-            imagePosition,
-            theme: activeTheme,
-          };
-
-      setPreviewTitle(payload.subject || 'Newsletter Preview');
       const res = await fetchAdminApi('/api/newsletter/preview', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.html) {
-        throw new Error(data?.error || 'Failed to render newsletter preview.');
-      }
-      setPreviewHtml(data.html);
-      if (!activeCampaign && payloadImages.length > 0) {
-        setEmailImages((prev) =>
-          prev.map((img) => (img.status === 'uploaded' ? { ...img, status: 'embedded' } : img))
-        );
+      if (res.ok && data?.html) {
+        setPreviewHtml(data.html);
+        if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+          setPreviewWarning(data.warnings.join(' '));
+        }
+        if (!activeCampaign && payloadImages.length > 0) {
+          setEmailImages((prev) =>
+            prev.map((img) => (img.status === 'uploaded' ? { ...img, status: 'embedded' } : img))
+          );
+        }
+      } else if (data?.error) {
+        setPreviewWarning(imgErr ? `${imgErr} (${data.error})` : data.error);
       }
     } catch (err: any) {
-      setFeedbackError(err?.message || 'Failed to generate preview.');
-      setPreviewModalOpen(false);
+      if (!imgErr) {
+        setPreviewWarning(`Showing instant local preview (server renderer unreachable: ${err?.message || 'network error'}).`);
+      }
     } finally {
       setIsLoadingPreview(false);
     }
@@ -3131,18 +3159,18 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
           ===================================================================== */}
       {previewModalOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-[9999] bg-slate-950/85 backdrop-blur-sm flex items-start sm:items-center justify-center p-2 sm:p-4 overflow-y-auto"
           onClick={() => setPreviewModalOpen(false)}
         >
           <div
-            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-5 space-y-4 shadow-2xl max-h-[92vh] flex flex-col"
+            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-4 sm:p-5 space-y-4 shadow-2xl max-h-[92vh] flex flex-col my-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
-              <div>
-                <h4 className="text-white font-display font-bold text-sm">Newsletter Preview: {previewTitle}</h4>
-                <p className="text-[11px] text-slate-400 font-mono">
-                  High-contrast HTML email preview (16px body, 1.7 line height)
+              <div className="min-w-0">
+                <h4 className="text-white font-display font-bold text-sm truncate">Newsletter Preview: {previewTitle}</h4>
+                <p className="text-[11px] text-slate-400 font-mono truncate">
+                  From: Tonygists Digest &lt;Digest@tonygists.name.ng&gt; &bull; 16px body, 1.7 line height
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -3190,18 +3218,26 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   type="button"
                   onClick={() => setPreviewModalOpen(false)}
                   className="min-h-[40px] min-w-[40px] p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer flex items-center justify-center"
+                  aria-label="Close newsletter preview"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
+            {previewWarning && (
+              <div className="px-3.5 py-2.5 bg-amber-950/60 border border-amber-500/30 rounded-xl text-amber-200 text-xs flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>{previewWarning}</span>
+              </div>
+            )}
+
             <div
-              className={`flex-1 overflow-auto rounded-xl p-4 flex justify-center ${
+              className={`flex-1 overflow-auto rounded-xl p-2 sm:p-4 flex flex-col items-center ${
                 previewTheme === 'dark' ? 'bg-slate-950' : 'bg-slate-200'
               }`}
             >
-              {isLoadingPreview ? (
+              {isLoadingPreview && !previewHtml ? (
                 <div className="py-20 text-slate-400 text-xs flex items-center gap-2">
                   <Loader2 className="w-5 h-5 animate-spin text-rose-400" />
                   <span>Rendering email preview...</span>
@@ -3213,9 +3249,23 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   className={`rounded-xl border transition-all ${
                     previewTheme === 'dark' ? 'bg-slate-950 border-slate-700' : 'bg-white border-slate-300'
                   } ${
-                    previewDevice === 'mobile' ? 'w-[375px] h-[640px]' : 'w-full max-w-[660px] h-[640px]'
+                    previewDevice === 'mobile' ? 'w-full max-w-[375px] h-[640px]' : 'w-full max-w-[660px] h-[640px]'
                   }`}
                 />
+              )}
+
+              {((previewSourceCampaign?.attachments || attachments) || []).length > 0 && (
+                <div className="mt-3 p-3 bg-slate-900 border border-slate-800 rounded-xl max-w-[660px] w-full flex flex-wrap gap-2 items-center">
+                  <span className="text-[10px] font-mono uppercase text-rose-400 font-bold">Attachments:</span>
+                  {((previewSourceCampaign?.attachments || attachments) || []).map((att: any, idx: number) => (
+                    <span
+                      key={att.id || idx}
+                      className="px-2.5 py-1 bg-slate-950 border border-slate-800 text-slate-200 rounded-lg text-xs font-mono"
+                    >
+                      {att.filename || `attachment_${idx + 1}`}
+                    </span>
+                  ))}
+                </div>
               )}
             </div>
           </div>

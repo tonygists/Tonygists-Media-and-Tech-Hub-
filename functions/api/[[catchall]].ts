@@ -303,8 +303,9 @@ const PUBLIC_CACHEABLE_COLLECTIONS = new Set([
 ]);
 
 const PAGES_PUBLIC_ORIGIN = 'https://tonygists-media-tech-hub.tonygiststv.workers.dev';
-const PAGES_CHUNK_MAX_EMAILS = 15;
-const PAGES_CHUNK_MAX_MS = 14000;
+const PAGES_CHUNK_MAX_EMAILS = 12;
+const PAGES_CHUNK_MAX_MS = 12000;
+const PAGES_STALE_LEASE_MS = 30000;
 let d1TablesEnsuredPages = false;
 
 // Helper: Ensure D1 tables exist (cached once per warm isolate)
@@ -611,8 +612,8 @@ async function clearD1Suppression(db: any, email: string): Promise<void> {
   }
 }
 
-async function saveD1Doc(db: any, collection: string, id: string, data: any): Promise<void> {
-  if (!db || !db.prepare) return;
+async function saveD1Doc(db: any, collection: string, id: string, data: any): Promise<boolean> {
+  if (!db || !db.prepare) return false;
   const nowIso = new Date().toISOString();
   try {
     await db.prepare(`
@@ -620,8 +621,10 @@ async function saveD1Doc(db: any, collection: string, id: string, data: any): Pr
       VALUES (?, ?, ?, ?)
       ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
     `).bind(collection, id, typeof data === 'string' ? data : JSON.stringify(data), nowIso).run();
+    return true;
   } catch (err) {
-    console.warn(`[saveD1Doc error on ${collection}/${id}]:`, err);
+    console.error(`[saveD1Doc error on ${collection}/${id}]:`, err);
+    return false;
   }
 }
 
@@ -2024,7 +2027,7 @@ async function sendEmailViaResendPages(
     maxRetries?: number;
     maxAttempts?: number;
   }
-): Promise<{ success: boolean; messageId?: string; error?: string; code?: string; nonRetryable?: boolean; attemptsMade?: number }> {
+): Promise<{ success: boolean; messageId?: string; error?: string; code?: string; statusCode?: number; nonRetryable?: boolean; attemptsMade?: number }> {
   const cleanEmail = (options.to || '').trim().toLowerCase();
   const apiKey = (env.RESEND_API_KEY || '').trim();
 
@@ -2033,6 +2036,7 @@ async function sendEmailViaResendPages(
       success: false,
       code: 'RESEND_KEY_MISSING',
       nonRetryable: true,
+      attemptsMade: 0,
       error: 'RESEND_API_KEY is not configured in Cloudflare environment secrets. Add RESEND_API_KEY before sending.'
     };
   }
@@ -2042,6 +2046,7 @@ async function sendEmailViaResendPages(
       success: false,
       code: 'INVALID_EMAIL',
       nonRetryable: true,
+      attemptsMade: 0,
       error: `Invalid recipient email address: "${cleanEmail}"`
     };
   }
@@ -2077,18 +2082,22 @@ async function sendEmailViaResendPages(
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     attemptsMade = attempt;
     try {
-      const res = await fetch('https://api.resend.com/emails', {
+      const fetchInit: RequestInit = {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${apiKey}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(payload)
-      });
+      };
+      if (typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function') {
+        fetchInit.signal = (AbortSignal as any).timeout(10000);
+      }
+      const res = await fetch('https://api.resend.com/emails', fetchInit);
 
       const data: any = await res.json().catch(() => ({}));
       if (res.ok && data?.id) {
-        return { success: true, messageId: data.id, attemptsMade };
+        return { success: true, messageId: data.id, attemptsMade, statusCode: res.status };
       }
 
       const errDetail = data?.message || data?.error || data?.name || `Resend returned HTTP ${res.status}`;
@@ -2102,6 +2111,8 @@ async function sendEmailViaResendPages(
 
       return {
         success: false,
+        statusCode: res.status,
+        code: (res.status === 401 || res.status === 403) ? 'RESEND_AUTH_OR_DOMAIN_ERROR' : undefined,
         nonRetryable: !isRetryable,
         attemptsMade,
         error: `${errDetail} (HTTP ${res.status})`
@@ -2120,7 +2131,10 @@ async function sendEmailViaResendPages(
 
 async function triggerContinuationPages(env: Env, origin: string, path: string): Promise<void> {
   const configuredKey = (env.APPSTORE_SYNC_API_KEY || '').trim();
-  const contSecret = (env.INTERNAL_CONTINUATION_SECRET || configuredKey || env.RESEND_API_KEY || '').trim();
+  const contSecret = deriveContinuationSecret(env);
+  if (!contSecret && !configuredKey) {
+    return;
+  }
   const contToken = contSecret ? await signContinuationTokenWeb(contSecret, path) : '';
   const baseOrigin = (origin && origin.startsWith('http')) ? origin.replace(/\/$/, '') : PAGES_PUBLIC_ORIGIN;
   const candidateUrls = [
@@ -2156,212 +2170,271 @@ async function runPagesBroadcastTask(
   options?: { retryOnlyFailed?: boolean; expectedLeaseId?: string; origin?: string },
   waitUntil?: (p: Promise<any>) => void
 ) {
-  const job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
-  if (!job || !Array.isArray(job.recipients)) return;
-  if (job.status === 'Paused' || job.status === 'Completed' || job.status === 'Completed with Errors') return;
-  if (options?.expectedLeaseId && job.chunkLeaseId && job.chunkLeaseId !== options.expectedLeaseId) return;
+  let job: any = null;
+  try {
+    job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+    if (!job || !Array.isArray(job.recipients)) return;
+    if (job.status === 'Paused' || job.status === 'Completed' || job.status === 'Completed with Errors') return;
+    if (options?.expectedLeaseId && job.chunkLeaseId && job.chunkLeaseId !== options.expectedLeaseId) return;
 
-  const leaseId = options?.expectedLeaseId || `bcast_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-  const chunkStartMs = Date.now();
-  const suppressionMap = await getD1SuppressionMap(env.DB);
-  const deliveryMethod = String(job.imageDeliveryMethod || 'embed');
-  const imgPosition = String(job.imagePosition || 'top');
+    const leaseId = options?.expectedLeaseId || `bcast_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const chunkStartMs = Date.now();
+    const startIso = new Date(chunkStartMs).toISOString();
+    const suppressionMap = await getD1SuppressionMap(env.DB);
+    const deliveryMethod = String(job.imageDeliveryMethod || 'embed');
+    const imgPosition = String(job.imagePosition || 'top');
 
-  const { hydrated: hydratedImages } = await hydrateEmailImagesPages(env, job.emailImages || [], deliveryMethod);
-  const emailAttachments = buildEmailAttachmentsPages(hydratedImages, deliveryMethod);
-  if (Array.isArray(job.attachments) && job.attachments.length > 0) {
-    const extraAtts = await resolveGeneralAttachmentsPages(env, job.attachments);
-    for (const att of extraAtts) emailAttachments.push(att);
-  }
-  const normalizedBanner = normalizePublicAssetUrlPages(job.bannerUrl || '', options?.origin);
-
-  job.status = 'Sending';
-  job.chunkState = 'running';
-  job.chunkLeaseId = leaseId;
-  job.chunkStartedAt = new Date(chunkStartMs).toISOString();
-  job.chunkNumber = Number(job.chunkNumber || 0) + 1;
-  job.lastUpdatedAt = job.chunkStartedAt;
-  await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-
-  const recs: any[] = job.recipients;
-  let chunkProcessedCount = 0;
-
-  for (let i = 0; i < recs.length; i++) {
-    if (chunkProcessedCount >= PAGES_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= PAGES_CHUNK_MAX_MS) {
-      break;
+    let hydratedImages: any[] = [];
+    const emailAttachments: any[] = [];
+    try {
+      const hydratedRes = await hydrateEmailImagesPages(env, job.emailImages || [], deliveryMethod);
+      hydratedImages = hydratedRes.hydrated || [];
+      emailAttachments.push(...buildEmailAttachmentsPages(hydratedImages, deliveryMethod));
+      if (Array.isArray(job.attachments) && job.attachments.length > 0) {
+        const extraAtts = await resolveGeneralAttachmentsPages(env, job.attachments);
+        for (const att of extraAtts) emailAttachments.push(att);
+      }
+    } catch (assetErr: any) {
+      console.warn(`[runPagesBroadcastTask asset warning for ${broadcastId}]:`, assetErr?.message || assetErr);
     }
+    const normalizedBanner = normalizePublicAssetUrlPages(job.bannerUrl || '', options?.origin);
 
-    const rec = recs[i];
-    if (options?.retryOnlyFailed) {
-      if (rec.status !== 'Queued' && rec.status !== 'Failed' && rec.status !== 'Bounced') continue;
-    } else {
-      if (rec.status !== 'Queued' && rec.status !== 'Sending') continue;
-    }
+    job.status = 'Sending';
+    job.chunkState = 'running';
+    job.chunkLeaseId = leaseId;
+    job.chunkStartedAt = startIso;
+    job.chunkHeartbeatAt = startIso;
+    job.chunkNumber = Number(job.chunkNumber || 0) + 1;
+    job.lastUpdatedAt = startIso;
+    delete job.errorMessage;
+    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
-    if (chunkProcessedCount > 0 && chunkProcessedCount % 3 === 0) {
-      const latest = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
-      if (latest && (latest.status === 'Paused' || latest.status === 'Completed' || latest.status === 'Completed with Errors' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
-        if (latest.status === 'Paused') {
-          job.status = 'Paused';
-          job.chunkState = 'paused';
+    const recs: any[] = job.recipients;
+    let chunkProcessedCount = 0;
+
+    for (let i = 0; i < recs.length; i++) {
+      if (chunkProcessedCount >= PAGES_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= PAGES_CHUNK_MAX_MS) {
+        break;
+      }
+
+      const rec = recs[i];
+      if (options?.retryOnlyFailed) {
+        if (rec.status !== 'Queued' && rec.status !== 'Failed' && rec.status !== 'Bounced' && rec.status !== 'Processing' && rec.status !== 'Sending') continue;
+      } else {
+        if (rec.status === 'Accepted by Resend' || rec.status === 'Delivered' || rec.status === 'Delivery delayed' || rec.status === 'Suppressed') {
+          continue;
+        }
+        if (rec.resendMessageId) {
+          rec.status = 'Accepted by Resend';
           recomputeBroadcastCountersPages(job);
-          job.lastUpdatedAt = new Date().toISOString();
-          await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+          continue;
+        }
+        if (rec.status !== 'Queued' && rec.status !== 'Sending' && rec.status !== 'Processing') continue;
+      }
+
+      if (chunkProcessedCount > 0 && chunkProcessedCount % 3 === 0) {
+        const latest = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+        if (latest && (latest.status === 'Paused' || latest.status === 'Completed' || latest.status === 'Completed with Errors' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
+          if (latest.status === 'Paused') {
+            job.status = 'Paused';
+            job.chunkState = 'paused';
+            recomputeBroadcastCountersPages(job);
+            job.lastUpdatedAt = new Date().toISOString();
+            await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+          }
+          return;
+        }
+      }
+
+      const recipientEmail = String(rec.email || '').trim().toLowerCase();
+      if (!recipientEmail || suppressionMap.has(recipientEmail)) {
+        const nowIso = new Date().toISOString();
+        rec.status = 'Suppressed';
+        rec.lastError = 'Recipient unsubscribed or in suppression registry';
+        rec.updatedAt = nowIso;
+        recomputeBroadcastCountersPages(job);
+        job.chunkHeartbeatAt = nowIso;
+        job.lastUpdatedAt = nowIso;
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+        continue;
+      }
+
+      rec.status = 'Processing';
+      rec.attempts = (rec.attempts || 0) + 1;
+      job.currentEmail = recipientEmail;
+      job.currentPosition = i + 1;
+      job.chunkHeartbeatAt = new Date().toISOString();
+      job.lastUpdatedAt = job.chunkHeartbeatAt;
+
+      const htmlContent = generateNewsletterHtmlPages({
+        subject: job.subject,
+        heading: job.heading || job.subject,
+        body: job.body,
+        bannerUrl: normalizedBanner,
+        buttonLabel: job.buttonLabel || '',
+        buttonUrl: job.buttonUrl || '',
+        unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipientEmail)}`,
+        embeddedImages: hydratedImages,
+        imagePosition: imgPosition,
+        imageDeliveryMethod: deliveryMethod,
+        useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+      });
+
+      const sendResult = await sendEmailViaResendPages(env, {
+        to: recipientEmail,
+        subject: job.subject,
+        html: htmlContent,
+        text: stripHtmlToPlainText(job.body) || job.subject,
+        attachments: emailAttachments
+      });
+
+      chunkProcessedCount++;
+      const nowIso = new Date().toISOString();
+      if (sendResult.success && sendResult.messageId) {
+        rec.status = 'Accepted by Resend';
+        rec.resendMessageId = sendResult.messageId;
+        rec.sentAt = nowIso;
+        delete rec.lastError;
+      } else {
+        rec.status = 'Failed';
+        rec.lastError = sendResult.error || 'Provider rejected message';
+      }
+      rec.updatedAt = nowIso;
+
+      const logId = `log_${broadcastId}_${recipientEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
+      await saveD1Doc(env.DB, 'newsletterLogs', logId, {
+        id: logId,
+        newsletterId: broadcastId,
+        recipientEmail,
+        subscriberId: rec.id || recipientEmail,
+        subject: job.subject,
+        heading: job.heading,
+        body: job.body,
+        status: sendResult.success ? 'accepted by resend' : 'failed',
+        resendMessageId: sendResult.messageId || null,
+        error: sendResult.error || null,
+        sentAt: nowIso
+      });
+
+      recomputeBroadcastCountersPages(job);
+      job.chunkHeartbeatAt = nowIso;
+      job.lastUpdatedAt = nowIso;
+
+      const isGlobalAuthOrSenderFailure =
+        !sendResult.success &&
+        (sendResult.code === 'RESEND_KEY_MISSING' ||
+          sendResult.statusCode === 401 ||
+          (sendResult.statusCode === 403 && (job.acceptedCount || 0) === 0));
+
+      if (isGlobalAuthOrSenderFailure) {
+        job.status = 'Failed';
+        job.chunkState = 'failed';
+        job.errorMessage = sendResult.error || 'Resend API key or sender domain rejected.';
+        job.currentEmail = undefined;
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+        if (job.scheduledNewsletterId) {
+          await syncScheduledCampaignWithBroadcastPages(env, job.scheduledNewsletterId, job);
         }
         return;
       }
+
+      await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
+      if (chunkProcessedCount < PAGES_CHUNK_MAX_EMAILS && i < recs.length - 1) {
+        await new Promise(r => setTimeout(r, 500));
+      }
     }
 
-    const recipientEmail = String(rec.email || '').trim().toLowerCase();
-    if (!recipientEmail || suppressionMap.has(recipientEmail)) {
-      rec.status = 'Suppressed';
-      rec.lastError = 'Recipient unsubscribed or in suppression registry';
-      rec.updatedAt = new Date().toISOString();
+    const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+    if (latestAfterLoop && latestAfterLoop.status === 'Paused') {
+      job.status = 'Paused';
+      job.chunkState = 'paused';
       recomputeBroadcastCountersPages(job);
-      continue;
+      job.lastUpdatedAt = new Date().toISOString();
+      await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+      return;
     }
 
-    if (!options?.retryOnlyFailed && rec.resendMessageId) {
-      rec.status = 'Accepted by Resend';
-      recomputeBroadcastCountersPages(job);
-      continue;
+    const counts = recomputeBroadcastCountersPages(job);
+    if (counts.pendingCount > 0) {
+      const awaitIso = new Date().toISOString();
+      job.status = 'Sending';
+      job.chunkState = 'awaiting_next_chunk';
+      job.chunkHeartbeatAt = awaitIso;
+      job.lastUpdatedAt = awaitIso;
+      await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
+      const contPromise = triggerContinuationPages(
+        env,
+        options?.origin || PAGES_PUBLIC_ORIGIN,
+        `/api/newsletter/broadcast/${encodeURIComponent(broadcastId)}/continue`
+      );
+      if (typeof waitUntil === 'function') {
+        waitUntil(contPromise);
+      } else {
+        contPromise.catch(() => {});
+      }
+      return;
     }
 
-    rec.status = 'Sending';
-    rec.attempts = (rec.attempts || 0) + 1;
-    job.currentEmail = recipientEmail;
-    job.currentPosition = i + 1;
-    job.lastUpdatedAt = new Date().toISOString();
-
-    const htmlContent = generateNewsletterHtmlPages({
-      subject: job.subject,
-      heading: job.heading || job.subject,
-      body: job.body,
-      bannerUrl: normalizedBanner,
-      buttonLabel: job.buttonLabel || '',
-      buttonUrl: job.buttonUrl || '',
-      unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipientEmail)}`,
-      embeddedImages: hydratedImages,
-      imagePosition: imgPosition,
-      imageDeliveryMethod: deliveryMethod,
-      useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
-    });
-
-    const sendResult = await sendEmailViaResendPages(env, {
-      to: recipientEmail,
-      subject: job.subject,
-      html: htmlContent,
-      text: stripHtmlToPlainText(job.body) || job.subject,
-      attachments: emailAttachments
-    });
-
-    chunkProcessedCount++;
-    const nowIso = new Date().toISOString();
-    if (sendResult.success && sendResult.messageId) {
-      rec.status = 'Accepted by Resend';
-      rec.resendMessageId = sendResult.messageId;
-      rec.sentAt = nowIso;
-      delete rec.lastError;
+    job.chunkState = 'completed';
+    if (job.failedCount === 0 && job.bouncedCount === 0 && (job.complainedCount || 0) === 0) {
+      job.status = 'Completed';
+    } else if (job.acceptedCount > 0 || job.deliveredCount > 0) {
+      job.status = 'Completed with Errors';
     } else {
-      rec.status = 'Failed';
-      rec.lastError = sendResult.error || 'Provider rejected message';
+      job.status = 'Failed';
+      if (!job.errorMessage) {
+        const firstFailed = recs.find((r: any) => r?.lastError);
+        if (firstFailed?.lastError) job.errorMessage = String(firstFailed.lastError);
+      }
     }
-    rec.updatedAt = nowIso;
+    job.completionTime = new Date().toISOString();
+    job.currentEmail = undefined;
+    job.lastUpdatedAt = job.completionTime;
+    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
-    const logId = `log_${broadcastId}_${recipientEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
-    await saveD1Doc(env.DB, 'newsletterLogs', logId, {
-      id: logId,
-      newsletterId: broadcastId,
-      recipientEmail,
-      subscriberId: rec.id || recipientEmail,
+    await saveD1Doc(env.DB, 'sentNewsletters', broadcastId, {
+      id: broadcastId,
       subject: job.subject,
       heading: job.heading,
       body: job.body,
-      status: sendResult.success ? 'accepted by resend' : 'failed',
-      resendMessageId: sendResult.messageId || null,
-      error: sendResult.error || null,
-      sentAt: nowIso
+      sender: parseSenderStringPages(resolveSenderAddressPages(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_PAGES,
+      fromEmail: parseSenderStringPages(resolveSenderAddressPages(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES,
+      bannerUrl: normalizedBanner,
+      emailImages: job.emailImages || [],
+      imageDeliveryMethod: deliveryMethod,
+      imagePosition: imgPosition,
+      recipientCount: job.totalRecipients,
+      sentCount: job.acceptedCount,
+      deliveredCount: job.deliveredCount || 0,
+      bouncedCount: job.bouncedCount || 0,
+      complainedCount: job.complainedCount || 0,
+      failedCount: job.failedCount,
+      status: job.acceptedCount > 0 ? 'Sent' : 'Failed',
+      sentAt: new Date().toISOString(),
+      createdAt: job.startTime || new Date().toISOString()
     });
 
-    recomputeBroadcastCountersPages(job);
-    job.lastUpdatedAt = nowIso;
-
-    if (chunkProcessedCount % 3 === 0 || recs.length <= 15) {
-      await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+    if (job.scheduledNewsletterId) {
+      await syncScheduledCampaignWithBroadcastPages(env, job.scheduledNewsletterId, job);
     }
-
-    if (chunkProcessedCount < PAGES_CHUNK_MAX_EMAILS && i < recs.length - 1) {
-      await new Promise(r => setTimeout(r, 400));
+  } catch (fatalErr: any) {
+    console.error(`[runPagesBroadcastTask Fatal Error for ${broadcastId}]:`, fatalErr);
+    if (job) {
+      try {
+        recomputeBroadcastCountersPages(job);
+        job.status = 'Failed';
+        job.chunkState = 'failed';
+        job.errorMessage = fatalErr?.message || String(fatalErr) || 'Unexpected Pages dispatch failure.';
+        job.currentEmail = undefined;
+        job.lastUpdatedAt = new Date().toISOString();
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+        if (job.scheduledNewsletterId) {
+          await syncScheduledCampaignWithBroadcastPages(env, job.scheduledNewsletterId, job);
+        }
+      } catch {}
     }
-  }
-
-  const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
-  if (latestAfterLoop && latestAfterLoop.status === 'Paused') {
-    job.status = 'Paused';
-    job.chunkState = 'paused';
-    recomputeBroadcastCountersPages(job);
-    job.lastUpdatedAt = new Date().toISOString();
-    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-    return;
-  }
-
-  const counts = recomputeBroadcastCountersPages(job);
-  if (counts.pendingCount > 0) {
-    job.status = 'Sending';
-    job.chunkState = 'awaiting_next_chunk';
-    job.lastUpdatedAt = new Date().toISOString();
-    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-
-    const contPromise = triggerContinuationPages(
-      env,
-      options?.origin || PAGES_PUBLIC_ORIGIN,
-      `/api/newsletter/broadcast/${encodeURIComponent(broadcastId)}/continue`
-    );
-    if (typeof waitUntil === 'function') {
-      waitUntil(contPromise);
-    } else {
-      contPromise.catch(() => {});
-    }
-    return;
-  }
-
-  job.chunkState = 'completed';
-  if (job.failedCount === 0 && job.bouncedCount === 0) {
-    job.status = 'Completed';
-  } else if (job.acceptedCount > 0 || job.deliveredCount > 0) {
-    job.status = 'Completed with Errors';
-  } else {
-    job.status = 'Failed';
-  }
-  job.completionTime = new Date().toISOString();
-  job.currentEmail = undefined;
-  job.lastUpdatedAt = new Date().toISOString();
-  await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-
-  await saveD1Doc(env.DB, 'sentNewsletters', broadcastId, {
-    id: broadcastId,
-    subject: job.subject,
-    heading: job.heading,
-    body: job.body,
-    sender: parseSenderStringPages(resolveSenderAddressPages(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_PAGES,
-    fromEmail: parseSenderStringPages(resolveSenderAddressPages(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES,
-    bannerUrl: normalizedBanner,
-    emailImages: job.emailImages || [],
-    imageDeliveryMethod: deliveryMethod,
-    imagePosition: imgPosition,
-    recipientCount: job.totalRecipients,
-    sentCount: job.acceptedCount,
-    deliveredCount: job.deliveredCount || 0,
-    bouncedCount: job.bouncedCount || 0,
-    complainedCount: job.complainedCount || 0,
-    failedCount: job.failedCount,
-    status: job.acceptedCount > 0 ? 'Sent' : 'Failed',
-    sentAt: new Date().toISOString(),
-    createdAt: job.startTime || new Date().toISOString()
-  });
-
-  if (job.scheduledNewsletterId) {
-    await syncScheduledCampaignWithBroadcastPages(env, job.scheduledNewsletterId, job);
   }
 }
 
@@ -2780,276 +2853,334 @@ async function runPagesBatchTask(
   options?: { onlyFailed?: boolean; expectedLeaseId?: string; origin?: string },
   waitUntil?: (p: Promise<any>) => void
 ) {
-  const batchRecord = await getD1Doc(env.DB, 'newsletterBatches', jobId);
-  if (!batchRecord || !Array.isArray(batchRecord.recipients)) return;
-  if (!options?.onlyFailed && batchRecord.status === 'paused') return;
-  if (options?.expectedLeaseId && batchRecord.chunkLeaseId && batchRecord.chunkLeaseId !== options.expectedLeaseId) return;
+  let batchRecord: any = null;
+  try {
+    batchRecord = await getD1Doc(env.DB, 'newsletterBatches', jobId);
+    if (!batchRecord || !Array.isArray(batchRecord.recipients)) return;
+    if (!options?.onlyFailed && batchRecord.status === 'paused') return;
+    if (options?.expectedLeaseId && batchRecord.chunkLeaseId && batchRecord.chunkLeaseId !== options.expectedLeaseId) return;
 
-  const leaseId = options?.expectedLeaseId || `batch_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-  const chunkStartMs = Date.now();
-  const suppressionMap = await getD1SuppressionMap(env.DB);
-  const campaignId = batchRecord.campaignId || 'TG-NEWSLETTER-2026';
-  const category = batchRecord.category || 'allUpdates';
-  const deliveryMethod = String(batchRecord.imageDeliveryMethod || 'embed');
-  const imgPosition = String(batchRecord.imagePosition || 'top');
+    const leaseId = options?.expectedLeaseId || `batch_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const chunkStartMs = Date.now();
+    const startIso = new Date(chunkStartMs).toISOString();
+    const suppressionMap = await getD1SuppressionMap(env.DB);
+    const campaignId = batchRecord.campaignId || 'TG-NEWSLETTER-2026';
+    const category = batchRecord.category || 'allUpdates';
+    const deliveryMethod = String(batchRecord.imageDeliveryMethod || 'embed');
+    const imgPosition = String(batchRecord.imagePosition || 'top');
 
-  const { hydrated: hydratedImages } = await hydrateEmailImagesPages(env, batchRecord.emailImages || [], deliveryMethod);
-  const emailAttachments = buildEmailAttachmentsPages(hydratedImages, deliveryMethod);
-  const normalizedBanner = normalizePublicAssetUrlPages(batchRecord.bannerUrl || '', options?.origin);
+    let hydratedImages: any[] = [];
+    let emailAttachments: any[] = [];
+    try {
+      const hydratedRes = await hydrateEmailImagesPages(env, batchRecord.emailImages || [], deliveryMethod);
+      hydratedImages = hydratedRes.hydrated || [];
+      emailAttachments = buildEmailAttachmentsPages(hydratedImages, deliveryMethod);
+    } catch (assetErr: any) {
+      console.warn(`[runPagesBatchTask asset warning for ${jobId}]:`, assetErr?.message || assetErr);
+    }
+    const normalizedBanner = normalizePublicAssetUrlPages(batchRecord.bannerUrl || '', options?.origin);
 
-  const sentEmailSet = new Set<string>();
-  if (!options?.onlyFailed) {
-    const existingLogs = await getAllD1CollectionDocs(env.DB, 'newsletterLogs');
-    for (const l of existingLogs) {
-      if (
-        l &&
-        (l.campaignId === campaignId || l.batchId === jobId) &&
-        l.recipientEmail &&
-        (l.status === 'sent' || l.status === 'delivered' || l.status === 'accepted by resend' || l.resendMessageId)
-      ) {
-        sentEmailSet.add(String(l.recipientEmail).trim().toLowerCase());
+    const sentEmailSet = new Set<string>();
+    if (!options?.onlyFailed) {
+      const existingLogs = await getAllD1CollectionDocs(env.DB, 'newsletterLogs');
+      for (const l of existingLogs) {
+        if (
+          l &&
+          (l.campaignId === campaignId || l.batchId === jobId) &&
+          l.recipientEmail &&
+          (l.status === 'sent' || l.status === 'delivered' || l.status === 'accepted by resend' || l.resendMessageId)
+        ) {
+          sentEmailSet.add(String(l.recipientEmail).trim().toLowerCase());
+        }
       }
     }
-  }
 
-  batchRecord.status = options?.onlyFailed ? 'retrying' : 'sending';
-  batchRecord.chunkState = 'running';
-  batchRecord.chunkLeaseId = leaseId;
-  batchRecord.chunkStartedAt = new Date(chunkStartMs).toISOString();
-  batchRecord.chunkNumber = Number(batchRecord.chunkNumber || 0) + 1;
-  batchRecord.startedAt = batchRecord.startedAt || batchRecord.chunkStartedAt;
-  batchRecord.updatedAt = batchRecord.chunkStartedAt;
-  await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+    batchRecord.status = options?.onlyFailed ? 'retrying' : 'sending';
+    batchRecord.chunkState = 'running';
+    batchRecord.chunkLeaseId = leaseId;
+    batchRecord.chunkStartedAt = startIso;
+    batchRecord.chunkHeartbeatAt = startIso;
+    batchRecord.chunkNumber = Number(batchRecord.chunkNumber || 0) + 1;
+    batchRecord.startedAt = batchRecord.startedAt || startIso;
+    batchRecord.updatedAt = startIso;
+    delete batchRecord.errorMessage;
+    await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
 
-  const recs: any[] = batchRecord.recipients;
-  let maxSentSerial = 0;
-  for (const r of recs) {
-    if (r.status === 'sent' || r.status === 'delivered') {
-      const s = Number(r.serialNumber || 0);
-      if (s > maxSentSerial) maxSentSerial = s;
-    }
-  }
-
-  let chunkProcessedCount = 0;
-
-  for (let i = 0; i < recs.length; i++) {
-    if (chunkProcessedCount >= PAGES_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= PAGES_CHUNK_MAX_MS) {
-      break;
+    const recs: any[] = batchRecord.recipients;
+    let maxSentSerial = 0;
+    for (const r of recs) {
+      if (r.status === 'sent' || r.status === 'delivered') {
+        const s = Number(r.serialNumber || 0);
+        if (s > maxSentSerial) maxSentSerial = s;
+      }
     }
 
-    const rec = recs[i];
-    if (options?.onlyFailed) {
-      if (rec.status !== 'failed' && rec.status !== 'retrying' && rec.status !== 'bounced') continue;
-    } else {
-      if (rec.status === 'sent' || rec.status === 'delivered' || rec.status === 'skipped' || rec.status === 'bounced' || rec.status === 'complained' || rec.status === 'cancelled') {
+    let chunkProcessedCount = 0;
+
+    for (let i = 0; i < recs.length; i++) {
+      if (chunkProcessedCount >= PAGES_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= PAGES_CHUNK_MAX_MS) {
+        break;
+      }
+
+      const rec = recs[i];
+      if (options?.onlyFailed) {
+        if (rec.status !== 'failed' && rec.status !== 'retrying' && rec.status !== 'bounced') continue;
+      } else {
+        if (rec.status === 'sent' || rec.status === 'delivered' || rec.status === 'skipped' || rec.status === 'bounced' || rec.status === 'complained' || rec.status === 'cancelled') {
+          continue;
+        }
+      }
+
+      if (chunkProcessedCount > 0 && chunkProcessedCount % 3 === 0) {
+        const latest = await getD1Doc(env.DB, 'newsletterBatches', jobId);
+        if (latest && (latest.status === 'paused' || latest.status === 'cancelled' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
+          if (latest.status === 'paused' || latest.status === 'cancelled') {
+            batchRecord.status = latest.status;
+            batchRecord.chunkState = latest.status;
+            recomputeBatchCountersPages(batchRecord);
+            batchRecord.updatedAt = new Date().toISOString();
+            await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+          }
+          return;
+        }
+      }
+
+      const recipientEmail = String(rec.email || '').trim().toLowerCase();
+      const currentSerial = Number(rec.serialNumber || (batchRecord.startPosition + i));
+
+      batchRecord.currentEmail = recipientEmail;
+      batchRecord.currentSerial = currentSerial;
+
+      if (!recipientEmail || suppressionMap.has(recipientEmail)) {
+        const nowIso = new Date().toISOString();
+        rec.status = 'skipped';
+        rec.error = 'Recipient unsubscribed or in suppression registry';
+        recomputeBatchCountersPages(batchRecord);
+        batchRecord.chunkHeartbeatAt = nowIso;
+        batchRecord.updatedAt = nowIso;
+        await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
         continue;
       }
-    }
 
-    if (chunkProcessedCount > 0 && chunkProcessedCount % 3 === 0) {
-      const latest = await getD1Doc(env.DB, 'newsletterBatches', jobId);
-      if (latest && (latest.status === 'paused' || latest.status === 'cancelled' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
-        if (latest.status === 'paused' || latest.status === 'cancelled') {
-          batchRecord.status = latest.status;
-          batchRecord.chunkState = latest.status;
-          recomputeBatchCountersPages(batchRecord);
-          batchRecord.updatedAt = new Date().toISOString();
-          await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+      if (!options?.onlyFailed && (sentEmailSet.has(recipientEmail) || (rec.messageId && rec.messageId !== 'Not available'))) {
+        rec.status = 'sent';
+        rec.sentAt = rec.sentAt || new Date().toISOString();
+        if (currentSerial > maxSentSerial) maxSentSerial = currentSerial;
+        recomputeBatchCountersPages(batchRecord);
+        continue;
+      }
+
+      rec.status = 'processing';
+      batchRecord.chunkHeartbeatAt = new Date().toISOString();
+      const htmlContent = generateNewsletterHtmlPages({
+        subject: batchRecord.subject,
+        heading: batchRecord.heading || batchRecord.subject,
+        body: batchRecord.body,
+        bannerUrl: normalizedBanner,
+        buttonLabel: batchRecord.buttonLabel || '',
+        buttonUrl: batchRecord.buttonUrl || '',
+        unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipientEmail)}`,
+        embeddedImages: hydratedImages,
+        imagePosition: imgPosition,
+        imageDeliveryMethod: deliveryMethod,
+        useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+      });
+
+      const sendResult = await sendEmailViaResendPages(env, {
+        to: recipientEmail,
+        subject: batchRecord.subject,
+        html: htmlContent,
+        text: stripHtmlToPlainText(batchRecord.body) || batchRecord.subject,
+        attachments: emailAttachments,
+        maxRetries: batchRecord.maxRetries !== undefined ? Number(batchRecord.maxRetries) : undefined
+      });
+
+      chunkProcessedCount++;
+      const nowIso = new Date().toISOString();
+      rec.attempts = Number(sendResult.attemptsMade || ((rec.attempts || 0) + 1));
+      const logId = `log_${jobId}_${recipientEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
+      await saveD1Doc(env.DB, 'newsletterLogs', logId, {
+        id: logId,
+        batchId: jobId,
+        batchCampaignId: batchRecord.batchCampaignId || null,
+        campaignId,
+        serialNumber: currentSerial,
+        newsletterId: jobId,
+        recipientEmail,
+        subscriberId: rec.id || recipientEmail,
+        subject: batchRecord.subject,
+        heading: batchRecord.heading,
+        body: batchRecord.body,
+        status: sendResult.success ? 'accepted by resend' : 'failed',
+        resendMessageId: sendResult.messageId || null,
+        attempts: rec.attempts,
+        error: sendResult.error || null,
+        sentAt: nowIso
+      });
+
+      if (sendResult.success && sendResult.messageId) {
+        rec.status = 'sent';
+        rec.sentAt = nowIso;
+        rec.messageId = sendResult.messageId;
+        delete rec.error;
+        sentEmailSet.add(recipientEmail);
+        if (currentSerial > maxSentSerial) maxSentSerial = currentSerial;
+      } else {
+        rec.status = 'failed';
+        rec.error = sendResult.error || 'Provider rejected email';
+      }
+
+      await recordCampaignRecipientLedgerPages(env.DB, {
+        campaignId: batchRecord.batchCampaignId || campaignId,
+        batchId: jobId,
+        email: recipientEmail,
+        serialNumber: currentSerial,
+        status: rec.status,
+        messageId: rec.messageId || null,
+        attempts: rec.attempts,
+        error: rec.error || null,
+        sentAt: rec.sentAt || null,
+      });
+
+      const liveBatchCounts = recomputeBatchCountersPages(batchRecord);
+      batchRecord.chunkHeartbeatAt = nowIso;
+      batchRecord.updatedAt = nowIso;
+
+      const isGlobalAuthOrSenderFailure =
+        !sendResult.success &&
+        (sendResult.code === 'RESEND_KEY_MISSING' ||
+          sendResult.statusCode === 401 ||
+          (sendResult.statusCode === 403 && liveBatchCounts.successfulCount === 0));
+
+      if (isGlobalAuthOrSenderFailure) {
+        batchRecord.status = 'failed';
+        batchRecord.chunkState = 'failed';
+        batchRecord.errorMessage = sendResult.error || 'Resend API key or sender domain rejected.';
+        batchRecord.currentEmail = undefined;
+        await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+        if (batchRecord.batchCampaignId) {
+          const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', batchRecord.batchCampaignId);
+          if (plan) await reconcileMultiBatchPlanPages(env, plan, options?.origin || PAGES_PUBLIC_ORIGIN, waitUntil);
         }
         return;
       }
+
+      await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+
+      if (chunkProcessedCount < PAGES_CHUNK_MAX_EMAILS && i < recs.length - 1) {
+        await new Promise(r => setTimeout(r, 500));
+      }
     }
 
-    const recipientEmail = String(rec.email || '').trim().toLowerCase();
-    const currentSerial = Number(rec.serialNumber || (batchRecord.startPosition + i));
+    const batchSummaryNow = recomputeBatchCountersPages(batchRecord);
+    const maxContiguousSerial = batchSummaryNow.highestContiguousSerial;
+    if (maxContiguousSerial > 0) {
+      const existingCursor = await getD1Doc(env.DB, 'newsletterCampaigns', campaignId);
+      const prevHighest = Number(existingCursor?.highestCompletedPosition || existingCursor?.lastSuccessfullyProcessedSerial || 0);
+      const newHighest = Math.max(prevHighest, maxContiguousSerial);
+      await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, {
+        campaignId,
+        category,
+        highestCompletedPosition: newHighest,
+        lastSuccessfullyProcessedSerial: newHighest,
+        lastProcessedSerial: newHighest,
+        updatedAt: new Date().toISOString()
+      });
+    }
 
-    batchRecord.currentEmail = recipientEmail;
-    batchRecord.currentSerial = currentSerial;
-
-    if (!recipientEmail || suppressionMap.has(recipientEmail)) {
-      rec.status = 'skipped';
-      rec.error = 'Recipient unsubscribed or in suppression registry';
+    const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBatches', jobId);
+    if (latestAfterLoop && (latestAfterLoop.status === 'paused' || latestAfterLoop.status === 'cancelled')) {
+      batchRecord.status = latestAfterLoop.status;
+      batchRecord.chunkState = latestAfterLoop.status;
       recomputeBatchCountersPages(batchRecord);
-      continue;
+      batchRecord.updatedAt = new Date().toISOString();
+      await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+      if (batchRecord.batchCampaignId) {
+        const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', batchRecord.batchCampaignId);
+        if (plan) await reconcileMultiBatchPlanPages(env, plan, options?.origin || PAGES_PUBLIC_ORIGIN, waitUntil);
+      }
+      return;
     }
 
-    if (!options?.onlyFailed && (sentEmailSet.has(recipientEmail) || (rec.messageId && rec.messageId !== 'Not available'))) {
-      rec.status = 'sent';
-      rec.sentAt = rec.sentAt || new Date().toISOString();
-      if (currentSerial > maxSentSerial) maxSentSerial = currentSerial;
-      recomputeBatchCountersPages(batchRecord);
-      continue;
+    const counts = recomputeBatchCountersPages(batchRecord);
+    if (counts.pendingCount > 0) {
+      const awaitIso = new Date().toISOString();
+      batchRecord.status = options?.onlyFailed ? 'retrying' : 'sending';
+      batchRecord.chunkState = 'awaiting_next_chunk';
+      batchRecord.chunkHeartbeatAt = awaitIso;
+      batchRecord.updatedAt = awaitIso;
+      await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+
+      const contPromise = triggerContinuationPages(
+        env,
+        options?.origin || PAGES_PUBLIC_ORIGIN,
+        `/api/newsletter/batches/${encodeURIComponent(jobId)}/continue`
+      );
+      if (typeof waitUntil === 'function') {
+        waitUntil(contPromise);
+      } else {
+        contPromise.catch(() => {});
+      }
+      return;
     }
 
-    const htmlContent = generateNewsletterHtmlPages({
-      subject: batchRecord.subject,
-      heading: batchRecord.heading || batchRecord.subject,
-      body: batchRecord.body,
-      bannerUrl: normalizedBanner,
-      buttonLabel: batchRecord.buttonLabel || '',
-      buttonUrl: batchRecord.buttonUrl || '',
-      unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipientEmail)}`,
-      embeddedImages: hydratedImages,
-      imagePosition: imgPosition,
-      imageDeliveryMethod: deliveryMethod,
-      useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
-    });
+    batchRecord.chunkState = 'completed';
+    if (counts.failedCount === 0) {
+      batchRecord.status = 'completed';
+      batchRecord.completedAt = new Date().toISOString();
+    } else if (counts.successfulCount > 0) {
+      batchRecord.status = batchRecord.batchCampaignId ? 'partially_failed' : 'partially_completed';
+      batchRecord.completedAt = new Date().toISOString();
+    } else {
+      batchRecord.status = 'failed';
+      batchRecord.completedAt = new Date().toISOString();
+    }
 
-    const sendResult = await sendEmailViaResendPages(env, {
-      to: recipientEmail,
-      subject: batchRecord.subject,
-      html: htmlContent,
-      text: stripHtmlToPlainText(batchRecord.body) || batchRecord.subject,
-      attachments: emailAttachments,
-      maxRetries: batchRecord.maxRetries !== undefined ? Number(batchRecord.maxRetries) : undefined
-    });
+    batchRecord.currentEmail = undefined;
+    batchRecord.updatedAt = new Date().toISOString();
+    await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
 
-    chunkProcessedCount++;
-    const nowIso = new Date().toISOString();
-    rec.attempts = Number(sendResult.attemptsMade || ((rec.attempts || 0) + 1));
-    const logId = `log_${jobId}_${recipientEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
-    await saveD1Doc(env.DB, 'newsletterLogs', logId, {
-      id: logId,
-      batchId: jobId,
-      batchCampaignId: batchRecord.batchCampaignId || null,
-      campaignId,
-      serialNumber: currentSerial,
-      newsletterId: jobId,
-      recipientEmail,
-      subscriberId: rec.id || recipientEmail,
+    await saveD1Doc(env.DB, 'sentNewsletters', jobId, {
+      id: jobId,
       subject: batchRecord.subject,
       heading: batchRecord.heading,
       body: batchRecord.body,
-      status: sendResult.success ? 'accepted by resend' : 'failed',
-      resendMessageId: sendResult.messageId || null,
-      attempts: rec.attempts,
-      error: sendResult.error || null,
-      sentAt: nowIso
+      sender: parseSenderStringPages(resolveSenderAddressPages(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_PAGES,
+      fromEmail: parseSenderStringPages(resolveSenderAddressPages(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES,
+      bannerUrl: normalizedBanner,
+      emailImages: batchRecord.emailImages || [],
+      imageDeliveryMethod: deliveryMethod,
+      imagePosition: imgPosition,
+      recipientCount: recs.length,
+      sentCount: counts.successfulCount,
+      failedCount: counts.failedCount,
+      status: counts.successfulCount > 0 ? 'Sent' : 'Failed',
+      sentAt: new Date().toISOString(),
+      createdAt: batchRecord.createdAt || new Date().toISOString()
     });
 
-    if (sendResult.success && sendResult.messageId) {
-      rec.status = 'sent';
-      rec.sentAt = nowIso;
-      rec.messageId = sendResult.messageId;
-      delete rec.error;
-      sentEmailSet.add(recipientEmail);
-      if (currentSerial > maxSentSerial) maxSentSerial = currentSerial;
-    } else {
-      rec.status = 'failed';
-      rec.error = sendResult.error || 'Provider rejected email';
-    }
-
-    await recordCampaignRecipientLedgerPages(env.DB, {
-      campaignId: batchRecord.batchCampaignId || campaignId,
-      batchId: jobId,
-      email: recipientEmail,
-      serialNumber: currentSerial,
-      status: rec.status,
-      messageId: rec.messageId || null,
-      attempts: rec.attempts,
-      error: rec.error || null,
-      sentAt: rec.sentAt || null,
-    });
-
-    recomputeBatchCountersPages(batchRecord);
-    batchRecord.updatedAt = nowIso;
-
-    if (chunkProcessedCount % 3 === 0 || recs.length <= 15) {
-      await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
-    }
-
-    if (chunkProcessedCount < PAGES_CHUNK_MAX_EMAILS && i < recs.length - 1) {
-      await new Promise(r => setTimeout(r, 400));
-    }
-  }
-
-  if (maxSentSerial > 0) {
-    const existingCursor = await getD1Doc(env.DB, 'newsletterCampaigns', campaignId);
-    const prevHighest = Number(existingCursor?.highestCompletedPosition || existingCursor?.lastSuccessfullyProcessedSerial || 0);
-    const newHighest = Math.max(prevHighest, maxSentSerial);
-    await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, {
-      campaignId,
-      category,
-      highestCompletedPosition: newHighest,
-      lastSuccessfullyProcessedSerial: newHighest,
-      lastProcessedSerial: newHighest,
-      updatedAt: new Date().toISOString()
-    });
-  }
-
-  const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBatches', jobId);
-  if (latestAfterLoop && (latestAfterLoop.status === 'paused' || latestAfterLoop.status === 'cancelled')) {
-    batchRecord.status = latestAfterLoop.status;
-    batchRecord.chunkState = latestAfterLoop.status;
-    recomputeBatchCountersPages(batchRecord);
-    batchRecord.updatedAt = new Date().toISOString();
-    await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
     if (batchRecord.batchCampaignId) {
       const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', batchRecord.batchCampaignId);
-      if (plan) await reconcileMultiBatchPlanPages(env, plan, options?.origin || PAGES_PUBLIC_ORIGIN, waitUntil);
+      if (plan) {
+        await reconcileMultiBatchPlanPages(env, plan, options?.origin || PAGES_PUBLIC_ORIGIN, waitUntil);
+      }
     }
-    return;
-  }
-
-  const counts = recomputeBatchCountersPages(batchRecord);
-  if (counts.pendingCount > 0) {
-    batchRecord.status = options?.onlyFailed ? 'retrying' : 'sending';
-    batchRecord.chunkState = 'awaiting_next_chunk';
-    batchRecord.updatedAt = new Date().toISOString();
-    await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
-
-    const contPromise = triggerContinuationPages(
-      env,
-      options?.origin || PAGES_PUBLIC_ORIGIN,
-      `/api/newsletter/batches/${encodeURIComponent(jobId)}/continue`
-    );
-    if (typeof waitUntil === 'function') {
-      waitUntil(contPromise);
-    } else {
-      contPromise.catch(() => {});
-    }
-    return;
-  }
-
-  batchRecord.chunkState = 'completed';
-  if (counts.failedCount === 0) {
-    batchRecord.status = 'completed';
-    batchRecord.completedAt = new Date().toISOString();
-  } else if (counts.successfulCount > 0) {
-    batchRecord.status = batchRecord.batchCampaignId ? 'partially_failed' : 'partially_completed';
-    batchRecord.completedAt = new Date().toISOString();
-  } else {
-    batchRecord.status = 'failed';
-    batchRecord.completedAt = new Date().toISOString();
-  }
-
-  batchRecord.currentEmail = undefined;
-  batchRecord.updatedAt = new Date().toISOString();
-  await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
-
-  await saveD1Doc(env.DB, 'sentNewsletters', jobId, {
-    id: jobId,
-    subject: batchRecord.subject,
-    heading: batchRecord.heading,
-    body: batchRecord.body,
-    sender: parseSenderStringPages(resolveSenderAddressPages(env)).name || DEFAULT_NEWSLETTER_SENDER_NAME_PAGES,
-    fromEmail: parseSenderStringPages(resolveSenderAddressPages(env)).email || DEFAULT_NEWSLETTER_SENDER_EMAIL_PAGES,
-    bannerUrl: normalizedBanner,
-    emailImages: batchRecord.emailImages || [],
-    imageDeliveryMethod: deliveryMethod,
-    imagePosition: imgPosition,
-    recipientCount: recs.length,
-    sentCount: counts.successfulCount,
-    failedCount: counts.failedCount,
-    status: counts.successfulCount > 0 ? 'Sent' : 'Failed',
-    sentAt: new Date().toISOString(),
-    createdAt: batchRecord.createdAt || new Date().toISOString()
-  });
-
-  if (batchRecord.batchCampaignId) {
-    const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', batchRecord.batchCampaignId);
-    if (plan) {
-      await reconcileMultiBatchPlanPages(env, plan, options?.origin || PAGES_PUBLIC_ORIGIN, waitUntil);
+  } catch (fatalErr: any) {
+    console.error(`[runPagesBatchTask Fatal Error for ${jobId}]:`, fatalErr);
+    if (batchRecord) {
+      try {
+        recomputeBatchCountersPages(batchRecord);
+        batchRecord.status = 'failed';
+        batchRecord.chunkState = 'failed';
+        batchRecord.errorMessage = fatalErr?.message || String(fatalErr) || 'Unexpected Pages batch failure.';
+        batchRecord.currentEmail = undefined;
+        batchRecord.updatedAt = new Date().toISOString();
+        await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+        if (batchRecord.batchCampaignId) {
+          const plan = await getD1Doc(env.DB, 'newsletterBatchCampaigns', batchRecord.batchCampaignId);
+          if (plan) await reconcileMultiBatchPlanPages(env, plan, options?.origin || PAGES_PUBLIC_ORIGIN, waitUntil);
+        }
+      } catch {}
     }
   }
 }
@@ -5177,12 +5308,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         emailImages: rawImages,
         origin: url.origin
       });
-      if (rawImages.length > 0 && preparedAssets.errors.length > 0 && preparedAssets.emailImages.length === 0) {
-        return new Response(JSON.stringify({ success: false, error: preparedAssets.errors[0] }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      }
 
       const unsubscribeUrl = `https://www.tonygists.name.ng/unsubscribe?email=preview%40example.com&token=preview_token`;
 
@@ -5206,6 +5331,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         html: htmlContent,
         bannerUrl: preparedAssets.bannerUrl,
         emailImages: preparedAssets.emailImages,
+        warnings: preparedAssets.errors,
         attachmentsCount: Array.isArray((body as any)?.attachments) ? (body as any).attachments.length : 0
       }), {
         headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -6207,21 +6333,27 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       broadcasts.sort((a, b) => new Date(b.startTime || b.createdAt || b.lastUpdatedAt || 0).getTime() - new Date(a.startTime || a.createdAt || a.lastUpdatedAt || 0).getTime());
       const active = broadcasts.find(b => b.status === 'Sending' || b.status === 'Preparing' || b.status === 'Queued' || b.status === 'sending' || b.status === 'in_progress') || broadcasts[0] || null;
 
-      if (active && (active.status === 'Sending' || active.status === 'Queued' || active.status === 'sending') && (active.pendingCount || 0) > 0) {
-        const leaseAgeMs = Date.now() - new Date(active.chunkStartedAt || active.lastUpdatedAt || 0).getTime();
-        if (active.chunkState === 'awaiting_next_chunk' || !active.chunkState || leaseAgeMs > 8000) {
-          const newLeaseId = `bcast_poll_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-          active.status = 'Sending';
-          active.chunkState = 'running';
-          active.chunkLeaseId = newLeaseId;
-          active.chunkStartedAt = new Date().toISOString();
-          await saveD1Doc(env.DB, 'newsletterBroadcasts', active.id, active);
+      if (active) {
+        recomputeBroadcastCountersPages(active);
+        if ((active.status === 'Sending' || active.status === 'Queued' || active.status === 'sending') && (active.pendingCount || 0) > 0) {
+          const heartbeatAgeMs = Date.now() - new Date(active.chunkHeartbeatAt || active.chunkStartedAt || active.lastUpdatedAt || 0).getTime();
+          if (active.chunkState === 'awaiting_next_chunk' || !active.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS) {
+            const newLeaseId = `bcast_poll_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+            const nowIso = new Date().toISOString();
+            active.status = 'Sending';
+            active.chunkState = 'running';
+            active.chunkLeaseId = newLeaseId;
+            active.chunkStartedAt = nowIso;
+            active.chunkHeartbeatAt = nowIso;
+            active.lastUpdatedAt = nowIso;
+            await saveD1Doc(env.DB, 'newsletterBroadcasts', active.id, active);
 
-          const task = runPagesBroadcastTask(env, active.id, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
-          if (context && typeof context.waitUntil === 'function') {
-            context.waitUntil(task);
-          } else {
-            task.catch(() => {});
+            const task = runPagesBroadcastTask(env, active.id, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
+            if (context && typeof context.waitUntil === 'function') {
+              context.waitUntil(task);
+            } else {
+              task.catch(() => {});
+            }
           }
         }
       }
@@ -6364,6 +6496,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         chunkState: 'running',
         chunkLeaseId: initialLeaseId,
         chunkStartedAt: nowIso,
+        chunkHeartbeatAt: nowIso,
         chunkNumber: 0,
         totalRecipients: recipients.length,
         processedCount: 0,
@@ -6381,7 +6514,16 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         recipients
       };
 
-      await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, broadcastRecord);
+      const saved = await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, broadcastRecord);
+      if (!saved) {
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Failed to persist newsletter broadcast job to Cloudflare D1 database. Check D1 row size limits or binding configuration.'
+        }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
 
       const task = runPagesBroadcastTask(env, broadcastId, { expectedLeaseId: initialLeaseId, origin: url.origin }, context?.waitUntil);
       if (context && typeof context.waitUntil === 'function') {
@@ -6447,10 +6589,19 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       }
+      const activeHeartbeatMs = Date.now() - new Date(job.chunkHeartbeatAt || job.chunkStartedAt || 0).getTime();
+      if (job.chunkState === 'running' && activeHeartbeatMs >= 0 && activeHeartbeatMs < 15000) {
+        return new Response(JSON.stringify({ success: true, skipped: true, reason: 'chunk_already_running', broadcastId }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
       const newLeaseId = `bcast_cont_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const nowIso = new Date().toISOString();
       job.chunkState = 'running';
       job.chunkLeaseId = newLeaseId;
-      job.chunkStartedAt = new Date().toISOString();
+      job.chunkStartedAt = nowIso;
+      job.chunkHeartbeatAt = nowIso;
+      job.lastUpdatedAt = nowIso;
       await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
       const task = runPagesBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
@@ -6493,7 +6644,9 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       job.chunkState = 'running';
       job.chunkLeaseId = newLeaseId;
       job.chunkStartedAt = nowIso;
+      job.chunkHeartbeatAt = nowIso;
       job.lastUpdatedAt = nowIso;
+      delete job.errorMessage;
       await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
       const task = runPagesBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
@@ -6611,6 +6764,27 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           status: 404,
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
+      }
+      recomputeBroadcastCountersPages(job);
+      if ((job.status === 'Sending' || job.status === 'Queued' || job.status === 'sending') && (job.pendingCount || 0) > 0) {
+        const heartbeatAgeMs = Date.now() - new Date(job.chunkHeartbeatAt || job.chunkStartedAt || job.lastUpdatedAt || 0).getTime();
+        if (job.chunkState === 'awaiting_next_chunk' || !job.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS) {
+          const newLeaseId = `bcast_get_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+          const nowIso = new Date().toISOString();
+          job.status = 'Sending';
+          job.chunkState = 'running';
+          job.chunkLeaseId = newLeaseId;
+          job.chunkStartedAt = nowIso;
+          job.chunkHeartbeatAt = nowIso;
+          job.lastUpdatedAt = nowIso;
+          await saveD1Doc(env.DB, 'newsletterBroadcasts', job.id, job);
+          const task = runPagesBroadcastTask(env, job.id, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
+          if (context && typeof context.waitUntil === 'function') {
+            context.waitUntil(task);
+          } else {
+            task.catch(() => {});
+          }
+        }
       }
       return new Response(JSON.stringify({ success: true, broadcast: job }), {
         headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -6840,13 +7014,15 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
 
         const isSendingState = batch.status === 'sending' || batch.status === 'retrying';
         if (isSendingState && remaining > 0) {
-          const leaseAgeMs = Date.now() - new Date(batch.chunkStartedAt || batch.updatedAt || 0).getTime();
-          if (batch.chunkState === 'awaiting_next_chunk' || !batch.chunkState || leaseAgeMs > 18000) {
+          const heartbeatAgeMs = Date.now() - new Date(batch.chunkHeartbeatAt || batch.chunkStartedAt || batch.updatedAt || 0).getTime();
+          if (batch.chunkState === 'awaiting_next_chunk' || !batch.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS) {
             const newLeaseId = `batch_poll_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+            const nowIso = new Date().toISOString();
             batch.chunkState = 'running';
             batch.chunkLeaseId = newLeaseId;
-            batch.chunkStartedAt = new Date().toISOString();
-            batch.updatedAt = batch.chunkStartedAt;
+            batch.chunkStartedAt = nowIso;
+            batch.chunkHeartbeatAt = nowIso;
+            batch.updatedAt = nowIso;
             await saveD1Doc(env.DB, 'newsletterBatches', jobId, batch);
 
             const task = runPagesBatchTask(
@@ -7158,7 +7334,16 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         buttonUrl
       };
 
-      await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+      const saved = await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+      if (!saved) {
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Failed to persist batch dispatch record to D1 database.'
+        }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
 
       const task = runPagesBatchTask(env, jobId, { expectedLeaseId: initialLeaseId, origin: url.origin }, context?.waitUntil);
       if (context && typeof context.waitUntil === 'function') {
@@ -7230,12 +7415,20 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       }
+      const activeHeartbeatMs = Date.now() - new Date(batch.chunkHeartbeatAt || batch.chunkStartedAt || 0).getTime();
+      if (batch.chunkState === 'running' && activeHeartbeatMs >= 0 && activeHeartbeatMs < 15000) {
+        return new Response(JSON.stringify({ success: true, skipped: true, reason: 'chunk_already_running', batchId }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
 
       const newLeaseId = `batch_cont_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const nowIso = new Date().toISOString();
       batch.chunkState = 'running';
       batch.chunkLeaseId = newLeaseId;
-      batch.chunkStartedAt = new Date().toISOString();
-      batch.updatedAt = batch.chunkStartedAt;
+      batch.chunkStartedAt = nowIso;
+      batch.chunkHeartbeatAt = nowIso;
+      batch.updatedAt = nowIso;
       await saveD1Doc(env.DB, 'newsletterBatches', batchId, batch);
 
       const task = runPagesBatchTask(
@@ -7278,7 +7471,9 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         batch.chunkState = 'running';
         batch.chunkLeaseId = newLeaseId;
         batch.chunkStartedAt = nowIso;
+        batch.chunkHeartbeatAt = nowIso;
         batch.updatedAt = nowIso;
+        delete batch.errorMessage;
         await saveD1Doc(env.DB, 'newsletterBatches', batchId, batch);
 
         const task = runPagesBatchTask(env, batchId, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
