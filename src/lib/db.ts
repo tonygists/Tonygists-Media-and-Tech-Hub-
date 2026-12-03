@@ -80,6 +80,12 @@ import {
   BatchPlanSlice,
   MultiBatchCampaignPlan
 } from '../types';
+import {
+  BLOCKED_UNSUBSCRIBED_WARNING,
+  buildCombinedSuppressionSet,
+  evaluateNewsletterRecipientEligibility,
+  normalizeNewsletterEmail,
+} from './newsletterHelpers';
 import { getSampleCommentsForPost, generateSampleCommentsForPosts } from './sampleDiscussions';
 import { analyzeCommentSpam } from './blogAutomation';
 import { generateSeoSlug, isInternalIdentifier, sanitizeSlug } from './slugUtils';
@@ -2920,8 +2926,9 @@ export function getNewsletterSubscriberCount(
   const seenEmails = new Set<string>();
   const activeSubs = subscribersList.filter(s => {
     if (!s || s.subscribed !== true || s.status !== 'active') return false;
-    const cleanEmail = String(s.email || '').trim().toLowerCase();
-    if (!cleanEmail || !cleanEmail.includes('@') || seenEmails.has(cleanEmail)) return false;
+    const cleanEmail = normalizeNewsletterEmail(s.email);
+    if (!cleanEmail || seenEmails.has(cleanEmail)) return false;
+    if (!evaluateNewsletterRecipientEligibility(cleanEmail, { subscriberRecord: s }).eligible) return false;
     seenEmails.add(cleanEmail);
     return true;
   });
@@ -8030,6 +8037,10 @@ export function normalizeBatchRecord(raw: any, defaultIndex: number = 1): Newsle
     failedCount,
     skippedCount,
     pendingCount,
+    totalCandidatesCount: typeof raw.totalCandidatesCount === 'number' ? raw.totalCandidatesCount : undefined,
+    eligibleCount: typeof raw.eligibleCount === 'number' ? raw.eligibleCount : undefined,
+    unsubscribedExcludedCount: typeof raw.unsubscribedExcludedCount === 'number' ? raw.unsubscribedExcludedCount : undefined,
+    preExcludedCount: typeof raw.preExcludedCount === 'number' ? raw.preExcludedCount : undefined,
     recipients,
     failedRecipients,
     errorSummary: raw.errorSummary || undefined,
@@ -8214,6 +8225,8 @@ export async function fetchNewsletterBatchState(
           campaignId: data.campaignId || effectiveKey,
           category: data.category || category,
           totalSubscribers: total,
+          totalCandidatesCount: typeof data.totalCandidatesCount === 'number' ? data.totalCandidatesCount : total,
+          unsubscribedExcludedCount: typeof data.unsubscribedExcludedCount === 'number' ? data.unsubscribedExcludedCount : 0,
           lastSuccessfullyProcessedSerial: highest,
           highestCompletedPosition: highest,
           nextStartingSerial: data.nextStartingSerial || (highest + 1),
@@ -8230,13 +8243,18 @@ export async function fetchNewsletterBatchState(
   // Local fallback using canonical active eligibility and email deduplication
   const subs = await fetchSubscribers();
   const seenEmails = new Set<string>();
+  let unsubscribedExcludedCount = 0;
+  let totalCandidatesCount = 0;
   const activeSubs = subs.filter(s => {
     if (!s) return false;
-    const isUnsub = s.subscribed === false || s.status === 'unsubscribed' || s.status === 'deleted';
-    if (isUnsub) return false;
-    const cleanEmail = String(s.email || '').trim().toLowerCase();
+    const cleanEmail = normalizeNewsletterEmail(s.email);
     if (!cleanEmail || !cleanEmail.includes('@') || seenEmails.has(cleanEmail)) return false;
     seenEmails.add(cleanEmail);
+    totalCandidatesCount++;
+    if (!evaluateNewsletterRecipientEligibility(cleanEmail, { subscriberRecord: s }).eligible) {
+      unsubscribedExcludedCount++;
+      return false;
+    }
     if (category === 'all' || category === 'All' || category === 'allUpdates' || !s.preferences) return true;
     return (s.preferences as any)[category] !== false;
   });
@@ -8256,6 +8274,8 @@ export async function fetchNewsletterBatchState(
     campaignId: effectiveKey,
     category,
     totalSubscribers,
+    totalCandidatesCount,
+    unsubscribedExcludedCount,
     lastSuccessfullyProcessedSerial: lastProcessed,
     highestCompletedPosition: lastProcessed,
     nextStartingSerial,
@@ -8305,13 +8325,18 @@ export async function prepareNewsletterBatch(
   const state = await fetchNewsletterBatchState(category, effectiveKey, heading, subject);
   const subs = await fetchSubscribers();
   const seenEmails = new Set<string>();
+  let unsubscribedExcludedCount = 0;
+  let totalCandidatesCount = 0;
   const activeSubs = subs.filter(s => {
     if (!s) return false;
-    const isUnsub = s.subscribed === false || s.status === 'unsubscribed' || s.status === 'deleted';
-    if (isUnsub) return false;
-    const cleanEmail = String(s.email || '').trim().toLowerCase();
+    const cleanEmail = normalizeNewsletterEmail(s.email);
     if (!cleanEmail || !cleanEmail.includes('@') || seenEmails.has(cleanEmail)) return false;
     seenEmails.add(cleanEmail);
+    totalCandidatesCount++;
+    if (!evaluateNewsletterRecipientEligibility(cleanEmail, { subscriberRecord: s }).eligible) {
+      unsubscribedExcludedCount++;
+      return false;
+    }
     if (category === 'all' || category === 'All' || category === 'allUpdates' || !s.preferences) return true;
     return (s.preferences as any)[category] !== false;
   });
@@ -8347,6 +8372,10 @@ export async function prepareNewsletterBatch(
       requestedQuantity: parsed.requestedCount,
       cappedQuantity: 0,
       actualRecipientCount: 0,
+      totalCandidatesCount,
+      eligibleCount: totalSubscribers,
+      unsubscribedExcludedCount,
+      preExcludedCount: unsubscribedExcludedCount,
       remainingSubscribers: 0,
       remainingAfterThisBatch: 0,
       isExceedingRemaining: false,
@@ -8374,6 +8403,10 @@ export async function prepareNewsletterBatch(
     requestedQuantity: parsed.requestedCount,
     cappedQuantity: recipients.length,
     actualRecipientCount: recipients.length,
+    totalCandidatesCount,
+    eligibleCount: totalSubscribers,
+    unsubscribedExcludedCount,
+    preExcludedCount: unsubscribedExcludedCount,
     remainingSubscribers: state.remainingSubscribers,
     remainingAfterThisBatch: Math.max(0, state.remainingSubscribers - recipients.length),
     displayText: parsed.displayText,
@@ -8467,13 +8500,30 @@ export async function startNewsletterBatchJob(payload: {
     try {
       const batchData = await prepareNewsletterBatch(qty, payload.category, campaignId);
       const recipients: any[] = batchData.recipients || [];
+      const latestSubs = await fetchSubscribers();
+      const blockedSet = buildCombinedSuppressionSet(null, latestSubs);
       const recipientResults: any[] = [];
       const failedList: any[] = [];
+      let skippedCount = 0;
 
       for (let i = 0; i < recipients.length; i++) {
         const item = recipients[i];
         const email = typeof item === 'string' ? item : item.email;
+        const cleanEmail = normalizeNewsletterEmail(email);
         const serialNumber = typeof item === 'string' ? (payload.startSerial + i) : item.serialNumber;
+
+        if (blockedSet.has(cleanEmail)) {
+          skippedCount++;
+          recipientResults.push({
+            email,
+            serialNumber,
+            status: 'skipped',
+            error: 'Excluded: Unsubscribed from newsletter'
+          });
+          progress.remaining = Math.max(0, qty - (progress.sentCount + progress.failedCount + skippedCount));
+          activeBatchJobsProgress.set(jobId, { ...progress });
+          continue;
+        }
 
         try {
           const sendHeaders = await getAdminAuthHeaders(true);
@@ -8505,6 +8555,14 @@ export async function startNewsletterBatchJob(payload: {
               sentAt: new Date().toISOString(),
               messageId: data?.logs?.[0]?.resendMessageId || data?.messageId || undefined
             });
+          } else if (data?.error === BLOCKED_UNSUBSCRIBED_WARNING || data?.blockedUnsubscribedEmails?.length) {
+            skippedCount++;
+            recipientResults.push({
+              email,
+              serialNumber,
+              status: 'skipped',
+              error: 'Excluded: Unsubscribed from newsletter'
+            });
           } else {
             const errMsg = data?.error || data?.message || 'Provider dispatch rejected';
             progress.failedCount++;
@@ -8528,7 +8586,7 @@ export async function startNewsletterBatchJob(payload: {
           failedList.push({ email, serialNumber, error: errMsg });
         }
 
-        progress.remaining = Math.max(0, qty - (progress.sentCount + progress.failedCount));
+        progress.remaining = Math.max(0, qty - (progress.sentCount + progress.failedCount + skippedCount));
         activeBatchJobsProgress.set(jobId, { ...progress });
         await new Promise(r => setTimeout(r, 200));
       }
@@ -8539,9 +8597,9 @@ export async function startNewsletterBatchJob(payload: {
       activeBatchJobsProgress.set(jobId, { ...progress });
 
       // Save the last processed serial number
-      if (progress.sentCount > 0) {
+      if (progress.sentCount + skippedCount > 0) {
         const lastProcessedKey = `tonygists_newsletter_batch_last_${campaignId}_${payload.category}`;
-        localStorage.setItem(lastProcessedKey, String(payload.startSerial + progress.sentCount - 1));
+        localStorage.setItem(lastProcessedKey, String(payload.startSerial + progress.sentCount + skippedCount - 1));
       }
 
       // Save job in history
@@ -8560,7 +8618,9 @@ export async function startNewsletterBatchJob(payload: {
         actualRecipientCount: recipients.length,
         successfulCount: progress.sentCount,
         failedCount: progress.failedCount,
-        skippedCount: 0,
+        skippedCount,
+        unsubscribedExcludedCount: (batchData.unsubscribedExcludedCount || 0) + skippedCount,
+        preExcludedCount: batchData.unsubscribedExcludedCount || 0,
         createdAt: new Date().toISOString(),
         completedAt: new Date().toISOString(),
         status: progress.status,
@@ -8688,12 +8748,25 @@ export async function retryFailedBatchRecipients(batchId: string): Promise<{ new
   const failed: any[] = item.failedRecipients || [];
   if (failed.length === 0) return { newlySentCount: 0, remainingFailedCount: 0 };
 
+  const latestSubs = await fetchSubscribers();
+  const blockedSet = buildCombinedSuppressionSet(null, latestSubs);
   const stillFailed: any[] = [];
   let newlySentCount = 0;
+  let newlySkippedCount = 0;
 
   for (const f of failed) {
     const email = typeof f === 'string' ? f : f.email;
+    const cleanEmail = normalizeNewsletterEmail(email);
     const serialNumber = typeof f === 'string' ? item.startPosition : f.serialNumber;
+    if (blockedSet.has(cleanEmail)) {
+      newlySkippedCount++;
+      const rIdx = item.recipients.findIndex(r => normalizeNewsletterEmail(r.email) === cleanEmail);
+      if (rIdx !== -1) {
+        item.recipients[rIdx].status = 'skipped';
+        item.recipients[rIdx].error = 'Excluded: Unsubscribed from newsletter';
+      }
+      continue;
+    }
     try {
       const retryHeaders = await getAdminAuthHeaders(true);
       const res = await fetchApiWithWorkerFallback('/api/newsletter/send', {
@@ -8714,15 +8787,23 @@ export async function retryFailedBatchRecipients(batchId: string): Promise<{ new
         })
       });
 
-      if (res.ok) {
+      const retryData = await res.json().catch(() => ({}));
+      if (res.ok && retryData?.success) {
         newlySentCount++;
         const rIdx = item.recipients.findIndex(r => r.email === email);
         if (rIdx !== -1) {
           item.recipients[rIdx].status = 'sent';
           item.recipients[rIdx].sentAt = new Date().toISOString();
         }
+      } else if (retryData?.error === BLOCKED_UNSUBSCRIBED_WARNING || retryData?.blockedUnsubscribedEmails?.length) {
+        newlySkippedCount++;
+        const rIdx = item.recipients.findIndex(r => r.email === email);
+        if (rIdx !== -1) {
+          item.recipients[rIdx].status = 'skipped';
+          item.recipients[rIdx].error = 'Excluded: Unsubscribed from newsletter';
+        }
       } else {
-        stillFailed.push({ email, serialNumber, error: 'Retry failed' });
+        stillFailed.push({ email, serialNumber, error: retryData?.error || 'Retry failed' });
       }
     } catch {
       stillFailed.push({ email, serialNumber, error: 'Retry network error' });
@@ -8731,6 +8812,7 @@ export async function retryFailedBatchRecipients(batchId: string): Promise<{ new
   }
 
   item.successfulCount += newlySentCount;
+  item.skippedCount = (item.skippedCount || 0) + newlySkippedCount;
   item.failedCount = stillFailed.length;
   item.failedRecipients = stillFailed;
   item.status = stillFailed.length === 0 ? 'completed' : 'partially_completed';

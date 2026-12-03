@@ -1527,6 +1527,7 @@ export interface BatchPlanSlice {
   sentCount?: number;
   deliveredCount?: number;
   failedCount?: number;
+  unsubscribedExcludedCount?: number;
 }
 
 export interface MultiBatchCampaignPlan {
@@ -1542,6 +1543,10 @@ export interface MultiBatchCampaignPlan {
   startSerial: number;
   endSerial: number;
   totalSubscribers: number;
+  totalCandidatesCount?: number;
+  eligibleCount?: number;
+  unsubscribedExcludedCount?: number;
+  preExcludedCount?: number;
   totalBatches: number;
   currentBatch: number;
   sentCount: number;
@@ -1589,6 +1594,10 @@ export interface NewsletterBatch {
   retryingCount?: number;
   pendingCount?: number;
   skippedCount: number;
+  totalCandidatesCount?: number;
+  eligibleCount?: number;
+  unsubscribedExcludedCount?: number;
+  preExcludedCount?: number;
   retryCount?: number;
   currentEmail?: string;
   currentSerial?: number;
@@ -1638,6 +1647,7 @@ export interface NewsletterBatchJobProgress {
   pendingCount?: number;
   totalRequested: number;
   remaining: number;
+  unsubscribedExcludedCount?: number;
   isCompleted: boolean;
   status?: 'prepared' | 'scheduled' | 'sending' | 'paused' | 'retrying' | 'completed' | 'completed_with_errors' | 'failed' | 'cancelled' | 'partially_completed' | 'partially_failed';
   currentEmail?: string;
@@ -1655,6 +1665,8 @@ export interface NewsletterBatchState {
   campaignId: string;
   category: string;
   totalSubscribers: number;
+  totalCandidatesCount?: number;
+  unsubscribedExcludedCount?: number;
   lastSuccessfullyProcessedSerial: number;
   highestCompletedPosition: number;
   nextStartingSerial: number;

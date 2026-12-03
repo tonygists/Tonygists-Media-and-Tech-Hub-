@@ -68,6 +68,10 @@ export interface BroadcastJob {
   sendToMode: 'entireAudience' | 'specificEmail' | 'batch';
   status: BroadcastJobStatus;
   totalRecipients: number;
+  totalCandidatesCount?: number;
+  eligibleCount?: number;
+  unsubscribedExcludedCount?: number;
+  preExcludedCount?: number;
   processedCount: number;
   acceptedCount: number;
   deliveredCount: number;
@@ -125,7 +129,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [recipientSearch, setRecipientSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'accepted' | 'delivered' | 'failed' | 'pending'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'accepted' | 'delivered' | 'failed' | 'pending' | 'suppressed'>('all');
   const [page, setPage] = useState(1);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const pageSize = 25;
@@ -161,6 +165,8 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
       list = list.filter(r => r.status === 'Failed' || r.status === 'Bounced' || r.status === 'Complained');
     } else if (statusFilter === 'pending') {
       list = list.filter(r => r.status === 'Queued' || r.status === 'Processing' || r.status === 'Sending');
+    } else if (statusFilter === 'suppressed') {
+      list = list.filter(r => r.status === 'Suppressed');
     }
     return list;
   }, [recipients, recipientSearch, statusFilter]);
@@ -176,10 +182,22 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
   const total = broadcast.totalRecipients || 0;
   const progressPercent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (broadcast.status === 'Completed' ? 100 : 0);
   const complainedCount = broadcast.complainedCount || 0;
+  const unsubscribedExcludedCount =
+    broadcast.unsubscribedExcludedCount ??
+    ((broadcast.preExcludedCount || 0) + (broadcast.suppressedCount || 0));
+  const totalCandidatesCount =
+    broadcast.totalCandidatesCount ??
+    (total + (broadcast.preExcludedCount || 0));
+  const eligibleSubscribersCount =
+    broadcast.eligibleCount ??
+    Math.max(0, total - (broadcast.suppressedCount || 0));
 
   const handleExportCsv = () => {
     try {
-      const csv = buildNewsletterReportCsv(broadcast);
+      const csv = buildNewsletterReportCsv(broadcast.recipients || [], {
+        campaignId: broadcast.campaignId || broadcast.id,
+        subject: broadcast.subject,
+      });
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -511,26 +529,50 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
         </div>
       </div>
 
-      {/* 6 Key Delivery Metric Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 relative z-10">
+      {unsubscribedExcludedCount > 0 && (
+        <div className="p-3.5 bg-amber-950/35 border border-amber-500/35 rounded-xl flex items-start space-x-2.5 relative z-10">
+          <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="text-xs text-amber-100/90 leading-relaxed">
+            <span className="font-bold text-amber-200 uppercase tracking-wider font-mono text-[10px] block">
+              Global Unsubscribe Protection Active
+            </span>
+            <span>
+              {unsubscribedExcludedCount.toLocaleString()} unsubscribed, bounced, or suppressed recipient{unsubscribedExcludedCount === 1 ? '' : 's'} automatically excluded from sending.
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Key Delivery Metric Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 relative z-10">
         <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
           <span className="block text-[10px] font-mono uppercase text-slate-400 font-bold">
             Total Recipients
           </span>
           <span className="text-lg font-mono font-extrabold text-white mt-1 block">
-            {broadcast.totalRecipients.toLocaleString()}
+            {totalCandidatesCount.toLocaleString()}
           </span>
-          <span className="text-[10px] text-slate-500 font-mono">Loaded from DB</span>
+          <span className="text-[10px] text-slate-500 font-mono">Audience Scope</span>
+        </div>
+
+        <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
+          <span className="block text-[10px] font-mono uppercase text-sky-400 font-bold">
+            Eligible Subscribers
+          </span>
+          <span className="text-lg font-mono font-extrabold text-sky-300 mt-1 block">
+            {eligibleSubscribersCount.toLocaleString()}
+          </span>
+          <span className="text-[10px] text-slate-500 font-mono">Active Verified</span>
         </div>
 
         <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
           <span className="block text-[10px] font-mono uppercase text-cyan-400 font-bold">
-            Accepted by Resend
+            Successfully Dispatched
           </span>
           <span className="text-lg font-mono font-extrabold text-cyan-300 mt-1 block">
             {broadcast.acceptedCount.toLocaleString()}
           </span>
-          <span className="text-[10px] text-slate-500 font-mono">Dispatched by API</span>
+          <span className="text-[10px] text-slate-500 font-mono">Accepted by Resend</span>
         </div>
 
         <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
@@ -561,18 +603,18 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
             {(broadcast.failedCount + broadcast.bouncedCount + complainedCount).toLocaleString()}
           </span>
           <span className="text-[10px] text-slate-500 font-mono">
-            {broadcast.failedCount} fail, {broadcast.bouncedCount} bounce{complainedCount > 0 ? `, ${complainedCount} spam` : ''}
+            {broadcast.failedCount} fail, {broadcast.bouncedCount} bounce{broadcast.delayedCount > 0 ? `, ${broadcast.delayedCount} delay` : ''}
           </span>
         </div>
 
         <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
           <span className="block text-[10px] font-mono uppercase text-amber-400 font-bold">
-            Delivery Delayed
+            Unsubscribed / Excluded
           </span>
           <span className="text-lg font-mono font-extrabold text-amber-300 mt-1 block">
-            {broadcast.delayedCount.toLocaleString()}
+            {unsubscribedExcludedCount.toLocaleString()}
           </span>
-          <span className="text-[10px] text-slate-500 font-mono">Temporary Hold</span>
+          <span className="text-[10px] text-slate-500 font-mono">Opt-Out Protected</span>
         </div>
       </div>
 
@@ -734,6 +776,18 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
                 }`}
               >
                 Pending ({broadcast.pendingCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('suppressed');
+                  setPage(1);
+                }}
+                className={`px-2 py-1 rounded cursor-pointer ${
+                  statusFilter === 'suppressed' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Excluded ({broadcast.suppressedCount || 0})
               </button>
             </div>
           </div>

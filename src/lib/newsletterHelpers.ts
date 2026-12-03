@@ -24,6 +24,166 @@ export interface ParsedSpecificEmailsResult {
   eligible: string[];
 }
 
+export const BLOCKED_UNSUBSCRIBED_WARNING =
+  'Sending blocked: This email address has unsubscribed from the newsletter.';
+
+export const NEWSLETTER_INELIGIBLE_STATUSES = new Set([
+  'unsubscribed',
+  'deleted',
+  'bounced',
+  'complained',
+  'suppressed',
+  'opted_out',
+]);
+
+export function normalizeNewsletterEmail(email: unknown): string {
+  return typeof email === 'string'
+    ? email.trim().toLowerCase()
+    : String(email ?? '').trim().toLowerCase();
+}
+
+export interface RecipientEligibilityResult {
+  eligible: boolean;
+  email: string;
+  reason?: string;
+  status: string;
+  source?: string;
+}
+
+function unwrapSubscriberRecord(raw: any): any {
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.data === 'string') {
+    try {
+      const parsed = JSON.parse(raw.data);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...parsed,
+          id: raw.id || parsed.id,
+          email: raw.email || parsed.email,
+          status: raw.status || parsed.status,
+          subscribed:
+            raw.subscribed !== undefined ? raw.subscribed : parsed.subscribed,
+        };
+      }
+    } catch {
+      // fall back to raw object
+    }
+  }
+  return raw;
+}
+
+export function evaluateNewsletterRecipientEligibility(
+  email: unknown,
+  context?: { suppressionRecord?: any; subscriberRecord?: any }
+): RecipientEligibilityResult {
+  const cleanEmail = normalizeNewsletterEmail(email);
+  if (!isStrictNewsletterEmail(cleanEmail)) {
+    return {
+      eligible: false,
+      email: cleanEmail,
+      status: 'invalid',
+      reason: 'Invalid email address format.',
+      source: 'validation',
+    };
+  }
+
+  const suppRecord = context?.suppressionRecord;
+  if (suppRecord) {
+    const reasonCode = String(suppRecord.reason || 'unsubscribed')
+      .trim()
+      .toLowerCase();
+    return {
+      eligible: false,
+      email: cleanEmail,
+      status: reasonCode || 'unsubscribed',
+      reason: BLOCKED_UNSUBSCRIBED_WARNING,
+      source: 'suppression_registry',
+    };
+  }
+
+  const sub = unwrapSubscriberRecord(context?.subscriberRecord);
+  if (sub) {
+    const subStatus = String(sub.status || '').trim().toLowerCase();
+    if (sub.subscribed === false || NEWSLETTER_INELIGIBLE_STATUSES.has(subStatus)) {
+      return {
+        eligible: false,
+        email: cleanEmail,
+        status: subStatus || 'unsubscribed',
+        reason: BLOCKED_UNSUBSCRIBED_WARNING,
+        source: 'subscribers_db',
+      };
+    }
+
+    if (sub.unsubscribedAt) {
+      const unsubMs = Date.parse(String(sub.unsubscribedAt));
+      const resubMs = sub.resubscribedAt ? Date.parse(String(sub.resubscribedAt)) : NaN;
+      if (isNaN(resubMs) || (!isNaN(unsubMs) && resubMs <= unsubMs)) {
+        return {
+          eligible: false,
+          email: cleanEmail,
+          status: subStatus || 'unsubscribed',
+          reason: BLOCKED_UNSUBSCRIBED_WARNING,
+          source: 'subscribers_db',
+        };
+      }
+    }
+  }
+
+  const activeStatus = sub?.status ? String(sub.status).trim().toLowerCase() : 'active';
+  return {
+    eligible: true,
+    email: cleanEmail,
+    status: activeStatus || 'active',
+  };
+}
+
+export function buildCombinedSuppressionSet(
+  suppressionEntries?: Map<string, any> | Set<string> | Iterable<any> | Record<string, any> | null,
+  subscriberRecords?: Iterable<any> | null
+): Set<string> {
+  const blocked = new Set<string>();
+
+  if (suppressionEntries instanceof Map) {
+    for (const key of suppressionEntries.keys()) {
+      const clean = normalizeNewsletterEmail(key);
+      if (clean) blocked.add(clean);
+    }
+  } else if (suppressionEntries instanceof Set) {
+    for (const item of suppressionEntries) {
+      const clean = normalizeNewsletterEmail(item);
+      if (clean) blocked.add(clean);
+    }
+  } else if (suppressionEntries && Symbol.iterator in Object(suppressionEntries)) {
+    for (const item of suppressionEntries as Iterable<any>) {
+      const raw = typeof item === 'string' ? item : item?.email;
+      const clean = normalizeNewsletterEmail(raw);
+      if (clean) blocked.add(clean);
+    }
+  } else if (suppressionEntries && typeof suppressionEntries === 'object') {
+    for (const key of Object.keys(suppressionEntries)) {
+      const clean = normalizeNewsletterEmail(key);
+      if (clean) blocked.add(clean);
+    }
+  }
+
+  if (subscriberRecords) {
+    for (const rawSub of subscriberRecords) {
+      const sub = unwrapSubscriberRecord(rawSub);
+      if (!sub) continue;
+      const cleanEmail = normalizeNewsletterEmail(sub.email);
+      if (!cleanEmail) continue;
+      const evalRes = evaluateNewsletterRecipientEligibility(cleanEmail, {
+        subscriberRecord: sub,
+      });
+      if (!evalRes.eligible) {
+        blocked.add(cleanEmail);
+      }
+    }
+  }
+
+  return blocked;
+}
+
 export function isStrictNewsletterEmail(email: string): boolean {
   if (!email || typeof email !== 'string') return false;
   const trimmed = email.trim();
@@ -96,6 +256,9 @@ export function parseSpecificEmailList(
 
 export interface RecomputedBroadcastCounters {
   totalRecipients: number;
+  totalCandidatesCount: number;
+  eligibleCount: number;
+  unsubscribedExcludedCount: number;
   queuedCount: number;
   processingCount: number;
   acceptedCount: number;
@@ -135,6 +298,14 @@ export function recomputeBroadcastCounters(job: any): RecomputedBroadcastCounter
   const openedCount = recs.filter((r) => Boolean(r?.openedAt) || Number(r?.openCount || 0) > 0).length;
   const clickedCount = recs.filter((r) => Boolean(r?.clickedAt) || Number(r?.clickCount || 0) > 0).length;
 
+  const preExcludedCount = Math.max(0, Number(job?.preExcludedCount || 0));
+  const unsubscribedExcludedCount = preExcludedCount + suppressedCount;
+  const eligibleCount = Math.max(0, recs.length - suppressedCount);
+  const totalCandidatesCount = Math.max(
+    Number(job?.totalCandidatesCount || 0),
+    recs.length + preExcludedCount
+  );
+
   const pendingCount = queuedCount + processingCount;
   const processedCount = recs.length - pendingCount;
   const remainingCount = pendingCount;
@@ -143,6 +314,9 @@ export function recomputeBroadcastCounters(job: any): RecomputedBroadcastCounter
 
   if (job && typeof job === 'object') {
     job.totalRecipients = recs.length;
+    job.totalCandidatesCount = totalCandidatesCount;
+    job.eligibleCount = eligibleCount;
+    job.unsubscribedExcludedCount = unsubscribedExcludedCount;
     job.queuedCount = queuedCount;
     job.processingCount = processingCount;
     job.acceptedCount = acceptedCount;
@@ -162,6 +336,9 @@ export function recomputeBroadcastCounters(job: any): RecomputedBroadcastCounter
 
   return {
     totalRecipients: recs.length,
+    totalCandidatesCount,
+    eligibleCount,
+    unsubscribedExcludedCount,
     queuedCount,
     processingCount,
     acceptedCount,
@@ -187,6 +364,8 @@ export interface RecomputedBatchCounters {
   complainedCount: number;
   failedCount: number;
   skippedCount: number;
+  eligibleCount: number;
+  unsubscribedExcludedCount: number;
   pendingCount: number;
   processingCount: number;
   highestContiguousSerial: number;
@@ -200,6 +379,10 @@ export function recomputeBatchCounters(batchRecord: any): RecomputedBatchCounter
   const complainedCount = recs.filter((r) => r?.status === 'complained').length;
   const failedCount = recs.filter((r) => r?.status === 'failed' || r?.status === 'bounced' || r?.status === 'complained').length;
   const skippedCount = recs.filter((r) => r?.status === 'skipped' || r?.status === 'cancelled').length;
+  const skippedOnlyCount = recs.filter((r) => r?.status === 'skipped').length;
+  const preExcludedCount = Math.max(0, Number(batchRecord?.preExcludedCount || 0));
+  const unsubscribedExcludedCount = preExcludedCount + skippedOnlyCount;
+  const eligibleCount = Math.max(0, recs.length - skippedOnlyCount);
   const processingCount = recs.filter((r) => r?.status === 'processing').length;
   const pendingCount = recs.filter((r) => r?.status === 'pending' || r?.status === 'retrying' || r?.status === 'processing').length;
 
@@ -221,6 +404,8 @@ export function recomputeBatchCounters(batchRecord: any): RecomputedBatchCounter
     batchRecord.complainedCount = complainedCount;
     batchRecord.failedCount = failedCount;
     batchRecord.skippedCount = skippedCount;
+    batchRecord.eligibleCount = eligibleCount;
+    batchRecord.unsubscribedExcludedCount = unsubscribedExcludedCount;
     batchRecord.pendingCount = pendingCount;
     batchRecord.processingCount = processingCount;
     batchRecord.failedRecipients = recs
@@ -240,6 +425,8 @@ export function recomputeBatchCounters(batchRecord: any): RecomputedBatchCounter
     complainedCount,
     failedCount,
     skippedCount,
+    eligibleCount,
+    unsubscribedExcludedCount,
     pendingCount,
     processingCount,
     highestContiguousSerial
@@ -248,6 +435,9 @@ export function recomputeBatchCounters(batchRecord: any): RecomputedBatchCounter
 
 export interface MultiBatchDashboardMetrics {
   totalSubscribers: number;
+  totalCandidatesCount: number;
+  eligibleSubscribers: number;
+  unsubscribedExcludedCount: number;
   totalBatches: number;
   currentBatch: number;
   sentCount: number;
@@ -261,6 +451,19 @@ export interface MultiBatchDashboardMetrics {
 
 export function computeMultiBatchDashboardMetrics(plan: any): MultiBatchDashboardMetrics {
   const totalSubscribers = Math.max(0, Number(plan?.totalSubscribers || 0));
+  const preExcluded = Math.max(0, Number(plan?.preExcludedCount || 0));
+  const unsubscribedExcludedCount = Math.max(
+    preExcluded,
+    Number(plan?.unsubscribedExcludedCount || 0)
+  );
+  const eligibleSubscribers = Math.max(
+    0,
+    Number(plan?.eligibleCount ?? totalSubscribers)
+  );
+  const totalCandidatesCount = Math.max(
+    Number(plan?.totalCandidatesCount || 0),
+    totalSubscribers + preExcluded
+  );
   const batches: any[] = Array.isArray(plan?.batches) ? plan.batches : [];
   const totalBatches = Math.max(batches.length, Number(plan?.totalBatches || 0));
   const currentBatch = Math.max(0, Number(plan?.currentBatch || 0));
@@ -280,6 +483,9 @@ export function computeMultiBatchDashboardMetrics(plan: any): MultiBatchDashboar
 
   return {
     totalSubscribers,
+    totalCandidatesCount,
+    eligibleSubscribers,
+    unsubscribedExcludedCount,
     totalBatches,
     currentBatch,
     sentCount,

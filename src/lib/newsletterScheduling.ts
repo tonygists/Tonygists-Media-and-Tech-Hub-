@@ -5,6 +5,8 @@
  * Compatible with Node.js (Express), Cloudflare Workers, Cloudflare Pages Functions, and Browsers.
  */
 
+import { evaluateNewsletterRecipientEligibility } from './newsletterHelpers';
+
 export const DEFAULT_NEWSLETTER_TIMEZONE = 'Africa/Lagos';
 
 export interface TimezoneOption {
@@ -680,10 +682,10 @@ export function computeNewsletterAnalyticsSummary(input: {
   totalClicked = Math.max(totalClicked, clickedMessageKeys.size);
 
   const activeSubscribers = subscribers.filter(
-    (s) => s && s.subscribed !== false && s.status !== 'unsubscribed' && s.status !== 'deleted'
+    (s) => s && evaluateNewsletterRecipientEligibility(s.email, { subscriberRecord: s }).eligible
   ).length;
   const unsubscribedSubscribers = subscribers.filter(
-    (s) => s && (s.subscribed === false || s.status === 'unsubscribed')
+    (s) => s && s.status !== 'deleted' && !evaluateNewsletterRecipientEligibility(s.email, { subscriberRecord: s }).eligible
   ).length;
 
   const totalUnsubscribes = unsubscribedSubscribers;

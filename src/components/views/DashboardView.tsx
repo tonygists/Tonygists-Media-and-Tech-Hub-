@@ -59,7 +59,11 @@ import {
   unsubscribeSubscriber, fetchApiWithWorkerFallback,
   getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBatchHistory as fetchBroadcastHistory, fetchNewsletterBatchDetail as fetchBroadcastById
 } from '../../lib/db';
-import { parseSpecificEmailList } from '../../lib/newsletterHelpers';
+import {
+  BLOCKED_UNSUBSCRIBED_WARNING,
+  buildCombinedSuppressionSet,
+  parseSpecificEmailList,
+} from '../../lib/newsletterHelpers';
 import { renderNewsletterEmailHtml } from '../../lib/newsletterScheduling';
 import {
   NewsletterEmailImageItem,
@@ -4138,19 +4142,14 @@ const AdminDashboard: React.FC<{
     }
   };
 
+  const combinedSuppressedSet = React.useMemo(() => {
+    const safeSubscribers = Array.isArray(subscribers) ? subscribers : [];
+    return buildCombinedSuppressionSet(null, safeSubscribers);
+  }, [subscribers]);
+
   // Live classification for Specific Email(s) mode supporting comma / newline / semicolon lists
   const specificEmailAnalysis = React.useMemo(() => {
-    const safeSubscribers = Array.isArray(subscribers) ? subscribers : [];
-    const suppressedSet = new Set<string>();
-    for (const s of safeSubscribers) {
-      if (s?.email) {
-        const lower = s.email.trim().toLowerCase();
-        if (s.subscribed === false || s.status === 'unsubscribed' || (s as any).status === 'bounced' || (s as any).status === 'complained') {
-          suppressedSet.add(lower);
-        }
-      }
-    }
-    const parsed = parseSpecificEmailList(specificRecipientEmail || '', suppressedSet);
+    const parsed = parseSpecificEmailList(specificRecipientEmail || '', combinedSuppressedSet);
     return {
       ...parsed,
       totalRawTokens: parsed.rawTokens.length,
@@ -4159,7 +4158,7 @@ const AdminDashboard: React.FC<{
       duplicateEmails: parsed.duplicates,
       suppressedEmails: parsed.suppressed,
     };
-  }, [specificRecipientEmail, subscribers]);
+  }, [specificRecipientEmail, combinedSuppressedSet]);
 
   // Computed search results for specific email recipient selector
   const emailSearchResults = React.useMemo(() => {
@@ -4189,7 +4188,11 @@ const AdminDashboard: React.FC<{
 
     if (sendToMode === 'specificEmail') {
       if (specificEmailAnalysis.validEmails.length === 0) {
-        setNewsletterErrorMsg("Please enter at least one valid, non-suppressed recipient email address.");
+        if (specificEmailAnalysis.suppressedEmails.length > 0) {
+          setNewsletterErrorMsg(BLOCKED_UNSUBSCRIBED_WARNING);
+        } else {
+          setNewsletterErrorMsg("Please enter at least one valid, non-suppressed recipient email address.");
+        }
         return;
       }
     }
@@ -4285,8 +4288,12 @@ const AdminDashboard: React.FC<{
           sendToMode
         };
         if (sendToMode === 'specificEmail') {
-          bcastPayload.specificRecipientEmails = specificEmailAnalysis.validEmails;
-          bcastPayload.specificRecipientEmail = specificEmailAnalysis.validEmails[0];
+          bcastPayload.specificRecipientEmails = specificEmailAnalysis.rawTokens.length > 0
+            ? specificEmailAnalysis.valid.length > 0
+              ? specificEmailAnalysis.validEmails
+              : specificEmailAnalysis.valid
+            : specificEmailAnalysis.validEmails;
+          bcastPayload.specificRecipientEmail = bcastPayload.specificRecipientEmails[0] || '';
         }
 
         const bcastRes = await fetchApiWithWorkerFallback('/api/newsletter/broadcast/start', {
@@ -4299,7 +4306,9 @@ const AdminDashboard: React.FC<{
         if (bcastRes.ok && bcastData.success) {
           selectedBroadcastIdRef.current = bcastData.broadcast?.id || null;
           setActiveBroadcast(bcastData.broadcast);
-          setNewsletterSuccessMsg(`Broadcast initiated for ${bcastData.broadcast?.totalRecipients || specificEmailAnalysis.validEmails.length} eligible recipient(s). Real-time progress is active below.`);
+          const excludedCount = Number(bcastData.unsubscribedExcludedCount || bcastData.broadcast?.unsubscribedExcludedCount || 0) + specificEmailAnalysis.suppressedEmails.length;
+          const excludedSuffix = excludedCount > 0 ? ` (${excludedCount} unsubscribed/suppressed excluded.)` : '';
+          setNewsletterSuccessMsg(`Broadcast initiated for ${bcastData.broadcast?.totalRecipients || specificEmailAnalysis.validEmails.length} eligible recipient(s). Real-time progress is active below.${excludedSuffix}`);
           setNewsletterSubject('');
           setNewsletterHeading('');
           setNewsletterBody('');
@@ -4357,10 +4366,19 @@ const AdminDashboard: React.FC<{
       }
 
       if (res.ok && data.success) {
+        const excludedCount = Number(data.unsubscribedExcludedCount || 0) + specificEmailAnalysis.suppressedEmails.length;
         if (sendToMode === 'specificEmail') {
-          setNewsletterSuccessMsg(`Newsletter sent successfully to ${data.sentCount ?? specificEmailAnalysis.validEmails.length} recipient(s)`);
+          setNewsletterSuccessMsg(
+            `Newsletter sent successfully to ${data.sentCount ?? specificEmailAnalysis.validEmails.length} eligible recipient(s).${
+              excludedCount > 0 ? ` ${excludedCount} unsubscribed address(es) were excluded.` : ''
+            }`
+          );
         } else {
-          setNewsletterSuccessMsg(`Newsletter Dispatched! Accepted by Resend: ${data.sentCount ?? 0} of ${data.eligibleCount ?? 0} eligible recipients.`);
+          setNewsletterSuccessMsg(
+            `Newsletter Dispatched! Accepted by Resend: ${data.sentCount ?? 0} of ${data.eligibleCount ?? 0} eligible recipients.${
+              excludedCount > 0 ? ` (${excludedCount} unsubscribed/suppressed excluded.)` : ''
+            }`
+          );
         }
         setNewsletterSubject('');
         setNewsletterHeading('');
@@ -4388,8 +4406,13 @@ const AdminDashboard: React.FC<{
   };
 
   const handleSendTestEmail = async () => {
-    if (!testEmailInput.trim()) {
+    const cleanTestEmail = testEmailInput.trim().toLowerCase();
+    if (!cleanTestEmail) {
       setNewsletterErrorMsg("Please enter a target test email address.");
+      return;
+    }
+    if (combinedSuppressedSet.has(cleanTestEmail)) {
+      setNewsletterErrorMsg(BLOCKED_UNSUBSCRIBED_WARNING);
       return;
     }
     if (!newsletterSubject.trim() || !newsletterBody.trim()) {
@@ -8251,30 +8274,50 @@ const AdminDashboard: React.FC<{
                                 </button>
                               </div>
                               {emailSearchResults.length > 0 ? (
-                                emailSearchResults.map((sub) => (
-                                  <button
-                                    type="button"
-                                    key={sub.id || sub.email}
-                                    onClick={() => {
-                                      const existing = specificEmailAnalysis.validEmails;
-                                      const nextEmail = sub.email.trim().toLowerCase();
-                                      if (!existing.includes(nextEmail)) {
-                                        const prefix = specificRecipientEmail.trim();
-                                        setSpecificRecipientEmail(prefix ? `${prefix}\n${nextEmail}` : nextEmail);
-                                      }
-                                      setShowEmailSearchResults(false);
-                                      setNewsletterErrorMsg('');
-                                    }}
-                                    className="w-full text-left px-3 py-2 hover:bg-slate-900 rounded-lg text-xs font-mono text-slate-200 hover:text-rose-400 flex items-center justify-between transition-colors group cursor-pointer"
-                                  >
-                                    <span className="truncate font-semibold">✓ {sub.email}</span>
-                                    <span className="text-[10px] text-slate-500 group-hover:text-rose-400 uppercase font-sans">+ Add</span>
-                                  </button>
-                                ))
+                                emailSearchResults.map((sub) => {
+                                  const nextEmail = String(sub.email || '').trim().toLowerCase();
+                                  const isSuppressed = combinedSuppressedSet.has(nextEmail);
+                                  return (
+                                    <button
+                                      type="button"
+                                      key={sub.id || sub.email}
+                                      onClick={() => {
+                                        if (isSuppressed) {
+                                          setNewsletterErrorMsg(BLOCKED_UNSUBSCRIBED_WARNING);
+                                          setShowEmailSearchResults(false);
+                                          return;
+                                        }
+                                        const existing = specificEmailAnalysis.validEmails;
+                                        if (!existing.includes(nextEmail)) {
+                                          const prefix = specificRecipientEmail.trim();
+                                          setSpecificRecipientEmail(prefix ? `${prefix}\n${nextEmail}` : nextEmail);
+                                        }
+                                        setShowEmailSearchResults(false);
+                                        setNewsletterErrorMsg('');
+                                      }}
+                                      className={`w-full text-left px-3 py-2 rounded-lg text-xs font-mono flex items-center justify-between transition-colors group cursor-pointer ${
+                                        isSuppressed
+                                          ? 'bg-rose-950/20 text-rose-300/80 hover:bg-rose-950/40'
+                                          : 'hover:bg-slate-900 text-slate-200 hover:text-rose-400'
+                                      }`}
+                                    >
+                                      <span className="truncate font-semibold">
+                                        {isSuppressed ? '✕' : '✓'} {sub.email}
+                                      </span>
+                                      {isSuppressed ? (
+                                        <span className="text-[10px] px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 uppercase font-sans font-bold">
+                                          Unsubscribed — Blocked
+                                        </span>
+                                      ) : (
+                                        <span className="text-[10px] text-slate-500 group-hover:text-rose-400 uppercase font-sans">+ Add</span>
+                                      )}
+                                    </button>
+                                  );
+                                })
                               ) : (
                                 <div className="p-3 text-center text-slate-400 text-xs font-mono">
                                   <p>No matching email found in subscriber database.</p>
-                                  <p className="text-[10px] text-slate-500 mt-0.5">Manual addresses entered above can still receive dispatches.</p>
+                                  <p className="text-[10px] text-slate-500 mt-0.5">Manual addresses entered above are still validated against unsubscribe records before send.</p>
                                 </div>
                               )}
                             </div>
@@ -8290,7 +8333,7 @@ const AdminDashboard: React.FC<{
                                   Entered: {specificEmailAnalysis.totalRawTokens}
                                 </span>
                                 <span className="px-2 py-0.5 bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 rounded">
-                                  Eligible Valid: {specificEmailAnalysis.validEmails.length}
+                                  Eligible Subscribers: {specificEmailAnalysis.validEmails.length}
                                 </span>
                                 {specificEmailAnalysis.duplicateEmails.length > 0 && (
                                   <span className="px-2 py-0.5 bg-amber-500/15 text-amber-300 border border-amber-500/30 rounded">
@@ -8303,8 +8346,8 @@ const AdminDashboard: React.FC<{
                                   </span>
                                 )}
                                 {specificEmailAnalysis.suppressedEmails.length > 0 && (
-                                  <span className="px-2 py-0.5 bg-slate-800 text-slate-300 border border-slate-700 rounded">
-                                    Suppressed Excluded: {specificEmailAnalysis.suppressedEmails.length}
+                                  <span className="px-2 py-0.5 bg-rose-500/15 text-rose-300 border border-rose-500/30 rounded">
+                                    Unsubscribed / Excluded: {specificEmailAnalysis.suppressedEmails.length}
                                   </span>
                                 )}
                               </div>
@@ -8326,9 +8369,15 @@ const AdminDashboard: React.FC<{
                               </p>
                             )}
                             {specificEmailAnalysis.suppressedEmails.length > 0 && (
-                              <p className="text-[10px] text-amber-400">
-                                Excluded unsubscribed/bounced addresses: {specificEmailAnalysis.suppressedEmails.join(', ')}
-                              </p>
+                              <div className="p-2.5 bg-rose-950/40 border border-rose-500/40 rounded-lg text-[11px] text-rose-300 space-y-1">
+                                <p className="font-bold flex items-center gap-1.5">
+                                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                                  <span>{BLOCKED_UNSUBSCRIBED_WARNING}</span>
+                                </p>
+                                <p className="text-[10px] text-amber-300">
+                                  Unsubscribed / Excluded addresses: {specificEmailAnalysis.suppressedEmails.join(', ')}
+                                </p>
+                              </div>
                             )}
                           </div>
                         )}

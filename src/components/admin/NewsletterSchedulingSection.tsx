@@ -81,7 +81,13 @@ import {
   sendScheduledNewsletterNow,
   updateScheduledNewsletter,
 } from '../../lib/db';
-import { buildNewsletterReportCsv, parseSpecificEmailList } from '../../lib/newsletterHelpers';
+import {
+  BLOCKED_UNSUBSCRIBED_WARNING,
+  buildCombinedSuppressionSet,
+  buildNewsletterReportCsv,
+  evaluateNewsletterRecipientEligibility,
+  parseSpecificEmailList,
+} from '../../lib/newsletterHelpers';
 import {
   DEFAULT_NEWSLETTER_TIMEZONE,
   NEWSLETTER_TIMEZONES,
@@ -395,6 +401,21 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     return { isRange: false };
   }, [batchSizeMode, customBatchSize, subscriberScopeMode, startSerialInput, endSerialInput]);
 
+  const combinedSuppressedSet = useMemo(() => {
+    return buildCombinedSuppressionSet(null, Array.isArray(subscribers) ? subscribers : []);
+  }, [subscribers]);
+
+  const unsubscribedAudienceCount = useMemo(() => {
+    if (!Array.isArray(subscribers)) return 0;
+    return subscribers.filter(
+      (s) => !evaluateNewsletterRecipientEligibility(s?.email, { subscriberRecord: s }).eligible
+    ).length;
+  }, [subscribers]);
+
+  const specificEmailAnalysis = useMemo(() => {
+    return parseSpecificEmailList(specificRecipientEmail, combinedSuppressedSet);
+  }, [specificRecipientEmail, combinedSuppressedSet]);
+
   const totalAudienceCount = useMemo(() => {
     return getNewsletterSubscriberCount(subscribers, category);
   }, [subscribers, category]);
@@ -402,14 +423,14 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   // Live recipient & batch plan calculation
   const estimatedRecipients = useMemo(() => {
     if (sendToMode === 'specificEmail') {
-      return parseSpecificEmailList(specificRecipientEmail).eligible.length;
+      return specificEmailAnalysis.eligible.length;
     }
     if (detectedRange.isRange && detectedRange.start) {
       const end = detectedRange.end ? Math.min(totalAudienceCount, detectedRange.end) : totalAudienceCount;
       return Math.max(0, end - detectedRange.start + 1);
     }
     return totalAudienceCount;
-  }, [sendToMode, specificRecipientEmail, detectedRange, totalAudienceCount]);
+  }, [sendToMode, specificEmailAnalysis.eligible.length, detectedRange, totalAudienceCount]);
 
   const resolvedBatchSize = useMemo(() => {
     if (batchSizeMode === 'all') return 0;
@@ -951,6 +972,10 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         setFeedbackError('Newsletter body content cannot be empty.');
         return;
       }
+      if (sendToMode === 'specificEmail' && specificEmailAnalysis.suppressed.length > 0 && specificEmailAnalysis.eligible.length === 0) {
+        setFeedbackError(BLOCKED_UNSUBSCRIBED_WARNING);
+        return;
+      }
       if (estimatedRecipients === 0) {
         setFeedbackError('There are 0 active eligible recipients for the selected audience.');
         return;
@@ -1128,6 +1153,10 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     const cleanEmail = testEmailInput.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       setFeedbackError('Please enter a valid test recipient email address.');
+      return;
+    }
+    if (combinedSuppressedSet.has(cleanEmail)) {
+      setFeedbackError(BLOCKED_UNSUBSCRIBED_WARNING);
       return;
     }
 
@@ -2134,23 +2163,47 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               )}
 
               {sendToMode === 'specificEmail' && (
-                <div>
+                <div className="space-y-2.5">
                   <label className="block text-slate-400 font-mono text-[10px] uppercase font-bold mb-1.5">
                     Recipient Emails (Comma or Newline)
                   </label>
                   <textarea
                     rows={3}
                     value={specificRecipientEmail}
-                    onChange={(e) => setSpecificRecipientEmail(e.target.value)}
+                    onChange={(e) => {
+                      setSpecificRecipientEmail(e.target.value);
+                      setFeedbackError(null);
+                    }}
                     placeholder="reader1@example.com, reader2@example.com"
                     className="w-full bg-slate-900 border border-slate-800 rounded-xl p-3 text-white font-mono text-xs focus:outline-none focus:border-rose-500"
                   />
+                  {specificEmailAnalysis.suppressed.length > 0 && (
+                    <div className="p-2.5 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-[11px] font-mono space-y-1">
+                      <p className="font-bold flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <span>{BLOCKED_UNSUBSCRIBED_WARNING}</span>
+                      </p>
+                      <p className="text-[10px] text-amber-300">
+                        Unsubscribed / Excluded ({specificEmailAnalysis.suppressed.length}): {specificEmailAnalysis.suppressed.join(', ')}
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
 
-              <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl flex items-center justify-between">
-                <span className="text-slate-400">Total active recipients before send</span>
-                <span className="text-white font-display font-bold text-base">{estimatedRecipients}</span>
+              <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Eligible Subscribers before send</span>
+                  <span className="text-emerald-300 font-display font-bold text-base">{estimatedRecipients}</span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono">
+                  <span className="text-slate-500">Unsubscribed / Excluded</span>
+                  <span className="text-amber-300 font-bold">
+                    {sendToMode === 'specificEmail'
+                      ? specificEmailAnalysis.suppressed.length
+                      : unsubscribedAudienceCount}
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -3095,14 +3148,14 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
 
               <div className="p-4 bg-slate-900/70 border border-slate-800 rounded-2xl">
                 <div className="text-[11px] font-mono uppercase text-slate-400 font-bold flex items-center justify-between">
-                  <span>Unsubscribes</span>
+                  <span>Unsubscribed / Excluded</span>
                   <XCircle className="w-4 h-4 text-amber-400" />
                 </div>
                 <div className="text-3xl font-display font-bold text-white mt-2">
-                  {analytics?.totalUnsubscribes ?? 0}
+                  {Math.max(analytics?.totalUnsubscribes ?? 0, unsubscribedAudienceCount)}
                 </div>
                 <div className="text-[11px] text-slate-400 mt-1">
-                  Rate: {analytics?.unsubscribeRatePct ?? 0}% · Active Audience: {analytics?.activeSubscribers ?? 0}
+                  Rate: {analytics?.unsubscribeRatePct ?? 0}% · Eligible Subscribers: {analytics?.activeSubscribers ?? totalAudienceCount}
                 </div>
               </div>
             </div>

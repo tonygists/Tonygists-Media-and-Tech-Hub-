@@ -152,7 +152,12 @@
       "type": "object",
       "properties": {
         "email": { "type": "string" },
-        "subscribedAt": { "type": "object" }
+        "subscribedAt": { "type": "object" },
+        "status": { "type": "string" },
+        "subscribed": { "type": "boolean" },
+        "unsubscribedAt": { "type": "string" },
+        "resubscribedAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
       },
       "required": ["email", "subscribedAt"]
     },

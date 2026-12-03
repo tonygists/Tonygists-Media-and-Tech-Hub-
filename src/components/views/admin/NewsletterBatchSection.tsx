@@ -1095,14 +1095,23 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
       </div>
 
       {/* 2. METRICS CARDS ROW */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {/* Total Recipients */}
         <div className="p-4 bg-slate-900/80 border border-slate-800 rounded-xl space-y-1">
           <p className="text-[10px] font-mono uppercase text-slate-400 font-bold tracking-wider">Total Recipients</p>
           <p className="text-xl font-extrabold text-white font-mono">
-            {batchState.totalSubscribers.toLocaleString()}
+            {(batchState.totalCandidatesCount ?? batchState.totalSubscribers).toLocaleString()}
           </p>
-          <p className="text-[10px] text-slate-500 font-mono">Campaign eligible</p>
+          <p className="text-[10px] text-slate-500 font-mono">Audience scope</p>
+        </div>
+
+        {/* Eligible Subscribers */}
+        <div className="p-4 bg-slate-900/80 border border-slate-800 rounded-xl space-y-1">
+          <p className="text-[10px] font-mono uppercase text-emerald-400 font-bold tracking-wider">Eligible Subscribers</p>
+          <p className="text-xl font-extrabold text-emerald-300 font-mono">
+            {(batchState.eligibleCount ?? batchState.totalSubscribers).toLocaleString()}
+          </p>
+          <p className="text-[10px] text-emerald-400/80 font-mono">Active verified</p>
         </div>
 
         {/* Successfully Sent (Cursor) */}
@@ -1134,6 +1143,15 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
             {batchState.remainingSubscribers.toLocaleString()}
           </p>
           <p className="text-[10px] text-slate-500 font-mono">Unprocessed subscribers</p>
+        </div>
+
+        {/* Unsubscribed / Excluded */}
+        <div className="p-4 bg-slate-900/80 border border-slate-800 rounded-xl space-y-1">
+          <p className="text-[10px] font-mono uppercase text-amber-400 font-bold tracking-wider">Unsubscribed / Excluded</p>
+          <p className="text-xl font-extrabold text-amber-300 font-mono">
+            {(batchState.unsubscribedExcludedCount ?? 0).toLocaleString()}
+          </p>
+          <p className="text-[10px] text-slate-500 font-mono">Opt-out protected</p>
         </div>
       </div>
 
@@ -1668,10 +1686,14 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
           </div>
 
           {/* Metrics Summary Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 font-mono tabular-nums">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 font-mono tabular-nums">
             <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
-              <span className="text-[10px] text-slate-400 uppercase block">Total Subscribers</span>
-              <strong className="text-base text-white font-bold">{activePlanMetrics.totalSubscribers.toLocaleString()}</strong>
+              <span className="text-[10px] text-slate-400 uppercase block">Eligible Subscribers</span>
+              <strong className="text-base text-white font-bold">{activePlanMetrics.eligibleSubscribers.toLocaleString()}</strong>
+            </div>
+            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
+              <span className="text-[10px] text-slate-400 uppercase block">Unsubscribed / Excluded</span>
+              <strong className="text-base text-amber-300 font-bold">{activePlanMetrics.unsubscribedExcludedCount.toLocaleString()}</strong>
             </div>
             <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl">
               <span className="text-[10px] text-slate-400 uppercase block">Current Batch</span>
@@ -2084,6 +2106,15 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                 </p>
               </div>
             </div>
+
+            {(jobProgress?.unsubscribedExcludedCount ?? 0) > 0 && (
+              <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs font-mono text-amber-200 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>
+                  {jobProgress!.unsubscribedExcludedCount!.toLocaleString()} unsubscribed / suppressed recipient(s) excluded from this batch dispatch.
+                </span>
+              </div>
+            )}
 
             {/* Dedicated Bottom LIVE CONTROL Strip - Never overlaps metric cards */}
             <div className="p-3.5 bg-slate-950/90 border border-slate-800 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2553,9 +2584,9 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               </div>
 
               <div className="p-3 bg-slate-950 rounded-xl border border-slate-800">
-                <p className="text-[10px] text-slate-500 uppercase font-bold">Skipped</p>
-                <p className="text-base font-bold text-slate-400 mt-1">
-                  {selectedDetailBatch.skippedCount ?? '0'}
+                <p className="text-[10px] text-amber-400 uppercase font-bold">Excluded / Unsubscribed</p>
+                <p className="text-base font-bold text-amber-300 mt-1">
+                  {selectedDetailBatch.unsubscribedExcludedCount ?? selectedDetailBatch.skippedCount ?? '0'}
                 </p>
               </div>
 
@@ -2674,6 +2705,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                   <option value="bounced">Bounced</option>
                   <option value="complained">Complained / Spam</option>
                   <option value="failed">Failed Delivery</option>
+                  <option value="skipped">Excluded / Unsubscribed</option>
                   <option value="pending">Pending / Queued</option>
                 </select>
               </div>
@@ -2716,10 +2748,12 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                                 ? 'bg-cyan-500/10 text-cyan-300 border border-cyan-500/30'
                                 : rec.status === 'bounced' || rec.status === 'complained' || rec.status === 'failed'
                                 ? 'bg-rose-500/10 text-rose-400 border border-rose-500/30'
+                                : rec.status === 'skipped'
+                                ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                                 : 'bg-slate-800 text-slate-300'
                             }`}
                           >
-                            {rec.status || 'pending'}
+                            {rec.status === 'skipped' ? 'Excluded' : rec.status || 'pending'}
                           </span>
                         </td>
                         <td className="p-3 text-slate-400 text-[11px]">
@@ -2728,6 +2762,8 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
                         <td className="p-3 text-[11px]">
                           {rec.status === 'failed' ? (
                             <span className="text-rose-400 font-sans">{rec.error || 'Dispatch rejected'}</span>
+                          ) : rec.status === 'skipped' ? (
+                            <span className="text-amber-300 font-sans">{rec.error || 'Excluded: Unsubscribed from newsletter'}</span>
                           ) : (
                             <span className="text-slate-400 font-mono truncate block max-w-xs" title={rec.messageId || ''}>
                               {rec.messageId || 'Not available'}

@@ -20,7 +20,13 @@ import {
   recomputeBroadcastCounters,
   recomputeBatchCounters,
   computeMultiBatchDashboardMetrics,
-  mapResendWebhookEvent
+  mapResendWebhookEvent,
+  BLOCKED_UNSUBSCRIBED_WARNING,
+  NEWSLETTER_INELIGIBLE_STATUSES,
+  normalizeNewsletterEmail,
+  evaluateNewsletterRecipientEligibility,
+  buildCombinedSuppressionSet,
+  type RecipientEligibilityResult
 } from './src/lib/newsletterHelpers';
 import {
   DEFAULT_NEWSLETTER_TIMEZONE,
@@ -3269,20 +3275,42 @@ app.post('/api/newsletter/send', async (req, res) => {
     let eligibleSubscribers: any[] = [];
     let isSingleRecipient = false;
     const unsubscribedMap = readUnsubscribedEmails();
-    const suppressionSet = new Set(Object.keys(unsubscribedMap).map((k) => k.toLowerCase()));
+    let allReconciledForSend: any[] = [];
+    try {
+      allReconciledForSend = await getAllSubscribersReconciled();
+    } catch (err) {
+      console.warn("Error fetching subscribers for broadcast:", err);
+      if (sendToMode !== 'specificEmail') {
+        return res.status(500).json({ success: false, error: "Failed to fetch subscribers from database." });
+      }
+    }
+    const suppressionSet = buildCombinedSuppressionSet(unsubscribedMap, allReconciledForSend);
     const rawSpecificInput = req.body.specificRecipientEmails ?? specificRecipientEmail ?? '';
     const allowDuplicate = Boolean(req.body.allowDuplicate);
     let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
+    let totalCandidatesCount = 0;
+    let unsubscribedExcludedCount = 0;
+    let blockedUnsubscribedEmails: string[] = [];
 
     if (sendToMode === 'specificEmail' || (typeof rawSpecificInput === 'string' ? rawSpecificInput.trim().length > 0 : Array.isArray(rawSpecificInput) && rawSpecificInput.length > 0)) {
       isSingleRecipient = true;
       parsedSpecific = parseSpecificEmailList(rawSpecificInput, suppressionSet);
+      totalCandidatesCount = parsedSpecific.valid.length;
+      unsubscribedExcludedCount = parsedSpecific.suppressed.length;
+      blockedUnsubscribedEmails = [...parsedSpecific.suppressed];
+
       if (parsedSpecific.eligible.length === 0) {
+        const hasBlocked = parsedSpecific.suppressed.length > 0;
         return res.status(400).json({
           success: false,
-          error: parsedSpecific.suppressed.length > 0 && parsedSpecific.invalid.length === 0
-            ? `Recipient(s) are unsubscribed or suppressed (${parsedSpecific.suppressed.join(', ')}).`
-            : "Please enter at least one valid, non-suppressed recipient email address.",
+          blockedUnsubscribed: hasBlocked,
+          blockedUnsubscribedEmails,
+          unsubscribedExcludedCount,
+          error: hasBlocked && parsedSpecific.invalid.length === 0
+            ? BLOCKED_UNSUBSCRIBED_WARNING
+            : (hasBlocked
+                ? `${BLOCKED_UNSUBSCRIBED_WARNING} (${parsedSpecific.suppressed.join(', ')})`
+                : "Please enter at least one valid, non-suppressed recipient email address."),
           validation: parsedSpecific
         });
       }
@@ -3293,24 +3321,44 @@ app.post('/api/newsletter/send', async (req, res) => {
         status: 'active'
       }));
     } else {
-      let targetSubscribers: any[] = [];
-      try {
-        targetSubscribers = await getAllSubscribersReconciled();
-      } catch (err) {
-        console.warn("Error fetching subscribers for broadcast:", err);
-        return res.status(500).json({ success: false, error: "Failed to fetch subscribers from database." });
-      }
-
       const seen = new Set<string>();
-      eligibleSubscribers = targetSubscribers.filter(sub => {
-        if (sub.subscribed === false || sub.status === 'unsubscribed' || sub.status === 'deleted') return false;
-        const cleanEmail = String(sub.email || '').trim().toLowerCase();
-        if (!cleanEmail || suppressionSet.has(cleanEmail) || seen.has(cleanEmail)) return false;
+      const excludedSeen = new Set<string>();
+      for (const sub of allReconciledForSend) {
+        if (!sub) continue;
+        const cleanEmail = normalizeNewsletterEmail(sub.email);
+        if (!cleanEmail) continue;
+        if (String(sub.status || '').trim().toLowerCase() === 'deleted') continue;
+        if (category !== 'allUpdates' && sub.preferences && !sub.preferences[category]) continue;
+        if (seen.has(cleanEmail)) continue;
         seen.add(cleanEmail);
-        if (category === 'allUpdates') return true;
-        if (!sub.preferences) return true;
-        return Boolean(sub.preferences[category]);
-      });
+        totalCandidatesCount++;
+        const elig = evaluateNewsletterRecipientEligibility(cleanEmail, {
+          suppressionRecord: unsubscribedMap[cleanEmail],
+          subscriberRecord: sub,
+        });
+        if (!elig.eligible) {
+          if (!excludedSeen.has(cleanEmail)) {
+            excludedSeen.add(cleanEmail);
+            blockedUnsubscribedEmails.push(cleanEmail);
+          }
+          unsubscribedExcludedCount++;
+          continue;
+        }
+        eligibleSubscribers.push(sub);
+      }
+      if (eligibleSubscribers.length === 0) {
+        return res.status(400).json({
+          success: false,
+          blockedUnsubscribed: unsubscribedExcludedCount > 0,
+          blockedUnsubscribedEmails,
+          totalCandidatesCount,
+          eligibleCount: 0,
+          unsubscribedExcludedCount,
+          error: unsubscribedExcludedCount > 0
+            ? BLOCKED_UNSUBSCRIBED_WARNING
+            : "No active eligible subscribers found matching the selected audience criteria."
+        });
+      }
     }
 
     if (!allowDuplicate) {
@@ -3354,8 +3402,13 @@ app.post('/api/newsletter/send', async (req, res) => {
     for (let i = 0; i < eligibleSubscribers.length; i += BATCH_SIZE) {
       const batch = eligibleSubscribers.slice(i, i + BATCH_SIZE);
       const batchResults = await Promise.all(batch.map(async (sub) => {
-        const email = sub.email;
+        const email = normalizeNewsletterEmail(sub.email);
         if (!email) return null;
+
+        const liveElig = await isEligibleNewsletterRecipient(email);
+        if (!liveElig.eligible) {
+          return { type: 'suppressed', email, reason: liveElig.reason || BLOCKED_UNSUBSCRIBED_WARNING };
+        }
 
         if (!isSingleRecipient && sentRecipientSet.has(email.toLowerCase())) {
           return { type: 'skipped' };
@@ -3417,7 +3470,12 @@ app.post('/api/newsletter/send', async (req, res) => {
       }));
 
       for (const res of batchResults) {
-        if (res?.type === 'skipped') {
+        if (res?.type === 'suppressed') {
+          unsubscribedExcludedCount++;
+          if (res.email && !blockedUnsubscribedEmails.includes(res.email)) {
+            blockedUnsubscribedEmails.push(res.email);
+          }
+        } else if (res?.type === 'skipped') {
           skippedDuplicatesCount++;
         } else if (res?.type === 'log') {
           deliveryLogs.push(res.log);
@@ -3437,8 +3495,8 @@ app.post('/api/newsletter/send', async (req, res) => {
     const resolvedSender = parsedResolvedSender.name || DEFAULT_NEWSLETTER_SENDER_NAME;
     const resolvedFromEmail = parsedResolvedSender.email || DEFAULT_NEWSLETTER_SENDER_EMAIL;
 
-    const finalRecipientCount = eligibleSubscribers.length;
-    const finalFailedCount = finalRecipientCount - sentCount;
+    const finalRecipientCount = deliveryLogs.length || eligibleSubscribers.length;
+    const finalFailedCount = Math.max(0, finalRecipientCount - sentCount);
 
     const sentNewsletterRecord: any = {
       id: newsletterId,
@@ -3449,6 +3507,9 @@ app.post('/api/newsletter/send', async (req, res) => {
       fromEmail: resolvedFromEmail,
       sentAt: new Date().toISOString(),
       recipientCount: finalRecipientCount,
+      totalCandidatesCount: Math.max(totalCandidatesCount, finalRecipientCount + unsubscribedExcludedCount),
+      eligibleCount: deliveryLogs.length,
+      unsubscribedExcludedCount,
       sentCount: sentCount,
       failedCount: finalFailedCount,
       status: sentCount > 0 ? 'Sent' : 'Failed',
@@ -3478,19 +3539,35 @@ app.post('/api/newsletter/send', async (req, res) => {
       console.warn('[sentNewsletters] could not save record:', errSaveSent);
     }
 
-    console.log(`[Newsletter Broadcast Complete] ID: ${newsletterId} | Eligible: ${eligibleSubscribers.length} | Sent: ${sentCount} | Failed: ${finalFailedCount} | Skipped: ${skippedDuplicatesCount}`);
+    console.log(`[Newsletter Broadcast Complete] ID: ${newsletterId} | Eligible: ${deliveryLogs.length} | Excluded: ${unsubscribedExcludedCount} | Sent: ${sentCount} | Failed: ${finalFailedCount} | Skipped: ${skippedDuplicatesCount}`);
 
     if (isSingleRecipient) {
       const singleLog = deliveryLogs[0];
+      if (!singleLog && unsubscribedExcludedCount > 0) {
+        return res.status(400).json({
+          success: false,
+          newsletterId,
+          sendToMode: 'specificEmail',
+          blockedUnsubscribed: true,
+          blockedUnsubscribedEmails,
+          unsubscribedExcludedCount,
+          error: BLOCKED_UNSUBSCRIBED_WARNING,
+          validation: parsedSpecific || undefined
+        });
+      }
       if (singleLog && singleLog.status === 'failed') {
         return res.status(400).json({
           success: false,
           newsletterId,
           sendToMode: 'specificEmail',
           recipientEmail: eligibleSubscribers[0].email,
-          eligibleCount: 1,
+          eligibleCount: deliveryLogs.length,
           sentCount: 0,
-          failedCount: 1,
+          failedCount: finalFailedCount,
+          unsubscribedExcludedCount,
+          blockedUnsubscribedEmails,
+          warning: unsubscribedExcludedCount > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
+          validation: parsedSpecific || undefined,
           error: singleLog.errorMessage,
           message: `Failed to deliver email to ${eligibleSubscribers[0].email}: ${singleLog.errorMessage}`,
           logs: deliveryLogs
@@ -3501,11 +3578,16 @@ app.post('/api/newsletter/send', async (req, res) => {
         newsletterId,
         sendToMode: 'specificEmail',
         recipientEmail: eligibleSubscribers[0].email,
-        eligibleCount: 1,
-        sentCount: 1,
-        failedCount: 0,
+        totalCandidatesCount,
+        eligibleCount: deliveryLogs.length,
+        sentCount,
+        failedCount: finalFailedCount,
+        unsubscribedExcludedCount,
+        blockedUnsubscribedEmails,
+        warning: unsubscribedExcludedCount > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
+        validation: parsedSpecific || undefined,
         resolvedBannerUrl,
-        message: `Newsletter sent successfully to ${eligibleSubscribers[0].email}`,
+        message: `Newsletter sent successfully to ${sentCount} eligible recipient${sentCount === 1 ? '' : 's'}.`,
         logs: deliveryLogs
       });
     }
@@ -3515,13 +3597,17 @@ app.post('/api/newsletter/send', async (req, res) => {
       newsletterId,
       category,
       sendToMode: 'entireAudience',
-      eligibleCount: eligibleSubscribers.length,
+      totalCandidatesCount: Math.max(totalCandidatesCount, deliveryLogs.length + unsubscribedExcludedCount),
+      eligibleCount: deliveryLogs.length,
+      unsubscribedExcludedCount,
+      blockedUnsubscribedEmails,
+      warning: unsubscribedExcludedCount > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
       sentCount: sentCount,
       failedCount: finalFailedCount,
       skippedDuplicatesCount,
       resolvedBannerUrl,
       message: sentCount > 0 
-        ? `Newsletter broadcast completed. Sent to ${sentCount} of ${eligibleSubscribers.length} subscribers.${finalFailedCount > 0 ? ` Failed: ${finalFailedCount}.` : ''}`
+        ? `Newsletter broadcast completed. Sent to ${sentCount} of ${deliveryLogs.length} eligible subscribers${unsubscribedExcludedCount > 0 ? ` (${unsubscribedExcludedCount} unsubscribed/suppressed excluded)` : ''}.${finalFailedCount > 0 ? ` Failed: ${finalFailedCount}.` : ''}`
         : `Newsletter broadcast failed to dispatch. All ${finalFailedCount} attempts failed. Please verify your Resend credentials.`,
       logs: deliveryLogs
     });
@@ -3542,6 +3628,16 @@ app.post('/api/newsletter/test', async (req, res) => {
 
     if (!subject || !body) {
       return res.status(400).json({ success: false, error: "Missing required fields: subject and body." });
+    }
+
+    const testElig = await isEligibleNewsletterRecipient(testEmail);
+    if (!testElig.eligible) {
+      return res.status(400).json({
+        success: false,
+        blockedUnsubscribed: testElig.status !== 'invalid',
+        blockedUnsubscribedEmails: testElig.email ? [testElig.email] : [],
+        error: testElig.reason || BLOCKED_UNSUBSCRIBED_WARNING
+      });
     }
 
     if (!getResendApiKey()) {
@@ -3779,17 +3875,19 @@ app.post('/api/newsletter/retry-failed', async (req, res) => {
     let retriedCount = 0;
     let newSentCount = 0;
     let stillFailedCount = 0;
+    let skippedSuppressedCount = 0;
     const retryResults: any[] = [];
 
-    const subsData = await getAllSubscribersReconciled().catch(() => []);
+    const unsubscribedMap = readUnsubscribedEmails();
 
     for (const log of failedLogs) {
-      const email = log.recipientEmail || log.recipient;
+      const email = normalizeNewsletterEmail(log.recipientEmail || log.recipient);
       if (!email) continue;
 
-      const matchedSub = subsData.find((s: any) => s.email?.toLowerCase() === email.toLowerCase());
-      if (matchedSub && (matchedSub.subscribed === false || matchedSub.status === 'unsubscribed')) {
-        console.log(`[Retry Newsletter] Skipping ${email} because subscriber is unsubscribed.`);
+      const elig = await isEligibleNewsletterRecipient(email, { unsubMap: unsubscribedMap });
+      if (!elig.eligible) {
+        skippedSuppressedCount++;
+        console.log(`[Retry Newsletter] Skipping ${email}: ${elig.reason || BLOCKED_UNSUBSCRIBED_WARNING}`);
         continue;
       }
 
@@ -3839,7 +3937,8 @@ app.post('/api/newsletter/retry-failed', async (req, res) => {
       retriedCount,
       newSentCount,
       stillFailedCount,
-      message: `Retry completed. Retried: ${retriedCount}, Accepted by Resend: ${newSentCount}, Still Failed: ${stillFailedCount}.`,
+      skippedSuppressedCount,
+      message: `Retry completed. Retried: ${retriedCount}, Accepted by Resend: ${newSentCount}, Still Failed: ${stillFailedCount}${skippedSuppressedCount > 0 ? `, Excluded Unsubscribed: ${skippedSuppressedCount}` : ''}.`,
       logs: retryResults
     });
   } catch (error: any) {
@@ -4073,14 +4172,11 @@ async function runDurableBroadcastRunner(
         }
       }
 
-      // Read unsubscribed suppression list
-      const unsubscribedMap = readUnsubscribedEmails();
-
       console.log(`[Broadcast Worker START] Broadcast: ${broadcastId} | Subject: "${job.subject}" | Total: ${totalRecipientsCount}`);
 
       for (let i = 0; i < totalRecipientsCount; i++) {
         const rec = recipients[i];
-        const email = (rec.email || '').trim().toLowerCase();
+        const email = normalizeNewsletterEmail(rec.email);
         const serial = i + 1;
 
         // 1. Check Cancel Signal
@@ -4097,7 +4193,7 @@ async function runDurableBroadcastRunner(
           job.status = job.failedCount > 0 ? 'Completed with Errors' : 'Completed';
           job.completionTime = new Date().toISOString();
           job.lastUpdatedAt = new Date().toISOString();
-          job.processedCount = recipients.filter(r => r.status !== 'Queued' && r.status !== 'Sending').length;
+          recomputeBroadcastCounters(job);
           job.pendingCount = 0;
           await saveBroadcastDurable(job);
           return;
@@ -4109,7 +4205,7 @@ async function runDurableBroadcastRunner(
           if (rec.status === 'Sending') rec.status = 'Queued';
           job.status = 'Paused';
           job.lastUpdatedAt = new Date().toISOString();
-          job.pendingCount = recipients.filter(r => r.status === 'Queued' || r.status === 'Sending').length;
+          recomputeBroadcastCounters(job);
           await saveBroadcastDurable(job);
           return;
         }
@@ -4131,14 +4227,13 @@ async function runDurableBroadcastRunner(
           }
         }
 
-        // 4. Suppression List check
-        if (unsubscribedMap[email]) {
+        // 4. Live Global Unsubscribe & Suppression check right before Resend dispatch
+        const liveElig = await isEligibleNewsletterRecipient(email);
+        if (!liveElig.eligible) {
           rec.status = 'Suppressed';
-          rec.lastError = 'Recipient is in suppression list (unsubscribed).';
+          rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
           rec.updatedAt = new Date().toISOString();
-          job.suppressedCount = recipients.filter(r => r.status === 'Suppressed').length;
-          job.processedCount = recipients.filter(r => r.status !== 'Queued' && r.status !== 'Sending').length;
-          job.pendingCount = totalRecipientsCount - job.processedCount;
+          recomputeBroadcastCounters(job);
           job.lastUpdatedAt = new Date().toISOString();
           await saveBroadcastDurable(job);
           continue;
@@ -4415,18 +4510,39 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
     // Collect eligible subscribers
     let eligibleSubscribers: any[] = [];
     const unsubscribedMap = readUnsubscribedEmails();
-    const suppressionSet = new Set(Object.keys(unsubscribedMap).map((k) => k.toLowerCase()));
+    let allReconciledSubs: any[] = [];
+    try {
+      allReconciledSubs = await getAllSubscribersReconciled();
+    } catch (err) {
+      if (sendToMode !== 'specificEmail') {
+        return res.status(500).json({ success: false, error: "Failed to fetch subscribers from database." });
+      }
+    }
+    const suppressionSet = buildCombinedSuppressionSet(unsubscribedMap, allReconciledSubs);
     const rawSpecificInput = req.body.specificRecipientEmails ?? specificRecipientEmail ?? '';
     let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
+    let totalCandidatesCount = 0;
+    let preExcludedCount = 0;
+    let blockedUnsubscribedEmails: string[] = [];
 
     if (sendToMode === 'specificEmail' || (typeof rawSpecificInput === 'string' ? rawSpecificInput.trim().length > 0 : Array.isArray(rawSpecificInput) && rawSpecificInput.length > 0)) {
       parsedSpecific = parseSpecificEmailList(rawSpecificInput, suppressionSet);
+      totalCandidatesCount = parsedSpecific.valid.length;
+      preExcludedCount = parsedSpecific.suppressed.length;
+      blockedUnsubscribedEmails = [...parsedSpecific.suppressed];
+
       if (parsedSpecific.eligible.length === 0) {
+        const hasBlocked = parsedSpecific.suppressed.length > 0;
         return res.status(400).json({
           success: false,
-          error: parsedSpecific.suppressed.length > 0 && parsedSpecific.invalid.length === 0
-            ? `Recipient(s) are unsubscribed or suppressed (${parsedSpecific.suppressed.join(', ')}).`
-            : "Please enter at least one valid, non-suppressed recipient email address.",
+          blockedUnsubscribed: hasBlocked,
+          blockedUnsubscribedEmails,
+          unsubscribedExcludedCount: preExcludedCount,
+          error: hasBlocked && parsedSpecific.invalid.length === 0
+            ? BLOCKED_UNSUBSCRIBED_WARNING
+            : (hasBlocked
+                ? `${BLOCKED_UNSUBSCRIBED_WARNING} (${parsedSpecific.suppressed.join(', ')})`
+                : "Please enter at least one valid, non-suppressed recipient email address."),
           validation: parsedSpecific
         });
       }
@@ -4436,29 +4552,44 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
         status: 'active'
       }));
     } else {
-      let targetSubscribers: any[] = [];
-      try {
-        targetSubscribers = await getAllSubscribersReconciled();
-      } catch (err) {
-        return res.status(500).json({ success: false, error: "Failed to fetch subscribers from database." });
-      }
-
       const seen = new Set<string>();
-      eligibleSubscribers = targetSubscribers.filter(sub => {
-        if (sub.subscribed === false || sub.status === 'unsubscribed' || sub.status === 'deleted') return false;
-        const cleanEmail = String(sub.email || '').trim().toLowerCase();
-        if (!cleanEmail || suppressionSet.has(cleanEmail) || seen.has(cleanEmail)) return false;
+      const excludedSeen = new Set<string>();
+      for (const sub of allReconciledSubs) {
+        if (!sub) continue;
+        const cleanEmail = normalizeNewsletterEmail(sub.email);
+        if (!cleanEmail) continue;
+        if (String(sub.status || '').trim().toLowerCase() === 'deleted') continue;
+        if (category !== 'allUpdates' && sub.preferences && !sub.preferences[category]) continue;
+        if (seen.has(cleanEmail)) continue;
         seen.add(cleanEmail);
-        if (category === 'allUpdates') return true;
-        if (!sub.preferences) return true;
-        return Boolean(sub.preferences[category]);
-      });
+        totalCandidatesCount++;
+        const elig = evaluateNewsletterRecipientEligibility(cleanEmail, {
+          suppressionRecord: unsubscribedMap[cleanEmail],
+          subscriberRecord: sub,
+        });
+        if (!elig.eligible) {
+          if (!excludedSeen.has(cleanEmail)) {
+            excludedSeen.add(cleanEmail);
+            blockedUnsubscribedEmails.push(cleanEmail);
+          }
+          preExcludedCount++;
+          continue;
+        }
+        eligibleSubscribers.push(sub);
+      }
     }
 
     if (eligibleSubscribers.length === 0) {
       return res.status(400).json({
         success: false,
-        error: "No active eligible subscribers found matching the selected audience criteria."
+        blockedUnsubscribed: preExcludedCount > 0,
+        blockedUnsubscribedEmails,
+        totalCandidatesCount,
+        eligibleCount: 0,
+        unsubscribedExcludedCount: preExcludedCount,
+        error: preExcludedCount > 0
+          ? BLOCKED_UNSUBSCRIBED_WARNING
+          : "No active eligible subscribers found matching the selected audience criteria."
       });
     }
 
@@ -4487,6 +4618,10 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
       sendToMode: sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
       status: 'Queued',
       totalRecipients: initialRecipients.length,
+      totalCandidatesCount: Math.max(totalCandidatesCount, initialRecipients.length + preExcludedCount),
+      eligibleCount: initialRecipients.length,
+      preExcludedCount,
+      unsubscribedExcludedCount: preExcludedCount,
       queuedCount: initialRecipients.length,
       processingCount: 0,
       processedCount: 0,
@@ -4509,6 +4644,7 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
       imagePosition
     };
 
+    recomputeBroadcastCounters(newJob);
     await saveBroadcastDurable(newJob);
 
     const appBaseUrl = getPublicAppOrigin(req);
@@ -4518,7 +4654,12 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
     return res.json({
       success: true,
       broadcastId,
-      message: `Broadcast initiated for ${newJob.totalRecipients} recipients. Background queue is actively processing.`,
+      totalCandidatesCount: newJob.totalCandidatesCount,
+      eligibleCount: newJob.eligibleCount,
+      unsubscribedExcludedCount: newJob.unsubscribedExcludedCount,
+      blockedUnsubscribedEmails,
+      warning: blockedUnsubscribedEmails.length > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
+      message: `Broadcast initiated for ${newJob.totalRecipients} eligible recipients.${preExcludedCount > 0 ? ` Excluded ${preExcludedCount} unsubscribed/suppressed address(es).` : ''}`,
       validation: parsedSpecific || undefined,
       broadcast: newJob
     });
@@ -4705,20 +4846,42 @@ app.post('/api/newsletter/broadcast/:id/retry-failed', async (req, res) => {
       return res.json({ success: true, message: "No failed recipients to retry.", broadcast: job });
     }
 
-    // Reset status of failed recipients to Queued
-    failedRecipients.forEach(r => {
+    let queuedForRetryCount = 0;
+    let excludedUnsubscribedCount = 0;
+    const nowIso = new Date().toISOString();
+    for (const r of failedRecipients) {
+      const elig = await isEligibleNewsletterRecipient(r.email);
+      if (!elig.eligible) {
+        r.status = 'Suppressed';
+        r.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
+        r.updatedAt = nowIso;
+        excludedUnsubscribedCount++;
+        continue;
+      }
       r.status = 'Queued';
-      r.updatedAt = new Date().toISOString();
+      r.updatedAt = nowIso;
       delete r.lastError;
-    });
+      queuedForRetryCount++;
+    }
+
+    recomputeBroadcastCounters(job);
+    if (queuedForRetryCount === 0) {
+      job.status = job.failedCount > 0 || job.bouncedCount > 0 ? 'Completed with Errors' : 'Completed';
+      job.completionTime = job.completionTime || nowIso;
+      job.lastUpdatedAt = nowIso;
+      await saveBroadcastDurable(job);
+      return res.json({
+        success: true,
+        retriedCount: 0,
+        excludedUnsubscribedCount,
+        message: "No eligible failed recipients to retry (excluded unsubscribed/suppressed addresses).",
+        broadcast: job
+      });
+    }
 
     job.status = 'Sending';
-    job.failedCount = 0;
-    job.bouncedCount = 0;
-    job.pendingCount = failedRecipients.length;
-    job.processedCount = job.recipients.length - failedRecipients.length;
     job.completionTime = undefined;
-    job.lastUpdatedAt = new Date().toISOString();
+    job.lastUpdatedAt = nowIso;
 
     await saveBroadcastDurable(job);
 
@@ -4727,7 +4890,9 @@ app.post('/api/newsletter/broadcast/:id/retry-failed', async (req, res) => {
 
     return res.json({
       success: true,
-      message: `Retrying ${failedRecipients.length} failed recipients. Accepted emails will not be resent.`,
+      retriedCount: queuedForRetryCount,
+      excludedUnsubscribedCount,
+      message: `Retrying ${queuedForRetryCount} failed recipients. Accepted emails will not be resent.${excludedUnsubscribedCount > 0 ? ` Excluded ${excludedUnsubscribedCount} unsubscribed address(es).` : ''}`,
       broadcast: job
     });
   } catch (err: any) {
@@ -4842,14 +5007,24 @@ app.post('/api/newsletter/webhook', async (req, res) => {
     const nowIso = new Date().toISOString();
 
     if (mapped.shouldSuppress && cleanEmail) {
-      recordEmailUnsubscribed(cleanEmail, mapped.suppressionReason || 'bounced');
+      const suppReason = mapped.suppressionReason || 'bounced';
+      recordEmailUnsubscribed(cleanEmail, suppReason);
       const suppId = `supp_${cleanEmail.replace(/[^a-z0-9]+/g, '_')}`;
       saveCloudflareD1Doc('suppression_registry', suppId, {
         id: suppId,
         email: cleanEmail,
-        reason: mapped.suppressionReason || 'bounced',
+        reason: suppReason,
         source: 'resend_webhook',
         createdAt: nowIso,
+        updatedAt: nowIso
+      }).catch(() => {});
+      saveSubscriberToStore({
+        id: cleanEmail.replace(/[^a-z0-9]+/g, '_'),
+        email: cleanEmail,
+        subscribed: false,
+        status: suppReason,
+        unsubscribedAt: nowIso,
+        resubscribedAt: null,
         updatedAt: nowIso
       }).catch(() => {});
     }
@@ -5129,25 +5304,34 @@ async function getAllSubscribersReconciled(): Promise<any[]> {
     }
   }
 
-  // 2. Enforce strict suppression registry & sanitize unsubscribed states
+  // 2. Enforce strict suppression registry & sanitize unsubscribed/suppressed states
   const nowIso = new Date().toISOString();
   for (const [emailKey, sub] of subMap.entries()) {
     const unsubEntry = unsubRegistry[emailKey];
+    const subStatus = String(sub.status || '').trim().toLowerCase();
+    const resubTime = getSubscriberTimestampMs(sub.resubscribedAt);
+    const unsubTime = Math.max(
+      getSubscriberTimestampMs(unsubEntry?.unsubscribedAt),
+      getSubscriberTimestampMs(sub.unsubscribedAt)
+    );
+    const hasUnsubTsWithoutNewerResub = Boolean(sub.unsubscribedAt) && resubTime <= getSubscriberTimestampMs(sub.unsubscribedAt);
+    const isIneligibleStatus = sub.subscribed === false || NEWSLETTER_INELIGIBLE_STATUSES.has(subStatus);
+
     if (unsubEntry) {
-      const resubTime = getSubscriberTimestampMs(sub.resubscribedAt);
-      const unsubTime = getSubscriberTimestampMs(unsubEntry.unsubscribedAt);
-      // If not explicitly resubscribed with a newer timestamp, permanently suppress
-      if (resubTime <= unsubTime || sub.subscribed === false || sub.status === 'unsubscribed') {
+      if (resubTime <= unsubTime || isIneligibleStatus || hasUnsubTsWithoutNewerResub) {
         sub.subscribed = false;
-        sub.status = 'unsubscribed';
+        sub.status = NEWSLETTER_INELIGIBLE_STATUSES.has(subStatus) ? subStatus : 'unsubscribed';
         sub.unsubscribedAt = sub.unsubscribedAt || unsubEntry.unsubscribedAt || nowIso;
         sub.resubscribedAt = null;
+      } else {
+        sub.subscribed = true;
+        sub.status = 'active';
       }
-    } else if (sub.subscribed === false || sub.status === 'unsubscribed') {
-      // Record already unsubscribed records into persistent suppression list
-      recordEmailUnsubscribed(emailKey, 'existing_unsubscribed_record');
+    } else if (isIneligibleStatus || hasUnsubTsWithoutNewerResub) {
+      const reason = NEWSLETTER_INELIGIBLE_STATUSES.has(subStatus) ? subStatus : 'existing_unsubscribed_record';
+      recordEmailUnsubscribed(emailKey, reason);
       sub.subscribed = false;
-      sub.status = 'unsubscribed';
+      sub.status = NEWSLETTER_INELIGIBLE_STATUSES.has(subStatus) ? subStatus : 'unsubscribed';
       sub.unsubscribedAt = sub.unsubscribedAt || nowIso;
       sub.resubscribedAt = null;
     } else {
@@ -5170,6 +5354,50 @@ async function getAllSubscribersReconciled(): Promise<any[]> {
   return list;
 }
 
+async function isEligibleNewsletterRecipient(
+  email: unknown,
+  preloaded?: { unsubMap?: Record<string, any>; subscriberRecord?: any }
+): Promise<RecipientEligibilityResult> {
+  const cleanEmail = normalizeNewsletterEmail(email);
+  const unsubMap = preloaded?.unsubMap || readUnsubscribedEmails();
+  let subRecord = preloaded?.subscriberRecord;
+
+  if (!subRecord && cleanEmail) {
+    const localBackup = readSubscribersFromBackupFile();
+    for (const s of localBackup) {
+      if (!s) continue;
+      if (normalizeNewsletterEmail(s.email) === cleanEmail) {
+        if (!subRecord) {
+          subRecord = s;
+        } else {
+          const prevTs = getSubscriberTimestampMs(subRecord.updatedAt || subRecord.unsubscribedAt || subRecord.resubscribedAt || subRecord.subscribedAt || subRecord.createdAt);
+          const currTs = getSubscriberTimestampMs(s.updatedAt || s.unsubscribedAt || s.resubscribedAt || s.subscribedAt || s.createdAt);
+          if (currTs >= prevTs) {
+            subRecord = { ...subRecord, ...s };
+          } else {
+            subRecord = { ...s, ...subRecord };
+          }
+        }
+      }
+    }
+  }
+
+  const unsubEntry = cleanEmail ? unsubMap[cleanEmail] : undefined;
+  if (unsubEntry && subRecord) {
+    const resubTs = getSubscriberTimestampMs(subRecord.resubscribedAt);
+    const unsubTs = getSubscriberTimestampMs(unsubEntry.unsubscribedAt);
+    const subStatus = String(subRecord.status || '').trim().toLowerCase();
+    if (resubTs > unsubTs && subRecord.subscribed !== false && !NEWSLETTER_INELIGIBLE_STATUSES.has(subStatus)) {
+      return evaluateNewsletterRecipientEligibility(cleanEmail, { subscriberRecord: subRecord });
+    }
+  }
+
+  return evaluateNewsletterRecipientEligibility(cleanEmail, {
+    suppressionRecord: unsubEntry,
+    subscriberRecord: subRecord,
+  });
+}
+
 async function saveSubscriberToStore(subscriberData: any): Promise<void> {
   if (!subscriberData || isSyntheticPlaceholderSubscriberServer(subscriberData)) {
     return;
@@ -5184,12 +5412,14 @@ async function saveSubscriberToStore(subscriberData: any): Promise<void> {
 
   const unsubRegistry = readUnsubscribedEmails();
   const unsubEntry = unsubRegistry[email];
-  const isExplicitlyUnsub = subscriberData.subscribed === false || subscriberData.status === 'unsubscribed';
+  const incomingStatus = String(subscriberData.status || '').trim().toLowerCase();
+  const isExplicitlyUnsub = subscriberData.subscribed === false || NEWSLETTER_INELIGIBLE_STATUSES.has(incomingStatus);
+  const suppressedStatus = NEWSLETTER_INELIGIBLE_STATUSES.has(incomingStatus) ? incomingStatus : 'unsubscribed';
 
   if (isExplicitlyUnsub) {
-    const unsubTime = recordEmailUnsubscribed(email, 'saveSubscriberToStore');
+    const unsubTime = recordEmailUnsubscribed(email, suppressedStatus === 'unsubscribed' ? 'saveSubscriberToStore' : suppressedStatus);
     subscriberData.subscribed = false;
-    subscriberData.status = 'unsubscribed';
+    subscriberData.status = suppressedStatus;
     subscriberData.resubscribedAt = null;
     subscriberData.unsubscribedAt = subscriberData.unsubscribedAt || unsubTime;
   } else if (unsubEntry) {
@@ -5220,11 +5450,12 @@ async function saveSubscriberToStore(subscriberData: any): Promise<void> {
 
   const existing = subMap.get(email) || {};
   const merged = { ...existing, ...subscriberData };
-  if (subscriberData.subscribed === false || subscriberData.status === 'unsubscribed') {
+  const mergedStatus = String(merged.status || '').trim().toLowerCase();
+  if (subscriberData.subscribed === false || NEWSLETTER_INELIGIBLE_STATUSES.has(mergedStatus)) {
     merged.subscribed = false;
-    merged.status = 'unsubscribed';
+    merged.status = NEWSLETTER_INELIGIBLE_STATUSES.has(mergedStatus) ? mergedStatus : 'unsubscribed';
     merged.resubscribedAt = null;
-    merged.unsubscribedAt = subscriberData.unsubscribedAt;
+    merged.unsubscribedAt = subscriberData.unsubscribedAt || merged.unsubscribedAt;
   }
   subMap.set(email, merged);
   const updatedSubscribers = Array.from(subMap.values());
@@ -5789,20 +6020,37 @@ async function resolveEligibleAudienceForCampaign(params: {
   category?: string;
   sendToMode?: string;
   specificRecipientEmail?: string;
-}): Promise<{ subscribers: any[]; error?: string }> {
+}): Promise<{
+  subscribers: any[];
+  totalCandidatesCount: number;
+  eligibleCount: number;
+  unsubscribedExcludedCount: number;
+  blockedUnsubscribedEmails: string[];
+  validation?: ReturnType<typeof parseSpecificEmailList>;
+  error?: string;
+}> {
   const category = params.category || 'allUpdates';
   const sendToMode = params.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience';
   const unsubscribedMap = readUnsubscribedEmails();
-  const suppressionSet = new Set(Object.keys(unsubscribedMap).map((k) => k.toLowerCase()));
+  const targetSubscribers = await getAllSubscribersReconciled();
+  const suppressionSet = buildCombinedSuppressionSet(unsubscribedMap, targetSubscribers);
 
   if (sendToMode === 'specificEmail') {
     const parsed = parseSpecificEmailList(params.specificRecipientEmail || '', suppressionSet);
     if (parsed.eligible.length === 0) {
+      const hasBlocked = parsed.suppressed.length > 0;
       return {
         subscribers: [],
-        error: parsed.suppressed.length > 0 && parsed.invalid.length === 0
-          ? `Recipient(s) are unsubscribed or suppressed (${parsed.suppressed.join(', ')}).`
-          : 'Please enter at least one valid, non-suppressed recipient email address.',
+        totalCandidatesCount: parsed.valid.length,
+        eligibleCount: 0,
+        unsubscribedExcludedCount: parsed.suppressed.length,
+        blockedUnsubscribedEmails: [...parsed.suppressed],
+        validation: parsed,
+        error: hasBlocked && parsed.invalid.length === 0
+          ? BLOCKED_UNSUBSCRIBED_WARNING
+          : (hasBlocked
+              ? `${BLOCKED_UNSUBSCRIBED_WARNING} (${parsed.suppressed.join(', ')})`
+              : 'Please enter at least one valid, non-suppressed recipient email address.'),
       };
     }
     return {
@@ -5811,21 +6059,52 @@ async function resolveEligibleAudienceForCampaign(params: {
         email: cleanEmail,
         status: 'active',
       })),
+      totalCandidatesCount: parsed.valid.length,
+      eligibleCount: parsed.eligible.length,
+      unsubscribedExcludedCount: parsed.suppressed.length,
+      blockedUnsubscribedEmails: [...parsed.suppressed],
+      validation: parsed,
     };
   }
 
-  const targetSubscribers = await getAllSubscribersReconciled();
   const seen = new Set<string>();
-  const eligible = targetSubscribers.filter((sub: any) => {
-    if (!sub || sub.subscribed === false || sub.status === 'unsubscribed' || sub.status === 'deleted') return false;
-    const cleanEmail = String(sub.email || '').trim().toLowerCase();
-    if (!cleanEmail || suppressionSet.has(cleanEmail) || seen.has(cleanEmail)) return false;
+  const excludedSeen = new Set<string>();
+  const blockedUnsubscribedEmails: string[] = [];
+  const eligible: any[] = [];
+  let totalCandidatesCount = 0;
+  let unsubscribedExcludedCount = 0;
+
+  for (const sub of targetSubscribers) {
+    if (!sub) continue;
+    const cleanEmail = normalizeNewsletterEmail(sub.email);
+    if (!cleanEmail) continue;
+    if (String(sub.status || '').trim().toLowerCase() === 'deleted') continue;
+    if (category !== 'allUpdates' && sub.preferences && !sub.preferences[category]) continue;
+    if (seen.has(cleanEmail)) continue;
     seen.add(cleanEmail);
-    if (category === 'allUpdates') return true;
-    if (!sub.preferences) return true;
-    return Boolean(sub.preferences[category]);
-  });
-  return { subscribers: eligible };
+    totalCandidatesCount++;
+    const elig = evaluateNewsletterRecipientEligibility(cleanEmail, {
+      suppressionRecord: unsubscribedMap[cleanEmail],
+      subscriberRecord: sub,
+    });
+    if (!elig.eligible) {
+      if (!excludedSeen.has(cleanEmail)) {
+        excludedSeen.add(cleanEmail);
+        blockedUnsubscribedEmails.push(cleanEmail);
+      }
+      unsubscribedExcludedCount++;
+      continue;
+    }
+    eligible.push(sub);
+  }
+
+  return {
+    subscribers: eligible,
+    totalCandidatesCount,
+    eligibleCount: eligible.length,
+    unsubscribedExcludedCount,
+    blockedUnsubscribedEmails,
+  };
 }
 
 async function syncScheduledCampaignWithBroadcast(campaignId: string, broadcastJob: BroadcastJob): Promise<void> {
@@ -5942,14 +6221,15 @@ async function syncScheduledCampaignWithBroadcast(campaignId: string, broadcastJ
 async function launchBroadcastForScheduledCampaign(campaign: any, options?: { appBaseUrl?: string; runKey?: string }): Promise<{ started: boolean; broadcast?: BroadcastJob; plan?: any; error?: string }> {
   const nowIso = new Date().toISOString();
   const appBaseUrl = options?.appBaseUrl || getPublicAppOrigin();
-  const { subscribers, error: audienceError } = await resolveEligibleAudienceForCampaign({
+  const audience = await resolveEligibleAudienceForCampaign({
     category: campaign.category,
     sendToMode: campaign.sendToMode,
     specificRecipientEmail: campaign.specificRecipientEmail,
   });
+  const subscribers = audience.subscribers;
 
-  if (audienceError || subscribers.length === 0) {
-    const errMsg = audienceError || 'No eligible active subscribers found matching audience criteria.';
+  if (audience.error || subscribers.length === 0) {
+    const errMsg = audience.error || (audience.unsubscribedExcludedCount > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : 'No eligible active subscribers found matching audience criteria.');
     campaign.status = 'failed';
     campaign.lastError = errMsg;
     campaign.lastRunAt = nowIso;
@@ -6018,6 +6298,8 @@ async function launchBroadcastForScheduledCampaign(campaign: any, options?: { ap
       timezone: campaign.timezone,
       recurrence: campaign.recurrence,
       explicitSubscribers: subscribers,
+      preExcludedCount: audience.unsubscribedExcludedCount,
+      totalCandidatesCount: audience.totalCandidatesCount,
       appBaseUrl,
     });
 
@@ -6077,7 +6359,7 @@ async function launchBroadcastForScheduledCampaign(campaign: any, options?: { ap
     updatedAt: nowIso,
   }));
 
-  const newJob: BroadcastJob = {
+  const newJob: any = {
     id: broadcastId,
     campaignId: campaign.id,
     scheduledNewsletterId: campaign.id,
@@ -6092,6 +6374,10 @@ async function launchBroadcastForScheduledCampaign(campaign: any, options?: { ap
     sendToMode: campaign.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
     status: 'Queued',
     totalRecipients: initialRecipients.length,
+    totalCandidatesCount: audience.totalCandidatesCount,
+    eligibleCount: initialRecipients.length,
+    preExcludedCount: audience.unsubscribedExcludedCount,
+    unsubscribedExcludedCount: audience.unsubscribedExcludedCount,
     processedCount: 0,
     acceptedCount: 0,
     deliveredCount: 0,
@@ -6109,6 +6395,7 @@ async function launchBroadcastForScheduledCampaign(campaign: any, options?: { ap
     imagePosition: campaign.imagePosition || 'top',
   };
 
+  recomputeBroadcastCounters(newJob);
   await saveBroadcastDurable(newJob);
 
   const runKeys = Array.isArray(campaign.dispatchedRunKeys) ? [...campaign.dispatchedRunKeys] : [];
@@ -6362,10 +6649,23 @@ app.post('/api/newsletter/scheduled', async (req, res) => {
     });
 
     if (!saveAsDraft && audience.error) {
-      return res.status(400).json({ success: false, error: audience.error });
+      return res.status(400).json({
+        success: false,
+        blockedUnsubscribed: audience.blockedUnsubscribedEmails.length > 0,
+        blockedUnsubscribedEmails: audience.blockedUnsubscribedEmails,
+        unsubscribedExcludedCount: audience.unsubscribedExcludedCount,
+        validation: audience.validation,
+        error: audience.error
+      });
     }
     if (!saveAsDraft && audience.subscribers.length === 0) {
-      return res.status(400).json({ success: false, error: 'No active eligible subscribers match the selected audience group.' });
+      return res.status(400).json({
+        success: false,
+        blockedUnsubscribed: audience.unsubscribedExcludedCount > 0,
+        blockedUnsubscribedEmails: audience.blockedUnsubscribedEmails,
+        unsubscribedExcludedCount: audience.unsubscribedExcludedCount,
+        error: audience.unsubscribedExcludedCount > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : 'No active eligible subscribers match the selected audience group.'
+      });
     }
 
     const parsedBatchSize = batchSize !== undefined && batchSize !== null && Number(batchSize) > 0
@@ -6437,13 +6737,19 @@ app.post('/api/newsletter/scheduled', async (req, res) => {
         appBaseUrl: getPublicAppOrigin(req),
         runKey,
       });
-      return res.json({
+      return res.status(launch.started ? 200 : 400).json({
         success: launch.started,
         campaign: record,
         broadcast: launch.broadcast,
         plan: launch.plan,
+        totalCandidatesCount: audience.totalCandidatesCount,
+        eligibleCount: audience.eligibleCount,
+        unsubscribedExcludedCount: audience.unsubscribedExcludedCount,
+        blockedUnsubscribedEmails: audience.blockedUnsubscribedEmails,
+        warning: audience.blockedUnsubscribedEmails.length > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
+        error: launch.started ? undefined : (launch.error || 'Failed to initiate immediate newsletter broadcast.'),
         message: launch.started
-          ? `Newsletter queued for immediate delivery to ${audience.subscribers.length} recipients.`
+          ? `Newsletter queued for immediate delivery to ${audience.subscribers.length} eligible recipients.`
           : (launch.error || 'Failed to initiate immediate newsletter broadcast.'),
       });
     }
@@ -6451,6 +6757,11 @@ app.post('/api/newsletter/scheduled', async (req, res) => {
     return res.json({
       success: true,
       campaign: record,
+      totalCandidatesCount: audience.totalCandidatesCount,
+      eligibleCount: audience.eligibleCount,
+      unsubscribedExcludedCount: audience.unsubscribedExcludedCount,
+      blockedUnsubscribedEmails: audience.blockedUnsubscribedEmails,
+      warning: audience.blockedUnsubscribedEmails.length > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
       message: saveAsDraft
         ? 'Newsletter saved as draft.'
         : `Newsletter scheduled for ${scheduledDate} ${scheduledTime} (${tz}).`,
@@ -6515,6 +6826,16 @@ app.put('/api/newsletter/scheduled/:id', async (req, res) => {
       sendToMode: nextSendToMode,
       specificRecipientEmail: nextSpecific,
     });
+
+    if (!bodyData.saveAsDraft && nextSendToMode === 'specificEmail' && audience.error) {
+      return res.status(400).json({
+        success: false,
+        blockedUnsubscribed: audience.blockedUnsubscribedEmails.length > 0,
+        blockedUnsubscribedEmails: audience.blockedUnsubscribedEmails,
+        unsubscribedExcludedCount: audience.unsubscribedExcludedCount,
+        error: audience.error,
+      });
+    }
 
     const nextBatchSize = bodyData.batchSize !== undefined
       ? (bodyData.batchSize && Number(bodyData.batchSize) > 0 ? Number(bodyData.batchSize) : null)
@@ -6782,12 +7103,37 @@ app.post('/api/newsletter/scheduled/:id/retry-failed', async (req, res) => {
           return res.json({ success: true, campaign, message: 'No failed recipients found to retry.' });
         }
         const nowIso = new Date().toISOString();
+        let queuedForRetry = 0;
+        let excludedUnsubscribedCount = 0;
         for (const r of failedRecs) {
+          const elig = await isEligibleNewsletterRecipient(r.email);
+          if (!elig.eligible) {
+            r.status = 'Suppressed';
+            r.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
+            r.updatedAt = nowIso;
+            excludedUnsubscribedCount++;
+            continue;
+          }
           r.status = 'Queued';
           r.updatedAt = nowIso;
           delete r.lastError;
+          queuedForRetry++;
         }
         recomputeBroadcastCounters(job);
+        if (queuedForRetry === 0) {
+          job.status = job.failedCount > 0 || job.bouncedCount > 0 ? 'Completed with Errors' : 'Completed';
+          job.completionTime = job.completionTime || nowIso;
+          job.lastUpdatedAt = nowIso;
+          await saveBroadcastDurable(job);
+          await syncScheduledCampaignWithBroadcast(campaign.id, job);
+          return res.json({
+            success: true,
+            campaign,
+            retriedCount: 0,
+            excludedUnsubscribedCount,
+            message: 'No eligible failed recipients to retry (remaining addresses are unsubscribed/suppressed).'
+          });
+        }
         job.status = 'Sending';
         job.completionTime = undefined;
         job.lastUpdatedAt = nowIso;
@@ -6799,8 +7145,9 @@ app.post('/api/newsletter/scheduled/:id/retry-failed', async (req, res) => {
         return res.json({
           success: true,
           campaign,
-          retriedCount: failedRecs.length,
-          message: `Retrying ${failedRecs.length} failed recipients without resending delivered addresses.`
+          retriedCount: queuedForRetry,
+          excludedUnsubscribedCount,
+          message: `Retrying ${queuedForRetry} failed recipients without resending delivered addresses.${excludedUnsubscribedCount > 0 ? ` Excluded ${excludedUnsubscribedCount} unsubscribed address(es).` : ''}`
         });
       }
     }
@@ -7108,24 +7455,49 @@ function writeCampaignCursorsToFile(cursors: Record<string, any>) {
   }
 }
 
-// Deterministic 1-based sequential subscriber list provider
-function getDeterministicSubscribers(allSubs: any[], category: string = 'allUpdates'): any[] {
+function getDeterministicSubscribersWithStats(
+  allSubs: any[],
+  category: string = 'allUpdates',
+  unsubMapOverride?: Record<string, any>
+): {
+  subscribers: any[];
+  totalCandidatesCount: number;
+  eligibleCount: number;
+  unsubscribedExcludedCount: number;
+} {
   const cleanCat = (category || 'allUpdates').trim();
-  
-  // 1. Filter out unsubscribed or inactive
-  const activeSubs = (allSubs || []).filter(s => {
-    if (!s) return false;
-    const isUnsub = s.subscribed === false || s.status === 'unsubscribed';
-    if (isUnsub) return false;
-    
-    // Category preference check
-    if (cleanCat === 'all' || cleanCat === 'All' || cleanCat === 'allUpdates' || !s.preferences) {
-      return true;
-    }
-    return Boolean(s.preferences[cleanCat]);
-  });
+  const unsubMap = unsubMapOverride || readUnsubscribedEmails();
+  const seen = new Set<string>();
+  let totalCandidatesCount = 0;
+  let unsubscribedExcludedCount = 0;
+  const activeSubs: any[] = [];
 
-  // 2. Deterministic stable ordering: sort by subscription timestamp ascending, tie-breaker by email/id
+  for (const s of allSubs || []) {
+    if (!s) continue;
+    const cleanEmail = normalizeNewsletterEmail(s.email);
+    if (!cleanEmail) continue;
+    if (String(s.status || '').trim().toLowerCase() === 'deleted') continue;
+
+    if (cleanCat !== 'all' && cleanCat !== 'All' && cleanCat !== 'allUpdates' && s.preferences && !s.preferences[cleanCat]) {
+      continue;
+    }
+
+    if (seen.has(cleanEmail)) continue;
+    seen.add(cleanEmail);
+    totalCandidatesCount++;
+
+    const elig = evaluateNewsletterRecipientEligibility(cleanEmail, {
+      suppressionRecord: unsubMap[cleanEmail],
+      subscriberRecord: s,
+    });
+    if (!elig.eligible) {
+      unsubscribedExcludedCount++;
+      continue;
+    }
+
+    activeSubs.push(s);
+  }
+
   activeSubs.sort((a, b) => {
     const tA = getSubscriberTimestampMs(a.subscribedAt || a.createdAt || a.resubscribedAt);
     const tB = getSubscriberTimestampMs(b.subscribedAt || b.createdAt || b.resubscribedAt);
@@ -7133,11 +7505,22 @@ function getDeterministicSubscribers(allSubs: any[], category: string = 'allUpda
     return (a.email || a.id || '').localeCompare(b.email || b.id || '');
   });
 
-  // 3. Assign deterministic 1-based serial number
-  return activeSubs.map((sub, index) => ({
+  const subscribers = activeSubs.map((sub, index) => ({
     ...sub,
     serialNumber: index + 1
   }));
+
+  return {
+    subscribers,
+    totalCandidatesCount,
+    eligibleCount: subscribers.length,
+    unsubscribedExcludedCount,
+  };
+}
+
+// Deterministic 1-based sequential subscriber list provider
+function getDeterministicSubscribers(allSubs: any[], category: string = 'allUpdates'): any[] {
+  return getDeterministicSubscribersWithStats(allSubs, category).subscribers;
 }
 
 // Defensive Batch Record Normalizer (prevents any crashes on legacy/malformed data)
@@ -7236,6 +7619,10 @@ function normalizeBatchRecord(raw: any, defaultIndex: number = 1): any {
   else if (successfulCount > 0 && failedCount === 0) status = 'completed';
 
   const deliveredCount = Number(raw.deliveredCount ?? recipients.filter(r => r.status === 'delivered').length ?? 0);
+  const skippedOnlyCount = recipients.filter(r => r.status === 'skipped').length;
+  const preExcludedCount = Math.max(0, Number(raw.preExcludedCount || 0));
+  const unsubscribedExcludedCount = Math.max(preExcludedCount + skippedOnlyCount, Number(raw.unsubscribedExcludedCount || 0));
+  const eligibleCount = Math.max(0, Number(raw.eligibleCount ?? (recipients.length - skippedOnlyCount)));
 
   return {
     id,
@@ -7258,6 +7645,10 @@ function normalizeBatchRecord(raw: any, defaultIndex: number = 1): any {
     deliveredCount,
     failedCount,
     skippedCount,
+    eligibleCount,
+    unsubscribedExcludedCount,
+    preExcludedCount,
+    totalCandidatesCount: Number(raw.totalCandidatesCount || (recipients.length + preExcludedCount)),
     pendingCount: pendingCount + retryingCount,
     recipients,
     failedRecipients,
@@ -7480,7 +7871,8 @@ app.get('/api/newsletter/batches/state', async (req, res) => {
     const campaignId = getCampaignKeyFromReq(req.query);
 
     const allSubs = await getAllSubscribersReconciled();
-    const deterministicSubs = getDeterministicSubscribers(allSubs, category);
+    const stats = getDeterministicSubscribersWithStats(allSubs, category);
+    const deterministicSubs = stats.subscribers;
     const totalSubscribers = deterministicSubs.length;
 
     const highestCompletedPosition = getAuthoritativeCampaignCursor(campaignId, category, totalSubscribers);
@@ -7492,13 +7884,16 @@ app.get('/api/newsletter/batches/state', async (req, res) => {
     const plans = await getAllBatchCampaignsReconciled();
     const activeCampaignPlan = plans.find((p: any) => p.status === 'sending' || p.status === 'scheduled' || p.status === 'paused') || plans[0] || null;
 
-    console.log(`[BATCH STATE] Campaign: ${campaignId} | Category: ${category} | Total: ${totalSubscribers} | Cursor: ${highestCompletedPosition} | Next: ${nextStartingSerial} | Remaining: ${remainingSubscribers}`);
+    console.log(`[BATCH STATE] Campaign: ${campaignId} | Category: ${category} | TotalEligible: ${totalSubscribers} | Excluded: ${stats.unsubscribedExcludedCount} | Cursor: ${highestCompletedPosition} | Next: ${nextStartingSerial} | Remaining: ${remainingSubscribers}`);
 
     return res.json({
       success: true,
       campaignId,
       category,
       totalSubscribers,
+      totalCandidatesCount: stats.totalCandidatesCount,
+      eligibleCount: stats.eligibleCount,
+      unsubscribedExcludedCount: stats.unsubscribedExcludedCount,
       lastSuccessfullyProcessedSerial: highestCompletedPosition,
       highestCompletedPosition,
       nextStartingSerial,
@@ -7524,7 +7919,8 @@ app.post('/api/newsletter/batches/prepare', async (req, res) => {
     const rawInput = rangeInput !== undefined && rangeInput !== null ? String(rangeInput) : String(quantity || '');
 
     const allSubs = await getAllSubscribersReconciled();
-    const deterministicSubs = getDeterministicSubscribers(allSubs, category);
+    const stats = getDeterministicSubscribersWithStats(allSubs, category);
+    const deterministicSubs = stats.subscribers;
     const totalSubscribers = deterministicSubs.length;
 
     const highestCompletedPosition = getAuthoritativeCampaignCursor(campaignId, category, totalSubscribers);
@@ -7546,6 +7942,9 @@ app.post('/api/newsletter/batches/prepare', async (req, res) => {
         campaignId,
         category,
         totalSubscribers,
+        totalCandidatesCount: stats.totalCandidatesCount,
+        eligibleCount: stats.eligibleCount,
+        unsubscribedExcludedCount: stats.unsubscribedExcludedCount,
         isCompleted: true,
         remainingSubscribers: 0,
         displayText: `All ${totalSubscribers} subscribers have already been sent to for this heading.`,
@@ -7577,6 +7976,9 @@ app.post('/api/newsletter/batches/prepare', async (req, res) => {
       requestedQuantity: parsed.requestedCount,
       cappedQuantity: recipients.length,
       actualRecipientCount: recipients.length,
+      totalCandidatesCount: stats.totalCandidatesCount,
+      eligibleCount: recipients.length,
+      unsubscribedExcludedCount: stats.unsubscribedExcludedCount,
       remainingSubscribers: Math.max(0, totalSubscribers - highestCompletedPosition),
       remainingAfterThisBatch: Math.max(0, totalSubscribers - endSerial),
       displayText: parsed.displayText,
@@ -7742,6 +8144,7 @@ async function reconcileMultiBatchPlanExpressInner(plan: any, appBaseUrl: string
   let totalDelivered = 0;
   let totalFailed = 0;
   let totalPending = 0;
+  let totalRuntimeSkipped = 0;
   let allBatchesFinished = true;
   let lastCompletedMs = 0;
 
@@ -7754,6 +8157,8 @@ async function reconcileMultiBatchPlanExpressInner(plan: any, appBaseUrl: string
         slice.deliveredCount = bCounts.deliveredCount;
         slice.failedCount = bCounts.failedCount;
         slice.pendingCount = bCounts.pendingCount;
+        slice.unsubscribedExcludedCount = bCounts.unsubscribedExcludedCount;
+        totalRuntimeSkipped += Number(bCounts.unsubscribedExcludedCount || 0);
         slice.status = bDoc.status === 'partially_completed' ? 'partially_failed' : bDoc.status;
         slice.completedAt = bDoc.completedAt || slice.completedAt || null;
         if (slice.status === 'sending' || slice.status === 'retrying') anySending = true;
@@ -7781,6 +8186,8 @@ async function reconcileMultiBatchPlanExpressInner(plan: any, appBaseUrl: string
   plan.deliveredCount = totalDelivered;
   plan.failedCount = totalFailed;
   plan.pendingCount = totalPending;
+  plan.unsubscribedExcludedCount = Math.max(0, Number(plan.preExcludedCount || 0)) + totalRuntimeSkipped;
+  plan.eligibleCount = Math.max(0, Number(plan.targetSubscribers || plan.totalSubscribers || 0) - totalRuntimeSkipped);
 
   if (plan.status === 'paused' || plan.status === 'cancelled') {
     plan.updatedAt = nowIso;
@@ -7913,17 +8320,50 @@ async function startMultiBatchCampaignPlanExpress(input: {
   timezone?: string;
   recurrence?: string;
   explicitSubscribers?: any[];
+  preExcludedCount?: number;
+  totalCandidatesCount?: number;
   appBaseUrl?: string;
 }): Promise<{ started: boolean; plan?: any; firstBatchId?: string; error?: string }> {
   const category = String(input.category || 'allUpdates').trim();
-  let deterministicSubs = Array.isArray(input.explicitSubscribers) ? input.explicitSubscribers : null;
-  if (!deterministicSubs) {
+  const unsubscribedMap = readUnsubscribedEmails();
+  let preExcludedCount = Math.max(0, Number(input.preExcludedCount || 0));
+  let totalCandidatesCount = Math.max(0, Number(input.totalCandidatesCount || 0));
+  let deterministicSubs: any[];
+
+  if (Array.isArray(input.explicitSubscribers)) {
+    const filtered: any[] = [];
+    const seen = new Set<string>();
+    for (const rawSub of input.explicitSubscribers) {
+      if (!rawSub) continue;
+      const cleanEmail = normalizeNewsletterEmail(rawSub.email);
+      if (!cleanEmail || seen.has(cleanEmail)) continue;
+      seen.add(cleanEmail);
+      const elig = evaluateNewsletterRecipientEligibility(cleanEmail, {
+        suppressionRecord: unsubscribedMap[cleanEmail],
+        subscriberRecord: rawSub,
+      });
+      if (!elig.eligible) {
+        preExcludedCount++;
+        continue;
+      }
+      filtered.push(rawSub);
+    }
+    deterministicSubs = filtered.map((s, idx) => ({ ...s, serialNumber: s.serialNumber || idx + 1 }));
+    if (totalCandidatesCount === 0) totalCandidatesCount = deterministicSubs.length + preExcludedCount;
+  } else {
     const allSubs = await getAllSubscribersReconciled();
-    deterministicSubs = getDeterministicSubscribers(allSubs, category);
+    const stats = getDeterministicSubscribersWithStats(allSubs, category, unsubscribedMap);
+    deterministicSubs = stats.subscribers;
+    preExcludedCount = stats.unsubscribedExcludedCount;
+    totalCandidatesCount = stats.totalCandidatesCount;
   }
+
   const totalEligible = deterministicSubs.length;
   if (totalEligible === 0) {
-    return { started: false, error: 'No eligible active subscribers found.' };
+    return {
+      started: false,
+      error: preExcludedCount > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : 'No eligible active subscribers found.'
+    };
   }
 
   const dist = computeBatchDistributionPlan(totalEligible, input.batchSize, input.startSerial, input.endSerial);
@@ -7955,6 +8395,10 @@ async function startMultiBatchCampaignPlanExpress(input: {
     imageDeliveryMethod: input.imageDeliveryMethod || 'embed',
     imagePosition: input.imagePosition || 'top',
     totalSubscribers: totalEligible,
+    totalCandidatesCount: Math.max(totalCandidatesCount, dist.targetRecipientCount + preExcludedCount),
+    eligibleCount: dist.targetRecipientCount,
+    preExcludedCount,
+    unsubscribedExcludedCount: preExcludedCount,
     targetSubscribers: dist.targetRecipientCount,
     startSerial: dist.startSerial,
     endSerial: dist.endSerial,
@@ -7983,6 +8427,7 @@ async function startMultiBatchCampaignPlanExpress(input: {
       deliveredCount: 0,
       failedCount: 0,
       pendingCount: b.recipientCount,
+      unsubscribedExcludedCount: 0,
       status: 'pending',
       scheduledForUtc: idx === 0 ? nowIso : null,
     }))
@@ -8000,10 +8445,11 @@ async function startMultiBatchCampaignPlanExpress(input: {
 async function retryFailedPlanExpress(
   plan: any,
   appBaseUrl: string
-): Promise<{ plan: any; retriedCount: number }> {
+): Promise<{ plan: any; retriedCount: number; excludedUnsubscribedCount?: number }> {
   const nowIso = new Date().toISOString();
   let retriedCount = 0;
-  if (!plan || !Array.isArray(plan.batches)) return { plan, retriedCount: 0 };
+  let excludedUnsubscribedCount = 0;
+  if (!plan || !Array.isArray(plan.batches)) return { plan, retriedCount: 0, excludedUnsubscribedCount: 0 };
 
   const batches = readBatchesFromBackupFile();
   for (const slice of plan.batches) {
@@ -8012,31 +8458,49 @@ async function retryFailedPlanExpress(
     if (!bDoc || !Array.isArray(bDoc.recipients)) continue;
 
     let sliceRetried = 0;
+    let sliceModified = false;
     for (const r of bDoc.recipients) {
       if (r.status === 'failed' || r.status === 'bounced' || r.status === 'complained') {
+        const elig = await isEligibleNewsletterRecipient(r.email);
+        if (!elig.eligible) {
+          r.status = 'skipped';
+          r.error = 'Excluded: Unsubscribed from newsletter';
+          r.updatedAt = nowIso;
+          excludedUnsubscribedCount++;
+          sliceModified = true;
+          continue;
+        }
         r.status = 'retrying';
         delete r.error;
         sliceRetried++;
+        sliceModified = true;
         retriedCount++;
       }
     }
-    if (sliceRetried === 0) continue;
+    if (!sliceModified) continue;
 
     recomputeBatchCounters(bDoc);
-    bDoc.status = 'retrying';
-    bDoc.completedAt = undefined;
+    if (sliceRetried > 0) {
+      bDoc.status = 'retrying';
+      bDoc.completedAt = undefined;
+    }
     bDoc.updatedAt = nowIso;
     writeBatchesToBackupFile(batches);
     saveCloudflareD1Doc('newsletterBatches', slice.batchId, bDoc).catch(() => {});
 
-    slice.status = 'retrying';
+    if (sliceRetried > 0) {
+      slice.status = 'retrying';
+      slice.completedAt = null;
+    }
     slice.failedCount = bDoc.failedCount;
     slice.pendingCount = bDoc.pendingCount;
-    slice.completedAt = null;
+    slice.unsubscribedExcludedCount = bDoc.unsubscribedExcludedCount;
 
-    runDurableBatchRunner(slice.batchId, { onlyFailed: true, appBaseUrl }).catch(err => {
-      console.error(`[Express Plan retry-failed error ${slice.batchId}]:`, err);
-    });
+    if (sliceRetried > 0) {
+      runDurableBatchRunner(slice.batchId, { onlyFailed: true, appBaseUrl }).catch(err => {
+        console.error(`[Express Plan retry-failed error ${slice.batchId}]:`, err);
+      });
+    }
   }
 
   if (retriedCount > 0) {
@@ -8044,9 +8508,11 @@ async function retryFailedPlanExpress(
     plan.completedAt = null;
     plan.updatedAt = nowIso;
     await saveBatchCampaignDurable(plan);
+  } else if (excludedUnsubscribedCount > 0) {
+    await reconcileMultiBatchPlanExpressInner(plan, appBaseUrl);
   }
 
-  return { plan, retriedCount };
+  return { plan, retriedCount, excludedUnsubscribedCount };
 }
 
 // Durable Asynchronous Batch Runner Engine
@@ -8215,6 +8681,34 @@ async function runDurableBatchRunner(
           rec.sentAt = rec.sentAt || new Date().toISOString();
           continue;
         }
+      }
+
+      // 3. Live Global Unsubscribe & Suppression guard immediately before Resend API dispatch
+      const liveBatchElig = await isEligibleNewsletterRecipient(email);
+      if (!liveBatchElig.eligible) {
+        rec.status = 'skipped';
+        rec.error = 'Excluded: Unsubscribed from newsletter';
+        rec.updatedAt = new Date().toISOString();
+        const batchStats = recomputeBatchCounters(batch);
+        batch.successfulCount = batchStats.successfulCount;
+        batch.deliveredCount = batchStats.deliveredCount;
+        batch.failedCount = batchStats.failedCount;
+        batch.skippedCount = batchStats.skippedCount;
+        batch.eligibleCount = batchStats.eligibleCount;
+        batch.unsubscribedExcludedCount = batchStats.unsubscribedExcludedCount;
+        batch.pendingCount = batchStats.pendingCount;
+        progress.sentCount = batchStats.successfulCount;
+        progress.deliveredCount = batchStats.deliveredCount;
+        progress.failedCount = batchStats.failedCount;
+        progress.pendingCount = batchStats.pendingCount;
+        progress.remaining = batchStats.pendingCount;
+        activeServerBatchJobs.set(batchId, { ...progress });
+        writeBatchesToBackupFile(batches);
+        saveCloudflareD1Doc('newsletterBatches', batchId, batch).catch(() => {});
+        if (batchStats.highestContiguousSerial > 0) {
+          setAuthoritativeCampaignCursor(campaignId, category, batchStats.highestContiguousSerial);
+        }
+        continue;
       }
 
       progress.currentEmail = email;
@@ -8396,7 +8890,8 @@ app.post('/api/newsletter/batches/start', async (req, res) => {
     }
 
     const allSubs = await getAllSubscribersReconciled();
-    const deterministicSubs = getDeterministicSubscribers(allSubs, category);
+    const stats = getDeterministicSubscribersWithStats(allSubs, category);
+    const deterministicSubs = stats.subscribers;
     const totalSubscribers = deterministicSubs.length;
 
     const currentCursor = getAuthoritativeCampaignCursor(campaignId, category, totalSubscribers);
@@ -8420,7 +8915,15 @@ app.post('/api/newsletter/batches/start', async (req, res) => {
     const slice = deterministicSubs.slice(requestedStart - 1, actualEnd);
 
     if (slice.length === 0) {
-      return res.status(400).json({ success: false, error: `No subscribers found in range #${requestedStart}–#${actualEnd}.` });
+      return res.status(400).json({
+        success: false,
+        totalCandidatesCount: stats.totalCandidatesCount,
+        eligibleCount: 0,
+        unsubscribedExcludedCount: stats.unsubscribedExcludedCount,
+        error: stats.unsubscribedExcludedCount > 0 && totalSubscribers === 0
+          ? BLOCKED_UNSUBSCRIBED_WARNING
+          : `No subscribers found in range #${requestedStart}–#${actualEnd}.`
+      });
     }
 
     const batches = readBatchesFromBackupFile();
@@ -8445,6 +8948,10 @@ app.post('/api/newsletter/batches/start', async (req, res) => {
       endSerial: actualEnd,
       requestedCount: requestedQuantity || slice.length,
       actualRecipientCount: slice.length,
+      totalCandidatesCount: stats.totalCandidatesCount,
+      eligibleCount: slice.length,
+      preExcludedCount: stats.unsubscribedExcludedCount,
+      unsubscribedExcludedCount: stats.unsubscribedExcludedCount,
       status: 'sending',
       createdAt: new Date().toISOString(),
       startedAt: new Date().toISOString(),
@@ -8485,6 +8992,9 @@ app.post('/api/newsletter/batches/start', async (req, res) => {
       startSerial: requestedStart,
       endSerial: requestedEnd,
       recipientCount: slice.length,
+      totalCandidatesCount: stats.totalCandidatesCount,
+      eligibleCount: slice.length,
+      unsubscribedExcludedCount: stats.unsubscribedExcludedCount,
       message: `Batch #${batchNumber} (Serials #${requestedStart}–#${requestedEnd}) initiated successfully.`
     });
   } catch (err: any) {
@@ -8825,17 +9335,43 @@ app.post('/api/newsletter/batches/:batchId/retry', async (req, res) => {
     }
 
     const batch = batches[batchIndex];
+    let queuedRetryCount = 0;
+    let excludedUnsubscribedCount = 0;
+    const nowIso = new Date().toISOString();
     if (Array.isArray(batch.recipients)) {
-      batch.recipients.forEach((r: any) => {
-        if (r.status === 'failed' || r.status === 'retrying') {
+      for (const r of batch.recipients) {
+        if (r.status === 'failed' || r.status === 'retrying' || r.status === 'bounced') {
+          const elig = await isEligibleNewsletterRecipient(r.email);
+          if (!elig.eligible) {
+            r.status = 'skipped';
+            r.error = 'Excluded: Unsubscribed from newsletter';
+            r.updatedAt = nowIso;
+            excludedUnsubscribedCount++;
+            continue;
+          }
           r.status = 'pending';
+          r.updatedAt = nowIso;
           delete r.error;
+          queuedRetryCount++;
         }
+      }
+    }
+
+    recomputeBatchCounters(batch);
+    if (queuedRetryCount === 0) {
+      batch.status = batch.failedCount > 0 ? 'partially_completed' : 'completed';
+      batch.completedAt = batch.completedAt || nowIso;
+      writeBatchesToBackupFile(batches);
+      saveCloudflareD1Doc('newsletterBatches', batchId, batch).catch(() => {});
+      return res.json({
+        success: true,
+        batchId,
+        retriedCount: 0,
+        excludedUnsubscribedCount,
+        message: `No eligible failed recipients to retry for batch #${batchId} (excluded ${excludedUnsubscribedCount} unsubscribed address(es)).`
       });
     }
 
-    batch.failedRecipients = [];
-    batch.failedCount = 0;
     batch.status = 'sending';
     writeBatchesToBackupFile(batches);
     saveCloudflareD1Doc('newsletterBatches', batchId, batch).catch(() => {});
@@ -8848,7 +9384,9 @@ app.post('/api/newsletter/batches/:batchId/retry', async (req, res) => {
     return res.json({
       success: true,
       batchId,
-      message: `Retrying failed recipients for batch #${batchId}.`
+      retriedCount: queuedRetryCount,
+      excludedUnsubscribedCount,
+      message: `Retrying ${queuedRetryCount} failed recipients for batch #${batchId}.${excludedUnsubscribedCount > 0 ? ` Excluded ${excludedUnsubscribedCount} unsubscribed address(es).` : ''}`
     });
   } catch (err: any) {
     console.error("[Batch Retry Error]:", err);
