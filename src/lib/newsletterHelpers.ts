@@ -87,21 +87,25 @@ export function evaluateNewsletterRecipientEligibility(
     };
   }
 
+  const sub = unwrapSubscriberRecord(context?.subscriberRecord);
   const suppRecord = context?.suppressionRecord;
   if (suppRecord) {
-    const reasonCode = String(suppRecord.reason || 'unsubscribed')
-      .trim()
-      .toLowerCase();
-    return {
-      eligible: false,
-      email: cleanEmail,
-      status: reasonCode || 'unsubscribed',
-      reason: BLOCKED_UNSUBSCRIBED_WARNING,
-      source: 'suppression_registry',
-    };
+    const suppTime = Date.parse(String(suppRecord.updated_at || suppRecord.created_at || 0));
+    const resubTime = sub?.resubscribedAt ? Date.parse(String(sub.resubscribedAt)) : NaN;
+    const isNewerResub = !isNaN(resubTime) && (isNaN(suppTime) || resubTime > suppTime);
+    if (!isNewerResub || sub?.subscribed === false || NEWSLETTER_INELIGIBLE_STATUSES.has(String(sub?.status || '').toLowerCase())) {
+      const reasonCode = String(suppRecord.reason || 'unsubscribed')
+        .trim()
+        .toLowerCase();
+      return {
+        eligible: false,
+        email: cleanEmail,
+        status: reasonCode || 'unsubscribed',
+        reason: BLOCKED_UNSUBSCRIBED_WARNING,
+        source: 'suppression_registry',
+      };
+    }
   }
-
-  const sub = unwrapSubscriberRecord(context?.subscriberRecord);
   if (sub) {
     const subStatus = String(sub.status || '').trim().toLowerCase();
     if (sub.subscribed === false || NEWSLETTER_INELIGIBLE_STATUSES.has(subStatus)) {

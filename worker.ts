@@ -120,6 +120,8 @@ export interface Env {
   RESEND_API_KEY?: string;
   RESEND_WEBHOOK_SECRET?: string;
   RESEND_FROM_EMAIL?: string;
+  NEWSLETTER_FROM_NAME?: string;
+  NEWSLETTER_FROM_EMAIL?: string;
   FROM_EMAIL?: string;
   FROM_NAME?: string;
   REPLY_TO?: string;
@@ -6422,6 +6424,72 @@ export default {
                 message: `Retrying ${failedRecs.length} failed recipients without resending delivered emails.`
               }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
             }
+          }
+          if (Array.isArray(campaign.failedEmails) && campaign.failedEmails.length > 0) {
+            const suppressionMap = await getD1SuppressionMap(env.DB);
+            const reconciledSubs = reconcileSubscribers(await getAllD1SubscribersUnified(env.DB), suppressionMap);
+            const subsByEmail = new Map<string, any>();
+            for (const s of reconciledSubs) {
+              const em = normalizeNewsletterEmail(s?.email);
+              if (em) subsByEmail.set(em, s);
+            }
+            const eligibleToRetry: string[] = [];
+            let excludedCount = 0;
+            for (const rawEmail of campaign.failedEmails) {
+              const clean = normalizeNewsletterEmail(rawEmail);
+              const elig = await isEligibleNewsletterRecipientWorker(env.DB, clean, {
+                suppressionMap,
+                subsByEmail,
+                liveCheck: true,
+              });
+              if (elig.eligible) {
+                eligibleToRetry.push(clean);
+              } else {
+                excludedCount++;
+              }
+            }
+            if (eligibleToRetry.length === 0) {
+              campaign.status = 'completed_with_errors';
+              campaign.updatedAt = new Date().toISOString();
+              await saveD1Doc(env.DB, 'scheduledNewsletters', id, campaign);
+              return new Response(JSON.stringify({
+                success: true,
+                campaign,
+                retriedCount: 0,
+                excludedUnsubscribedCount: excludedCount,
+                message: 'All previously failed recipients are now unsubscribed or suppressed and were excluded.'
+              }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+            }
+            let newlySent = 0;
+            for (const to of eligibleToRetry) {
+              try {
+                const res = await fetch('https://api.resend.com/emails', {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${env.RESEND_API_KEY}`,
+                    'Content-Type': 'application/json'
+                  },
+                  body: JSON.stringify({
+                    from: `${campaign.senderName || env.NEWSLETTER_FROM_NAME || 'TonyGists'} <${campaign.fromEmail || env.NEWSLETTER_FROM_EMAIL || 'newsletter@tonygists.name.ng'}>`,
+                    to,
+                    subject: campaign.subject,
+                    html: campaign.body
+                  })
+                });
+                if (res.ok) newlySent++;
+              } catch {}
+            }
+            campaign.status = newlySent > 0 ? 'sent' : 'failed';
+            campaign.updatedAt = new Date().toISOString();
+            await saveD1Doc(env.DB, 'scheduledNewsletters', id, campaign);
+            return new Response(JSON.stringify({
+              success: true,
+              campaign,
+              retriedCount: eligibleToRetry.length,
+              sentCount: newlySent,
+              excludedUnsubscribedCount: excludedCount,
+              message: `Retrying ${eligibleToRetry.length} failed recipients without resending delivered emails.${excludedCount > 0 ? ` Excluded ${excludedCount} unsubscribed address(es).` : ''}`
+            }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
           }
           return new Response(JSON.stringify({ success: false, error: 'No prior broadcast failures found for this campaign.' }), {
             status: 400,

@@ -7152,6 +7152,60 @@ app.post('/api/newsletter/scheduled/:id/retry-failed', async (req, res) => {
       }
     }
 
+    if (Array.isArray(campaign.failedEmails) && campaign.failedEmails.length > 0) {
+      let queuedForRetry = 0;
+      let excludedUnsubscribedCount = 0;
+      const eligibleToRetry: string[] = [];
+      for (const rawEmail of campaign.failedEmails) {
+        const clean = normalizeNewsletterEmail(rawEmail);
+        const elig = await isEligibleNewsletterRecipient(clean);
+        if (!elig.eligible) {
+          excludedUnsubscribedCount++;
+          continue;
+        }
+        eligibleToRetry.push(clean);
+        queuedForRetry++;
+      }
+      if (queuedForRetry === 0) {
+        campaign.status = 'completed_with_errors';
+        campaign.updatedAt = new Date().toISOString();
+        await saveScheduledNewsletterDurable(campaign);
+        return res.json({
+          success: true,
+          campaign,
+          retriedCount: 0,
+          excludedUnsubscribedCount,
+          message: 'All previously failed recipients are now unsubscribed or suppressed and were excluded.'
+        });
+      }
+      let newlySent = 0;
+      const fromAddr = campaign.fromEmail || process.env.NEWSLETTER_FROM_EMAIL || 'newsletter@tonygists.name.ng';
+      const senderName = campaign.senderName || process.env.NEWSLETTER_FROM_NAME || 'TonyGists';
+      const fromFormatted = `${senderName} <${fromAddr}>`;
+      for (const to of eligibleToRetry) {
+        try {
+          const sendRes = await sendEmailViaProvider({
+            to,
+            subject: campaign.subject,
+            html: campaign.body,
+            from: fromFormatted
+          });
+          if (sendRes.success) newlySent++;
+        } catch {}
+      }
+      campaign.status = newlySent > 0 ? 'sent' : 'failed';
+      campaign.updatedAt = new Date().toISOString();
+      await saveScheduledNewsletterDurable(campaign);
+      return res.json({
+        success: true,
+        campaign,
+        retriedCount: queuedForRetry,
+        sentCount: newlySent,
+        excludedUnsubscribedCount,
+        message: `Retrying ${queuedForRetry} failed recipients without resending delivered addresses.${excludedUnsubscribedCount > 0 ? ` Excluded ${excludedUnsubscribedCount} unsubscribed address(es).` : ''}`
+      });
+    }
+
     return res.status(400).json({ success: false, error: 'No prior broadcast or batch run found for this campaign.' });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to retry failed recipients.' });

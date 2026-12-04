@@ -123,9 +123,9 @@ function createRichMockD1() {
     subscribers.set(id, {
       id,
       email: cleanEmail,
-      name: String(record.name || ''),
+      name: String((record as any).name || ''),
       data: serialized,
-      status: String(record.status || (record.subscribed === false ? 'unsubscribed' : 'active')),
+      status: String((record as any).status || ((record as any).subscribed === false ? 'unsubscribed' : 'active')),
       subscribed_at: String(record.subscribedAt),
       updated_at: nowIso,
     });
@@ -350,9 +350,14 @@ async function flushWaitUntil(promises: Promise<any>[]) {
   }
 }
 
-function makeEnv(db: any, extra: Record<string, any> = {}) {
+function makeEnv(db: any, extra: Record<string, any> = {}): any {
   return {
     DB: db,
+    R2_BUCKET: {
+      get: async () => null,
+      put: async () => null,
+      delete: async () => null,
+    },
     RESEND_API_KEY: 're_test_mock_key',
     NEWSLETTER_FROM_EMAIL: 'Digest@tonygists.name.ng',
     NEWSLETTER_FROM_NAME: 'Tonygists Digest',

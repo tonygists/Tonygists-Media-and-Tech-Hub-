@@ -16,7 +16,19 @@ import {
   AdminAuthorizationResult
 } from '../../src/lib/firebaseTokenVerifier';
 import { handleWorkerBlogAutomationRoutes } from '../../src/lib/workerBlogAutomation';
-import { parseSpecificEmailList, recomputeBroadcastCounters, recomputeBatchCounters, computeMultiBatchDashboardMetrics, mapResendWebhookEvent } from '../../src/lib/newsletterHelpers';
+import {
+  parseSpecificEmailList,
+  recomputeBroadcastCounters,
+  recomputeBatchCounters,
+  computeMultiBatchDashboardMetrics,
+  mapResendWebhookEvent,
+  BLOCKED_UNSUBSCRIBED_WARNING,
+  NEWSLETTER_INELIGIBLE_STATUSES,
+  normalizeNewsletterEmail,
+  evaluateNewsletterRecipientEligibility,
+  buildCombinedSuppressionSet,
+  type RecipientEligibilityResult
+} from '../../src/lib/newsletterHelpers';
 import {
   DEFAULT_NEWSLETTER_TIMEZONE,
   NewsletterRecurrence,
@@ -90,6 +102,8 @@ interface Env {
   RESEND_API_KEY?: string;
   RESEND_WEBHOOK_SECRET?: string;
   RESEND_FROM_EMAIL?: string;
+  NEWSLETTER_FROM_NAME?: string;
+  NEWSLETTER_FROM_EMAIL?: string;
   FROM_EMAIL?: string;
   FROM_NAME?: string;
   REPLY_TO?: string;
@@ -653,32 +667,53 @@ function deriveCampaignKeyPages(heading?: string, subject?: string): string {
   return `TG_NL_${clean || 'DEFAULT'}`;
 }
 
-async function getEligibleSubscribersPages(db: any, category: string = 'allUpdates'): Promise<{
+async function getEligibleSubscribersPages(
+  db: any,
+  category: string = 'allUpdates'
+): Promise<{
   eligible: any[];
   suppressionMap: Map<string, any>;
   allReconciled: any[];
+  totalCandidatesCount: number;
+  unsubscribedExcludedCount: number;
+  blockedUnsubscribedEmails: string[];
 }> {
   const d1Subs = await getAllD1SubscribersUnified(db);
   const suppressionMap = await getD1SuppressionMap(db);
   const allReconciled = reconcileSubscribers(d1Subs, suppressionMap);
 
   const seenEmails = new Set<string>();
+  const excludedEmails = new Set<string>();
+  const blockedUnsubscribedEmails: string[] = [];
   const eligible: any[] = [];
+  let totalCandidatesCount = 0;
 
   for (const s of allReconciled) {
     if (!s) continue;
-    const isUnsub = s.subscribed === false || s.status === 'unsubscribed' || s.status === 'deleted';
-    if (isUnsub) continue;
-    const cleanEmail = String(s.email || '').trim().toLowerCase();
+    const cleanEmail = normalizeNewsletterEmail(s.email);
     if (!isValidEmailStrict(cleanEmail)) continue;
-    if (suppressionMap.has(cleanEmail)) continue;
-    if (seenEmails.has(cleanEmail)) continue;
+    if (String(s.status || '').trim().toLowerCase() === 'deleted') continue;
 
     if (category && category !== 'allUpdates' && category !== 'all' && category !== 'All') {
       if (s.preferences && s.preferences[category] === false) continue;
     }
 
+    if (seenEmails.has(cleanEmail)) continue;
     seenEmails.add(cleanEmail);
+    totalCandidatesCount++;
+
+    const elig = evaluateNewsletterRecipientEligibility(cleanEmail, {
+      suppressionRecord: suppressionMap.get(cleanEmail),
+      subscriberRecord: s,
+    });
+    if (!elig.eligible) {
+      if (!excludedEmails.has(cleanEmail)) {
+        excludedEmails.add(cleanEmail);
+        blockedUnsubscribedEmails.push(cleanEmail);
+      }
+      continue;
+    }
+
     eligible.push({ ...s, email: cleanEmail });
   }
 
@@ -689,7 +724,59 @@ async function getEligibleSubscribersPages(db: any, category: string = 'allUpdat
     return (a.email || '').localeCompare(b.email || '');
   });
 
-  return { eligible, suppressionMap, allReconciled };
+  return {
+    eligible,
+    suppressionMap,
+    allReconciled,
+    totalCandidatesCount,
+    unsubscribedExcludedCount: blockedUnsubscribedEmails.length,
+    blockedUnsubscribedEmails
+  };
+}
+
+async function isEligibleNewsletterRecipientPages(
+  db: any,
+  email: unknown,
+  preloaded?: {
+    suppressionMap?: Map<string, any>;
+    subsByEmail?: Map<string, any>;
+    liveCheck?: boolean;
+  }
+): Promise<RecipientEligibilityResult> {
+  const cleanEmail = normalizeNewsletterEmail(email);
+  if (!isValidEmailStrict(cleanEmail)) {
+    return { eligible: false, email: cleanEmail, status: 'invalid', reason: 'Invalid email address.' };
+  }
+
+  const suppMap = (!preloaded?.suppressionMap || preloaded.liveCheck)
+    ? await getD1SuppressionMap(db)
+    : preloaded.suppressionMap;
+  const suppRecord = suppMap.get(cleanEmail) || null;
+
+  const canonicalId = cleanEmail.replace(/[^a-z0-9]+/g, '_');
+  let subRecord: any = preloaded?.subsByEmail?.get(cleanEmail) || null;
+  if (db && db.prepare && (!subRecord || preloaded?.liveCheck)) {
+    const docSub = await getD1Doc(db, 'subscribers', canonicalId);
+    if (docSub) {
+      if (!subRecord) {
+        subRecord = docSub;
+      } else {
+        const docTs = new Date(docSub.updatedAt || docSub.unsubscribedAt || docSub.resubscribedAt || docSub.subscribedAt || 0).getTime();
+        const cachedTs = new Date(subRecord.updatedAt || subRecord.unsubscribedAt || subRecord.resubscribedAt || subRecord.subscribedAt || 0).getTime();
+        if (docTs >= cachedTs) {
+          subRecord = { ...subRecord, ...docSub };
+        }
+      }
+    } else if (!preloaded?.subsByEmail) {
+      const unified = reconcileSubscribers(await getAllD1SubscribersUnified(db), suppMap);
+      subRecord = unified.find((u: any) => normalizeNewsletterEmail(u?.email) === cleanEmail) || null;
+    }
+  }
+
+  return evaluateNewsletterRecipientEligibility(cleanEmail, {
+    suppressionRecord: suppRecord,
+    subscriberRecord: subRecord,
+  });
 }
 
 // Helper: Paginated D1 collection retrieval to prevent 1,000-row truncate
@@ -799,27 +886,45 @@ function reconcileSubscribers(d1Subs: any[], suppressionMap?: Map<string, any>):
     const suppRecord = suppressionMap ? suppressionMap.get(cleanEmail) : null;
 
     let status = String(base.status || (base.subscribed === false ? 'unsubscribed' : 'active')).toLowerCase();
-    let subscribed = base.subscribed !== undefined
-      ? Boolean(base.subscribed)
-      : (status !== 'unsubscribed' && status !== 'deleted');
+    const unsubTimestampMs = base.unsubscribedAt ? new Date(base.unsubscribedAt).getTime() : 0;
+    const resubTimestampMs = base.resubscribedAt ? new Date(base.resubscribedAt).getTime() : 0;
+    const hasActiveUnsubTimestamp = Number.isFinite(unsubTimestampMs) && unsubTimestampMs > 0 && (!Number.isFinite(resubTimestampMs) || unsubTimestampMs >= resubTimestampMs);
+    let subscribed = base.subscribed !== false && !NEWSLETTER_INELIGIBLE_STATUSES.has(status) && !hasActiveUnsubTimestamp;
+    let unsubscribedAt = base.unsubscribedAt || null;
+
+    if (!subscribed && !NEWSLETTER_INELIGIBLE_STATUSES.has(status)) {
+      status = 'unsubscribed';
+    }
 
     if (suppRecord) {
-      const suppTime = new Date(suppRecord.updated_at || suppRecord.created_at || 0).getTime();
-      const resubTime = base.resubscribedAt ? new Date(base.resubscribedAt).getTime() : 0;
-      if (suppRecord.reason === 'deleted' || !base.resubscribedAt || suppTime >= resubTime) {
-        status = suppRecord.reason === 'deleted' ? 'deleted' : 'unsubscribed';
+      if (suppRecord.reason === 'deleted') {
+        status = 'deleted';
         subscribed = false;
+      } else {
+        const suppTime = new Date(suppRecord.updated_at || suppRecord.created_at || 0).getTime();
+        if (!base.resubscribedAt || suppTime >= resubTimestampMs) {
+          status = NEWSLETTER_INELIGIBLE_STATUSES.has(String(suppRecord.reason || '').toLowerCase())
+            ? String(suppRecord.reason).toLowerCase()
+            : 'unsubscribed';
+          subscribed = false;
+          unsubscribedAt = unsubscribedAt || suppRecord.created_at || suppRecord.updated_at;
+        }
       }
     }
+
+    if (status === 'deleted') continue;
+    const resolvedStatus = subscribed
+      ? (status === 'pending_verification' ? 'pending_verification' : 'active')
+      : (NEWSLETTER_INELIGIBLE_STATUSES.has(status) ? status : 'unsubscribed');
 
     finalMap.set(cleanEmail, {
       ...base,
       id: canonicalId,
       email: cleanEmail,
       subscribedAt: earliestSubscribedAt,
-      status,
+      status: resolvedStatus,
       subscribed,
-      unsubscribedAt: !subscribed ? (base.unsubscribedAt || suppRecord?.created_at || base.updatedAt || null) : null,
+      unsubscribedAt: subscribed ? null : unsubscribedAt,
       unsubscribeToken: base.unsubscribeToken || existing?.unsubscribeToken || `unsub_${canonicalId}`
     });
   }
@@ -2181,6 +2286,12 @@ async function runPagesBroadcastTask(
     const chunkStartMs = Date.now();
     const startIso = new Date(chunkStartMs).toISOString();
     const suppressionMap = await getD1SuppressionMap(env.DB);
+    const reconciledSubs = reconcileSubscribers(await getAllD1SubscribersUnified(env.DB), suppressionMap);
+    const subsByEmail = new Map<string, any>();
+    for (const s of reconciledSubs) {
+      const em = normalizeNewsletterEmail(s?.email);
+      if (em) subsByEmail.set(em, s);
+    }
     const deliveryMethod = String(job.imageDeliveryMethod || 'embed');
     const imgPosition = String(job.imagePosition || 'top');
 
@@ -2246,11 +2357,16 @@ async function runPagesBroadcastTask(
         }
       }
 
-      const recipientEmail = String(rec.email || '').trim().toLowerCase();
-      if (!recipientEmail || suppressionMap.has(recipientEmail)) {
+      const recipientEmail = normalizeNewsletterEmail(rec.email);
+      const liveElig = await isEligibleNewsletterRecipientPages(env.DB, recipientEmail, {
+        suppressionMap,
+        subsByEmail,
+        liveCheck: true,
+      });
+      if (!liveElig.eligible) {
         const nowIso = new Date().toISOString();
         rec.status = 'Suppressed';
-        rec.lastError = 'Recipient unsubscribed or in suppression registry';
+        rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
         rec.updatedAt = nowIso;
         recomputeBroadcastCountersPages(job);
         job.chunkHeartbeatAt = nowIso;
@@ -5370,6 +5486,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         });
       }
 
+      const allowDuplicate = Boolean((body as any)?.allowDuplicate);
+
       const preparedAssets = await prepareAndPersistEmailAssetsPages(env, {
         bannerUrl: rawBannerUrl,
         emailImages: rawImages,
@@ -5393,17 +5511,37 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       const emailAttachments = buildEmailAttachmentsPages(hydratedImages, deliveryMethod);
 
       let recipients: string[] = [];
-      const suppressionMap = await getD1SuppressionMap(env.DB);
+      const audience = await getEligibleSubscribersPages(env.DB, category);
+      const suppressionMap = audience.suppressionMap;
+      const subsByEmail = new Map<string, any>();
+      for (const s of audience.allReconciled) {
+        const em = normalizeNewsletterEmail(s?.email);
+        if (em) subsByEmail.set(em, s);
+      }
+      const combinedSuppressionSet = buildCombinedSuppressionSet(suppressionMap, audience.allReconciled);
       let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
+      let totalCandidatesCount = audience.totalCandidatesCount;
+      let unsubscribedExcludedCount = audience.unsubscribedExcludedCount;
+      let blockedUnsubscribedEmails: string[] = [...audience.blockedUnsubscribedEmails];
 
       if (sendToMode === 'specificEmail') {
-        parsedSpecific = parseSpecificEmailList(rawSpecificEmails, suppressionMap);
+        parsedSpecific = parseSpecificEmailList(rawSpecificEmails, combinedSuppressionSet);
+        totalCandidatesCount = parsedSpecific.valid.length;
+        unsubscribedExcludedCount = parsedSpecific.suppressed.length;
+        blockedUnsubscribedEmails = [...parsedSpecific.suppressed];
+
         if (parsedSpecific.eligible.length === 0) {
+          const hasBlocked = parsedSpecific.suppressed.length > 0;
           return new Response(JSON.stringify({
             success: false,
-            error: parsedSpecific.suppressed.length > 0 && parsedSpecific.invalid.length === 0
-              ? `All entered recipient addresses are unsubscribed or suppressed (${parsedSpecific.suppressed.join(', ')}).`
-              : 'Please enter at least one valid, non-suppressed recipient email address.',
+            blockedUnsubscribed: hasBlocked,
+            blockedUnsubscribedEmails,
+            unsubscribedExcludedCount,
+            error: hasBlocked && parsedSpecific.invalid.length === 0
+              ? BLOCKED_UNSUBSCRIBED_WARNING
+              : (hasBlocked
+                  ? `${BLOCKED_UNSUBSCRIBED_WARNING} (${parsedSpecific.suppressed.join(', ')})`
+                  : 'Please enter at least one valid, non-suppressed recipient email address.'),
             validation: parsedSpecific
           }), {
             status: 400,
@@ -5412,14 +5550,42 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         }
         recipients = parsedSpecific.eligible;
       } else {
-        const { eligible } = await getEligibleSubscribersPages(env.DB, category);
-        recipients = eligible
-          .map((s: any) => String(s.email || '').trim().toLowerCase())
-          .filter((e: string) => isValidEmailStrict(e) && !suppressionMap.has(e));
+        recipients = audience.eligible
+          .map((s: any) => normalizeNewsletterEmail(s.email))
+          .filter((e: string) => isValidEmailStrict(e) && !combinedSuppressionSet.has(e));
+      }
+
+      if (!allowDuplicate) {
+        const recentSent = await getAllD1CollectionDocs(env.DB, 'sentNewsletters');
+        const dup = recentSent.find((s: any) => {
+          if (!s || s.subject !== subject || String(s.body || '') !== String(emailBody)) return false;
+          const ageMs = Date.now() - new Date(s.sentAt || s.createdAt || 0).getTime();
+          return ageMs >= 0 && ageMs < 120000;
+        });
+        if (dup) {
+          return new Response(JSON.stringify({
+            success: false,
+            duplicatePrevented: true,
+            error: 'A newsletter with the exact same subject and content was just dispatched. Wait 2 minutes or confirm resending.'
+          }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
       }
 
       if (recipients.length === 0) {
-        return new Response(JSON.stringify({ success: false, error: "No eligible active subscribers found for this newsletter." }), {
+        return new Response(JSON.stringify({
+          success: false,
+          blockedUnsubscribed: unsubscribedExcludedCount > 0,
+          blockedUnsubscribedEmails,
+          totalCandidatesCount,
+          eligibleCount: 0,
+          unsubscribedExcludedCount,
+          error: unsubscribedExcludedCount > 0
+            ? BLOCKED_UNSUBSCRIBED_WARNING
+            : "No eligible active subscribers found for this newsletter."
+        }), {
           status: 400,
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
@@ -5431,7 +5597,17 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       let firstError: string | null = null;
 
       for (const recipient of recipients) {
-        if (suppressionMap.has(recipient)) {
+        const liveElig = await isEligibleNewsletterRecipientPages(env.DB, recipient, {
+          suppressionMap,
+          subsByEmail,
+          liveCheck: true,
+        });
+        if (!liveElig.eligible) {
+          console.warn(`[Newsletter Campaign] Unsubscribed/suppressed recipient blocked immediately before delivery: ${recipient}`);
+          unsubscribedExcludedCount++;
+          if (!blockedUnsubscribedEmails.includes(recipient)) {
+            blockedUnsubscribedEmails.push(recipient);
+          }
           continue;
         }
         const unsubscribeUrl = `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipient)}&token=nl_token`;
@@ -5501,7 +5677,10 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         emailImages: preparedAssets.emailImages,
         imageDeliveryMethod: deliveryMethod,
         imagePosition: imgPosition,
-        recipientCount: recipients.length,
+        recipientCount: sentCount + failedCount,
+        totalCandidatesCount: Math.max(totalCandidatesCount, recipients.length + unsubscribedExcludedCount),
+        eligibleCount: sentCount + failedCount,
+        unsubscribedExcludedCount,
         sentCount,
         failedCount,
         status: sentCount > 0 ? 'Sent' : 'Failed',
@@ -5519,11 +5698,33 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         } catch (e) {}
       }
 
+      const anySentOrFailed = sentCount > 0 || failedCount > 0;
+      if (!anySentOrFailed && unsubscribedExcludedCount > 0) {
+        return new Response(JSON.stringify({
+          success: false,
+          blockedUnsubscribed: true,
+          blockedUnsubscribedEmails,
+          unsubscribedExcludedCount,
+          sentCount: 0,
+          failedCount: 0,
+          eligibleCount: 0,
+          totalCandidatesCount: Math.max(totalCandidatesCount, unsubscribedExcludedCount),
+          error: BLOCKED_UNSUBSCRIBED_WARNING
+        }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
       return new Response(JSON.stringify({
         success: sentCount > 0 || (recipients.length === 1 && sentCount === 1),
         sentCount,
         failedCount,
-        eligibleCount: recipients.length,
+        totalCandidatesCount: Math.max(totalCandidatesCount, recipients.length + unsubscribedExcludedCount),
+        eligibleCount: sentCount + failedCount,
+        unsubscribedExcludedCount,
+        blockedUnsubscribedEmails,
+        warning: blockedUnsubscribedEmails.length > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
         recipientEmail: sendToMode === 'specificEmail' ? recipients[0] : undefined,
         recipients: sendToMode === 'specificEmail' ? recipients : undefined,
         validation: parsedSpecific || undefined,
@@ -5531,7 +5732,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         attachmentCount: emailAttachments.length,
         error: firstError,
         message: sentCount > 0 
-          ? `Newsletter dispatched successfully to ${sentCount} recipient(s)${emailAttachments.length > 0 ? ` with ${emailAttachments.length} image attachment(s)` : ''}.` 
+          ? `Newsletter dispatched successfully to ${sentCount} recipient(s)${unsubscribedExcludedCount > 0 ? ` (${unsubscribedExcludedCount} unsubscribed/suppressed excluded)` : ''}${emailAttachments.length > 0 ? ` with ${emailAttachments.length} image attachment(s)` : ''}.` 
           : `Failed to dispatch newsletter. ${firstError || ''}`
       }), {
         status: sentCount > 0 ? 200 : 400,
@@ -6121,6 +6322,72 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
             }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
           }
         }
+        if (Array.isArray(campaign.failedEmails) && campaign.failedEmails.length > 0) {
+          const suppressionMap = await getD1SuppressionMap(env.DB);
+          const reconciledSubs = reconcileSubscribers(await getAllD1SubscribersUnified(env.DB), suppressionMap);
+          const subsByEmail = new Map<string, any>();
+          for (const s of reconciledSubs) {
+            const em = normalizeNewsletterEmail(s?.email);
+            if (em) subsByEmail.set(em, s);
+          }
+          const eligibleToRetry: string[] = [];
+          let excludedCount = 0;
+          for (const rawEmail of campaign.failedEmails) {
+            const clean = normalizeNewsletterEmail(rawEmail);
+            const elig = await isEligibleNewsletterRecipientPages(env.DB, clean, {
+              suppressionMap,
+              subsByEmail,
+              liveCheck: true,
+            });
+            if (elig.eligible) {
+              eligibleToRetry.push(clean);
+            } else {
+              excludedCount++;
+            }
+          }
+          if (eligibleToRetry.length === 0) {
+            campaign.status = 'completed_with_errors';
+            campaign.updatedAt = new Date().toISOString();
+            await saveD1Doc(env.DB, 'scheduledNewsletters', id, campaign);
+            return new Response(JSON.stringify({
+              success: true,
+              campaign,
+              retriedCount: 0,
+              excludedUnsubscribedCount: excludedCount,
+              message: 'All previously failed recipients are now unsubscribed or suppressed and were excluded.'
+            }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+          }
+          let newlySent = 0;
+          for (const to of eligibleToRetry) {
+            try {
+              const res = await fetch('https://api.resend.com/emails', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${env.RESEND_API_KEY}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                  from: `${campaign.senderName || env.NEWSLETTER_FROM_NAME || 'TonyGists'} <${campaign.fromEmail || env.NEWSLETTER_FROM_EMAIL || 'newsletter@tonygists.name.ng'}>`,
+                  to,
+                  subject: campaign.subject,
+                  html: campaign.body
+                })
+              });
+              if (res.ok) newlySent++;
+            } catch {}
+          }
+          campaign.status = newlySent > 0 ? 'sent' : 'failed';
+          campaign.updatedAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'scheduledNewsletters', id, campaign);
+          return new Response(JSON.stringify({
+            success: true,
+            campaign,
+            retriedCount: eligibleToRetry.length,
+            sentCount: newlySent,
+            excludedUnsubscribedCount: excludedCount,
+            message: `Retrying ${eligibleToRetry.length} failed recipients without resending delivered emails.${excludedCount > 0 ? ` Excluded ${excludedCount} unsubscribed address(es).` : ''}`
+          }), { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+        }
         return new Response(JSON.stringify({ success: false, error: 'No prior broadcast or batch run found for this campaign.' }), {
           status: 400,
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -6431,16 +6698,32 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         });
       }
 
-      const suppressionMap = await getD1SuppressionMap(env.DB);
+      const audience = await getEligibleSubscribersPages(env.DB, category);
+      const combinedSuppressionSet = buildCombinedSuppressionSet(audience.suppressionMap, audience.allReconciled);
       let eligibleSubscribers: any[] = [];
+      let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
+      let totalCandidatesCount = audience.totalCandidatesCount;
+      let preExcludedCount = audience.unsubscribedExcludedCount;
+      let blockedUnsubscribedEmails: string[] = [...audience.blockedUnsubscribedEmails];
+
       if (sendToMode === 'specificEmail') {
-        const parsedSpecific = parseSpecificEmailList(rawSpecificInput, suppressionMap);
+        parsedSpecific = parseSpecificEmailList(rawSpecificInput, combinedSuppressionSet);
+        totalCandidatesCount = parsedSpecific.valid.length;
+        preExcludedCount = parsedSpecific.suppressed.length;
+        blockedUnsubscribedEmails = [...parsedSpecific.suppressed];
+
         if (parsedSpecific.eligible.length === 0) {
+          const hasBlocked = parsedSpecific.suppressed.length > 0;
           return new Response(JSON.stringify({
             success: false,
-            error: parsedSpecific.suppressed.length > 0 && parsedSpecific.invalid.length === 0
-              ? `Recipient(s) are unsubscribed or suppressed (${parsedSpecific.suppressed.join(', ')}).`
-              : 'Please enter at least one valid, non-suppressed recipient email address.',
+            blockedUnsubscribed: hasBlocked,
+            blockedUnsubscribedEmails,
+            unsubscribedExcludedCount: preExcludedCount,
+            error: hasBlocked && parsedSpecific.invalid.length === 0
+              ? BLOCKED_UNSUBSCRIBED_WARNING
+              : (hasBlocked
+                  ? `${BLOCKED_UNSUBSCRIBED_WARNING} (${parsedSpecific.suppressed.join(', ')})`
+                  : 'Please enter at least one valid, non-suppressed recipient email address.'),
             validation: parsedSpecific
           }), {
             status: 400,
@@ -6454,12 +6737,21 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           subscribed: true
         }));
       } else {
-        const { eligible } = await getEligibleSubscribersPages(env.DB, category);
-        eligibleSubscribers = eligible;
+        eligibleSubscribers = audience.eligible;
       }
 
       if (eligibleSubscribers.length === 0) {
-        return new Response(JSON.stringify({ success: false, error: 'No active eligible subscribers found matching the selected criteria.' }), {
+        return new Response(JSON.stringify({
+          success: false,
+          blockedUnsubscribed: preExcludedCount > 0,
+          blockedUnsubscribedEmails,
+          totalCandidatesCount,
+          eligibleCount: 0,
+          unsubscribedExcludedCount: preExcludedCount,
+          error: preExcludedCount > 0
+            ? BLOCKED_UNSUBSCRIBED_WARNING
+            : 'No active eligible subscribers found matching the selected criteria.'
+        }), {
           status: 400,
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
@@ -6499,11 +6791,18 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         chunkHeartbeatAt: nowIso,
         chunkNumber: 0,
         totalRecipients: recipients.length,
+        totalCandidatesCount: Math.max(totalCandidatesCount, recipients.length + preExcludedCount),
+        eligibleCount: recipients.length,
+        preExcludedCount,
+        unsubscribedExcludedCount: preExcludedCount,
+        queuedCount: recipients.length,
+        processingCount: 0,
         processedCount: 0,
         acceptedCount: 0,
         deliveredCount: 0,
         delayedCount: 0,
         bouncedCount: 0,
+        complainedCount: 0,
         failedCount: 0,
         suppressedCount: 0,
         pendingCount: recipients.length,
@@ -6513,6 +6812,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         updatedAt: nowIso,
         recipients
       };
+      recomputeBroadcastCountersPages(broadcastRecord);
 
       const saved = await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, broadcastRecord);
       if (!saved) {
@@ -6535,8 +6835,14 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       return new Response(JSON.stringify({
         success: true,
         broadcastId,
+        totalCandidatesCount: broadcastRecord.totalCandidatesCount,
+        eligibleCount: broadcastRecord.eligibleCount,
+        unsubscribedExcludedCount: broadcastRecord.unsubscribedExcludedCount,
+        blockedUnsubscribedEmails,
+        warning: blockedUnsubscribedEmails.length > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
         broadcast: broadcastRecord,
-        message: `Broadcast initiated for ${recipients.length} eligible active subscribers.`
+        validation: parsedSpecific || undefined,
+        message: `Broadcast initiated for ${recipients.length} eligible active subscribers.${preExcludedCount > 0 ? ` Excluded ${preExcludedCount} unsubscribed/suppressed address(es).` : ''}`
       }), {
         status: 200,
         headers: { 'Content-Type': 'application/json', ...corsHeaders }
