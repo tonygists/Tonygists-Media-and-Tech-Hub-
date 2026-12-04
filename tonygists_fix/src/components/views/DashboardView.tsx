@@ -1039,8 +1039,9 @@ const AdminDashboard: React.FC<{
       }
 
       setIsGallerySectionModalOpen(false);
+      setEditingGallerySection(null);
       setStagedModalImages([]);
-      loadGalleryDashboardData();
+      await loadGalleryDashboardData();
     } catch (err) {
       alert('Error saving section: ' + err);
     }
@@ -1085,15 +1086,13 @@ const AdminDashboard: React.FC<{
     }
   };
 
-  const handleSaveGalleryUploadSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await updateGalleryUploadSettings(galleryUploadSettings.userUploadsEnabled, galleryUploadSettings.moderationRequired);
-      alert("Gallery upload settings saved successfully!");
-    } catch (err) {
-      alert("Error saving settings: " + err);
+  const [settingsForm, setSettingsForm] = useState<Partial<GalleryUploadSettings>>(
+    galleryUploadSettings || {
+      id: 'default',
+      userUploadsEnabled: false,
+      moderationRequired: true
     }
-  };
+  );
 
   const handleAdminUploadFile = async (e: React.ChangeEvent<HTMLInputElement>, targetField: 'cover' | 'section-add') => {
     if (!e.target.files || e.target.files.length === 0) return;
@@ -11437,6 +11436,115 @@ const AdminDashboard: React.FC<{
           </div>
         </div>
       )}
+
+      {/* Gallery album create/edit modal. This was previously missing, so the
+          Create and Edit handlers changed state without displaying a form. */}
+      {isGallerySectionModalOpen && editingGallerySection && (
+        <div className="fixed inset-0 z-[120] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
+          <form
+            onSubmit={handleSaveGallerySection}
+            className="w-full max-w-3xl max-h-[92vh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl"
+          >
+            <div className="sticky top-0 z-10 flex items-center justify-between gap-3 p-4 sm:p-5 bg-slate-900/95 backdrop-blur border-b border-slate-800">
+              <div>
+                <h3 className="text-white font-bold text-base">
+                  {editingGallerySection.id ? 'Edit Gallery Album' : 'Create Gallery Album'}
+                </h3>
+                <p className="text-slate-400 text-xs mt-1">Manage the album details, cover image and pictures.</p>
+              </div>
+              <button type="button" onClick={() => { setIsGallerySectionModalOpen(false); setEditingGallerySection(null); setStagedModalImages([]); }}
+                className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800" aria-label="Close album editor">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <label className="space-y-1.5">
+                  <span className="text-xs text-slate-300 font-semibold">Album title *</span>
+                  <input required value={editingGallerySection.title || ''} onChange={e => setEditingGallerySection(prev => ({ ...prev, title: e.target.value }))}
+                    className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm text-white focus:outline-none focus:border-rose-500" placeholder="e.g. NYSC Pictures" />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs text-slate-300 font-semibold">URL slug</span>
+                  <input value={editingGallerySection.slug || ''} onChange={e => setEditingGallerySection(prev => ({ ...prev, slug: e.target.value }))}
+                    className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm text-white focus:outline-none focus:border-rose-500" placeholder="Automatically generated from title if blank" />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs text-slate-300 font-semibold">Category</span>
+                  <input value={editingGallerySection.category || ''} onChange={e => setEditingGallerySection(prev => ({ ...prev, category: e.target.value }))}
+                    className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm text-white focus:outline-none focus:border-rose-500" placeholder="Events" />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs text-slate-300 font-semibold">Display status</span>
+                  <select value={editingGallerySection.status || 'published'} onChange={e => setEditingGallerySection(prev => ({ ...prev, status: e.target.value as 'published' | 'draft' }))}
+                    className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm text-white focus:outline-none focus:border-rose-500">
+                    <option value="published">Published</option><option value="draft">Draft</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs text-slate-300 font-semibold">Description</span>
+                <textarea rows={3} value={editingGallerySection.description || ''} onChange={e => setEditingGallerySection(prev => ({ ...prev, description: e.target.value }))}
+                  className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm text-white focus:outline-none focus:border-rose-500" placeholder="Describe this album..." />
+              </label>
+
+              <div className="space-y-2">
+                <span className="text-xs text-slate-300 font-semibold">Album cover image</span>
+                {editingGallerySection.coverImage && <img src={getSafeGalleryImageUrl(editingGallerySection.coverImage)} alt="Album cover preview" className="w-full max-h-48 object-cover rounded-xl border border-slate-700" onError={handleImageErrorFallback} />}
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input value={editingGallerySection.coverImage || ''} onChange={e => setEditingGallerySection(prev => ({ ...prev, coverImage: e.target.value }))}
+                    className="min-w-0 flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-xs text-white focus:outline-none focus:border-rose-500" placeholder="Paste cover image URL (optional)" />
+                  <label className="shrink-0 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold cursor-pointer text-center">
+                    {isUploadingModalImages ? 'Uploading...' : 'Upload cover'}
+                    <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" className="hidden" disabled={isUploadingModalImages}
+                      onChange={e => handleAdminUploadFile(e, 'cover')} />
+                  </label>
+                </div>
+              </div>
+
+              <div className="space-y-2 border-t border-slate-800 pt-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div><h4 className="text-white text-sm font-bold">Album pictures</h4>
+                    <p className="text-slate-400 text-xs">Select multiple images. New album images are saved with the album.</p></div>
+                  <label className="shrink-0 px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer">
+                    <Upload className="inline w-3.5 h-3.5 mr-1" /> Add pictures
+                    <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple className="hidden" disabled={isUploadingModalImages}
+                      onChange={handleUploadPicturesToSectionModal} />
+                  </label>
+                </div>
+                {isUploadingModalImages && <p className="text-amber-300 text-xs">Uploading and processing images…</p>}
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  {galleryImages.filter(img => img.sectionId === editingGallerySection.id).map(img => (
+                    <div key={img.id} className="relative rounded-xl overflow-hidden border border-slate-700">
+                      <img src={getSafeGalleryImageUrl(img.thumbnailUrl || img.imageUrl)} alt={img.caption || img.originalFilename || 'Album picture'} className="w-full h-28 object-cover" onError={handleImageErrorFallback} />
+                      <button type="button" onClick={() => handleDeleteGalleryImageBtn(img.id)} className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/75 text-white hover:bg-rose-600" title="Delete picture"><Trash2 className="w-3.5 h-3.5" /></button>
+                    </div>
+                  ))}
+                  {stagedModalImages.map((img, index) => (
+                    <div key={`staged-${index}`} className="relative rounded-xl overflow-hidden border border-emerald-700">
+                      <img src={img.imageUrl} alt={img.originalFilename || 'New album picture'} className="w-full h-28 object-cover" />
+                      <span className="absolute bottom-1 left-1 rounded bg-emerald-700 px-2 py-0.5 text-[10px] text-white">New</span>
+                      <button type="button" onClick={() => setStagedModalImages(prev => prev.filter((_, i) => i !== index))} className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/75 text-white hover:bg-rose-600" title="Remove picture"><X className="w-3.5 h-3.5" /></button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="sticky bottom-0 flex flex-col-reverse sm:flex-row justify-end gap-2 p-4 sm:p-5 bg-slate-900/95 backdrop-blur border-t border-slate-800">
+              <button type="button" onClick={() => { setIsGallerySectionModalOpen(false); setEditingGallerySection(null); setStagedModalImages([]); }}
+                className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold">Cancel</button>
+              <button type="submit" disabled={isUploadingModalImages}
+                className="px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold">
+                <Save className="inline w-4 h-4 mr-1" /> {editingGallerySection.id ? 'Save Album Changes' : 'Create Album'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
     </div>
   );
 };

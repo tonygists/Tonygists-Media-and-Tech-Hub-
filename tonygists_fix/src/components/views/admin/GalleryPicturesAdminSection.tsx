@@ -30,15 +30,16 @@ export const GalleryPicturesAdminSection: React.FC<GalleryPicturesAdminSectionPr
   const [activeTab, setActiveTab] = useState<'sections' | 'pending' | 'settings'>('sections');
   const [settingsForm, setSettingsForm] = useState<Partial<GalleryUploadSettings>>(
     galleryUploadSettings || {
-      requireApproval: true,
-      maxImagesPerUpload: 10,
-      allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/gif'],
-      maxFileSizeMb: 15,
-      watermarkEnabled: true,
-      watermarkText: 'TonyGists'
+      id: 'default',
+      userUploadsEnabled: false,
+      moderationRequired: true
     }
   );
   const [isSavingSettings, setIsSavingSettings] = useState(false);
+
+  React.useEffect(() => {
+    if (galleryUploadSettings) setSettingsForm(galleryUploadSettings);
+  }, [galleryUploadSettings]);
 
   const pendingImages = galleryImages.filter(img => img.status === 'pending');
 
@@ -228,55 +229,35 @@ export const GalleryPicturesAdminSection: React.FC<GalleryPicturesAdminSectionPr
 
       {activeTab === 'settings' && (
         <form onSubmit={handleSettingsSubmit} className="max-w-2xl bg-slate-950 p-6 rounded-2xl border border-slate-850 space-y-4">
-          <h4 className="text-white font-bold text-sm font-display">Gallery Media Policies & Watermark</h4>
+          <h4 className="text-white font-bold text-sm font-display">Gallery Upload Settings</h4>
 
           <div className="flex items-center space-x-3 bg-slate-900/60 p-3.5 rounded-xl border border-slate-850">
             <input
               type="checkbox"
-              id="req-approval"
-              checked={settingsForm.requireApproval !== false}
-              onChange={(e) => setSettingsForm(prev => ({ ...prev, requireApproval: e.target.checked }))}
+              id="gallery-user-uploads"
+              checked={settingsForm.userUploadsEnabled === true}
+              onChange={(e) => setSettingsForm(prev => ({ ...prev, userUploadsEnabled: e.target.checked }))}
               className="w-4 h-4 text-rose-600 bg-slate-950 border-slate-800 rounded focus:ring-rose-500 accent-rose-600 cursor-pointer"
             />
-            <label htmlFor="req-approval" className="text-slate-300 text-xs cursor-pointer select-none">
-              Require Admin Approval for public visitor uploads
+            <label htmlFor="gallery-user-uploads" className="text-slate-300 text-xs cursor-pointer select-none">
+              Allow community members to upload pictures
             </label>
           </div>
 
           <div className="flex items-center space-x-3 bg-slate-900/60 p-3.5 rounded-xl border border-slate-850">
             <input
               type="checkbox"
-              id="watermark-enabled"
-              checked={settingsForm.watermarkEnabled !== false}
-              onChange={(e) => setSettingsForm(prev => ({ ...prev, watermarkEnabled: e.target.checked }))}
+              id="gallery-moderation-required"
+              checked={settingsForm.moderationRequired !== false}
+              onChange={(e) => setSettingsForm(prev => ({ ...prev, moderationRequired: e.target.checked }))}
               className="w-4 h-4 text-rose-600 bg-slate-950 border-slate-800 rounded focus:ring-rose-500 accent-rose-600 cursor-pointer"
             />
-            <label htmlFor="watermark-enabled" className="text-slate-300 text-xs cursor-pointer select-none">
-              Enable Automatic Watermark Overlay on uploads
+            <label htmlFor="gallery-moderation-required" className="text-slate-300 text-xs cursor-pointer select-none">
+              Require admin approval before community pictures are published
             </label>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <label className="text-slate-400 text-xs">Watermark Text</label>
-              <input
-                type="text"
-                value={settingsForm.watermarkText || ''}
-                onChange={(e) => setSettingsForm(prev => ({ ...prev, watermarkText: e.target.value }))}
-                placeholder="e.g. TonyGists Official"
-                className="w-full px-3.5 py-2.5 bg-slate-900 border border-slate-800 rounded-xl text-white text-xs focus:outline-none focus:border-rose-500"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-slate-400 text-xs">Max File Size (MB)</label>
-              <input
-                type="number"
-                value={settingsForm.maxFileSizeMb || 15}
-                onChange={(e) => setSettingsForm(prev => ({ ...prev, maxFileSizeMb: parseInt(e.target.value) || 15 }))}
-                className="w-full px-3.5 py-2.5 bg-slate-900 border border-slate-800 rounded-xl text-white text-xs focus:outline-none focus:border-rose-500"
-              />
-            </div>
-          </div>
+          <p className="text-slate-500 text-xs">These settings control public uploads and moderation. Album management remains available to administrators.</p>
 
           <div className="pt-2">
             <button

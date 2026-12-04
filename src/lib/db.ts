@@ -7035,6 +7035,9 @@ export async function fetchGalleryImages(sectionId?: string, limitNum?: number, 
 }
 
 export async function createGallerySection(section: Omit<GallerySection, 'id' | 'createdAt' | 'updatedAt'>): Promise<GallerySection> {
+  cachedGallerySections = null;
+  cachedGalleryImagesMap.clear();
+
   const sectionId = 'sec_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
   removeDeletedId('deleted_gallery_section_ids', sectionId);
   const now = new Date().toISOString();
@@ -7063,6 +7066,9 @@ export async function createGallerySection(section: Omit<GallerySection, 'id' | 
 }
 
 export async function updateGallerySection(sectionId: string, updates: Partial<GallerySection>): Promise<void> {
+  cachedGallerySections = null;
+  cachedGalleryImagesMap.clear();
+
   removeDeletedId('deleted_gallery_section_ids', sectionId);
   const updatedPayload = { ...updates, id: sectionId, updatedAt: new Date().toISOString() };
 
@@ -7082,6 +7088,9 @@ export async function updateGallerySection(sectionId: string, updates: Partial<G
 }
 
 export async function deleteGallerySection(sectionId: string): Promise<void> {
+  cachedGallerySections = null;
+  cachedGalleryImagesMap.clear();
+
   addDeletedId('deleted_gallery_section_ids', sectionId);
 
   try {
@@ -7102,6 +7111,8 @@ export async function deleteGallerySection(sectionId: string): Promise<void> {
 }
 
 export async function createGalleryImage(image: Omit<GalleryImage, 'id' | 'createdAt' | 'updatedAt'>): Promise<GalleryImage> {
+  cachedGalleryImagesMap.clear();
+
   const imageId = 'img_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
   removeDeletedId('deleted_gallery_image_ids', imageId);
   const now = new Date().toISOString();
@@ -7130,6 +7141,8 @@ export async function createGalleryImage(image: Omit<GalleryImage, 'id' | 'creat
 }
 
 export async function updateGalleryImage(imageId: string, updates: Partial<GalleryImage>): Promise<void> {
+  cachedGalleryImagesMap.clear();
+
   removeDeletedId('deleted_gallery_image_ids', imageId);
   const updatedPayload = { ...updates, id: imageId, updatedAt: new Date().toISOString() };
 
@@ -7149,6 +7162,8 @@ export async function updateGalleryImage(imageId: string, updates: Partial<Galle
 }
 
 export async function deleteGalleryImage(imageId: string): Promise<void> {
+  cachedGalleryImagesMap.clear();
+
   addDeletedId('deleted_gallery_image_ids', imageId);
 
   try {
