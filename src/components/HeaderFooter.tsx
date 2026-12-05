@@ -245,6 +245,7 @@ export const Header: React.FC<HeaderProps> = ({
     { id: 'app-store', label: 'App Store Showcase', path: '/app-store' },
     { id: 'creative-tech', label: 'Creative & Tech', path: '/creative-tech' },
     { id: 'blog', label: 'Editorial Tech Journal', path: '/blog' },
+    { id: 'gallery-pictures', label: 'Gallery Pictures & Moments', path: '/gallery-pictures' },
     { id: 'certifications', label: 'Certifications & Credentials', path: '/certifications' },
     { id: 'tonygists-money-transfer', label: 'Payment Integrations', path: '/services/tonygists-money-transfer' },
     { id: 'support', label: 'Help & Support Center', path: '/support' },
@@ -1316,6 +1317,11 @@ export const Footer: React.FC<FooterProps> = ({ setTab, siteSettings }) => {
               <li>
                 <a href="/blog" onClick={(e) => handleFooterNavClick(e, 'blog')} className="hover:text-white transition-colors">
                   Editorial Journal
+                </a>
+              </li>
+              <li>
+                <a href="/gallery-pictures" onClick={(e) => handleFooterNavClick(e, 'gallery-pictures')} className="hover:text-white transition-colors">
+                  Gallery Pictures
                 </a>
               </li>
               <li>

@@ -43,6 +43,8 @@ import {
   computeBatchDistributionPlan,
   computeNewsletterAnalyticsSummary,
 } from '../../src/lib/newsletterScheduling';
+import { handleWorkerGalleryRoutes } from '../../src/lib/workerGalleryRoutes';
+import { isGalleryImagePublic, isGallerySectionPublic } from '../../src/lib/galleryHelpers';
 
 const PAGES_ADMIN_EMAILS = new Set([
   'tonygists@gmail.com',
@@ -3868,7 +3870,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     'posts', 'services', 'products', 'portfolio', 'ads', 'advertisements', 'certifications',
     'downloads', 'info_pages', 'payment_methods', 'apps', 'about_members', 'testimonials',
     'contact_hubs', 'copyright_records', 'pageAuditLogs', 'payment_audit_logs',
-    'community_guidelines', 'ai_training_faq', 'blog_categories', 'comment_moderation_rules'
+    'community_guidelines', 'ai_training_faq', 'blog_categories', 'comment_moderation_rules',
+    'gallery_sections', 'gallery_images', 'gallery_upload_settings'
   ]);
   const dataCollectionSegment = path.startsWith('/api/data/')
     ? (path.replace('/api/data/', '').split('/').filter(Boolean)[0] || '')
@@ -3946,6 +3949,17 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
   const automationResponse = await handleWorkerBlogAutomationRoutes(request, env as any, corsHeaders, context);
   if (automationResponse) {
     return automationResponse;
+  }
+
+  // Public Showcase & Admin Gallery Hub Routes (/api/gallery/*)
+  const galleryResponse = await handleWorkerGalleryRoutes({
+    request,
+    db: env.DB,
+    corsHeaders,
+    authorizeAdmin: () => getAuthorizedPagesAdmin(request, env),
+  });
+  if (galleryResponse) {
+    return galleryResponse;
   }
 
   // Dedicated Production Database Diagnostic Endpoint (Read-only, Zero PII)
@@ -8940,6 +8954,19 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           try {
             const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind(collectionName, docId).first();
             if (row && row.data) {
+              if (collectionName === 'gallery_sections' || collectionName === 'gallery_images') {
+                const { isAdmin } = await getAuthorizedPagesAdmin(request, env);
+                const parsed = JSON.parse(row.data);
+                if (!isAdmin && collectionName === 'gallery_sections' && !isGallerySectionPublic(parsed)) {
+                  return new Response(JSON.stringify({ error: 'Document not found' }), { status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+                }
+                if (!isAdmin && collectionName === 'gallery_images') {
+                  const pubSecs = new Set((await getAllD1CollectionDocs(env.DB, 'gallery_sections')).filter(isGallerySectionPublic).map((s: any) => s.id));
+                  if (!isGalleryImagePublic(parsed, pubSecs)) {
+                    return new Response(JSON.stringify({ error: 'Document not found' }), { status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+                  }
+                }
+              }
               return new Response(row.data, {
                 headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
               });
@@ -8994,6 +9021,18 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           items = collectionName === 'subscribers'
             ? await getAllD1SubscribersUnified(env.DB)
             : await getAllD1CollectionDocs(env.DB, collectionName);
+        }
+
+        if (collectionName === 'gallery_sections' || collectionName === 'gallery_images') {
+          const { isAdmin } = await getAuthorizedPagesAdmin(request, env);
+          if (!isAdmin) {
+            if (collectionName === 'gallery_sections') {
+              items = items.filter(isGallerySectionPublic);
+            } else {
+              const pubSecs = new Set((await getAllD1CollectionDocs(env.DB, 'gallery_sections')).filter(isGallerySectionPublic).map((s: any) => s.id));
+              items = items.filter((img: any) => isGalleryImagePublic(img, pubSecs));
+            }
+          }
         }
 
         if (collectionName === 'subscribers') {

@@ -999,6 +999,9 @@ export interface GallerySection {
   coverImage?: string;
   displayStyle: 'grid' | 'carousel' | '4-picture-grid' | 'masonry' | 'single-image' | 'slideshow';
   displayOrder: number;
+  featured?: boolean;
+  featuredOrder?: number;
+  imageCount?: number;
   status: 'published' | 'draft';
   createdBy?: string;
   createdAt: any;
@@ -1014,8 +1017,10 @@ export interface GalleryImage {
   caption?: string;
   description?: string;
   altText?: string;
+  category?: string;
   displayOrder: number;
   featured?: boolean;
+  published?: boolean;
   status: 'pending' | 'approved' | 'rejected';
   uploadedBy?: string;
   uploadedByEmail?: string;
@@ -1027,6 +1032,10 @@ export interface GalleryUploadSettings {
   id: string;
   userUploadsEnabled: boolean;
   moderationRequired: boolean;
+  homepageMaxAlbums?: number;
+  homepageMaxPictures?: number;
+  showOnlyFeaturedAlbumsOnHomepage?: boolean;
+  showOnlyFeaturedPicturesOnHomepage?: boolean;
   updatedAt: any;
 }
 

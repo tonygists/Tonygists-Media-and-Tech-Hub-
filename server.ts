@@ -55,6 +55,16 @@ import {
   PRIORITY_EDITORIAL_CATEGORIES,
 } from './src/lib/blogAutomation';
 import { authorizeAdminRequestWeb, AdminAuthorizationResult } from './src/lib/firebaseTokenVerifier';
+import {
+  buildPublicGalleryShowcasePayload,
+  isGalleryImagePublic,
+  isGallerySectionPublic,
+  normalizeGallerySettings,
+  sanitizeGalleryImageWritePayload,
+  sanitizeGallerySectionWritePayload,
+  sortGalleryImages,
+  sortGallerySections,
+} from './src/lib/galleryHelpers';
 
 // Load environment variables
 dotenv.config();
@@ -213,6 +223,7 @@ const COLLECTION_FILE_MAP: Record<string, string> = {
   sidebarWidgets: 'sidebar_widgets.json',
   gallery_sections: 'gallery_sections.json',
   gallery_images: 'gallery_images.json',
+  gallery_upload_settings: 'gallery_upload_settings.json',
   apps: 'apps.json',
   info_pages: 'info_pages.json',
   copyright_records: 'copyright_records.json',
@@ -365,6 +376,14 @@ app.get('/api/data/:collection', async (req, res) => {
     list = list.filter((item: any) => item.userId === reqUserId);
   }
 
+  if (!isAdmin && collection === 'gallery_sections') {
+    list = list.filter(isGallerySectionPublic);
+  }
+  if (!isAdmin && collection === 'gallery_images') {
+    const publishedSections = new Set(readLocalCollection('gallery_sections').filter(isGallerySectionPublic).map((s: any) => s.id));
+    list = list.filter((item: any) => isGalleryImagePublic(item, publishedSections));
+  }
+
   res.json(list);
 });
 
@@ -389,6 +408,16 @@ app.get('/api/data/:collection/:id', async (req, res) => {
   const item = list.find((d: any) => d.id === id || (collection === 'subscribers' && d.email?.toLowerCase() === id.toLowerCase()));
   if (!item) {
     return res.status(404).json({ error: 'Document not found.' });
+  }
+  const { isAdmin } = await getExpressAdminCheck(req);
+  if (!isAdmin && collection === 'gallery_sections' && !isGallerySectionPublic(item)) {
+    return res.status(404).json({ error: 'Document not found.' });
+  }
+  if (!isAdmin && collection === 'gallery_images') {
+    const publishedSections = new Set(readLocalCollection('gallery_sections').filter(isGallerySectionPublic).map((s: any) => s.id));
+    if (!isGalleryImagePublic(item, publishedSections)) {
+      return res.status(404).json({ error: 'Document not found.' });
+    }
   }
   res.json(item);
 });
@@ -10421,11 +10450,119 @@ app.delete('/api/certifications/:id', async (req, res) => {
   }
 });
 
+const GALLERY_SETTINGS_BACKUP_FILE = path.join(process.cwd(), 'data', 'backup', 'gallery_upload_settings.json');
+
+async function getGalleryUploadSettingsFromStore(): Promise<any> {
+  try {
+    if (fs.existsSync(GALLERY_SETTINGS_BACKUP_FILE)) {
+      const content = fs.readFileSync(GALLERY_SETTINGS_BACKUP_FILE, 'utf8');
+      const parsed = JSON.parse(content);
+      const item = Array.isArray(parsed) ? parsed[0] : parsed;
+      if (item) return normalizeGallerySettings(item);
+    }
+  } catch (e) {
+    console.warn("Error reading gallery settings backup file:", e);
+  }
+  return normalizeGallerySettings();
+}
+
+async function saveGalleryUploadSettingsToStore(settings: any): Promise<any> {
+  const normalized = normalizeGallerySettings({ ...settings, id: 'default', updatedAt: new Date().toISOString() });
+  try {
+    const dir = path.dirname(GALLERY_SETTINGS_BACKUP_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(GALLERY_SETTINGS_BACKUP_FILE, JSON.stringify([normalized], null, 2), 'utf8');
+  } catch (e) {
+    console.warn("Error saving gallery settings to backup file:", e);
+  }
+  try {
+    await saveCloudflareD1Doc('gallery_upload_settings', 'default', normalized);
+  } catch {}
+  return normalized;
+}
+
+app.get('/api/gallery/settings', async (_req, res) => {
+  try {
+    setNoCacheHeaders(res);
+    const settings = await getGalleryUploadSettingsFromStore();
+    return res.json({ success: true, settings });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || "Failed to fetch gallery settings." });
+  }
+});
+
+app.post('/api/gallery/settings', async (req, res) => {
+  try {
+    setNoCacheHeaders(res);
+    const { isAdmin } = await getExpressAdminCheck(req);
+    if (!isAdmin) {
+      return res.status(401).json({ success: false, error: "Unauthorized administrator access required." });
+    }
+    const current = await getGalleryUploadSettingsFromStore();
+    const updated = await saveGalleryUploadSettingsToStore({ ...current, ...(req.body || {}) });
+    return res.json({ success: true, settings: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || "Failed to save gallery settings." });
+  }
+});
+
+app.get('/api/gallery/showcase', async (req, res) => {
+  try {
+    setNoCacheHeaders(res);
+    const [sections, images, settings] = await Promise.all([
+      getGallerySectionsFromStore(),
+      getGalleryImagesFromStore(),
+      getGalleryUploadSettingsFromStore()
+    ]);
+    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const sectionId = typeof req.query.sectionId === 'string' ? req.query.sectionId : undefined;
+    const limitNum = req.query.limit ? parseInt(String(req.query.limit), 10) : undefined;
+    const offsetNum = req.query.offset ? parseInt(String(req.query.offset), 10) : 0;
+    const homepageMode = req.query.mode !== 'all';
+
+    const payload = buildPublicGalleryShowcasePayload({
+      sections,
+      images,
+      settings,
+      category,
+      sectionId,
+      limit: limitNum,
+      offset: offsetNum,
+      homepageMode,
+    });
+    return res.json({ success: true, ...payload });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || "Failed to load gallery showcase." });
+  }
+});
+
 app.get('/api/gallery/sections', async (req, res) => {
   try {
-    const sections = await getGallerySectionsFromStore();
-    res.setHeader('Cache-Control', 'public, max-age=180, stale-while-revalidate=900');
-    return res.json({ success: true, sections, totalCount: sections.length });
+    setNoCacheHeaders(res);
+    const includeAll = req.query.includeAll === '1';
+    const isAdmin = includeAll ? (await getExpressAdminCheck(req)).isAdmin : false;
+    const [rawSections, rawImages] = await Promise.all([
+      getGallerySectionsFromStore(),
+      getGalleryImagesFromStore()
+    ]);
+
+    const visibleSections = isAdmin
+      ? sortGallerySections(rawSections)
+      : sortGallerySections(rawSections.filter(isGallerySectionPublic));
+
+    const publishedIds = new Set(rawSections.filter(isGallerySectionPublic).map((s: any) => s.id));
+    const countMap = new Map<string, number>();
+    for (const img of rawImages) {
+      if (isAdmin || isGalleryImagePublic(img, publishedIds)) {
+        countMap.set(img.sectionId, (countMap.get(img.sectionId) || 0) + 1);
+      }
+    }
+
+    const enriched = visibleSections.map((sec: any) => ({
+      ...sec,
+      imageCount: countMap.get(sec.id) || 0
+    }));
+    return res.json({ success: true, sections: enriched, totalCount: enriched.length });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || "Failed to fetch gallery sections." });
   }
@@ -10433,12 +10570,19 @@ app.get('/api/gallery/sections', async (req, res) => {
 
 app.post('/api/gallery/sections', async (req, res) => {
   try {
-    const sec = req.body;
-    if (!sec || !sec.id || !sec.title) {
-      return res.status(400).json({ success: false, error: "Section id and title are required." });
+    setNoCacheHeaders(res);
+    const { isAdmin, actor } = await getExpressAdminCheck(req);
+    if (!isAdmin) {
+      return res.status(401).json({ success: false, error: "Unauthorized administrator access required." });
     }
-    await saveGallerySectionToStore(sec);
-    return res.json({ success: true, section: sec, message: "Gallery section saved permanently." });
+    const existingList = await getGallerySectionsFromStore();
+    const existing = req.body?.id ? existingList.find((s: any) => s.id === req.body.id) : null;
+    const sanitized = sanitizeGallerySectionWritePayload(req.body, existing, actor);
+    if (!sanitized.ok) {
+      return res.status(400).json({ success: false, error: (sanitized as { ok: false; error: string }).error });
+    }
+    await saveGallerySectionToStore(sanitized.section);
+    return res.json({ success: true, section: sanitized.section, message: "Gallery section saved permanently." });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || "Failed to save gallery section." });
   }
@@ -10446,6 +10590,11 @@ app.post('/api/gallery/sections', async (req, res) => {
 
 app.delete('/api/gallery/sections/:id', async (req, res) => {
   try {
+    setNoCacheHeaders(res);
+    const { isAdmin } = await getExpressAdminCheck(req);
+    if (!isAdmin) {
+      return res.status(401).json({ success: false, error: "Unauthorized administrator access required." });
+    }
     const id = req.params.id;
     if (!id) return res.status(400).json({ success: false, error: "ID is required." });
     await deleteGallerySectionFromStore(id);
@@ -10457,17 +10606,49 @@ app.delete('/api/gallery/sections/:id', async (req, res) => {
 
 app.get('/api/gallery/images', async (req, res) => {
   try {
+    setNoCacheHeaders(res);
+    const includeAll = req.query.includeAll === '1';
+    const isAdmin = includeAll ? (await getExpressAdminCheck(req)).isAdmin : false;
     const sectionId = req.query.sectionId as string | undefined;
-    const limit = req.query.limit ? parseInt(req.query.limit as string) : undefined;
-    const offset = req.query.offset ? parseInt(req.query.offset as string) : 0;
+    const category = req.query.category as string | undefined;
+    const featuredOnly = req.query.featured === 'true';
+    const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
+    const offset = req.query.offset ? Math.max(0, parseInt(req.query.offset as string, 10)) : 0;
 
-    let images = await getGalleryImagesFromStore(sectionId);
-    const totalCount = images.length;
-    if (typeof limit === 'number' && limit > 0) {
-      images = images.slice(offset, offset + limit);
+    const [rawSections, rawImages] = await Promise.all([
+      getGallerySectionsFromStore(),
+      getGalleryImagesFromStore(sectionId)
+    ]);
+    const publishedIds = new Set(rawSections.filter(isGallerySectionPublic).map((s: any) => s.id));
+    const sectionMap = new Map(rawSections.map((s: any) => [s.id, s]));
+
+    let images = isAdmin
+      ? sortGalleryImages(rawImages, false)
+      : sortGalleryImages(rawImages.filter((img: any) => isGalleryImagePublic(img, publishedIds)), true);
+
+    if (featuredOnly) {
+      images = images.filter((img: any) => img.featured === true);
     }
-    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=600');
-    return res.json({ success: true, images, totalCount, limit, offset });
+    if (category && category.toLowerCase() !== 'all') {
+      images = images.filter((img: any) => {
+        const cat = (img.category || sectionMap.get(img.sectionId)?.category || '').trim().toLowerCase();
+        return cat === category.trim().toLowerCase();
+      });
+    }
+
+    const totalCount = images.length;
+    const sliced = typeof limit === 'number' && limit > 0
+      ? images.slice(offset, offset + limit)
+      : images;
+
+    return res.json({
+      success: true,
+      images: sliced,
+      totalCount,
+      hasMore: offset + sliced.length < totalCount,
+      limit,
+      offset
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || "Failed to fetch gallery images." });
   }
@@ -10475,12 +10656,31 @@ app.get('/api/gallery/images', async (req, res) => {
 
 app.post('/api/gallery/images', async (req, res) => {
   try {
-    const img = req.body;
-    if (!img || !img.id || !img.imageUrl) {
-      return res.status(400).json({ success: false, error: "Image id and imageUrl are required." });
+    setNoCacheHeaders(res);
+    const { isAdmin } = await getExpressAdminCheck(req);
+    const [existingImages, existingSections, settings] = await Promise.all([
+      getGalleryImagesFromStore(),
+      getGallerySectionsFromStore(),
+      getGalleryUploadSettingsFromStore()
+    ]);
+    const existingImg = req.body?.id ? existingImages.find((i: any) => i.id === req.body.id) : null;
+    const targetSection = req.body?.sectionId ? existingSections.find((s: any) => s.id === req.body.sectionId) : null;
+
+    const sanitized = sanitizeGalleryImageWritePayload({
+      payload: req.body,
+      existing: existingImg,
+      isAdmin,
+      settings,
+      section: targetSection
+    });
+
+    if (!sanitized.ok) {
+      const fail = sanitized as { ok: false; status: number; error: string };
+      return res.status(fail.status).json({ success: false, error: fail.error });
     }
-    await saveGalleryImageToStore(img);
-    return res.json({ success: true, image: img, message: "Gallery image saved permanently." });
+
+    await saveGalleryImageToStore(sanitized.image);
+    return res.json({ success: true, image: sanitized.image, message: "Gallery image saved permanently." });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || "Failed to save gallery image." });
   }
@@ -10488,6 +10688,11 @@ app.post('/api/gallery/images', async (req, res) => {
 
 app.delete('/api/gallery/images/:id', async (req, res) => {
   try {
+    setNoCacheHeaders(res);
+    const { isAdmin } = await getExpressAdminCheck(req);
+    if (!isAdmin) {
+      return res.status(401).json({ success: false, error: "Unauthorized administrator access required." });
+    }
     const id = req.params.id;
     if (!id) return res.status(400).json({ success: false, error: "ID is required." });
     await deleteGalleryImageFromStore(id);

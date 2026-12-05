@@ -877,8 +877,8 @@ const AdminDashboard: React.FC<{
     setIsGalleryLoading(true);
     try {
       const [sects, imgs, setts] = await Promise.all([
-        fetchGallerySections(),
-        fetchGalleryImages(),
+        fetchGallerySections({ includeAll: true, bypassCache: true }),
+        fetchGalleryImages(undefined, undefined, 0, { includeAll: true, bypassCache: true }),
         fetchGalleryUploadSettings()
       ]);
       setGallerySections(sects);
@@ -906,6 +906,8 @@ const AdminDashboard: React.FC<{
       coverImage: '',
       displayStyle: 'grid',
       displayOrder: (gallerySections?.length || 0) + 10,
+      featured: false,
+      featuredOrder: (gallerySections?.length || 0) + 10,
       status: 'published'
     });
     setStagedModalImages([]);
@@ -1004,7 +1006,9 @@ const AdminDashboard: React.FC<{
           category: editingGallerySection.category || 'Events',
           coverImage: editingGallerySection.coverImage || '',
           displayStyle: editingGallerySection.displayStyle || 'grid',
-          displayOrder: editingGallerySection.displayOrder || 10,
+          displayOrder: editingGallerySection.displayOrder ?? 10,
+          featured: editingGallerySection.featured === true,
+          featuredOrder: editingGallerySection.featuredOrder ?? editingGallerySection.displayOrder ?? 10,
           status: editingGallerySection.status || 'published'
         });
       } else {
@@ -1015,7 +1019,9 @@ const AdminDashboard: React.FC<{
           category: editingGallerySection.category || 'Events',
           coverImage: editingGallerySection.coverImage || '',
           displayStyle: editingGallerySection.displayStyle || 'grid',
-          displayOrder: editingGallerySection.displayOrder || 10,
+          displayOrder: editingGallerySection.displayOrder ?? 10,
+          featured: editingGallerySection.featured === true,
+          featuredOrder: editingGallerySection.featuredOrder ?? editingGallerySection.displayOrder ?? 10,
           status: editingGallerySection.status || 'published',
           createdBy: user?.email || 'admin@tonygists.name.ng'
         });
@@ -1030,6 +1036,8 @@ const AdminDashboard: React.FC<{
             originalFilename: st.originalFilename || `image_${i + 1}`,
             caption: st.caption || '',
             displayOrder: st.displayOrder || (i + 1) * 10,
+            published: true,
+            featured: false,
             status: 'approved',
             uploadedBy: 'Admin Team',
             uploadedByEmail: user?.email || 'admin@tonygists.name.ng'
@@ -1057,9 +1065,14 @@ const AdminDashboard: React.FC<{
     }
   };
 
+  const handleUpdateGallerySectionQuick = async (sectionId: string, updates: Partial<GallerySection>) => {
+    await updateGallerySection(sectionId, updates);
+    await loadGalleryDashboardData();
+  };
+
   const handleApproveGalleryImageBtn = async (imgId: string) => {
     try {
-      await updateGalleryImage(imgId, { status: 'approved' });
+      await updateGalleryImage(imgId, { status: 'approved', published: true });
       loadGalleryDashboardData();
     } catch (err) {
       alert("Error approving image: " + err);
@@ -1068,11 +1081,16 @@ const AdminDashboard: React.FC<{
 
   const handleRejectGalleryImageBtn = async (imgId: string) => {
     try {
-      await updateGalleryImage(imgId, { status: 'rejected' });
+      await updateGalleryImage(imgId, { status: 'rejected', published: false });
       loadGalleryDashboardData();
     } catch (err) {
       alert("Error rejecting image: " + err);
     }
+  };
+
+  const handleUpdateGalleryImageQuick = async (imgId: string, updates: Partial<GalleryImage>) => {
+    await updateGalleryImage(imgId, updates);
+    await loadGalleryDashboardData();
   };
 
   const handleDeleteGalleryImageBtn = async (imgId: string) => {
@@ -1086,10 +1104,10 @@ const AdminDashboard: React.FC<{
   };
 
   const handleSaveGalleryUploadSettings = async (settings: Partial<GalleryUploadSettings>) => {
-    await updateGalleryUploadSettings(
-      settings.userUploadsEnabled ?? galleryUploadSettings?.userUploadsEnabled ?? false,
-      settings.moderationRequired ?? galleryUploadSettings?.moderationRequired ?? true
-    );
+    await updateGalleryUploadSettings({
+      ...(galleryUploadSettings || {}),
+      ...settings,
+    });
     await loadGalleryDashboardData();
   };
 
@@ -12195,9 +12213,11 @@ const AdminDashboard: React.FC<{
                 onOpenCreateSection={handleOpenCreateSection}
                 onOpenEditSection={handleOpenEditSection}
                 onDeleteSection={handleDeleteGallerySectionBtn}
+                onUpdateSection={handleUpdateGallerySectionQuick}
                 onApproveImage={handleApproveGalleryImageBtn}
                 onRejectImage={handleRejectGalleryImageBtn}
                 onDeleteImage={handleDeleteGalleryImageBtn}
+                onUpdateImage={handleUpdateGalleryImageQuick}
                 onSaveUploadSettings={handleSaveGalleryUploadSettings}
               />
             )}
@@ -12929,7 +12949,29 @@ const AdminDashboard: React.FC<{
                     <option value="published">Published</option><option value="draft">Draft</option>
                   </select>
                 </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs text-slate-300 font-semibold">Display layout</span>
+                  <select value={editingGallerySection.displayStyle || 'grid'} onChange={e => setEditingGallerySection(prev => ({ ...prev, displayStyle: e.target.value as GallerySection['displayStyle'] }))}
+                    className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm text-white focus:outline-none focus:border-rose-500">
+                    <option value="grid">Responsive Grid</option>
+                    <option value="4-picture-grid">4-Picture Grid</option>
+                    <option value="masonry">Masonry</option>
+                    <option value="carousel">Carousel</option>
+                    <option value="slideshow">Auto Slideshow</option>
+                  </select>
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs text-slate-300 font-semibold">Display / Featured Order</span>
+                  <input type="number" value={editingGallerySection.featuredOrder ?? editingGallerySection.displayOrder ?? 10} onChange={e => { const val = Number(e.target.value) || 0; setEditingGallerySection(prev => ({ ...prev, displayOrder: val, featuredOrder: val })); }}
+                    className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm text-white focus:outline-none focus:border-rose-500" />
+                </label>
               </div>
+
+              <label className="flex items-center gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer">
+                <input type="checkbox" checked={editingGallerySection.featured === true} onChange={e => setEditingGallerySection(prev => ({ ...prev, featured: e.target.checked }))}
+                  className="w-4 h-4 accent-blue-500 cursor-pointer" />
+                <span className="text-xs text-slate-200 font-semibold">Feature this album prominently on the homepage showcase</span>
+              </label>
 
               <label className="block space-y-1.5">
                 <span className="text-xs text-slate-300 font-semibold">Description</span>

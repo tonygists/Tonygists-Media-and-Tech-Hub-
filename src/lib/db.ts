@@ -6647,359 +6647,222 @@ export function subscribeToPageAuditLogs(callback: (logs: PageAuditLog[]) => voi
 // ==========================================
 
 import { GallerySection, GalleryImage, GalleryUploadSettings } from '../types';
+import {
+  DEFAULT_GALLERY_SETTINGS,
+  PublicGalleryShowcasePayload,
+  buildPublicGalleryShowcasePayload,
+  isGalleryImagePublic,
+  isGallerySectionPublic,
+  normalizeGallerySettings,
+  sortGalleryImages,
+  sortGallerySections,
+} from './galleryHelpers';
 
-export const DEFAULT_GALLERY_SECTIONS: GallerySection[] = [
-  {
-    id: 'sec_1787768781310_7yyg2',
-    title: 'Tony Odijie National Youths Service Pictures',
-    slug: 'tony-odijie-national-youths-servic-pictures',
-    description: 'These pictures are the pictures of Tonygists founder (tony odijie) nysc ',
-    category: 'NYSC PICTURES',
-    coverImage: 'https://www.tonygists.name.ng/uploads/1787768721143_DSC_0459.JPG',
-    displayStyle: 'carousel',
-    displayOrder: 1,
-    status: 'published',
-    createdBy: 'tonygists@gmail.com',
-    createdAt: '2026-08-26T18:26:21.310Z',
-    updatedAt: '2026-08-26T18:29:17.726Z'
-  },
-  {
-    id: 'sec_nysc_activities',
-    title: 'NYSC Orientation Camp, CDS & Community Outreach',
-    slug: 'nysc-orientation-camp-cds',
-    description: 'National Youth Service Corps (NYSC) orientation camp activities, drills, CDS community service projects, and Passing Out Parade celebrations.',
-    category: 'NYSC',
-    coverImage: '/images/editorial/digital-skills.jpg',
-    displayStyle: 'grid',
-    displayOrder: 5,
-    status: 'published',
-    createdAt: '2026-01-10T10:00:00Z',
-    updatedAt: '2026-01-10T10:00:00Z'
-  },
-  {
-    id: 'sec_cbt_deployments',
-    title: 'CBT Center Deployments & Lab Setups',
-    slug: 'cbt-center-deployments',
-    description: 'High-density computer-based testing infrastructure, anti-cheat hardware arrangements, and regional exam center rollouts.',
-    category: 'Infrastructure',
-    coverImage: '/images/editorial/cbt-education.jpg',
-    displayStyle: 'grid',
-    displayOrder: 10,
-    status: 'published',
-    createdAt: '2026-01-15T10:00:00Z',
-    updatedAt: '2026-01-15T10:00:00Z'
-  },
-  {
-    id: 'sec_tech_summits',
-    title: 'Tech Workshops, Conferences & Summits',
-    slug: 'tech-workshops-conferences',
-    description: 'Keynote speaking sessions, university hackathons, developer training cohorts, and ICT capacity-building conferences.',
-    category: 'Events',
-    coverImage: '/images/editorial/nigerian-business.jpg',
-    displayStyle: 'grid',
-    displayOrder: 20,
-    status: 'published',
-    createdAt: '2026-02-10T10:00:00Z',
-    updatedAt: '2026-02-10T10:00:00Z'
-  },
-  {
-    id: 'sec_media_studio',
-    title: 'Media Studio, Broadcasts & Editorial Hub',
-    slug: 'media-studio-editorial',
-    description: 'TonyGists media production studio, podcasting setups, editorial workstations, and live syndication gear.',
-    category: 'Media',
-    coverImage: '/images/editorial/cloud-infra.jpg',
-    displayStyle: 'grid',
-    displayOrder: 30,
-    status: 'published',
-    createdAt: '2026-03-01T10:00:00Z',
-    updatedAt: '2026-03-01T10:00:00Z'
-  }
-];
+// Never inject hardcoded fake gallery records into public display.
+export const DEFAULT_GALLERY_SECTIONS: GallerySection[] = [];
+export const DEFAULT_GALLERY_IMAGES: GalleryImage[] = [];
 
-export const DEFAULT_GALLERY_IMAGES: GalleryImage[] = [
-  {
-    id: 'img_1787768800229_8c7eo',
-    sectionId: 'sec_1787768781310_7yyg2',
-    imageUrl: 'https://www.tonygists.name.ng/uploads/1787768767136_IMG_20231215_172435_978.jpg',
-    thumbnailUrl: 'https://www.tonygists.name.ng/uploads/1787768767136_IMG_20231215_172435_978.jpg',
-    originalFilename: 'IMG_20231215_172435_978.jpg',
-    caption: 'Tony Odijie NYSC Service Picture',
-    displayOrder: 1,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'tonygists@gmail.com',
-    createdAt: '2026-08-26T18:26:40.229Z',
-    updatedAt: '2026-08-26T18:26:40.229Z'
-  },
-  {
-    id: 'img_1787768798389_u6n0j',
-    sectionId: 'sec_1787768781310_7yyg2',
-    imageUrl: 'https://www.tonygists.name.ng/uploads/1787768764721_IMG_20231215_173828_357.jpg',
-    thumbnailUrl: 'https://www.tonygists.name.ng/uploads/1787768764721_IMG_20231215_173828_357.jpg',
-    originalFilename: 'IMG_20231215_173828_357.jpg',
-    caption: 'Tony Odijie NYSC Service Picture',
-    displayOrder: 2,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'tonygists@gmail.com',
-    createdAt: '2026-08-26T18:26:38.389Z',
-    updatedAt: '2026-08-26T18:26:38.389Z'
-  },
-  {
-    id: 'img_1787768797827_qz9e3',
-    sectionId: 'sec_1787768781310_7yyg2',
-    imageUrl: 'https://www.tonygists.name.ng/uploads/1787768763683_IMG_20231215_173815_221.jpg',
-    thumbnailUrl: 'https://www.tonygists.name.ng/uploads/1787768763683_IMG_20231215_173815_221.jpg',
-    originalFilename: 'IMG_20231215_173815_221.jpg',
-    caption: 'Tony Odijie NYSC Service Picture',
-    displayOrder: 3,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'tonygists@gmail.com',
-    createdAt: '2026-08-26T18:26:37.827Z',
-    updatedAt: '2026-08-26T18:26:37.827Z'
-  },
-  {
-    id: 'img_1787768799003_emzdy',
-    sectionId: 'sec_1787768781310_7yyg2',
-    imageUrl: 'https://www.tonygists.name.ng/uploads/1787768765316_IMG_20231215_172748_083.jpg',
-    thumbnailUrl: 'https://www.tonygists.name.ng/uploads/1787768765316_IMG_20231215_172748_083.jpg',
-    originalFilename: 'IMG_20231215_172748_083.jpg',
-    caption: 'Tony Odijie NYSC Service Picture',
-    displayOrder: 4,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'tonygists@gmail.com',
-    createdAt: '2026-08-26T18:26:39.003Z',
-    updatedAt: '2026-08-26T18:26:39.003Z'
-  },
-  {
-    id: 'img_1787768796658_m75og',
-    sectionId: 'sec_1787768781310_7yyg2',
-    imageUrl: 'https://www.tonygists.name.ng/uploads/1787768762660_Screenshot_2023_0814_083001.jpg',
-    thumbnailUrl: 'https://www.tonygists.name.ng/uploads/1787768762660_Screenshot_2023_0814_083001.jpg',
-    originalFilename: 'Screenshot_2023_0814_083001.jpg',
-    caption: 'Tony Odijie NYSC Service Picture',
-    displayOrder: 5,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'tonygists@gmail.com',
-    createdAt: '2026-08-26T18:26:36.658Z',
-    updatedAt: '2026-08-26T18:26:36.658Z'
-  },
-  {
-    id: 'img_1787768799674_g7asa',
-    sectionId: 'sec_1787768781310_7yyg2',
-    imageUrl: 'https://www.tonygists.name.ng/uploads/1787768766260_IMG_20231215_172220_381.jpg',
-    thumbnailUrl: 'https://www.tonygists.name.ng/uploads/1787768766260_IMG_20231215_172220_381.jpg',
-    originalFilename: 'IMG_20231215_172220_381.jpg',
-    caption: 'Tony Odijie NYSC Service Picture',
-    displayOrder: 6,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'tonygists@gmail.com',
-    createdAt: '2026-08-26T18:26:39.674Z',
-    updatedAt: '2026-08-26T18:26:39.674Z'
-  },
-  {
-    id: 'img_1787768797250_bo8gt',
-    sectionId: 'sec_1787768781310_7yyg2',
-    imageUrl: 'https://www.tonygists.name.ng/uploads/1787768763070_IMG-20231215-WA0016.jpg',
-    thumbnailUrl: 'https://www.tonygists.name.ng/uploads/1787768763070_IMG-20231215-WA0016.jpg',
-    originalFilename: 'IMG-20231215-WA0016.jpg',
-    caption: 'Tony Odijie NYSC Service Picture',
-    displayOrder: 7,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'tonygists@gmail.com',
-    createdAt: '2026-08-26T18:26:37.250Z',
-    updatedAt: '2026-08-26T18:26:37.250Z'
-  },
-  {
-    id: 'img_nysc_1',
-    sectionId: 'sec_nysc_activities',
-    imageUrl: '/images/editorial/digital-skills.jpg',
-    thumbnailUrl: '/images/editorial/digital-skills.jpg',
-    originalFilename: 'nysc_orientation_camp_drill.jpg',
-    caption: 'NYSC Corps members during orientation camp morning parade and team exercises.',
-    displayOrder: 10,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'admin@tonygists.name.ng',
-    createdAt: '2026-01-10T10:00:00Z',
-    updatedAt: '2026-01-10T10:00:00Z'
-  },
-  {
-    id: 'img_nysc_2',
-    sectionId: 'sec_nysc_activities',
-    imageUrl: '/images/editorial/nigerian-business.jpg',
-    thumbnailUrl: '/images/editorial/nigerian-business.jpg',
-    originalFilename: 'nysc_cds_community_project.jpg',
-    caption: 'Community Development Service (CDS) ICT skill acquisition workshop for youth.',
-    displayOrder: 20,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'admin@tonygists.name.ng',
-    createdAt: '2026-01-11T10:00:00Z',
-    updatedAt: '2026-01-11T10:00:00Z'
-  },
-  {
-    id: 'img_nysc_3',
-    sectionId: 'sec_nysc_activities',
-    imageUrl: '/images/editorial/cbt-education.jpg',
-    thumbnailUrl: '/images/editorial/cbt-education.jpg',
-    originalFilename: 'nysc_passing_out_parade.jpg',
-    caption: 'National Youth Service Corps Passing Out Parade (POP) discharge certification.',
-    displayOrder: 30,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'admin@tonygists.name.ng',
-    createdAt: '2026-01-12T10:00:00Z',
-    updatedAt: '2026-01-12T10:00:00Z'
-  },
-  {
-    id: 'img_cbt_1',
-    sectionId: 'sec_cbt_deployments',
-    imageUrl: '/images/editorial/cbt-education.jpg',
-    thumbnailUrl: '/images/editorial/cbt-education.jpg',
-    originalFilename: 'cbt_hall_setup_kaduna.jpg',
-    caption: 'CBT examination hall network and workstation cabling.',
-    displayOrder: 10,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'admin@tonygists.name.ng',
-    createdAt: '2026-01-15T10:00:00Z',
-    updatedAt: '2026-01-15T10:00:00Z'
-  },
-  {
-    id: 'img_cbt_2',
-    sectionId: 'sec_cbt_deployments',
-    imageUrl: '/images/editorial/cloud-infra.jpg',
-    thumbnailUrl: '/images/editorial/cloud-infra.jpg',
-    originalFilename: 'rack_server_configuration.jpg',
-    caption: 'Local exam server configuration for offline intranet testing.',
-    displayOrder: 20,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'admin@tonygists.name.ng',
-    createdAt: '2026-01-16T10:00:00Z',
-    updatedAt: '2026-01-16T10:00:00Z'
-  },
-  {
-    id: 'img_summit_1',
-    sectionId: 'sec_tech_summits',
-    imageUrl: '/images/editorial/nigerian-business.jpg',
-    thumbnailUrl: '/images/editorial/nigerian-business.jpg',
-    originalFilename: 'techwest_keynote_2026.jpg',
-    caption: 'TonyGists speaking on modern decentralized examination infrastructure.',
-    displayOrder: 10,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'admin@tonygists.name.ng',
-    createdAt: '2026-02-10T10:00:00Z',
-    updatedAt: '2026-02-10T10:00:00Z'
-  },
-  {
-    id: 'img_studio_1',
-    sectionId: 'sec_media_studio',
-    imageUrl: '/images/editorial/software-dev.jpg',
-    thumbnailUrl: '/images/editorial/software-dev.jpg',
-    originalFilename: 'podcast_broadcast_room.jpg',
-    caption: 'TonyGists Media editorial and engineering workstation.',
-    displayOrder: 10,
-    status: 'approved',
-    uploadedBy: 'Admin Team',
-    uploadedByEmail: 'admin@tonygists.name.ng',
-    createdAt: '2026-03-01T10:00:00Z',
-    updatedAt: '2026-03-01T10:00:00Z'
-  }
-];
+export const GALLERY_UPDATED_EVENT = 'tonygists:gallery-updated';
 
-// In-memory gallery cache for instantaneous repeat loads
-let cachedGallerySections: { data: GallerySection[]; timestamp: number } | null = null;
+// In-memory gallery cache for instantaneous repeat loads (explicitly cleared on mutations)
+let cachedGallerySections: { data: GallerySection[]; timestamp: number; includeAll: boolean } | null = null;
 const cachedGalleryImagesMap = new Map<string, { data: GalleryImage[]; timestamp: number }>();
-const GALLERY_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
+const GALLERY_CACHE_TTL_MS = 60 * 1000;
 
-export async function fetchGallerySections(): Promise<GallerySection[]> {
-  const deletedSet = getDeletedIds('deleted_gallery_section_ids');
+export function invalidateGalleryCache(): void {
+  cachedGallerySections = null;
+  cachedGalleryImagesMap.clear();
+}
 
-  // Check in-memory cache first
-  if (cachedGallerySections && (Date.now() - cachedGallerySections.timestamp) < GALLERY_CACHE_TTL_MS) {
-    return cachedGallerySections.data.filter(s => !deletedSet.has(s.id));
+export function emitGalleryUpdated(): void {
+  invalidateGalleryCache();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(GALLERY_UPDATED_EVENT, { detail: { timestamp: Date.now() } }));
   }
+}
 
-  // 1. Server REST API with fast 3.5s timeout
+export function subscribeToGalleryUpdated(listener: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = () => listener();
+  window.addEventListener(GALLERY_UPDATED_EVENT, handler);
+  return () => window.removeEventListener(GALLERY_UPDATED_EVENT, handler);
+}
+
+export async function fetchPublicGalleryShowcase(options?: {
+  category?: string;
+  sectionId?: string;
+  limit?: number;
+  offset?: number;
+  mode?: 'homepage' | 'all';
+  bypassCache?: boolean;
+}): Promise<PublicGalleryShowcasePayload> {
+  const params = new URLSearchParams();
+  if (options?.category && options.category !== 'All') params.append('category', options.category);
+  if (options?.sectionId) params.append('sectionId', options.sectionId);
+  if (options?.limit && options.limit > 0) params.append('limit', String(options.limit));
+  if (options?.offset && options.offset > 0) params.append('offset', String(options.offset));
+  if (options?.mode === 'all') params.append('mode', 'all');
+  if (options?.bypassCache) params.append('_t', String(Date.now()));
+
+  const queryStr = params.toString();
+  const url = `/api/gallery/showcase${queryStr ? `?${queryStr}` : ''}`;
+
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch('/api/gallery/sections', { signal: controller.signal });
+    const timer = setTimeout(() => controller.abort(), 6000);
+    const res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
     clearTimeout(timer);
 
     if (res.ok) {
       const data = await res.json();
-      if (data.success && Array.isArray(data.sections) && data.sections.length > 0) {
-        const filtered = data.sections.filter((s: GallerySection) => !deletedSet.has(s.id));
-        filtered.sort((a: GallerySection, b: GallerySection) => (a.displayOrder || 0) - (b.displayOrder || 0));
-        cachedGallerySections = { data: filtered, timestamp: Date.now() };
-        return filtered;
+      if (data && data.success) {
+        return {
+          settings: normalizeGallerySettings(data.settings),
+          albums: Array.isArray(data.albums) ? data.albums : [],
+          allPublishedAlbums: Array.isArray(data.allPublishedAlbums) ? data.allPublishedAlbums : (Array.isArray(data.albums) ? data.albums : []),
+          allPublishedAlbumsCount: Number(data.allPublishedAlbumsCount ?? data.albums?.length ?? 0),
+          images: Array.isArray(data.images) ? data.images : [],
+          totalImagesCount: Number(data.totalImagesCount ?? data.images?.length ?? 0),
+          hasMoreImages: Boolean(data.hasMoreImages),
+          categories: Array.isArray(data.categories) && data.categories.length > 0 ? data.categories : ['All'],
+        };
       }
     }
-  } catch (e) {}
+  } catch (err) {
+    console.warn('Primary gallery showcase endpoint error, falling back to collection endpoints:', err);
+  }
 
-  // 2. Firestore with safe timeout
+  const [sections, images, settings] = await Promise.all([
+    fetchGallerySections({ includeAll: false, bypassCache: options?.bypassCache }),
+    fetchGalleryImages(options?.sectionId, undefined, 0, { includeAll: false, bypassCache: options?.bypassCache }),
+    fetchGalleryUploadSettings(),
+  ]);
+
+  return buildPublicGalleryShowcasePayload({
+    sections,
+    images,
+    settings,
+    category: options?.category,
+    sectionId: options?.sectionId,
+    limit: options?.limit,
+    offset: options?.offset,
+    homepageMode: options?.mode !== 'all',
+  });
+}
+
+export async function fetchGallerySections(options?: { includeAll?: boolean; bypassCache?: boolean }): Promise<GallerySection[]> {
+  const includeAll = options?.includeAll === true;
+  const deletedSet = getDeletedIds('deleted_gallery_section_ids');
+
+  if (
+    !options?.bypassCache &&
+    cachedGallerySections &&
+    cachedGallerySections.includeAll === includeAll &&
+    (Date.now() - cachedGallerySections.timestamp) < GALLERY_CACHE_TTL_MS
+  ) {
+    return cachedGallerySections.data.filter(s => !deletedSet.has(s.id));
+  }
+
+  let restError: unknown = null;
   try {
-    const snap = await safeGetDocs(collection(db, 'gallery_sections'), 3500);
-    if (snap && !snap.empty) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = includeAll
+      ? await fetchAdminApi('/api/gallery/sections?includeAll=1', { signal: controller.signal, cache: 'no-store' })
+      : await fetch('/api/gallery/sections', { signal: controller.signal, cache: 'no-store' });
+    clearTimeout(timer);
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data.success && Array.isArray(data.sections)) {
+        const rawSections: GallerySection[] = data.sections;
+        const filtered = rawSections
+          .filter((s) => !deletedSet.has(s.id))
+          .filter((s) => includeAll || isGallerySectionPublic(s));
+        const sorted = sortGallerySections(filtered);
+        cachedGallerySections = { data: sorted, timestamp: Date.now(), includeAll };
+        return sorted;
+      }
+    } else {
+      restError = new Error(`Failed to fetch gallery sections (${res.status})`);
+    }
+  } catch (e) {
+    restError = e;
+  }
+
+  try {
+    const snap = await safeGetDocs(collection(db, 'gallery_sections'), 4000);
+    if (snap) {
       const list: GallerySection[] = snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as GallerySection));
-      const filtered = list.filter(s => !deletedSet.has(s.id));
-      filtered.sort((a, b) => (a.displayOrder || 0) - (b.displayOrder || 0));
-      cachedGallerySections = { data: filtered, timestamp: Date.now() };
-      return filtered;
+      const filtered = list
+        .filter(s => !deletedSet.has(s.id))
+        .filter(s => includeAll || isGallerySectionPublic(s));
+      const sorted = sortGallerySections(filtered);
+      cachedGallerySections = { data: sorted, timestamp: Date.now(), includeAll };
+      return sorted;
     }
   } catch (err) {
     console.warn("Notice reading gallery sections from firestore:", err);
+    if (restError) throw restError;
   }
 
-  const fallback = DEFAULT_GALLERY_SECTIONS.filter(s => !deletedSet.has(s.id));
-  return fallback;
+  if (restError) throw restError;
+  return [];
 }
 
-export async function fetchGalleryImages(sectionId?: string, limitNum?: number, offsetNum: number = 0): Promise<GalleryImage[]> {
+export async function fetchGalleryImages(
+  sectionId?: string,
+  limitNum?: number,
+  offsetNum: number = 0,
+  options?: { includeAll?: boolean; category?: string; featuredOnly?: boolean; bypassCache?: boolean }
+): Promise<GalleryImage[]> {
+  const includeAll = options?.includeAll === true;
   const deletedSet = getDeletedIds('deleted_gallery_image_ids');
-  const cacheKey = `${sectionId || 'all'}_${limitNum || 0}_${offsetNum}`;
+  const cacheKey = `${includeAll ? 'adm' : 'pub'}_${sectionId || 'all'}_${options?.category || 'all'}_${options?.featuredOnly ? 'feat' : 'any'}_${limitNum || 0}_${offsetNum}`;
 
-  // Check in-memory cache
-  const cached = cachedGalleryImagesMap.get(cacheKey);
-  if (cached && (Date.now() - cached.timestamp) < GALLERY_CACHE_TTL_MS) {
-    return cached.data.filter(img => !deletedSet.has(img.id));
+  if (!options?.bypassCache) {
+    const cached = cachedGalleryImagesMap.get(cacheKey);
+    if (cached && (Date.now() - cached.timestamp) < GALLERY_CACHE_TTL_MS) {
+      return cached.data.filter(img => !deletedSet.has(img.id));
+    }
   }
 
-  // 1. Server REST API with fast 3.5s timeout and pagination params
+  let restError: unknown = null;
   try {
     const params = new URLSearchParams();
+    if (includeAll) params.append('includeAll', '1');
     if (sectionId) params.append('sectionId', sectionId);
+    if (options?.category && options.category !== 'All') params.append('category', options.category);
+    if (options?.featuredOnly) params.append('featured', 'true');
     if (limitNum && limitNum > 0) params.append('limit', limitNum.toString());
     if (offsetNum > 0) params.append('offset', offsetNum.toString());
 
     const url = `/api/gallery/images?${params.toString()}`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(url, { signal: controller.signal });
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = includeAll
+      ? await fetchAdminApi(url, { signal: controller.signal, cache: 'no-store' })
+      : await fetch(url, { signal: controller.signal, cache: 'no-store' });
     clearTimeout(timer);
 
     if (res.ok) {
       const data = await res.json();
       if (data.success && Array.isArray(data.images)) {
-        const filtered = data.images.filter((img: GalleryImage) => !deletedSet.has(img.id));
-        filtered.sort((a: GalleryImage, b: GalleryImage) => (a.displayOrder || 0) - (b.displayOrder || 0));
-        cachedGalleryImagesMap.set(cacheKey, { data: filtered, timestamp: Date.now() });
-        return filtered;
+        const rawImages: GalleryImage[] = data.images;
+        const filtered = rawImages
+          .filter((img) => !deletedSet.has(img.id))
+          .filter((img) => includeAll || isGalleryImagePublic(img));
+        const sorted = sortGalleryImages(filtered, !includeAll);
+        cachedGalleryImagesMap.set(cacheKey, { data: sorted, timestamp: Date.now() });
+        return sorted;
       }
+    } else {
+      restError = new Error(`Failed to fetch gallery images (${res.status})`);
     }
-  } catch (e) {}
+  } catch (e) {
+    restError = e;
+  }
 
-  // 2. Firestore with safe query and timeout
   try {
     const ref = collection(db, 'gallery_images');
     let q: any;
@@ -7012,211 +6875,254 @@ export async function fetchGalleryImages(sectionId?: string, limitNum?: number, 
     } else {
       q = query(ref);
     }
-    const snap = await safeGetDocs(q, 3500);
-    if (snap && !snap.empty) {
+    const snap = await safeGetDocs(q, 4000);
+    if (snap) {
       const list: GalleryImage[] = snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as GalleryImage));
-      const filtered = list.filter((img: any) => !deletedSet.has(img.id));
-      filtered.sort((a: any, b: any) => (a.displayOrder || 0) - (b.displayOrder || 0));
-      cachedGalleryImagesMap.set(cacheKey, { data: filtered, timestamp: Date.now() });
-      return filtered;
+      let filtered = list
+        .filter((img: any) => !deletedSet.has(img.id))
+        .filter((img: any) => includeAll || isGalleryImagePublic(img));
+      if (sectionId) filtered = filtered.filter(img => img.sectionId === sectionId);
+      if (options?.featuredOnly) filtered = filtered.filter(img => img.featured === true);
+      const sorted = sortGalleryImages(filtered, !includeAll);
+      const sliced = limitNum && limitNum > 0 ? sorted.slice(offsetNum, offsetNum + limitNum) : sorted;
+      cachedGalleryImagesMap.set(cacheKey, { data: sliced, timestamp: Date.now() });
+      return sliced;
     }
   } catch (err) {
     console.warn("Notice reading gallery images from firestore:", err);
+    if (restError) throw restError;
   }
 
-  let filtered = sectionId 
-    ? DEFAULT_GALLERY_IMAGES.filter(img => img.sectionId === sectionId && !deletedSet.has(img.id)) 
-    : DEFAULT_GALLERY_IMAGES.filter(img => !deletedSet.has(img.id));
-
-  if (limitNum && limitNum > 0) {
-    filtered = filtered.slice(offsetNum, offsetNum + limitNum);
-  }
-  return filtered;
+  if (restError) throw restError;
+  return [];
 }
 
 export async function createGallerySection(section: Omit<GallerySection, 'id' | 'createdAt' | 'updatedAt'>): Promise<GallerySection> {
-  cachedGallerySections = null;
-  cachedGalleryImagesMap.clear();
+  invalidateGalleryCache();
 
   const sectionId = 'sec_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
   removeDeletedId('deleted_gallery_section_ids', sectionId);
   const now = new Date().toISOString();
   const newSection: GallerySection = {
+    featured: false,
+    featuredOrder: section.displayOrder || 10,
     ...section,
     id: sectionId,
     createdAt: now,
     updatedAt: now
   };
 
+  let savedSection = newSection;
   try {
-    await setDoc(doc(db, 'gallery_sections', sectionId), newSection);
+    const res = await fetchAdminApi('/api/gallery/sections', {
+      method: 'POST',
+      body: JSON.stringify(newSection)
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `Failed to create album (${res.status})`);
+    }
+    const data = await res.json();
+    if (data?.section) savedSection = data.section;
   } catch (err) {
-    console.warn("Firestore error creating section:", err);
+    console.warn("Gallery section REST create notice:", err);
+    throw err;
   }
 
   try {
-    await fetch('/api/gallery/sections', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newSection)
-    });
-  } catch (e) {}
+    await setDoc(doc(db, 'gallery_sections', sectionId), savedSection);
+  } catch {}
 
-  return newSection;
+  emitGalleryUpdated();
+  return savedSection;
 }
 
 export async function updateGallerySection(sectionId: string, updates: Partial<GallerySection>): Promise<void> {
-  cachedGallerySections = null;
-  cachedGalleryImagesMap.clear();
+  invalidateGalleryCache();
 
   removeDeletedId('deleted_gallery_section_ids', sectionId);
   const updatedPayload = { ...updates, id: sectionId, updatedAt: new Date().toISOString() };
 
-  try {
-    await updateDoc(doc(db, 'gallery_sections', sectionId), updatedPayload);
-  } catch (err) {
-    console.warn("Firestore error updating section:", err);
+  const res = await fetchAdminApi('/api/gallery/sections', {
+    method: 'POST',
+    body: JSON.stringify(updatedPayload)
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Failed to update album (${res.status})`);
   }
 
   try {
-    await fetch('/api/gallery/sections', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updatedPayload)
-    });
-  } catch (e) {}
+    await updateDoc(doc(db, 'gallery_sections', sectionId), updatedPayload);
+  } catch {}
+
+  emitGalleryUpdated();
 }
 
 export async function deleteGallerySection(sectionId: string): Promise<void> {
-  cachedGallerySections = null;
-  cachedGalleryImagesMap.clear();
-
+  invalidateGalleryCache();
   addDeletedId('deleted_gallery_section_ids', sectionId);
 
-  try {
-    const images = await fetchGalleryImages(sectionId);
-    for (const img of images) {
-      await deleteGalleryImage(img.id);
-    }
-    await deleteDoc(doc(db, 'gallery_sections', sectionId));
-  } catch (err) {
-    console.warn("Firestore error deleting section:", err);
+  const res = await fetchAdminApi(`/api/gallery/sections/${encodeURIComponent(sectionId)}`, {
+    method: 'DELETE'
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Failed to delete album (${res.status})`);
   }
 
   try {
-    await fetch(`/api/gallery/sections/${encodeURIComponent(sectionId)}`, {
-      method: 'DELETE'
-    });
-  } catch (e) {}
+    await deleteDoc(doc(db, 'gallery_sections', sectionId));
+  } catch {}
+
+  emitGalleryUpdated();
 }
 
-export async function createGalleryImage(image: Omit<GalleryImage, 'id' | 'createdAt' | 'updatedAt'>): Promise<GalleryImage> {
-  cachedGalleryImagesMap.clear();
+export async function createGalleryImage(
+  image: Omit<GalleryImage, 'id' | 'createdAt' | 'updatedAt'>,
+  options?: { isPublicSubmission?: boolean }
+): Promise<GalleryImage> {
+  invalidateGalleryCache();
 
   const imageId = 'img_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
   removeDeletedId('deleted_gallery_image_ids', imageId);
   const now = new Date().toISOString();
   const newImage: GalleryImage = {
+    published: image.status === 'approved',
+    featured: false,
     ...image,
     id: imageId,
     createdAt: now,
     updatedAt: now
   };
 
-  try {
-    await setDoc(doc(db, 'gallery_images', imageId), newImage);
-  } catch (err) {
-    console.warn("Firestore error creating gallery image:", err);
+  const res = options?.isPublicSubmission
+    ? await fetch('/api/gallery/images', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newImage)
+      })
+    : await fetchAdminApi('/api/gallery/images', {
+        method: 'POST',
+        body: JSON.stringify(newImage)
+      });
+
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Failed to save gallery image (${res.status})`);
   }
 
-  try {
-    await fetch('/api/gallery/images', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newImage)
-    });
-  } catch (e) {}
+  const data = await res.json().catch(() => ({}));
+  const savedImage = (data?.image as GalleryImage) || newImage;
 
-  return newImage;
+  try {
+    if (!options?.isPublicSubmission) {
+      await setDoc(doc(db, 'gallery_images', imageId), savedImage);
+    }
+  } catch {}
+
+  emitGalleryUpdated();
+  return savedImage;
 }
 
 export async function updateGalleryImage(imageId: string, updates: Partial<GalleryImage>): Promise<void> {
-  cachedGalleryImagesMap.clear();
+  invalidateGalleryCache();
 
   removeDeletedId('deleted_gallery_image_ids', imageId);
   const updatedPayload = { ...updates, id: imageId, updatedAt: new Date().toISOString() };
 
-  try {
-    await updateDoc(doc(db, 'gallery_images', imageId), updatedPayload);
-  } catch (err) {
-    console.warn("Firestore error updating gallery image:", err);
+  const res = await fetchAdminApi('/api/gallery/images', {
+    method: 'POST',
+    body: JSON.stringify(updatedPayload)
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Failed to update gallery image (${res.status})`);
   }
 
   try {
-    await fetch('/api/gallery/images', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updatedPayload)
-    });
-  } catch (e) {}
+    await updateDoc(doc(db, 'gallery_images', imageId), updatedPayload);
+  } catch {}
+
+  emitGalleryUpdated();
 }
 
 export async function deleteGalleryImage(imageId: string): Promise<void> {
-  cachedGalleryImagesMap.clear();
-
+  invalidateGalleryCache();
   addDeletedId('deleted_gallery_image_ids', imageId);
 
-  try {
-    await deleteDoc(doc(db, 'gallery_images', imageId));
-  } catch (err) {
-    console.warn("Firestore error deleting gallery image:", err);
+  const res = await fetchAdminApi(`/api/gallery/images/${encodeURIComponent(imageId)}`, {
+    method: 'DELETE'
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Failed to delete gallery image (${res.status})`);
   }
 
   try {
-    await fetch(`/api/gallery/images/${encodeURIComponent(imageId)}`, {
-      method: 'DELETE'
-    });
-  } catch (e) {}
+    await deleteDoc(doc(db, 'gallery_images', imageId));
+  } catch {}
+
+  emitGalleryUpdated();
 }
 
 export async function fetchGalleryUploadSettings(): Promise<GalleryUploadSettings> {
   try {
+    const res = await fetch('/api/gallery/settings', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.success && data.settings) {
+        return normalizeGallerySettings(data.settings);
+      }
+    }
+  } catch {}
+
+  try {
     const docRef = doc(db, 'gallery_upload_settings', 'default');
     const snap = await getDoc(docRef);
     if (snap.exists()) {
-      return snap.data() as GalleryUploadSettings;
+      return normalizeGallerySettings(snap.data() as GalleryUploadSettings);
     }
-    // Create default settings if not exists
-    const defaultSettings: GalleryUploadSettings = {
-      id: 'default',
-      userUploadsEnabled: false,
-      moderationRequired: true,
-      updatedAt: new Date().toISOString()
-    };
-    await setDoc(docRef, defaultSettings);
-    return defaultSettings;
-  } catch (err) {
-    // If not accessible or doesn't exist, return default fallback
-    return {
-      id: 'default',
-      userUploadsEnabled: false,
-      moderationRequired: true,
-      updatedAt: new Date().toISOString()
-    };
-  }
+  } catch {}
+
+  return { ...DEFAULT_GALLERY_SETTINGS, updatedAt: new Date().toISOString() };
 }
 
-export async function updateGalleryUploadSettings(userUploadsEnabled: boolean, moderationRequired: boolean): Promise<void> {
-  try {
-    await setDoc(doc(db, 'gallery_upload_settings', 'default'), {
-      id: 'default',
-      userUploadsEnabled,
-      moderationRequired,
-      updatedAt: new Date().toISOString()
-    });
-  } catch (err) {
-    return handleFirestoreError(err, OperationType.UPDATE, 'gallery_upload_settings/default');
+export async function updateGalleryUploadSettings(
+  settingsOrUploadsEnabled: Partial<GalleryUploadSettings> | boolean,
+  moderationRequiredLegacy?: boolean
+): Promise<GalleryUploadSettings> {
+  invalidateGalleryCache();
+  const payload = typeof settingsOrUploadsEnabled === 'boolean'
+    ? {
+        userUploadsEnabled: settingsOrUploadsEnabled,
+        moderationRequired: moderationRequiredLegacy !== false,
+      }
+    : settingsOrUploadsEnabled;
+
+  const normalized = normalizeGallerySettings({
+    ...payload,
+    id: 'default',
+    updatedAt: new Date().toISOString(),
+  });
+
+  const res = await fetchAdminApi('/api/gallery/settings', {
+    method: 'POST',
+    body: JSON.stringify(normalized),
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Failed to save gallery settings (${res.status})`);
   }
+  const data = await res.json().catch(() => ({}));
+  const saved = normalizeGallerySettings(data?.settings || normalized);
+
+  try {
+    await setDoc(doc(db, 'gallery_upload_settings', 'default'), saved);
+  } catch {}
+
+  emitGalleryUpdated();
+  return saved;
 }
 
 // ===================================================

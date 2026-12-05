@@ -285,6 +285,8 @@
         "coverImage": { "type": "string" },
         "displayStyle": { "type": "string" },
         "displayOrder": { "type": "integer" },
+        "featured": { "type": "boolean" },
+        "featuredOrder": { "type": "integer" },
         "status": { "type": "string" },
         "createdBy": { "type": "string" },
         "createdAt": { "type": "string" },
@@ -305,8 +307,10 @@
         "caption": { "type": "string" },
         "description": { "type": "string" },
         "altText": { "type": "string" },
+        "category": { "type": "string" },
         "displayOrder": { "type": "integer" },
         "featured": { "type": "boolean" },
+        "published": { "type": "boolean" },
         "status": { "type": "string" },
         "uploadedBy": { "type": "string" },
         "uploadedByEmail": { "type": "string" },
@@ -317,12 +321,16 @@
     },
     "GalleryUploadSettings": {
       "title": "GalleryUploadSettings",
-      "description": "Global gallery configurations for user uploads and moderation requirements.",
+      "description": "Global gallery configurations for user uploads, moderation requirements, and homepage showcase limits.",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
         "userUploadsEnabled": { "type": "boolean" },
         "moderationRequired": { "type": "boolean" },
+        "homepageMaxAlbums": { "type": "integer" },
+        "homepageMaxPictures": { "type": "integer" },
+        "showOnlyFeaturedAlbumsOnHomepage": { "type": "boolean" },
+        "showOnlyFeaturedPicturesOnHomepage": { "type": "boolean" },
         "updatedAt": { "type": "string" }
       },
       "required": ["id", "userUploadsEnabled", "moderationRequired"]

@@ -57,6 +57,7 @@ import { ServiceCategories } from '../home/ServiceCategories';
 import { ServiceCard } from '../home/ServiceCard';
 import { AboutSection } from '../home/AboutSection';
 import { ContactSection } from '../home/ContactSection';
+import { GalleryShowcaseSection } from '../home/GalleryShowcaseSection';
 
 interface HomeViewProps {
   setTab: (tab: string, itemId?: string | null, postId?: string | null) => void;
@@ -468,6 +469,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
         <AboutSection
           onOpenAbout={() => setTab('about')}
           onExploreServices={() => setTab('services')}
+        />
+
+        {/* 5B. GALLERY PICTURES & MOMENTS */}
+        <GalleryShowcaseSection
+          isDarkMode={isDarkMode}
+          onViewAllGallery={() => setTab('gallery-pictures')}
+          onOpenAlbum={(slug) => setTab('gallery-pictures', slug)}
         />
 
         {/* 6. LATEST EDITORIAL JOURNAL ARTICLES & SIDEBAR */}

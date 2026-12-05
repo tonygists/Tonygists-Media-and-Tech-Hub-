@@ -233,15 +233,17 @@ service cloud.firestore {
 
     // 24. Gallery Sections
     match /gallery_sections/{sectionId} {
-      allow read: if true;
+      allow read: if existing().status == 'published' || isVerifiedAdmin();
       allow create, update, delete: if isVerifiedAdmin();
     }
 
     // 25. Gallery Images
     match /gallery_images/{imageId} {
-      allow read: if true;
+      allow read: if (existing().status == 'approved' && existing().published != false) || isVerifiedAdmin();
       allow create: if isVerifiedAdmin() || (
         incoming().status == 'pending' &&
+        incoming().published == false &&
+        incoming().featured == false &&
         incoming().imageUrl is string && incoming().imageUrl.size() <= 500000 &&
         incoming().sectionId is string && incoming().sectionId.size() <= 128
       );
