@@ -744,6 +744,37 @@ export function selectPublicCountdownEvent(params: {
   return { event: null, reason: 'no_active_event' };
 }
 
+export function selectAllPublicCountdownEvents(params: {
+  events: CountdownEvent[];
+  settings?: CountdownSettings | null;
+  requestOrigin?: string | null;
+  nowMs?: number;
+}): CountdownEvent[] {
+  const { events, settings, requestOrigin, nowMs = Date.now() } = params;
+  const normSettings = normalizeCountdownSettings(settings);
+
+  const checkGlobalOrigin = (ev: CountdownEvent): boolean => {
+    const mergedOrigins = ev.allowedOrigins && ev.allowedOrigins.length > 0
+      ? ev.allowedOrigins
+      : normSettings.globalAllowedOrigins;
+    return isOriginAuthorizedForCountdown(mergedOrigins, requestOrigin);
+  };
+
+  const visible = sortCountdownEvents(
+    events.filter((e) => isCountdownPubliclyVisible(e, nowMs) && (!requestOrigin || checkGlobalOrigin(e)))
+  );
+
+  if (normSettings.defaultEventId) {
+    const idx = visible.findIndex((e) => e.id === normSettings.defaultEventId);
+    if (idx > 0) {
+      const [preferred] = visible.splice(idx, 1);
+      visible.unshift(preferred);
+    }
+  }
+
+  return visible;
+}
+
 export function getCountdownPublicCorsHeaders(params: {
   requestOrigin?: string | null;
   allowedOrigins?: string[];

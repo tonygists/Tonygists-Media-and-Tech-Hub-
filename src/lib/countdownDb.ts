@@ -1,10 +1,11 @@
 import { auth } from './firebase';
-import { fetchAdminApi } from './db';
+import { fetchAdminApi, fetchApiWithWorkerFallback } from './db';
 import { compressImageFile } from './imageFallback';
 import type {
   CountdownEvent,
   CountdownPermissionMatrix,
   CountdownSettings,
+  PublicCountdownPayload,
 } from '../types';
 import {
   DEFAULT_COUNTDOWN_SETTINGS,
@@ -16,6 +17,31 @@ export interface CountdownAdminDashboardData {
   events: CountdownEvent[];
   settings: CountdownSettings;
   permissions: CountdownPermissionMatrix;
+}
+
+export const COUNTDOWN_UPDATED_EVENT = 'tonygists:countdown-updated';
+
+export function notifyCountdownUpdated(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent(COUNTDOWN_UPDATED_EVENT));
+    localStorage.setItem('tonygists_countdown_updated_at', String(Date.now()));
+  } catch {}
+}
+
+export async function fetchPublicHomepageCountdowns(): Promise<PublicCountdownPayload[]> {
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://www.tonygists.name.ng';
+  const query = `/api/countdowns/public?mode=all&origin=${encodeURIComponent(origin)}&_t=${Date.now()}`;
+  const res = await fetchApiWithWorkerFallback(query, { method: 'GET', cache: 'no-store' }, 8000);
+  if (!res.ok) return [];
+  const data = await res.json().catch(() => null);
+  if (!data?.success) return [];
+  if (Array.isArray(data.countdowns)) return data.countdowns;
+  if (data.countdown) return [data.countdown];
+  return [];
 }
 
 function buildCountdownFirestoreErrorContext(
@@ -66,6 +92,7 @@ export async function saveAdminCountdownEvent(
     if (!res.ok || !data?.success || !data?.event) {
       throw new Error(data?.error || `Failed to save countdown event (HTTP ${res.status})`);
     }
+    notifyCountdownUpdated();
     return { event: data.event, message: data.message };
   } catch (err) {
     const op = payload?.id ? 'update' : 'create';
@@ -84,6 +111,7 @@ export async function duplicateAdminCountdownEvent(
     if (!res.ok || !data?.success || !data?.event) {
       throw new Error(data?.error || `Failed to duplicate countdown event (HTTP ${res.status})`);
     }
+    notifyCountdownUpdated();
     return { event: data.event, message: data.message };
   } catch (err) {
     throw buildCountdownFirestoreErrorContext(err, 'create', `countdown_events/${id}/duplicate`);
@@ -107,6 +135,7 @@ export async function updateAdminCountdownStatus(
     if (!res.ok || !data?.success || !data?.event) {
       throw new Error(data?.error || `Failed to update countdown status (HTTP ${res.status})`);
     }
+    notifyCountdownUpdated();
     return { event: data.event, message: data.message };
   } catch (err) {
     throw buildCountdownFirestoreErrorContext(err, 'update', `countdown_events/${id}`);
@@ -122,6 +151,7 @@ export async function deleteAdminCountdownEvent(id: string): Promise<void> {
     if (!res.ok || !data?.success) {
       throw new Error(data?.error || `Failed to delete countdown event (HTTP ${res.status})`);
     }
+    notifyCountdownUpdated();
   } catch (err) {
     throw buildCountdownFirestoreErrorContext(err, 'delete', `countdown_events/${id}`);
   }
@@ -139,6 +169,7 @@ export async function saveAdminCountdownSettings(
     if (!res.ok || !data?.success) {
       throw new Error(data?.error || `Failed to update countdown settings (HTTP ${res.status})`);
     }
+    notifyCountdownUpdated();
     return {
       settings: normalizeCountdownSettings(data.settings),
       permissions: data.permissions || { ...FULL_COUNTDOWN_PERMISSIONS },

@@ -7,6 +7,7 @@ import {
   normalizeCountdownSettings,
   resolveEffectiveCountdownPermissions,
   sanitizeCountdownId,
+  selectAllPublicCountdownEvents,
   selectPublicCountdownEvent,
   sortCountdownEvents,
   toPublicCountdownPayload,
@@ -138,6 +139,40 @@ export async function handleWorkerCountdownRoutes(params: {
     ]);
 
     const eventId = url.searchParams.get('eventId') || url.searchParams.get('id') || 'default';
+    const modeAll = url.searchParams.get('mode') === 'all';
+    const hasCacheBust = url.searchParams.has('_t');
+
+    if (modeAll) {
+      const visibleList = selectAllPublicCountdownEvents({
+        events,
+        settings,
+        requestOrigin: reqOrigin || undefined,
+      });
+      const payloads = visibleList.map((ev) => toPublicCountdownPayload(ev, settings));
+      const allowedForCors = visibleList[0]?.allowedOrigins?.length
+        ? visibleList[0].allowedOrigins
+        : settings.globalAllowedOrigins;
+      const publicCors = getCountdownPublicCorsHeaders({
+        requestOrigin: reqOrigin,
+        allowedOrigins: allowedForCors,
+      });
+      const publicHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Cache-Control': hasCacheBust ? 'no-store, no-cache, must-revalidate' : 'public, max-age=30, stale-while-revalidate=120',
+        ...publicCors,
+      };
+      return new Response(
+        method === 'HEAD'
+          ? null
+          : JSON.stringify({
+              success: true,
+              countdown: payloads[0] || null,
+              countdowns: payloads,
+            }),
+        { status: 200, headers: publicHeaders }
+      );
+    }
+
     const selection = selectPublicCountdownEvent({
       events,
       settings,
@@ -156,7 +191,7 @@ export async function handleWorkerCountdownRoutes(params: {
 
     const publicHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
-      'Cache-Control': 'public, max-age=30, stale-while-revalidate=120',
+      'Cache-Control': hasCacheBust ? 'no-store, no-cache, must-revalidate' : 'public, max-age=30, stale-while-revalidate=120',
       ...publicCors,
     };
 

@@ -72,6 +72,7 @@ import {
   normalizeCountdownSettings,
   resolveEffectiveCountdownPermissions,
   sanitizeCountdownId,
+  selectAllPublicCountdownEvents,
   selectPublicCountdownEvent,
   sortCountdownEvents,
   toPublicCountdownPayload,
@@ -10806,6 +10807,34 @@ app.get('/api/countdowns/public', async (req, res) => {
     const eventId = typeof req.query.eventId === 'string'
       ? req.query.eventId
       : (typeof req.query.id === 'string' ? req.query.id : 'default');
+    const modeAll = req.query.mode === 'all';
+    const hasCacheBust = req.query._t !== undefined;
+
+    if (modeAll) {
+      const visibleList = selectAllPublicCountdownEvents({
+        events,
+        settings,
+        requestOrigin: reqOrigin || undefined,
+      });
+      const payloads = visibleList.map((ev) => toPublicCountdownPayload(ev, settings));
+      const allowedForCors = visibleList[0]?.allowedOrigins?.length
+        ? visibleList[0].allowedOrigins
+        : settings.globalAllowedOrigins;
+      const publicCors = getCountdownPublicCorsHeaders({
+        requestOrigin: reqOrigin,
+        allowedOrigins: allowedForCors,
+      });
+      Object.entries(publicCors).forEach(([k, v]) => res.setHeader(k, v));
+      res.setHeader(
+        'Cache-Control',
+        hasCacheBust ? 'no-store, no-cache, must-revalidate' : 'public, max-age=30, stale-while-revalidate=120'
+      );
+      return res.json({
+        success: true,
+        countdown: payloads[0] || null,
+        countdowns: payloads,
+      });
+    }
 
     const selection = selectPublicCountdownEvent({
       events,
@@ -10835,7 +10864,10 @@ app.get('/api/countdowns/public', async (req, res) => {
       });
     }
 
-    res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+    res.setHeader(
+      'Cache-Control',
+      hasCacheBust ? 'no-store, no-cache, must-revalidate' : 'public, max-age=30, stale-while-revalidate=120'
+    );
     return res.json({
       success: true,
       countdown: toPublicCountdownPayload(selection.event, settings),

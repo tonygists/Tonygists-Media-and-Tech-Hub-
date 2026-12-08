@@ -397,6 +397,19 @@ async function runTests() {
     assert.equal(publicJson.countdown.createdBy, undefined);
     assert.equal(publicJson.countdown.allowedOrigins, undefined);
 
+    // 4d-2. Public API mode=all returns active published countdowns for the homepage and excludes drafts
+    const homepageListRes = await worker.fetch(
+      new Request('https://www.tonygists.name.ng/api/countdowns/public?mode=all&origin=https%3A%2F%2Fwww.tonygists.name.ng&_t=12345'),
+      env as any,
+      ctx
+    );
+    assert.equal(homepageListRes.status, 200);
+    assert.ok((homepageListRes.headers.get('Cache-Control') || '').includes('no-store'));
+    const homepageListJson: any = await homepageListRes.json();
+    assert.equal(homepageListJson.success, true);
+    assert.equal(homepageListJson.countdowns.length, 1);
+    assert.equal(homepageListJson.countdowns[0].id, 'cd_launch_2027');
+
     // 4e. Public API rejects unauthorized third-party domain when allowedOrigins is scoped
     const publicDenied = await worker.fetch(
       new Request('https://www.tonygists.name.ng/api/countdowns/public?eventId=cd_launch_2027', {
@@ -538,6 +551,12 @@ async function runTests() {
     );
     assert.ok(dashSrc.includes('CountdownManagerSection'));
     assert.ok(dashSrc.includes("'countdown_manager'"));
+
+    const homeSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src', 'components', 'views', 'HomeView.tsx'),
+      'utf8'
+    );
+    assert.ok(homeSrc.includes('HomepageCountdownSection'));
   }
 
   console.log('ALL_COUNTDOWN_MANAGER_TESTS_PASSED');

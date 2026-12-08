@@ -58,6 +58,7 @@ import { ServiceCard } from '../home/ServiceCard';
 import { AboutSection } from '../home/AboutSection';
 import { ContactSection } from '../home/ContactSection';
 import { GalleryShowcaseSection } from '../home/GalleryShowcaseSection';
+import { HomepageCountdownSection } from '../home/HomepageCountdownSection';
 
 interface HomeViewProps {
   setTab: (tab: string, itemId?: string | null, postId?: string | null) => void;
@@ -303,6 +304,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
       />
 
       <div className="space-y-16 sm:space-y-20">
+        {/* LIVE SMART COUNTDOWN SHOWCASE */}
+        <HomepageCountdownSection isDarkMode={isDarkMode} />
+
         {/* Optional Approved Header Banner */}
         {headerAd && (
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8">
