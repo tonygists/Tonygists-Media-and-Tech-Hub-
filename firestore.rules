@@ -343,5 +343,34 @@ service cloud.firestore {
     match /sentNewsletters/{newsletterId} {
       allow read, write: if isSuperAdminUser();
     }
+
+    // 35. Tonygists Smart Countdown Manager
+    function isValidCountdownEventDoc() {
+      return incoming().keys().hasAll(['id', 'title', 'targetDate', 'completionMessage', 'themeMode', 'isActive', 'status']) &&
+        incoming().id is string && incoming().id.size() <= 128 &&
+        incoming().title is string && incoming().title.size() > 0 && incoming().title.size() <= 160 &&
+        incoming().targetDate is string && incoming().targetDate.size() <= 64 &&
+        incoming().completionMessage is string && incoming().completionMessage.size() <= 450 &&
+        incoming().themeMode in ['dark', 'light', 'auto'] &&
+        incoming().isActive is bool &&
+        incoming().status in ['draft', 'published', 'archived'];
+    }
+
+    match /countdown_events/{eventId} {
+      allow read: if isVerifiedAdmin() || (
+        resource.data.isActive == true &&
+        resource.data.status == 'published'
+      );
+      allow create, update: if isVerifiedAdmin() && isValidId(eventId) && isValidCountdownEventDoc();
+      allow delete: if isSuperAdminUser() || isVerifiedAdmin();
+    }
+
+    match /countdown_settings/{settingId} {
+      allow read: if isVerifiedAdmin();
+      allow create, update, delete: if isSuperAdminUser() || (
+        isVerifiedAdmin() && isValidId(settingId) &&
+        incoming().widgetBaseUrl is string && incoming().widgetBaseUrl.size() <= 300
+      );
+    }
   }
 }

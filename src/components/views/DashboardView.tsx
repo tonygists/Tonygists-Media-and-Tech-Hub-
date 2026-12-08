@@ -104,6 +104,7 @@ import { CopyrightAdminSection } from './admin/CopyrightAdminSection';
 import { NewsletterSentAdminSection } from './admin/NewsletterSentAdminSection';
 import { ProductionDatabaseDiagnostic } from './admin/ProductionDatabaseDiagnostic';
 import { AiBlogGeneratorModal } from './admin/AiBlogGeneratorModal';
+import { CountdownManagerSection } from './admin/CountdownManagerSection';
 import { MASTER_BLOG_CATEGORIES, DEFAULT_COMMENT_MODERATION_SETTINGS } from '../../lib/blogAutomation';
 import { isSuperAdmin } from '../../lib/copyrightDb';
 import { FALLBACK_SERVICES, FALLBACK_PRODUCTS, FALLBACK_PORTFOLIO, FALLBACK_POSTS } from '../../data/mockData';
@@ -254,7 +255,7 @@ type AdminSection =
   | 'services' | 'products' | 'portfolio' | 'specialists'
   | 'comments' | 'inquiries' | 'subscribers' | 'newsletter_batch' | 'newsletter_scheduling'
   | 'ads' | 'settings' | 'about_us_manager' | 'global_traffic_marketing' | 'post_template'
-  | 'html_snippets' | 'google_analytics' | 'certifications' | 'contact_hubs' | 'testimonials' | 'downloads' | 'seo_resources' | 'info_hub' | 'community_guidelines' | 'apps' | 'gallery_pictures' | 'donations_payment';
+  | 'html_snippets' | 'google_analytics' | 'certifications' | 'contact_hubs' | 'testimonials' | 'downloads' | 'seo_resources' | 'info_hub' | 'community_guidelines' | 'apps' | 'gallery_pictures' | 'donations_payment' | 'countdown_manager';
 
 const toInputDateString = (timestamp: any): string => {
   if (!timestamp) return '';
@@ -546,12 +547,14 @@ const AdminDashboard: React.FC<{
         setActiveAdminSection('newsletter_sent');
       } else if (path.includes('/copyright') || path.includes('/copyright-registration')) {
         setActiveAdminSection('copyright_registration');
+      } else if (path.includes('/countdown')) {
+        setActiveAdminSection('countdown_manager');
       } else if (path.startsWith('/admin/') || path.startsWith('/dashboard/')) {
         const seg = path.split('/')[2];
         if (seg) {
           const knownSections: AdminSection[] = [
             'overview', 'copyright_registration', 'newsletter_sent', 'newsletter_scheduling', 'newsletter_batch', 'page_management', 'users', 'advert_bookings', 'live_chat', 'blogger_import', 'blog_posts', 'blogs', 
-            'sidebar_manager',
+            'sidebar_manager', 'countdown_manager',
             'services', 'products', 'portfolio', 'specialists', 'comments', 'inquiries', 
             'subscribers', 'ads', 'settings', 'about_us_manager', 'global_traffic_marketing',
             'html_snippets', 'google_analytics', 'certifications', 'contact_hubs', 'testimonials', 
@@ -573,6 +576,7 @@ const AdminDashboard: React.FC<{
     setActiveAdminSection(sec);
     let url = `/admin/${sec}`;
     if (sec === 'sidebar_manager') url = '/admin/sidebar';
+    if (sec === 'countdown_manager') url = '/admin/countdown';
     if (sec === 'specialists') url = '/admin/specialists';
     if (sec === 'info_hub') url = '/admin/policies';
     if (sec === 'newsletter_sent') url = '/admin/newsletter-sent';
@@ -4763,6 +4767,12 @@ const AdminDashboard: React.FC<{
               icon: Layout, 
               badge: 'Central' 
             },
+            {
+              id: 'countdown_manager',
+              label: 'Smart Countdown Manager',
+              icon: CalendarClock,
+              badge: 'Widget'
+            },
             { id: 'services', label: 'Tech Services List', icon: Settings },
             { id: 'products', label: 'Applications Directory (Tech Store)', icon: CreditCard },
             { id: 'portfolio', label: 'Manage Portfolio', icon: Briefcase },
@@ -4871,6 +4881,16 @@ const AdminDashboard: React.FC<{
                 ========================================== */}
             {activeAdminSection === 'sidebar_manager' && (
               <SidebarAdminSection />
+            )}
+
+            {/* ==========================================
+                SMART COUNTDOWN MANAGER SECTION
+                ========================================== */}
+            {activeAdminSection === 'countdown_manager' && (
+              <CountdownManagerSection
+                isDarkMode={isDarkMode}
+                userEmail={user?.email}
+              />
             )}
 
             {/* ==========================================

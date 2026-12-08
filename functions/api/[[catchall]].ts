@@ -16,6 +16,7 @@ import {
   AdminAuthorizationResult
 } from '../../src/lib/firebaseTokenVerifier';
 import { handleWorkerBlogAutomationRoutes } from '../../src/lib/workerBlogAutomation';
+import { handleWorkerCountdownRoutes } from '../../src/lib/workerCountdownRoutes';
 import {
   parseSpecificEmailList,
   recomputeBroadcastCounters,
@@ -3863,7 +3864,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     path === '/api/copyright/send-email';
   const protectedDataCollections = new Set([
     'subscribers', 'newsletterLogs', 'newsletterBatches', 'newsletterBroadcasts',
-    'sentNewsletters', 'newsletter_drafts', 'scheduledNewsletters', 'suppression_registry', 'inquiries', 'copyright_records'
+    'sentNewsletters', 'newsletter_drafts', 'scheduledNewsletters', 'suppression_registry', 'inquiries', 'copyright_records',
+    'countdown_events', 'countdown_settings'
   ]);
   const protectedWriteDataCollections = new Set([
     'html_snippets', 'sidebar_widgets', 'sidebarWidgets', 'site_settings', 'site_pages', 'sitePages',
@@ -3871,7 +3873,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
     'downloads', 'info_pages', 'payment_methods', 'apps', 'about_members', 'testimonials',
     'contact_hubs', 'copyright_records', 'pageAuditLogs', 'payment_audit_logs',
     'community_guidelines', 'ai_training_faq', 'blog_categories', 'comment_moderation_rules',
-    'gallery_sections', 'gallery_images', 'gallery_upload_settings'
+    'gallery_sections', 'gallery_images', 'gallery_upload_settings',
+    'countdown_events', 'countdown_settings'
   ]);
   const dataCollectionSegment = path.startsWith('/api/data/')
     ? (path.replace('/api/data/', '').split('/').filter(Boolean)[0] || '')
@@ -3960,6 +3963,17 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
   });
   if (galleryResponse) {
     return galleryResponse;
+  }
+
+  // Smart Countdown Manager Routes (/api/countdowns/*)
+  const countdownResponse = await handleWorkerCountdownRoutes({
+    request,
+    db: env.DB,
+    corsHeaders,
+    authorizeAdmin: () => getAuthorizedPagesAdmin(request, env),
+  });
+  if (countdownResponse) {
+    return countdownResponse;
   }
 
   // Dedicated Production Database Diagnostic Endpoint (Read-only, Zero PII)

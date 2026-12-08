@@ -1882,6 +1882,116 @@ export interface CommentModerationSettings {
   updatedAt?: string;
 }
 
+// ------------------------------------------------------------------
+// TonyGists Smart Countdown Manager Types
+// ------------------------------------------------------------------
+
+export type CountdownEventType =
+  | 'christmas'
+  | 'new_year'
+  | 'easter'
+  | 'birthday'
+  | 'wedding_anniversary'
+  | 'church_programme'
+  | 'conference'
+  | 'product_launch'
+  | 'school_examination'
+  | 'special_occasion'
+  | 'custom';
+
+export type CountdownThemeMode = 'dark' | 'light' | 'auto';
+
+export type CountdownGradientPresetId =
+  | 'aurora_prism'
+  | 'sunset_gold'
+  | 'royal_obsidian'
+  | 'electric_rose'
+  | 'pearl_daylight'
+  | 'ocean_gold'
+  | 'custom';
+
+export type CountdownStatus = 'draft' | 'published' | 'archived';
+
+export type CountdownPermissionAction =
+  | 'view'
+  | 'create'
+  | 'edit'
+  | 'delete'
+  | 'publish'
+  | 'configure';
+
+export type CountdownPermissionMatrix = Record<CountdownPermissionAction, boolean>;
+
+export interface CountdownEvent {
+  id: string;
+  title: string;
+  description: string;
+  eventType: CountdownEventType;
+  targetDate: string; // ISO 8601 UTC datetime
+  timezone: string; // e.g. Africa/Lagos
+  completionMessage: string;
+  themeMode: CountdownThemeMode;
+  gradientPreset: CountdownGradientPresetId;
+  backgroundColor: string;
+  secondaryBackgroundColor?: string;
+  accentColor?: string;
+  textColor: string;
+  backgroundImageUrl?: string;
+  showBranding: boolean;
+  brandingText?: string;
+  brandingUrl?: string;
+  isActive: boolean;
+  status: CountdownStatus;
+  isDefaultActive?: boolean;
+  publishAt?: string | null; // Optional scheduled publication start ISO UTC
+  unpublishAt?: string | null; // Optional scheduled expiration ISO UTC
+  allowedOrigins: string[]; // Empty = all authorized websites/subdomains; non-empty = host/subdomain allowlist
+  ctaLabel?: string;
+  ctaUrl?: string;
+  createdBy?: string;
+  updatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CountdownSettings {
+  id: string; // 'default'
+  defaultEventId: string | null;
+  widgetBaseUrl: string;
+  defaultBrandingText: string;
+  defaultBrandingUrl: string;
+  globalAllowedOrigins: string[];
+  defaultAdminPermissions: CountdownPermissionMatrix;
+  userPermissionOverrides: Record<string, Partial<CountdownPermissionMatrix>>;
+  updatedBy?: string;
+  updatedAt: string;
+}
+
+export interface PublicCountdownPayload {
+  id: string;
+  title: string;
+  description: string;
+  eventType: CountdownEventType;
+  targetDate: string;
+  timezone: string;
+  completionMessage: string;
+  themeMode: CountdownThemeMode;
+  gradientPreset: CountdownGradientPresetId;
+  backgroundColor: string;
+  secondaryBackgroundColor: string;
+  accentColor: string;
+  textColor: string;
+  backgroundImageUrl?: string;
+  showBranding: boolean;
+  brandingText: string;
+  brandingUrl: string;
+  ctaLabel?: string;
+  ctaUrl?: string;
+  serverTime: string;
+  updatedAt: string;
+}
+
+
 
 
 

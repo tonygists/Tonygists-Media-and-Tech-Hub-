@@ -100,6 +100,7 @@ import {
 import { analyzeCommentSpam } from './src/lib/blogAutomation';
 import { handleWorkerGalleryRoutes } from './src/lib/workerGalleryRoutes';
 import { isGalleryImagePublic, isGallerySectionPublic } from './src/lib/galleryHelpers';
+import { handleWorkerCountdownRoutes } from './src/lib/workerCountdownRoutes';
 
 export interface Env {
   DB: any;
@@ -3870,7 +3871,8 @@ export default {
       path === '/api/copyright/send-email';
     const protectedDataCollections = new Set([
       'subscribers', 'newsletterLogs', 'newsletterBatches', 'newsletterBroadcasts',
-      'sentNewsletters', 'newsletter_drafts', 'suppression_registry', 'inquiries', 'copyright_records'
+      'sentNewsletters', 'newsletter_drafts', 'suppression_registry', 'inquiries', 'copyright_records',
+      'countdown_events', 'countdown_settings'
     ]);
     const protectedWriteDataCollections = new Set([
       'html_snippets', 'sidebar_widgets', 'sidebarWidgets', 'site_settings', 'site_pages', 'sitePages',
@@ -3878,7 +3880,8 @@ export default {
       'downloads', 'info_pages', 'payment_methods', 'apps', 'about_members', 'testimonials',
       'contact_hubs', 'copyright_records', 'pageAuditLogs', 'payment_audit_logs',
       'community_guidelines', 'ai_training_faq', 'blog_categories', 'comment_moderation_rules',
-      'gallery_sections', 'gallery_images', 'gallery_upload_settings'
+      'gallery_sections', 'gallery_images', 'gallery_upload_settings',
+      'countdown_events', 'countdown_settings'
     ]);
     const dataCollectionSegment = path.startsWith('/api/data/')
       ? (path.replace('/api/data/', '').split('/').filter(Boolean)[0] || '')
@@ -3971,6 +3974,17 @@ export default {
     });
     if (galleryResponse) {
       return galleryResponse;
+    }
+
+    // Smart Countdown Manager & Embeddable Widget Routes (/countdown-widget.js, /api/countdowns/*)
+    const countdownResponse = await handleWorkerCountdownRoutes({
+      request,
+      db: env.DB,
+      corsHeaders,
+      authorizeAdmin: () => getAuthorizedWorkerAdmin(request, env),
+    });
+    if (countdownResponse) {
+      return countdownResponse;
     }
 
     // Dedicated Production Database Diagnostic Endpoint

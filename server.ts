@@ -65,6 +65,19 @@ import {
   sortGalleryImages,
   sortGallerySections,
 } from './src/lib/galleryHelpers';
+import {
+  DEFAULT_COUNTDOWN_SETTINGS,
+  getCountdownPublicCorsHeaders,
+  hasCountdownPermission,
+  normalizeCountdownSettings,
+  resolveEffectiveCountdownPermissions,
+  sanitizeCountdownId,
+  selectPublicCountdownEvent,
+  sortCountdownEvents,
+  toPublicCountdownPayload,
+  validateAndBuildCountdownEvent,
+} from './src/lib/countdownHelpers';
+import { renderCountdownWidgetScript } from './src/lib/countdownWidgetScript';
 
 // Load environment variables
 dotenv.config();
@@ -240,7 +253,9 @@ const COLLECTION_FILE_MAP: Record<string, string> = {
   comment_moderation_rules: 'comment_moderation_rules.json',
   comment_replies: 'comment_replies.json',
   newsletterBatchCampaigns: 'newsletter_batch_campaigns.json',
-  scheduledNewsletters: 'scheduledNewsletters.json'
+  scheduledNewsletters: 'scheduledNewsletters.json',
+  countdown_events: 'countdown_events.json',
+  countdown_settings: 'countdown_settings.json'
 };
 
 function getLocalCollectionPath(collectionName: string): string {
@@ -289,7 +304,9 @@ const ADMIN_ONLY_COLLECTIONS = new Set([
   'sentNewsletters',
   'newsletter_drafts',
   'newsletterBatches',
-  'newsletter_campaign_cursors'
+  'newsletter_campaign_cursors',
+  'countdown_events',
+  'countdown_settings'
 ]);
 
 const SERVER_ADMIN_EMAILS = new Set([
@@ -10700,6 +10717,367 @@ app.delete('/api/gallery/images/:id', async (req, res) => {
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || "Failed to delete gallery image." });
   }
+});
+
+// ==================== SMART COUNTDOWN MANAGER & WIDGET ROUTES ====================
+async function getExpressCountdownSettingsFromStore() {
+  const list = readLocalCollection('countdown_settings');
+  const existing = Array.isArray(list) ? list.find((s: any) => s?.id === 'default') || list[0] : null;
+  if (existing) return normalizeCountdownSettings(existing);
+  const d1Doc = await getCloudflareD1Doc('countdown_settings', 'default').catch(() => null);
+  return normalizeCountdownSettings(d1Doc || DEFAULT_COUNTDOWN_SETTINGS);
+}
+
+async function saveExpressCountdownSettingsToStore(settings: any) {
+  const normalized = normalizeCountdownSettings({ ...settings, id: 'default', updatedAt: new Date().toISOString() });
+  writeLocalCollection('countdown_settings', [normalized]);
+  try {
+    await saveCloudflareD1Doc('countdown_settings', 'default', normalized);
+  } catch {}
+  return normalized;
+}
+
+async function getExpressCountdownEventsFromStore() {
+  const local = readLocalCollection('countdown_events');
+  if (local.length > 0) return sortCountdownEvents(local);
+  try {
+    const d1Docs = await d1Database.queryDocuments('countdown_events');
+    if (Array.isArray(d1Docs) && d1Docs.length > 0) {
+      writeLocalCollection('countdown_events', d1Docs);
+      return sortCountdownEvents(d1Docs);
+    }
+  } catch {}
+  return [];
+}
+
+async function saveExpressCountdownEventToStore(ev: any) {
+  const list = await getExpressCountdownEventsFromStore();
+  const idx = list.findIndex((item: any) => item.id === ev.id);
+  if (idx >= 0) list[idx] = ev;
+  else list.push(ev);
+  writeLocalCollection('countdown_events', list);
+  try {
+    await saveCloudflareD1Doc('countdown_events', ev.id, ev);
+  } catch {}
+}
+
+async function deleteExpressCountdownEventFromStore(id: string) {
+  const list = await getExpressCountdownEventsFromStore();
+  const filtered = list.filter((item: any) => item.id !== id);
+  writeLocalCollection('countdown_events', filtered);
+  try {
+    await deleteCloudflareD1Doc('countdown_events', id);
+  } catch {}
+}
+
+app.options('/countdown-widget.js', (_req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Max-Age', '86400');
+  return res.status(204).end();
+});
+
+app.get('/countdown-widget.js', (req, res) => {
+  const host = req.get('host') || 'www.tonygists.name.ng';
+  const proto = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0].trim() : (req.protocol || 'https');
+  const origin = `${proto}://${host}`;
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.status(200).send(renderCountdownWidgetScript(origin));
+});
+
+app.options('/api/countdowns/public', (req, res) => {
+  const reqOrigin = String(req.headers.origin || req.headers.referer || req.query.origin || '');
+  const cors = getCountdownPublicCorsHeaders({ requestOrigin: reqOrigin });
+  Object.entries(cors).forEach(([k, v]) => res.setHeader(k, v));
+  return res.status(204).end();
+});
+
+app.get('/api/countdowns/public', async (req, res) => {
+  try {
+    const reqOrigin = String(req.headers.origin || req.headers.referer || req.query.origin || '');
+    const [events, settings] = await Promise.all([
+      getExpressCountdownEventsFromStore(),
+      getExpressCountdownSettingsFromStore(),
+    ]);
+    const eventId = typeof req.query.eventId === 'string'
+      ? req.query.eventId
+      : (typeof req.query.id === 'string' ? req.query.id : 'default');
+
+    const selection = selectPublicCountdownEvent({
+      events,
+      settings,
+      eventId,
+      requestOrigin: reqOrigin || undefined,
+    });
+
+    const allowedForCors = selection.event?.allowedOrigins?.length
+      ? selection.event.allowedOrigins
+      : settings.globalAllowedOrigins;
+
+    const publicCors = getCountdownPublicCorsHeaders({
+      requestOrigin: reqOrigin,
+      allowedOrigins: allowedForCors,
+    });
+    Object.entries(publicCors).forEach(([k, v]) => res.setHeader(k, v));
+
+    if (!selection.event) {
+      setNoCacheHeaders(res);
+      const status = selection.reason === 'origin_denied' ? 403 : 404;
+      return res.status(status).json({
+        success: false,
+        error: selection.reason === 'origin_denied'
+          ? 'This website domain is not authorized to display this countdown.'
+          : 'No active published countdown event found.',
+      });
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+    return res.json({
+      success: true,
+      countdown: toPublicCountdownPayload(selection.event, settings),
+    });
+  } catch (err: any) {
+    setNoCacheHeaders(res);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load public countdown.' });
+  }
+});
+
+app.get('/api/countdowns/settings', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const settings = await getExpressCountdownSettingsFromStore();
+  if (!hasCountdownPermission(auth, 'view', settings)) {
+    return res.status(403).json({ success: false, error: "Forbidden: 'view' permission required." });
+  }
+  return res.json({
+    success: true,
+    settings,
+    permissions: resolveEffectiveCountdownPermissions(auth, settings),
+  });
+});
+
+app.post('/api/countdowns/settings', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const current = await getExpressCountdownSettingsFromStore();
+  if (!hasCountdownPermission(auth, 'configure', current)) {
+    return res.status(403).json({ success: false, error: "Forbidden: 'configure' permission required." });
+  }
+  const updated = await saveExpressCountdownSettingsToStore({
+    ...current,
+    ...(req.body || {}),
+    updatedBy: auth.actor || 'admin',
+  });
+  if (req.body?.defaultEventId !== undefined) {
+    const events = await getExpressCountdownEventsFromStore();
+    for (const ev of events) {
+      const shouldBeDefault = Boolean(updated.defaultEventId && ev.id === updated.defaultEventId);
+      if (Boolean(ev.isDefaultActive) !== shouldBeDefault) {
+        await saveExpressCountdownEventToStore({ ...ev, isDefaultActive: shouldBeDefault, updatedAt: new Date().toISOString() });
+      }
+    }
+  }
+  return res.json({
+    success: true,
+    settings: updated,
+    permissions: resolveEffectiveCountdownPermissions(auth, updated),
+  });
+});
+
+app.get('/api/countdowns', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const [events, settings] = await Promise.all([
+    getExpressCountdownEventsFromStore(),
+    getExpressCountdownSettingsFromStore(),
+  ]);
+  if (!hasCountdownPermission(auth, 'view', settings)) {
+    return res.status(403).json({ success: false, error: "Forbidden: 'view' permission required." });
+  }
+  return res.json({
+    success: true,
+    events,
+    totalCount: events.length,
+    settings,
+    permissions: resolveEffectiveCountdownPermissions(auth, settings),
+  });
+});
+
+app.post('/api/countdowns', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const [events, settings] = await Promise.all([
+    getExpressCountdownEventsFromStore(),
+    getExpressCountdownSettingsFromStore(),
+  ]);
+  const candidateId = req.body?.id ? sanitizeCountdownId(req.body.id) : '';
+  const existingDoc = candidateId ? events.find((e: any) => e.id === candidateId) || null : null;
+
+  if (existingDoc) {
+    if (!hasCountdownPermission(auth, 'edit', settings)) {
+      return res.status(403).json({ success: false, error: "Forbidden: 'edit' permission required." });
+    }
+    const statusChanged =
+      (req.body?.status !== undefined && req.body.status !== existingDoc.status) ||
+      (req.body?.isActive !== undefined && Boolean(req.body.isActive) !== Boolean(existingDoc.isActive)) ||
+      (req.body?.isDefaultActive !== undefined && Boolean(req.body.isDefaultActive) !== Boolean(existingDoc.isDefaultActive));
+    if (statusChanged && !hasCountdownPermission(auth, 'publish', settings)) {
+      return res.status(403).json({ success: false, error: "Forbidden: 'publish' permission required." });
+    }
+  } else {
+    if (!hasCountdownPermission(auth, 'create', settings)) {
+      return res.status(403).json({ success: false, error: "Forbidden: 'create' permission required." });
+    }
+    if ((req.body?.status === 'published' || req.body?.isDefaultActive === true) && !hasCountdownPermission(auth, 'publish', settings)) {
+      return res.status(403).json({ success: false, error: "Forbidden: 'publish' permission required." });
+    }
+  }
+
+  const validated = validateAndBuildCountdownEvent({
+    payload: req.body,
+    existing: existingDoc,
+    actor: auth.actor || 'admin',
+  });
+  if (!validated.ok) {
+    const fail = validated as { ok: false; status: number; error: string };
+    return res.status(fail.status).json({ success: false, error: fail.error });
+  }
+
+  const saved = validated.event;
+  if (saved.isDefaultActive) {
+    for (const other of events) {
+      if (other.id !== saved.id && other.isDefaultActive) {
+        await saveExpressCountdownEventToStore({ ...other, isDefaultActive: false, updatedAt: new Date().toISOString() });
+      }
+    }
+    await saveExpressCountdownSettingsToStore({ ...settings, defaultEventId: saved.id, updatedBy: auth.actor || 'admin' });
+  }
+  await saveExpressCountdownEventToStore(saved);
+  return res.status(existingDoc ? 200 : 201).json({
+    success: true,
+    event: saved,
+    message: 'Countdown event saved.',
+  });
+});
+
+app.post('/api/countdowns/:id/duplicate', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const [events, settings] = await Promise.all([
+    getExpressCountdownEventsFromStore(),
+    getExpressCountdownSettingsFromStore(),
+  ]);
+  if (!hasCountdownPermission(auth, 'create', settings)) {
+    return res.status(403).json({ success: false, error: "Forbidden: 'create' permission required." });
+  }
+  const sourceId = sanitizeCountdownId(req.params.id);
+  const source = events.find((e: any) => e.id === sourceId);
+  if (!source) {
+    return res.status(404).json({ success: false, error: 'Source countdown event not found.' });
+  }
+  const nowIso = new Date().toISOString();
+  const duplicated = {
+    ...source,
+    id: `cd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    title: `${source.title} (Copy)`.slice(0, 140),
+    status: 'draft',
+    isActive: false,
+    isDefaultActive: false,
+    createdBy: auth.actor || 'admin',
+    updatedBy: auth.actor || 'admin',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  await saveExpressCountdownEventToStore(duplicated);
+  return res.status(201).json({ success: true, event: duplicated, message: 'Countdown event duplicated as draft.' });
+});
+
+app.patch('/api/countdowns/:id/status', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const [events, settings] = await Promise.all([
+    getExpressCountdownEventsFromStore(),
+    getExpressCountdownSettingsFromStore(),
+  ]);
+  if (!hasCountdownPermission(auth, 'publish', settings)) {
+    return res.status(403).json({ success: false, error: "Forbidden: 'publish' permission required." });
+  }
+  const targetId = sanitizeCountdownId(req.params.id);
+  const existingDoc = events.find((e: any) => e.id === targetId);
+  if (!existingDoc) {
+    return res.status(404).json({ success: false, error: 'Countdown event not found.' });
+  }
+  const validated = validateAndBuildCountdownEvent({
+    payload: {
+      ...existingDoc,
+      isActive: req.body?.isActive !== undefined ? Boolean(req.body.isActive) : existingDoc.isActive,
+      status: req.body?.status !== undefined ? req.body.status : existingDoc.status,
+      isDefaultActive: req.body?.isDefaultActive !== undefined ? Boolean(req.body.isDefaultActive) : existingDoc.isDefaultActive,
+    },
+    existing: existingDoc,
+    actor: auth.actor || 'admin',
+    forceId: existingDoc.id,
+  });
+  if (!validated.ok) {
+    const fail = validated as { ok: false; status: number; error: string };
+    return res.status(fail.status).json({ success: false, error: fail.error });
+  }
+  const updated = validated.event;
+  if (req.body?.isDefaultActive === true) {
+    for (const other of events) {
+      if (other.id !== updated.id && other.isDefaultActive) {
+        await saveExpressCountdownEventToStore({ ...other, isDefaultActive: false, updatedAt: new Date().toISOString() });
+      }
+    }
+    await saveExpressCountdownSettingsToStore({ ...settings, defaultEventId: updated.id, updatedBy: auth.actor || 'admin' });
+  } else if (req.body?.isDefaultActive === false && settings.defaultEventId === updated.id) {
+    await saveExpressCountdownSettingsToStore({ ...settings, defaultEventId: null, updatedBy: auth.actor || 'admin' });
+  }
+  await saveExpressCountdownEventToStore(updated);
+  return res.json({ success: true, event: updated, message: 'Countdown status updated.' });
+});
+
+app.delete('/api/countdowns/:id', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const settings = await getExpressCountdownSettingsFromStore();
+  if (!hasCountdownPermission(auth, 'delete', settings)) {
+    return res.status(403).json({ success: false, error: "Forbidden: 'delete' permission required." });
+  }
+  const targetId = sanitizeCountdownId(req.params.id);
+  if (!targetId) {
+    return res.status(400).json({ success: false, error: 'Countdown event ID is required.' });
+  }
+  await deleteExpressCountdownEventFromStore(targetId);
+  if (settings.defaultEventId === targetId) {
+    await saveExpressCountdownSettingsToStore({ ...settings, defaultEventId: null, updatedBy: auth.actor || 'admin' });
+  }
+  return res.json({ success: true, message: 'Countdown event deleted.' });
 });
 
 // ==================== PAYSTACK LIVE API ROUTES ====================

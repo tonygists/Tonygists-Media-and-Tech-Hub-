@@ -504,6 +504,59 @@
         "createdAt": { "type": "string" }
       },
       "required": ["id", "subject", "body", "sentAt", "sender", "recipientCount", "status"]
+    },
+    "CountdownEvent": {
+      "title": "Countdown Event",
+      "description": "Smart Countdown Manager event record supporting multi-site widget embedding, themes, scheduling, and domain visibility.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "eventType": { "type": "string" },
+        "targetDate": { "type": "string", "format": "date-time" },
+        "timezone": { "type": "string" },
+        "completionMessage": { "type": "string" },
+        "themeMode": { "type": "string", "enum": ["dark", "light", "auto"] },
+        "gradientPreset": { "type": "string" },
+        "backgroundColor": { "type": "string" },
+        "secondaryBackgroundColor": { "type": "string" },
+        "accentColor": { "type": "string" },
+        "textColor": { "type": "string" },
+        "backgroundImageUrl": { "type": "string" },
+        "showBranding": { "type": "boolean" },
+        "brandingText": { "type": "string" },
+        "brandingUrl": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["draft", "published", "archived"] },
+        "isDefaultActive": { "type": "boolean" },
+        "publishAt": { "type": "string" },
+        "unpublishAt": { "type": "string" },
+        "allowedOrigins": { "type": "array", "items": { "type": "string" } },
+        "createdBy": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "targetDate", "completionMessage", "themeMode", "isActive", "status", "createdAt", "updatedAt"]
+    },
+    "CountdownSettings": {
+      "title": "Countdown Global & RBAC Settings",
+      "description": "Global widget origin configuration, default active countdown selection, and granular admin role permissions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "defaultEventId": { "type": "string" },
+        "widgetBaseUrl": { "type": "string" },
+        "defaultBrandingText": { "type": "string" },
+        "defaultBrandingUrl": { "type": "string" },
+        "globalAllowedOrigins": { "type": "array", "items": { "type": "string" } },
+        "defaultAdminPermissions": { "type": "object" },
+        "userPermissionOverrides": { "type": "object" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "widgetBaseUrl", "defaultAdminPermissions", "updatedAt"]
     }
   },
   "firestore": {
@@ -618,6 +671,14 @@
     "sentNewsletters": {
       "schema": "SentNewsletter",
       "description": "Super Admin historical archive of newsletters sent via the Tonygists system."
+    },
+    "countdown_events": {
+      "schema": "CountdownEvent",
+      "description": "Managed countdown events for the embeddable Tonygists countdown widget."
+    },
+    "countdown_settings": {
+      "schema": "CountdownSettings",
+      "description": "Global Smart Countdown Manager widget configuration and RBAC permission matrix."
     }
   }
 }
