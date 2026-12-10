@@ -260,41 +260,45 @@ export function computeNextRecurrenceRunUtc(options: {
   return { nextRunAtUtc: null, nextDateStr: '', nextTimeStr: '' };
 }
 
-function isDarkOrLowContrastCssColor(rawValue: string): boolean {
-  const val = String(rawValue || '').replace(/!important/gi, '').trim().toLowerCase();
-  if (!val) return true;
+const NAMED_CSS_RGB: Record<string, [number, number, number]> = {
+  black: [0, 0, 0],
+  white: [255, 255, 255],
+  navy: [0, 0, 128],
+  darkblue: [0, 0, 139],
+  mediumblue: [0, 0, 205],
+  blue: [0, 0, 255],
+  royalblue: [65, 105, 225],
+  midnightblue: [25, 25, 112],
+  darkslategray: [47, 79, 79],
+  darkslategrey: [47, 79, 79],
+  dimgray: [105, 105, 105],
+  dimgrey: [105, 105, 105],
+  gray: [128, 128, 128],
+  grey: [128, 128, 128],
+  slategray: [112, 128, 144],
+  slategrey: [112, 128, 144],
+  indigo: [75, 0, 130],
+  purple: [128, 0, 128],
+  maroon: [128, 0, 0],
+  darkred: [139, 0, 0],
+  crimson: [220, 20, 60],
+  red: [255, 0, 0],
+  brown: [165, 42, 42],
+  darkgreen: [0, 100, 0],
+  green: [0, 128, 0],
+  darkcyan: [0, 139, 139],
+  teal: [0, 128, 128],
+  gold: [255, 215, 0],
+  goldenrod: [218, 165, 32],
+  darkgoldenrod: [184, 134, 11],
+  orange: [255, 165, 0],
+  darkorange: [255, 140, 0],
+};
 
-  const darkNamedColors = new Set([
-    'black',
-    'navy',
-    'darkblue',
-    'mediumblue',
-    'midnightblue',
-    'darkslategray',
-    'darkslategrey',
-    'dimgray',
-    'dimgrey',
-    'gray',
-    'grey',
-    'slategray',
-    'slategrey',
-    'indigo',
-    'purple',
-    'maroon',
-    'brown',
-    'darkgreen',
-    'darkcyan',
-    'teal',
-    'windowtext',
-    'canvastext',
-    'buttontext',
-    'initial',
-    'inherit',
-    'unset',
-    'currentcolor',
-    'transparent',
-  ]);
-  if (darkNamedColors.has(val)) return true;
+function parseCssColorRgb(rawValue: string): [number, number, number] | null {
+  const val = String(rawValue || '').replace(/!important/gi, '').trim().toLowerCase();
+  if (!val) return null;
+  if (NAMED_CSS_RGB[val]) return NAMED_CSS_RGB[val];
 
   const hexMatch = val.match(/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
   if (hexMatch) {
@@ -302,78 +306,254 @@ function isDarkOrLowContrastCssColor(rawValue: string): boolean {
     if (hex.length === 3) {
       hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
     }
-    const r = parseInt(hex.slice(0, 2), 16);
-    const g = parseInt(hex.slice(2, 4), 16);
-    const b = parseInt(hex.slice(4, 6), 16);
-    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    return luminance < 160;
+    return [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+    ];
   }
 
   const rgbMatch = val.match(/^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)/i);
   if (rgbMatch) {
-    const r = Number(rgbMatch[1]);
-    const g = Number(rgbMatch[2]);
-    const b = Number(rgbMatch[3]);
-    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    return luminance < 160;
+    return [Number(rgbMatch[1]), Number(rgbMatch[2]), Number(rgbMatch[3])];
   }
 
+  return null;
+}
+
+function getCssColorLuminance(rawValue: string): number | null {
+  const rgb = parseCssColorRgb(rawValue);
+  if (!rgb) return null;
+  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+
+function isPageCanvasBackgroundColor(rawValue: string): boolean {
+  const val = String(rawValue || '').replace(/!important/gi, '').trim().toLowerCase();
+  if (!val) return true;
+  if (val === 'transparent' || val === 'none' || val === 'initial' || val === 'inherit' || val === 'unset' || val === 'window' || val === 'windowbackground') {
+    return true;
+  }
+  const rgb = parseCssColorRgb(val);
+  if (!rgb) return false;
+  return rgb[0] >= 246 && rgb[1] >= 246 && rgb[2] >= 246;
+}
+
+function isSafeCssColorValue(val: string): boolean {
+  const cleaned = val.replace(/!important/gi, '').trim().toLowerCase();
+  if (!cleaned) return false;
+  if (/^(?:#[0-9a-f]{3,8}|rgba?\([^)]+\)|hsla?\([^)]+\)|[a-z]{3,24})$/i.test(cleaned)) {
+    return true;
+  }
   return false;
 }
 
-function cleanInlineStyleAttr(styleContent: string, stripAllColors: boolean): string {
-  return styleContent
-    .split(';')
-    .map((d) => d.trim())
-    .filter((d) => {
-      if (!d) return false;
-      const colonIdx = d.indexOf(':');
-      if (colonIdx === -1) return false;
-      const prop = d.slice(0, colonIdx).trim().toLowerCase();
-      const val = d.slice(colonIdx + 1).trim();
-      if (prop === 'background' || prop === 'background-color' || prop.startsWith('mso-')) {
-        return false;
+const ALLOWED_RICHTEXT_STYLE_PROPS = new Set([
+  'color',
+  'background',
+  'background-color',
+  'font-family',
+  'font-size',
+  'font-weight',
+  'font-style',
+  'text-decoration',
+  'text-decoration-line',
+  'text-decoration-color',
+  'text-align',
+  'line-height',
+  'letter-spacing',
+  'text-indent',
+  'white-space',
+  'margin',
+  'margin-top',
+  'margin-bottom',
+  'margin-left',
+  'margin-right',
+  'padding',
+  'padding-top',
+  'padding-bottom',
+  'padding-left',
+  'padding-right',
+  'border',
+  'border-top',
+  'border-bottom',
+  'border-left',
+  'border-right',
+  'border-color',
+  'border-width',
+  'border-style',
+  'border-collapse',
+  'border-spacing',
+  'border-radius',
+  'width',
+  'max-width',
+  'vertical-align',
+  'list-style-type',
+]);
+
+function adaptColorForDarkPreview(val: string): string {
+  const rgb = parseCssColorRgb(val);
+  if (!rgb) return val;
+  const lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  if (lum >= 85) return val;
+  // Preserve cool blue/navy hue when brightening for dark surface previews
+  if (rgb[2] > rgb[0] + 25 && rgb[2] > rgb[1] + 20) {
+    return '#93c5fd';
+  }
+  return '#e2e8f0';
+}
+
+function cleanInlineStyleAttr(
+  styleContent: string,
+  options: { stripCanvasWhiteBg?: boolean; darkPreviewMode?: boolean } = {}
+): string {
+  const { stripCanvasWhiteBg = false, darkPreviewMode = false } = options;
+  const declarations = new Map<string, string>();
+
+  for (const rawDecl of styleContent.split(';')) {
+    const d = rawDecl.trim();
+    if (!d) continue;
+    const colonIdx = d.indexOf(':');
+    if (colonIdx === -1) continue;
+    const prop = d.slice(0, colonIdx).trim().toLowerCase();
+    let val = d.slice(colonIdx + 1).replace(/!important/gi, '').trim();
+    if (!val) continue;
+
+    // Security checks: block CSS injection / remote fetches / expressions
+    if (/url\s*\(|expression\s*\(|javascript:|vbscript:|-moz-binding|behavior:|@import/i.test(val)) {
+      continue;
+    }
+    if (prop.startsWith('mso-') || !ALLOWED_RICHTEXT_STYLE_PROPS.has(prop)) {
+      continue;
+    }
+
+    if (prop === 'background' || prop === 'background-color') {
+      if (stripCanvasWhiteBg && isPageCanvasBackgroundColor(val)) {
+        continue;
       }
-      if (prop === 'color') {
-        if (stripAllColors || isDarkOrLowContrastCssColor(val)) {
-          return false;
-        }
+      if (!isSafeCssColorValue(val)) {
+        continue;
       }
-      if (stripAllColors && (prop === 'font-family' || prop === 'font-size' || prop === 'line-height' || prop === 'letter-spacing')) {
-        return false;
+      if (darkPreviewMode && isPageCanvasBackgroundColor(val)) {
+        continue;
       }
-      return true;
-    })
+    }
+
+    if (prop === 'color') {
+      const lowerVal = val.toLowerCase();
+      if (
+        lowerVal === 'windowtext' ||
+        lowerVal === 'canvastext' ||
+        lowerVal === 'buttontext' ||
+        lowerVal === 'initial' ||
+        lowerVal === 'inherit' ||
+        lowerVal === 'unset' ||
+        lowerVal === 'currentcolor' ||
+        lowerVal === 'transparent'
+      ) {
+        continue;
+      }
+      if (darkPreviewMode) {
+        val = adaptColorForDarkPreview(val);
+      }
+    }
+
+    declarations.set(prop, val);
+  }
+
+  return Array.from(declarations.entries())
+    .map(([prop, val]) => `${prop}: ${val}`)
     .join('; ');
+}
+
+function mapLegacyFontSizeToPx(sizeAttr: string): string | null {
+  const num = Number(String(sizeAttr || '').trim());
+  const map: Record<number, string> = {
+    1: '10px',
+    2: '13px',
+    3: '16px',
+    4: '18px',
+    5: '24px',
+    6: '32px',
+    7: '42px',
+  };
+  return map[num] || null;
+}
+
+function convertLegacyFontTagsAndAlignAttrs(html: string): string {
+  let out = html.replace(/<font\b([^>]*)>/gi, (_m, attrs: string) => {
+    const styles: string[] = [];
+    const colorMatch = attrs.match(/\bcolor\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    if (colorMatch) {
+      const c = (colorMatch[1] || colorMatch[2] || colorMatch[3] || '').trim();
+      if (c) styles.push(`color: ${c}`);
+    }
+    const faceMatch = attrs.match(/\bface\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    if (faceMatch) {
+      const f = (faceMatch[1] || faceMatch[2] || faceMatch[3] || '').trim();
+      if (f) styles.push(`font-family: ${f}`);
+    }
+    const sizeMatch = attrs.match(/\bsize\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    if (sizeMatch) {
+      const s = mapLegacyFontSizeToPx(sizeMatch[1] || sizeMatch[2] || sizeMatch[3] || '');
+      if (s) styles.push(`font-size: ${s}`);
+    }
+    const styleMatch = attrs.match(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    if (styleMatch) {
+      const s = (styleMatch[1] || styleMatch[2] || '').trim();
+      if (s) styles.push(s);
+    }
+    const combined = cleanInlineStyleAttr(styles.join('; '));
+    return combined ? `<span style="${combined}">` : '<span>';
+  }).replace(/<\/font>/gi, '</span>');
+
+  // Fold HTML align="center|right|left|justify" attributes into inline text-align CSS
+  out = out.replace(
+    /<(p|div|h[1-6]|td|th|li|blockquote)\b([^>]*?)\balign\s*=\s*(?:"(left|center|right|justify)"|'(left|center|right|justify)'|(left|center|right|justify))([^>]*)>/gi,
+    (_m, tag: string, before: string, a1: string, a2: string, a3: string, after: string) => {
+      const align = (a1 || a2 || a3 || '').toLowerCase();
+      const rawAttrs = `${before} ${after}`.trim();
+      if (/\bstyle\s*=/i.test(rawAttrs)) {
+        const updated = rawAttrs.replace(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i, (_sm, s1: string, s2: string) => {
+          const existing = (s1 || s2 || '').trim();
+          const hasTextAlign = /(?:^|;)\s*text-align\s*:/i.test(existing);
+          const merged = hasTextAlign ? existing : `${existing ? existing + '; ' : ''}text-align: ${align}`;
+          return `style="${merged}"`;
+        });
+        return `<${tag} ${updated}>`;
+      }
+      return `<${tag}${rawAttrs ? ' ' + rawAttrs : ''} style="text-align: ${align}">`;
+    }
+  );
+
+  return out;
 }
 
 /**
  * Sanitizes rich-text HTML authored in the admin editor for safe rendering
- * in email templates and previews (removes script/style/iframe/event handlers/js URLs/unreadable dark colors).
+ * in email templates and previews (removes script/style/iframe/event handlers/js URLs while preserving safe typography, colors, alignment, spacing, and tables).
  */
 export function sanitizeNewsletterRichHtml(input: string): string {
   if (!input || typeof input !== 'string') return '';
   let out = input
-    // Drop HTML comments and script, style, iframe, object, embed, form blocks completely
+    // Drop HTML comments and script, style, iframe, object, embed, form, xml, svg blocks completely
     .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<\s*(script|style|iframe|object|embed|form|svg|meta|link|base)[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
-    .replace(/<\s*(script|style|iframe|object|embed|form|meta|link|base)\b[^>]*\/?>/gi, '')
+    .replace(/<\s*(script|style|xml|iframe|object|embed|form|svg|meta|link|base)[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
+    .replace(/<\s*(script|style|xml|iframe|object|embed|form|meta|link|base)\b[^>]*\/?>/gi, '')
     // Remove inline event handlers (onclick, onerror, onload, etc.)
     .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     // Neutralize javascript:/vbscript:/data:text/html URLs
-    .replace(/(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi, '$1="#"')
-    // Normalize legacy <font color="..."> attributes
-    .replace(/<font\b[^>]*>/gi, '<span>')
-    .replace(/<\/font>/gi, '</span>');
+    .replace(/(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*')/gi, '$1="#"');
 
-  // Strip background colors and dark/low-contrast inline text colors
+  out = convertLegacyFontTagsAndAlignAttrs(out);
+
+  // Clean inline styles (allow safe colors, alignment, font sizes, margins, padding, borders, highlights)
   out = out
     .replace(/\s+style\s*=\s*"([^"]*)"/gi, (_m, styleContent: string) => {
-      const cleaned = cleanInlineStyleAttr(styleContent, false);
+      const cleaned = cleanInlineStyleAttr(styleContent, { stripCanvasWhiteBg: false });
       return cleaned ? ` style="${cleaned}"` : '';
     })
     .replace(/\s+style\s*=\s*'([^']*)'/gi, (_m, styleContent: string) => {
-      const cleaned = cleanInlineStyleAttr(styleContent, false);
+      const cleaned = cleanInlineStyleAttr(styleContent, { stripCanvasWhiteBg: false });
       return cleaned ? ` style="${cleaned}"` : '';
     });
 
@@ -382,26 +562,33 @@ export function sanitizeNewsletterRichHtml(input: string): string {
 
 /**
  * Normalizes HTML pasted from Microsoft Word, Google Docs, Gmail, or websites
- * so inherited dark text colors, white backgrounds, and proprietary CSS classes never make text unreadable.
+ * while faithfully preserving headings, colors, highlights, alignment, bold/italic/underline, lists, tables, and vertical spacing.
  */
 export function normalizePastedNewsletterHtml(input: string): string {
   if (!input || typeof input !== 'string') return '';
   let out = input
+    // Strip Word conditional comments & Office XML metadata blocks
     .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\s*(script|style|xml|iframe|object|embed|form|svg|meta|link|base)[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
+    .replace(/<\s*(script|style|xml|iframe|object|embed|form|meta|link|base)\b[^>]*\/?>/gi, '')
+    // Preserve intentional empty spacer paragraphs from Word (<p><o:p>&nbsp;</o:p></p>) as visible vertical spacing
+    .replace(/<(p|div)\b([^>]*)>\s*<o:p\b[^>]*>\s*(?:&nbsp;|\u00a0)?\s*<\/o:p>\s*<\/\1>/gi, '<$1$2><br/></$1>')
     .replace(/<\/?o:p\b[^>]*>/gi, '')
     .replace(/<\/?w:[^>]*>/gi, '')
     .replace(/<\/?m:[^>]*>/gi, '')
-    .replace(/<\s*(script|style|xml|iframe|object|embed|form|svg|meta|link|base)[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
-    .replace(/<\s*(script|style|xml|iframe|object|embed|form|meta|link|base)\b[^>]*\/?>/gi, '')
-    .replace(/\s+(?:class|id|bgcolor)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/<font\b[^>]*>/gi, '<span>')
-    .replace(/<\/font>/gi, '</span>')
+    .replace(/<\/?v:[^>]*>/gi, '')
+    // Remove proprietary editor class/id/bgcolor attributes while keeping align & inline style
+    .replace(/\s+(?:class|id|bgcolor)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+
+  out = convertLegacyFontTagsAndAlignAttrs(out);
+
+  out = out
     .replace(/\s+style\s*=\s*"([^"]*)"/gi, (_m, styleContent: string) => {
-      const cleaned = cleanInlineStyleAttr(styleContent, true);
+      const cleaned = cleanInlineStyleAttr(styleContent, { stripCanvasWhiteBg: true });
       return cleaned ? ` style="${cleaned}"` : '';
     })
     .replace(/\s+style\s*=\s*'([^']*)'/gi, (_m, styleContent: string) => {
-      const cleaned = cleanInlineStyleAttr(styleContent, true);
+      const cleaned = cleanInlineStyleAttr(styleContent, { stripCanvasWhiteBg: true });
       return cleaned ? ` style="${cleaned}"` : '';
     });
 
@@ -449,52 +636,71 @@ export function formatNewsletterBodyForEmail(
 
   if (isRichHtmlContent(raw)) {
     let clean = sanitizeNewsletterRichHtml(raw);
-    // Normalize pasted inline color/background-color declarations that ruin legibility in dark or light containers
+    const isDarkTheme = theme === 'dark';
+
+    // Preserve user-authored inline colors, alignment, font sizes, highlights, and borders.
+    // On dark previews, brighten ultra-dark/black text automatically while preserving gold/brand accent colors.
     clean = clean
       .replace(/style\s*=\s*"([^"]*)"/gi, (_m, styleContent: string) => {
-        const cleanedDecl = styleContent
-          .split(';')
-          .map((d) => d.trim())
-          .filter((d) => {
-            if (!d) return false;
-            const lower = d.toLowerCase();
-            if (lower.startsWith('background-color:') || lower.startsWith('background:')) return false;
-            if (lower.startsWith('color:')) return false;
-            return true;
-          })
-          .join('; ');
-        return cleanedDecl ? `style="${cleanedDecl}; color: ${palette.bodyText};"` : '';
+        const cleanedDecl = cleanInlineStyleAttr(styleContent, {
+          stripCanvasWhiteBg: true,
+          darkPreviewMode: isDarkTheme,
+        });
+        return cleanedDecl ? `style="${cleanedDecl}"` : '';
       })
       .replace(/style\s*=\s*'([^']*)'/gi, (_m, styleContent: string) => {
-        const cleanedDecl = styleContent
-          .split(';')
-          .map((d) => d.trim())
-          .filter((d) => {
-            if (!d) return false;
-            const lower = d.toLowerCase();
-            if (lower.startsWith('background-color:') || lower.startsWith('background:')) return false;
-            if (lower.startsWith('color:')) return false;
-            return true;
-          })
-          .join('; ');
-        return cleanedDecl ? `style="${cleanedDecl}; color: ${palette.bodyText};"` : '';
-      })
-      .replace(/<font\b[^>]*color\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)[^>]*>/gi, '<span>')
-      .replace(/<\/font>/gi, '</span>');
+        const cleanedDecl = cleanInlineStyleAttr(styleContent, {
+          stripCanvasWhiteBg: true,
+          darkPreviewMode: isDarkTheme,
+        });
+        return cleanedDecl ? `style="${cleanedDecl}"` : '';
+      });
 
-    clean = clean
-      .replace(/<p(?![^>]*style=)/gi, `<p class="nl-p" style="margin: 0 0 16px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText};"`)
-      .replace(/<div(?![^>]*style=)/gi, `<div class="nl-div" style="margin: 0 0 12px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText};"`)
-      .replace(/<h1(?![^>]*style=)/gi, `<h1 class="nl-h2" style="margin: 24px 0 12px 0; font-size: 22px; font-weight: 800; color: ${palette.headingText}; line-height: 1.3;"`)
-      .replace(/<h2(?![^>]*style=)/gi, `<h2 style="margin: 22px 0 10px 0; font-size: 20px; font-weight: 700; color: ${palette.headingText}; line-height: 1.3;" class="nl-h2"`)
-      .replace(/<h3(?![^>]*style=)/gi, `<h3 class="nl-h3" style="margin: 18px 0 8px 0; font-size: 17px; font-weight: 700; color: ${palette.subHeadingText}; line-height: 1.35;"`)
-      .replace(/<ul(?![^>]*style=)/gi, `<ul class="nl-list" style="margin: 0 0 16px 20px; padding-left: 18px; color: ${palette.bodyText}; line-height: 1.7; font-size: 16px;"`)
-      .replace(/<ol(?![^>]*style=)/gi, `<ol class="nl-list" style="margin: 0 0 16px 20px; padding-left: 18px; color: ${palette.bodyText}; line-height: 1.7; font-size: 16px;"`)
-      .replace(/<li(?![^>]*style=)/gi, `<li class="nl-li" style="margin: 0 0 8px 0; color: ${palette.bodyText};"`)
-      .replace(/<blockquote(?![^>]*style=)/gi, `<blockquote class="nl-quote" style="margin: 16px 0; padding: 12px 16px; border-left: 3px solid #e11d48; background-color: ${palette.quoteBg}; color: ${palette.quoteText}; font-style: italic; border-radius: 6px;"`)
-      .replace(/<a(?![^>]*style=)/gi, `<a class="nl-link" style="color: ${palette.linkText}; text-decoration: underline; font-weight: 600;"`)
-      .replace(/<hr(?![^>]*style=)/gi, `<hr style="border: 0; border-top: 1px solid ${palette.border}; margin: 20px 0;"`)
-      .replace(/<img(?![^>]*style=)/gi, '<img style="max-width: 100%; height: auto; border-radius: 8px; display: block; margin: 14px auto;"');
+    const mergeDefaultTagStyle = (tagRegex: RegExp, defaults: string) => {
+      clean = clean.replace(tagRegex, (fullTag: string, attrs: string = '') => {
+        if (/\bstyle\s*=\s*(?:"[^"]*"|'[^']*')/i.test(attrs)) {
+          return fullTag.replace(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i, (_sm, s1: string, s2: string) => {
+            const existing = (s1 || s2 || '').trim();
+            const existingProps = new Set(
+              existing
+                .split(';')
+                .map((d) => d.split(':')[0]?.trim().toLowerCase())
+                .filter(Boolean)
+            );
+            const missingDefaults = defaults
+              .split(';')
+              .map((d) => d.trim())
+              .filter((d) => {
+                if (!d) return false;
+                const prop = d.split(':')[0]?.trim().toLowerCase();
+                return prop && !existingProps.has(prop);
+              });
+            const merged = [existing, ...missingDefaults].filter(Boolean).join('; ');
+            return `style="${merged}"`;
+          });
+        }
+        const tagMatch = fullTag.match(/^<([a-z0-9]+)/i);
+        const tagName = tagMatch ? tagMatch[1] : 'p';
+        return `<${tagName}${attrs} style="${defaults}">`;
+      });
+    };
+
+    mergeDefaultTagStyle(/<p(\b[^>]*)>/gi, `margin: 0 0 14px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText}`);
+    mergeDefaultTagStyle(/<div(\b[^>]*)>/gi, `margin: 0 0 10px 0; line-height: 1.7; font-size: 16px; color: ${palette.bodyText}`);
+    mergeDefaultTagStyle(/<h1(\b[^>]*)>/gi, `margin: 20px 0 10px 0; font-size: 24px; font-weight: 800; color: ${palette.headingText}; line-height: 1.3`);
+    mergeDefaultTagStyle(/<h2(\b[^>]*)>/gi, `margin: 18px 0 8px 0; font-size: 20px; font-weight: 700; color: ${palette.headingText}; line-height: 1.3`);
+    mergeDefaultTagStyle(/<h3(\b[^>]*)>/gi, `margin: 16px 0 6px 0; font-size: 17px; font-weight: 700; color: ${palette.subHeadingText}; line-height: 1.35`);
+    mergeDefaultTagStyle(/<h4(\b[^>]*)>/gi, `margin: 14px 0 6px 0; font-size: 15px; font-weight: 700; color: ${palette.subHeadingText}; line-height: 1.4`);
+    mergeDefaultTagStyle(/<ul(\b[^>]*)>/gi, `margin: 0 0 16px 20px; padding-left: 18px; color: ${palette.bodyText}; line-height: 1.7; font-size: 16px`);
+    mergeDefaultTagStyle(/<ol(\b[^>]*)>/gi, `margin: 0 0 16px 20px; padding-left: 18px; color: ${palette.bodyText}; line-height: 1.7; font-size: 16px`);
+    mergeDefaultTagStyle(/<li(\b[^>]*)>/gi, `margin: 0 0 6px 0; line-height: 1.65; color: ${palette.bodyText}`);
+    mergeDefaultTagStyle(/<blockquote(\b[^>]*)>/gi, `margin: 16px 0; padding: 12px 16px; border-left: 3px solid #e11d48; background-color: ${palette.quoteBg}; color: ${palette.quoteText}; font-style: italic; border-radius: 6px`);
+    mergeDefaultTagStyle(/<a(\b[^>]*)>/gi, `color: ${palette.linkText}; text-decoration: underline; font-weight: 600`);
+    mergeDefaultTagStyle(/<table(\b[^>]*)>/gi, `width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 15px; color: ${palette.bodyText}`);
+    mergeDefaultTagStyle(/<th(\b[^>]*)>/gi, `padding: 10px 12px; border: 1px solid ${palette.border}; font-weight: 700; text-align: left; color: ${palette.headingText}`);
+    mergeDefaultTagStyle(/<td(\b[^>]*)>/gi, `padding: 10px 12px; border: 1px solid ${palette.border}; vertical-align: top; color: ${palette.bodyText}`);
+    mergeDefaultTagStyle(/<hr(\b[^>]*)>/gi, `border: 0; border-top: 1px solid ${palette.border}; margin: 20px 0`);
+    mergeDefaultTagStyle(/<img(\b[^>]*)>/gi, `max-width: 100%; height: auto; border-radius: 8px; display: block; margin: 14px auto`);
     return clean;
   }
 
@@ -858,15 +1064,15 @@ export function renderNewsletterEmailHtml(options: RenderNewsletterEmailOptions)
   <title>${safeSubject}</title>
   <style>
     :root { color-scheme: light dark; supported-color-schemes: light dark; }
-    .nl-body-content { font-size: 16px !important; line-height: 1.7 !important; color: ${bodyTextColor} !important; word-break: break-word; }
+    .nl-body-content { font-size: 16px; line-height: 1.7; color: ${bodyTextColor}; word-break: break-word; }
     .nl-body-content a { color: ${linkColor}; text-decoration: underline; }
     .nl-body-content img { max-width: 100% !important; height: auto !important; }
     @media (prefers-color-scheme: dark) {
       .nl-adaptive-outer { background-color: #020617 !important; }
       .nl-adaptive-card { background-color: #0f172a !important; border-color: #334155 !important; }
       .nl-adaptive-heading { color: #f8fafc !important; }
-      .nl-adaptive-body, .nl-adaptive-body p, .nl-adaptive-body li, .nl-adaptive-body span, .nl-adaptive-body div { color: #e2e8f0 !important; }
-      .nl-adaptive-body h1, .nl-adaptive-body h2, .nl-adaptive-body h3, .nl-adaptive-body strong { color: #f8fafc !important; }
+      .nl-adaptive-body :not([style*="color"]) { color: #e2e8f0; }
+      .nl-adaptive-body h1:not([style*="color"]), .nl-adaptive-body h2:not([style*="color"]), .nl-adaptive-body h3:not([style*="color"]) { color: #f8fafc !important; }
       .nl-adaptive-footer { background-color: #1e293b !important; border-top-color: #334155 !important; color: #cbd5e1 !important; }
     }
   </style>

@@ -20,6 +20,7 @@ import {
   History
 } from 'lucide-react';
 import { buildNewsletterReportCsv } from '../../lib/newsletterHelpers';
+import { CenteredViewportModal } from '../common/CenteredViewportModal';
 
 export type BroadcastRecipientStatus =
   | 'Queued'
@@ -148,7 +149,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
     if ((broadcast.pendingCount || 0) <= 0) return false;
     if (!broadcast.lastUpdatedAt) return true;
     const ageMs = Date.now() - new Date(broadcast.lastUpdatedAt).getTime();
-    return Number.isNaN(ageMs) || ageMs > 20000;
+    return Number.isNaN(ageMs) || ageMs > 15000;
   }, [broadcast]);
 
   const filteredRecipients = useMemo(() => {
@@ -903,42 +904,44 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
       </div>
 
       {/* Cancel Confirmation Modal */}
-      {showCancelConfirm && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-rose-500/30 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <div className="flex items-center space-x-3 text-rose-500 border-b border-slate-800 pb-3">
-              <AlertTriangle className="w-6 h-6 text-rose-500 shrink-0" />
-              <h3 className="text-white font-bold text-base">Cancel Broadcast Dispatch?</h3>
-            </div>
+      <CenteredViewportModal
+        isOpen={showCancelConfirm}
+        onClose={() => setShowCancelConfirm(false)}
+        maxWidthClass="max-w-md"
+      >
+        <div className="bg-slate-900 border border-rose-500/30 rounded-2xl w-full p-6 space-y-4 shadow-2xl">
+          <div className="flex items-center space-x-3 text-rose-500 border-b border-slate-800 pb-3">
+            <AlertTriangle className="w-6 h-6 text-rose-500 shrink-0" />
+            <h3 className="text-white font-bold text-base">Cancel Broadcast Dispatch?</h3>
+          </div>
 
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Cancelling will permanently stop remaining unsent queued recipients ({broadcast.pendingCount} recipients).
-              Emails already accepted or sent via Resend ({broadcast.acceptedCount} recipients) cannot be recalled.
-            </p>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Cancelling will permanently stop remaining unsent queued recipients ({broadcast.pendingCount} recipients).
+            Emails already accepted or sent via Resend ({broadcast.acceptedCount} recipients) cannot be recalled.
+          </p>
 
-            <div className="flex items-center justify-end space-x-3 pt-2 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => setShowCancelConfirm(false)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition-all cursor-pointer"
-              >
-                Keep Sending
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  setShowCancelConfirm(false);
-                  await onCancel(broadcast.id);
-                }}
-                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs transition-all shadow-lg shadow-rose-950/50 flex items-center space-x-1.5 cursor-pointer"
-              >
-                <Square className="w-3.5 h-3.5" />
-                <span>Confirm Cancel</span>
-              </button>
-            </div>
+          <div className="flex items-center justify-end space-x-3 pt-2 border-t border-slate-800">
+            <button
+              type="button"
+              onClick={() => setShowCancelConfirm(false)}
+              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition-all cursor-pointer"
+            >
+              Keep Sending
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setShowCancelConfirm(false);
+                await onCancel(broadcast.id);
+              }}
+              className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs transition-all shadow-lg shadow-rose-950/50 flex items-center space-x-1.5 cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>Confirm Cancel</span>
+            </button>
           </div>
         </div>
-      )}
+      </CenteredViewportModal>
     </div>
   );
 };

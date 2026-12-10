@@ -43,6 +43,7 @@ import {
   renderNewsletterEmailHtml,
   DEFAULT_NEWSLETTER_TIMEZONE
 } from '../../../lib/newsletterScheduling';
+import { CenteredViewportModal } from '../../common/CenteredViewportModal';
 import {
   MultiBatchCampaignPlan,
   NewsletterBatch,
@@ -2358,9 +2359,13 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
       </div>
 
       {/* 8. RECIPIENTS PREVIEW MODAL (BEFORE SENDING) */}
-      {showRecipientsPreviewModal && preparedBatch && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 space-y-4 shadow-2xl max-h-[85vh] flex flex-col">
+      <CenteredViewportModal
+        isOpen={Boolean(showRecipientsPreviewModal && preparedBatch)}
+        onClose={() => setShowRecipientsPreviewModal(false)}
+        maxWidthClass="max-w-2xl"
+      >
+        {preparedBatch && (
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-6 space-y-4 shadow-2xl max-h-[85vh] flex flex-col">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center space-x-2">
                 <Users className="w-5 h-5 text-sky-400" />
@@ -2407,13 +2412,17 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </CenteredViewportModal>
 
       {/* 9. CONFIRM & START SENDING MODAL */}
-      {showConfirmSendModal && preparedBatch && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-rose-500/40 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl">
+      <CenteredViewportModal
+        isOpen={Boolean(showConfirmSendModal && preparedBatch)}
+        onClose={() => setShowConfirmSendModal(false)}
+        maxWidthClass="max-w-lg"
+      >
+        {preparedBatch && (
+          <div className="bg-slate-900 border border-rose-500/40 rounded-2xl w-full p-6 space-y-5 shadow-2xl">
             <div className="flex items-start space-x-3 text-rose-400">
               <ShieldAlert className="w-7 h-7 shrink-0 text-rose-500 mt-0.5" />
               <div>
@@ -2458,13 +2467,20 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </CenteredViewportModal>
 
       {/* 10. BATCH DETAILS DEDICATED MODAL (FIXES CRASH PERMANENTLY) */}
-      {selectedDetailBatch && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 overflow-y-auto animate-fadeIn">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-6 space-y-5 shadow-2xl max-h-[90vh] flex flex-col my-auto text-left">
+      <CenteredViewportModal
+        isOpen={Boolean(selectedDetailBatch)}
+        onClose={() => {
+          setSelectedDetailBatch(null);
+          setDetailSearchQuery('');
+        }}
+        maxWidthClass="max-w-4xl"
+      >
+        {selectedDetailBatch && (
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-6 space-y-5 shadow-2xl max-h-[90vh] flex flex-col text-left">
             {/* Modal Header */}
             <div className="flex items-start justify-between border-b border-slate-800 pb-4 gap-3">
               <div className="space-y-1">
@@ -2794,13 +2810,16 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </CenteredViewportModal>
 
       {/* 11. PROTECTED CAMPAIGN RESET MODAL */}
-      {showResetModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl text-left">
+      <CenteredViewportModal
+        isOpen={showResetModal}
+        onClose={() => setShowResetModal(false)}
+        maxWidthClass="max-w-md"
+      >
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-6 space-y-4 shadow-2xl text-left">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center space-x-2 text-amber-400">
                 <RotateCcw className="w-5 h-5" />
@@ -2859,18 +2878,16 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               </button>
             </div>
           </div>
-        </div>
-      )}
+      </CenteredViewportModal>
 
       {/* 12. FULL HIGH-CONTRAST NEWSLETTER PREVIEW MODAL (LIGHT/DARK + DESKTOP/MOBILE) */}
-      {fullPreviewOpen && (
-        <div
-          className="fixed inset-0 z-[9999] bg-slate-950/85 backdrop-blur-sm flex items-start sm:items-center justify-center p-2 sm:p-6 overflow-y-auto"
-          onClick={() => setFullPreviewOpen(false)}
-        >
+      <CenteredViewportModal
+        isOpen={fullPreviewOpen}
+        onClose={() => setFullPreviewOpen(false)}
+        maxWidthClass="max-w-4xl"
+      >
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-4 sm:p-5 space-y-4 shadow-2xl max-h-[92vh] flex flex-col my-auto"
+            className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-4 sm:p-5 space-y-4 shadow-2xl max-h-[92vh] flex flex-col"
           >
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
               <div className="min-w-0">
@@ -2965,8 +2982,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
               )}
             </div>
           </div>
-        </div>
-      )}
+      </CenteredViewportModal>
     </div>
   );
 };

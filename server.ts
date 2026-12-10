@@ -2635,14 +2635,15 @@ function generateNewsletterHtml(options: {
   <title>${escapeXml(subject)}</title>
   <style>
     :root { color-scheme: light dark; supported-color-schemes: light dark; }
-    .nl-body-content { font-size: 16px !important; line-height: 1.7 !important; color: ${bodyTextColor} !important; word-break: break-word; }
+    .nl-body-content { font-size: 16px; line-height: 1.7; color: ${bodyTextColor}; word-break: break-word; }
     .nl-body-content a { color: ${linkColor}; text-decoration: underline; }
+    .nl-body-content img { max-width: 100% !important; height: auto !important; }
     @media (prefers-color-scheme: dark) {
       .nl-adaptive-outer { background-color: #020617 !important; }
       .nl-adaptive-card { background-color: #0f172a !important; border-color: #334155 !important; }
       .nl-adaptive-heading { color: #f8fafc !important; }
-      .nl-adaptive-body, .nl-adaptive-body p, .nl-adaptive-body li, .nl-adaptive-body span, .nl-adaptive-body div { color: #e2e8f0 !important; }
-      .nl-adaptive-body h1, .nl-adaptive-body h2, .nl-adaptive-body h3, .nl-adaptive-body strong { color: #f8fafc !important; }
+      .nl-adaptive-body :not([style*="color"]) { color: #e2e8f0; }
+      .nl-adaptive-body h1:not([style*="color"]), .nl-adaptive-body h2:not([style*="color"]), .nl-adaptive-body h3:not([style*="color"]) { color: #f8fafc !important; }
       .nl-adaptive-footer { background-color: #1e293b !important; border-top-color: #334155 !important; color: #cbd5e1 !important; }
     }
   </style>
@@ -2989,10 +2990,11 @@ async function sendEmailViaProvider(options: {
     content_id?: string;
     disposition?: string;
   }>;
+  idempotencyKey?: string;
   maxRetries?: number;
   maxAttempts?: number;
 }): Promise<{ success: boolean; provider: string; messageId?: string; error?: string; nonRetryable?: boolean; attemptsMade?: number; statusCode?: number; code?: string }> {
-  const { to, subject, html, text, from, attachments } = options;
+  const { to, subject, html, text, from, attachments, idempotencyKey } = options;
 
   // 1. Strict recipient format check
   const cleanEmail = (to || '').trim().toLowerCase();
@@ -3058,6 +3060,14 @@ async function sendEmailViaProvider(options: {
     : (options.maxRetries !== undefined
         ? Math.max(1, Math.min(6, Number(options.maxRetries) + 1))
         : 4);
+  const reqHeaders: Record<string, string> = {
+    'Authorization': `Bearer ${resendApiKey}`,
+    'Content-Type': 'application/json'
+  };
+  if (idempotencyKey) {
+    reqHeaders['Idempotency-Key'] = idempotencyKey;
+  }
+
   let lastError = 'Unknown dispatch failure';
   let attemptsMade = 0;
 
@@ -3066,10 +3076,7 @@ async function sendEmailViaProvider(options: {
     try {
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${resendApiKey}`,
-          'Content-Type': 'application/json'
-        },
+        headers: reqHeaders,
         body: JSON.stringify(bodyPayload),
         signal: AbortSignal.timeout(12000)
       });
@@ -4316,7 +4323,8 @@ async function runDurableBroadcastRunner(
             subject: job.subject,
             html: htmlContent,
             text: stripHtmlToPlainText(job.body) || job.subject,
-            attachments: emailAttachments
+            attachments: emailAttachments,
+            idempotencyKey: `bcast-${job.id}-${email}`
           });
 
           rec.attempts = (rec.attempts || 0) + 1;
@@ -4402,8 +4410,10 @@ async function runDurableBroadcastRunner(
         // 9. ATOMIC PERSISTENCE AFTER EVERY SINGLE RECIPIENT
         await saveBroadcastDurable(job);
 
-        // 10. Resend Rate Limit Pacing (650ms between API calls = ~1.5 req/s)
-        await new Promise(r => setTimeout(r, 650));
+        // 10. Resend Rate Limit Pacing (650ms between API calls = ~1.5 req/s), skip trailing wait after last recipient
+        if (i < totalRecipientsCount - 1) {
+          await new Promise(r => setTimeout(r, 650));
+        }
       }
 
       // Loop Finished
@@ -4557,23 +4567,33 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
     // Collect eligible subscribers
     let eligibleSubscribers: any[] = [];
     const unsubscribedMap = readUnsubscribedEmails();
-    let allReconciledSubs: any[] = [];
-    try {
-      allReconciledSubs = await getAllSubscribersReconciled();
-    } catch (err) {
-      if (sendToMode !== 'specificEmail') {
-        return res.status(500).json({ success: false, error: "Failed to fetch subscribers from database." });
-      }
-    }
-    const suppressionSet = buildCombinedSuppressionSet(unsubscribedMap, allReconciledSubs);
     const rawSpecificInput = req.body.specificRecipientEmails ?? specificRecipientEmail ?? '';
+    const hasSpecificInput = typeof rawSpecificInput === 'string'
+      ? rawSpecificInput.trim().length > 0
+      : Array.isArray(rawSpecificInput) && rawSpecificInput.length > 0;
+    const isSpecificTarget = sendToMode === 'specificEmail' || hasSpecificInput;
     let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
     let totalCandidatesCount = 0;
     let preExcludedCount = 0;
     let blockedUnsubscribedEmails: string[] = [];
 
-    if (sendToMode === 'specificEmail' || (typeof rawSpecificInput === 'string' ? rawSpecificInput.trim().length > 0 : Array.isArray(rawSpecificInput) && rawSpecificInput.length > 0)) {
-      parsedSpecific = parseSpecificEmailList(rawSpecificInput, suppressionSet);
+    if (isSpecificTarget) {
+      const rawParsed = parseSpecificEmailList(rawSpecificInput, new Set());
+      const suppressedList: string[] = [];
+      const eligibleList: string[] = [];
+      for (const candidateEmail of rawParsed.valid) {
+        const elig = await isEligibleNewsletterRecipient(candidateEmail, { unsubMap: unsubscribedMap });
+        if (elig.eligible) {
+          eligibleList.push(candidateEmail);
+        } else {
+          suppressedList.push(candidateEmail);
+        }
+      }
+      parsedSpecific = {
+        ...rawParsed,
+        eligible: eligibleList,
+        suppressed: suppressedList,
+      };
       totalCandidatesCount = parsedSpecific.valid.length;
       preExcludedCount = parsedSpecific.suppressed.length;
       blockedUnsubscribedEmails = [...parsedSpecific.suppressed];
@@ -4599,6 +4619,12 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
         status: 'active'
       }));
     } else {
+      let allReconciledSubs: any[] = [];
+      try {
+        allReconciledSubs = await getAllSubscribersReconciled();
+      } catch (err) {
+        return res.status(500).json({ success: false, error: "Failed to fetch subscribers from database." });
+      }
       const seen = new Set<string>();
       const excludedSeen = new Set<string>();
       for (const sub of allReconciledSubs) {
@@ -4662,8 +4688,8 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
       buttonLabel,
       buttonUrl,
       category,
-      sendToMode: sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
-      status: 'Queued',
+      sendToMode: isSpecificTarget ? 'specificEmail' : 'entireAudience',
+      status: 'Sending',
       totalRecipients: initialRecipients.length,
       totalCandidatesCount: Math.max(totalCandidatesCount, initialRecipients.length + preExcludedCount),
       eligibleCount: initialRecipients.length,
@@ -4697,6 +4723,31 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
     const appBaseUrl = getPublicAppOrigin(req);
     // Start background asynchronous durable worker runner
     runDurableBroadcastRunner(broadcastId, { appBaseUrl });
+
+    if (initialRecipients.length > 0 && initialRecipients.length <= 5) {
+      const workerPromise = activeBroadcastWorkers.get(broadcastId);
+      if (workerPromise) {
+        await Promise.race([workerPromise, new Promise<void>(resolve => setTimeout(resolve, 8000))]);
+      }
+      const latestJob = getBroadcastById(broadcastId) || newJob;
+      recomputeBroadcastCounters(latestJob);
+      return res.json({
+        success: true,
+        broadcastId,
+        totalCandidatesCount: latestJob.totalCandidatesCount ?? newJob.totalCandidatesCount,
+        eligibleCount: latestJob.eligibleCount ?? newJob.eligibleCount,
+        unsubscribedExcludedCount: latestJob.unsubscribedExcludedCount ?? newJob.unsubscribedExcludedCount,
+        blockedUnsubscribedEmails,
+        warning: blockedUnsubscribedEmails.length > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
+        message: latestJob.status === 'Completed'
+          ? `Dispatched ${latestJob.acceptedCount || initialRecipients.length} of ${initialRecipients.length} email(s) to Resend.`
+          : (latestJob.status === 'Failed'
+              ? (latestJob.errorMessage || 'Broadcast dispatch failed via Resend.')
+              : `Broadcast initiated for ${newJob.totalRecipients} eligible recipients.${preExcludedCount > 0 ? ` Excluded ${preExcludedCount} unsubscribed/suppressed address(es).` : ''}`),
+        validation: parsedSpecific || undefined,
+        broadcast: latestJob
+      });
+    }
 
     return res.json({
       success: true,
@@ -4768,16 +4819,34 @@ app.get('/api/newsletter/broadcast/active', async (req, res) => {
   }
 });
 
-// Get specific broadcast details
+// Get specific broadcast details (with D1 fallback, counter recompute, and stalled-worker auto-recovery)
 app.get('/api/newsletter/broadcast/:id', async (req, res) => {
   try {
     if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: "Unauthorized." });
     }
 
-    const job = getBroadcastById(req.params.id);
+    let job = getBroadcastById(req.params.id);
+    if (!job) {
+      try {
+        const d1Job = await getCloudflareD1Doc('newsletterBroadcasts', req.params.id);
+        if (d1Job && d1Job.id) {
+          job = d1Job;
+        }
+      } catch {}
+    }
     if (!job) {
       return res.status(404).json({ success: false, error: "Broadcast job not found." });
+    }
+
+    recomputeBroadcastCounters(job);
+    if (
+      (job.status === 'Sending' || job.status === 'Queued') &&
+      (job.pendingCount || 0) > 0 &&
+      !activeBroadcastWorkers.has(job.id) &&
+      getResendApiKey()
+    ) {
+      runDurableBroadcastRunner(job.id, { appBaseUrl: getPublicAppOrigin(req) });
     }
 
     return res.json({ success: true, broadcast: job });

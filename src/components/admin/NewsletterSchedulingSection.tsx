@@ -109,6 +109,8 @@ import {
   formatNewsletterImageSize,
 } from '../../lib/newsletterImageHelper';
 import { NewsletterSubscribersSection } from './NewsletterSubscribersSection';
+import { RichTextNewsletterEditor } from './RichTextNewsletterEditor';
+import { CenteredViewportModal } from '../common/CenteredViewportModal';
 
 interface NewsletterSchedulingSectionProps {
   subscribers: Subscriber[];
@@ -612,31 +614,21 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     }
   };
 
-  const handleInlineBodyImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (e.target) e.target.value = '';
-    if (!file) return;
+  const handleInlineImageUploadForEditor = async (file: File): Promise<{ url: string; filename?: string } | null> => {
     const validation = validateNewsletterImageFile(file);
     if (!validation.valid) {
       setFeedbackError(validation.error || 'Unsupported inline image format.');
-      return;
+      return null;
     }
     try {
       setIsUploadingAsset(true);
       setFeedbackError(null);
       const uploaded = await uploadNewsletterImageAsset(file);
-      const url = uploaded.url;
-      const imgHtml = `<p style="text-align:center;"><img src="${url}" alt="${file.name.replace(/"/g, '')}" style="max-width:100%;height:auto;border-radius:10px;" /></p>`;
-      if (editorMode === 'visual' && editorRef.current) {
-        editorRef.current.focus();
-        document.execCommand('insertHTML', false, imgHtml);
-        setBodyHtml(sanitizeNewsletterRichHtml(editorRef.current.innerHTML));
-      } else {
-        setBodyHtml((prev) => `${prev}\n${imgHtml}`);
-      }
       setFeedbackSuccess('Inline image inserted into newsletter body.');
+      return { url: uploaded.url, filename: file.name };
     } catch (err: any) {
       setFeedbackError(err?.message || 'Inline image upload failed.');
+      return null;
     } finally {
       setIsUploadingAsset(false);
     }
@@ -1635,175 +1627,17 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
             )}
 
             {/* RICH-TEXT EDITOR */}
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="text-slate-400 font-mono text-[10px] uppercase font-bold">
-                  Newsletter Content (Rich-Text Editor) *
-                </label>
-                <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBodyHtml((prev) => sanitizeNewsletterRichHtml(prev));
-                      setEditorMode('visual');
-                    }}
-                    className={`px-2.5 py-1 rounded-md font-bold cursor-pointer ${
-                      editorMode === 'visual' ? 'bg-rose-600 text-white' : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Visual Editor
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (editorRef.current) setBodyHtml(sanitizeNewsletterRichHtml(editorRef.current.innerHTML));
-                      setEditorMode('html');
-                    }}
-                    className={`px-2.5 py-1 rounded-md font-bold flex items-center gap-1 cursor-pointer ${
-                      editorMode === 'html' ? 'bg-rose-600 text-white' : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <Code2 className="w-3 h-3" />
-                    <span>HTML Source</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Formatting Toolbar */}
-              {editorMode === 'visual' && (
-                <div className="flex flex-wrap items-center gap-1 p-2 bg-slate-900 border border-slate-800 rounded-t-xl border-b-0">
-                  <button type="button" onClick={() => execEditorCmd('bold')} title="Bold" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <Bold className="w-3.5 h-3.5" />
-                  </button>
-                  <button type="button" onClick={() => execEditorCmd('italic')} title="Italic" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <Italic className="w-3.5 h-3.5" />
-                  </button>
-                  <button type="button" onClick={() => execEditorCmd('underline')} title="Underline" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <Underline className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="w-px h-5 bg-slate-800 mx-1" />
-                  <button type="button" onClick={() => execEditorCmd('formatBlock', 'h2')} title="Heading 2" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <Heading2 className="w-3.5 h-3.5" />
-                  </button>
-                  <button type="button" onClick={() => execEditorCmd('formatBlock', 'h3')} title="Heading 3" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <Heading3 className="w-3.5 h-3.5" />
-                  </button>
-                  <button type="button" onClick={() => execEditorCmd('formatBlock', 'blockquote')} title="Quote" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <Quote className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="w-px h-5 bg-slate-800 mx-1" />
-                  <button type="button" onClick={() => execEditorCmd('insertUnorderedList')} title="Bullet List" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <List className="w-3.5 h-3.5" />
-                  </button>
-                  <button type="button" onClick={() => execEditorCmd('insertOrderedList')} title="Numbered List" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <ListOrdered className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="w-px h-5 bg-slate-800 mx-1" />
-                  <button type="button" onClick={() => execEditorCmd('justifyLeft')} title="Align Left" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <AlignLeft className="w-3.5 h-3.5" />
-                  </button>
-                  <button type="button" onClick={() => execEditorCmd('justifyCenter')} title="Align Center" className="p-2 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer">
-                    <AlignCenter className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="w-px h-5 bg-slate-800 mx-1" />
-                  <button
-                    type="button"
-                    onClick={() => setShowLinkInput((v) => !v)}
-                    title="Insert Link"
-                    className="px-2.5 py-1.5 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white flex items-center gap-1 text-xs font-bold cursor-pointer"
-                  >
-                    <Link2 className="w-3.5 h-3.5 text-rose-400" />
-                    <span>Link</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => inlineImageInputRef.current?.click()}
-                    disabled={isUploadingAsset}
-                    title="Insert Image into Content"
-                    className="px-2.5 py-1.5 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white flex items-center gap-1 text-xs font-bold cursor-pointer"
-                  >
-                    <ImageIcon className="w-3.5 h-3.5 text-sky-400" />
-                    <span>Inline Image</span>
-                  </button>
-                  <input
-                    ref={inlineImageInputRef}
-                    type="file"
-                    accept="image/png, image/jpeg, image/jpg, image/webp, .jpg, .jpeg, .png, .webp"
-                    onChange={handleInlineBodyImageUpload}
-                    className="hidden"
-                  />
-                </div>
-              )}
-
-              {showLinkInput && (
-                <div className="p-3 bg-slate-900 border border-slate-700 rounded-xl flex flex-wrap items-center gap-2 text-xs">
-                  <input
-                    type="text"
-                    placeholder="Link label (optional if text selected)"
-                    value={linkTextInput}
-                    onChange={(e) => setLinkTextInput(e.target.value)}
-                    className="flex-1 min-w-[160px] bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-white focus:outline-none focus:border-rose-500"
-                  />
-                  <input
-                    type="url"
-                    placeholder="https://tonygists.name.ng/..."
-                    value={linkUrlInput}
-                    onChange={(e) => setLinkUrlInput(e.target.value)}
-                    className="flex-1 min-w-[200px] bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-white focus:outline-none focus:border-rose-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleInsertLink}
-                    className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-bold cursor-pointer"
-                  >
-                    Insert Link
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowLinkInput(false)}
-                    className="px-2.5 py-1.5 bg-slate-800 text-slate-300 rounded-lg font-bold cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              )}
-
-              {editorMode === 'visual' ? (
-                <div
-                  ref={editorRef}
-                  contentEditable
-                  suppressContentEditableWarning
-                  data-empty={(!bodyHtml.replace(/<[^>]+>/g, '').trim() && !/<img\b/i.test(bodyHtml)) ? 'true' : 'false'}
-                  data-placeholder={'Hello reader,\n\nHere are the latest technology briefings and updates...'}
-                  onInput={(e) => setBodyHtml(sanitizeNewsletterRichHtml((e.target as HTMLDivElement).innerHTML))}
-                  onPaste={(e) => {
-                    e.preventDefault();
-                    const html = e.clipboardData.getData('text/html');
-                    const text = e.clipboardData.getData('text/plain');
-                    const contentToInsert = html
-                      ? normalizePastedNewsletterHtml(html)
-                      : text
-                          .replace(/&/g, '&amp;')
-                          .replace(/</g, '&lt;')
-                          .replace(/>/g, '&gt;')
-                          .replace(/\n/g, '<br/>');
-                    document.execCommand('insertHTML', false, contentToInsert);
-                    if (editorRef.current) {
-                      setBodyHtml(sanitizeNewsletterRichHtml(editorRef.current.innerHTML));
-                    }
-                  }}
-                  className="tg-newsletter-rich-editor min-h-[260px] w-full bg-[#0b1220] border border-slate-700/80 rounded-b-xl p-4 text-sm text-[#f3f4f6] caret-white leading-relaxed focus:outline-none focus:border-rose-500 max-w-none"
-                />
-              ) : (
-                <textarea
-                  rows={11}
-                  value={bodyHtml}
-                  onChange={(e) => setBodyHtml(e.target.value)}
-                  placeholder="<p>Hello reader,</p>"
-                  className="tg-newsletter-source-editor w-full bg-[#0b1220] border border-slate-700/80 rounded-xl p-3.5 text-xs font-mono text-[#f3f4f6] placeholder:text-slate-400 caret-white focus:outline-none focus:border-rose-500 leading-relaxed"
-                />
-              )}
-            </div>
+            <RichTextNewsletterEditor
+              label="Newsletter Content (Rich-Text Editor) *"
+              value={bodyHtml}
+              onChange={setBodyHtml}
+              editorRef={editorRef}
+              defaultCanvasTheme="light"
+              placeholder={'Hello reader,\n\nPaste a formatted document from Word/Google Docs or type your newsletter update here...'}
+              onUploadInlineImage={handleInlineImageUploadForEditor}
+              isUploadingImage={isUploadingAsset}
+              minHeightPx={280}
+            />
 
             {/* CALL TO ACTION BUTTON */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs p-4 bg-slate-900/60 border border-slate-800 rounded-xl">
@@ -3210,20 +3044,19 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
       {/* =====================================================================
           MODAL 1: EMAIL PREVIEW MODAL (LIGHT / DARK + DESKTOP / MOBILE)
           ===================================================================== */}
-      {previewModalOpen && (
-        <div
-          className="fixed inset-0 z-[9999] bg-slate-950/85 backdrop-blur-sm flex items-start sm:items-center justify-center p-2 sm:p-4 overflow-y-auto"
-          onClick={() => setPreviewModalOpen(false)}
-        >
+      <CenteredViewportModal
+        isOpen={previewModalOpen}
+        onClose={() => setPreviewModalOpen(false)}
+        maxWidthClass="max-w-4xl"
+      >
           <div
-            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-4xl w-full p-4 sm:p-5 space-y-4 shadow-2xl max-h-[92vh] flex flex-col my-auto"
-            onClick={(e) => e.stopPropagation()}
+            className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-4 sm:p-5 space-y-4 shadow-2xl max-h-[92vh] flex flex-col"
           >
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
               <div className="min-w-0">
                 <h4 className="text-white font-display font-bold text-sm truncate">Newsletter Preview: {previewTitle}</h4>
                 <p className="text-[11px] text-slate-400 font-mono truncate">
-                  From: Tonygists Digest &lt;Digest@tonygists.name.ng&gt; &bull; 16px body, 1.7 line height
+                  From: Tonygists Digest &lt;Digest@tonygists.name.ng&gt; &bull; Preserved rich formatting
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -3322,21 +3155,19 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               )}
             </div>
           </div>
-        </div>
-      )}
+      </CenteredViewportModal>
 
       {/* =====================================================================
           MODAL 2: SEND TEST EMAIL MODAL
           ===================================================================== */}
-      {testModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setTestModalOpen(false)}
-        >
+      <CenteredViewportModal
+        isOpen={testModalOpen}
+        onClose={() => setTestModalOpen(false)}
+        maxWidthClass="max-w-md"
+      >
           <form
             onSubmit={handleSendTestEmail}
-            onClick={(e) => e.stopPropagation()}
-            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl"
+            className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h4 className="text-white font-display font-bold text-sm flex items-center gap-2">
@@ -3388,21 +3219,19 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               </button>
             </div>
           </form>
-        </div>
-      )}
+      </CenteredViewportModal>
 
       {/* =====================================================================
           MODAL 3: RESCHEDULE MODAL
           ===================================================================== */}
-      {rescheduleCampaign && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setRescheduleCampaign(null)}
-        >
+      <CenteredViewportModal
+        isOpen={Boolean(rescheduleCampaign)}
+        onClose={() => setRescheduleCampaign(null)}
+        maxWidthClass="max-w-md"
+      >
           <form
             onSubmit={handleSubmitReschedule}
-            onClick={(e) => e.stopPropagation()}
-            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl text-xs"
+            className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-6 space-y-4 shadow-2xl text-xs"
           >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h4 className="text-white font-display font-bold text-sm flex items-center gap-2">
@@ -3486,95 +3315,95 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               </button>
             </div>
           </form>
-        </div>
-      )}
+      </CenteredViewportModal>
 
       {/* =====================================================================
           MODAL 4: RUN HISTORY & LOGS MODAL
           ===================================================================== */}
-      {historyCampaign && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setHistoryCampaign(null)}
-        >
+      <CenteredViewportModal
+        isOpen={Boolean(historyCampaign)}
+        onClose={() => setHistoryCampaign(null)}
+        maxWidthClass="max-w-2xl"
+      >
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 space-y-4 shadow-2xl max-h-[85vh] overflow-y-auto text-xs"
+            className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-6 space-y-4 shadow-2xl max-h-[85vh] overflow-y-auto text-xs"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-              <div>
-                <h4 className="text-white font-display font-bold text-sm">
-                  Delivery History &amp; Failed Reports — {historyCampaign.title || historyCampaign.subject}
-                </h4>
-                <p className="text-slate-400 font-mono text-[11px] mt-0.5">Campaign ID: {historyCampaign.id}</p>
-              </div>
-              <div className="flex items-center gap-2">
-                {((historyCampaign.stats?.failed || 0) > 0 || historyCampaign.status === 'failed' || historyCampaign.status === 'partially_failed') && (
-                  <button
-                    type="button"
-                    disabled={actionBusyId === historyCampaign.id}
-                    onClick={() => handleCampaignAction(historyCampaign, 'retry-failed')}
-                    className="px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Resend Failed Only</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => handleExportHistoryCsv(historyCampaign)}
-                  className="px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5 text-sky-400" />
-                  <span>Export CSV Report</span>
-                </button>
-                <button type="button" onClick={() => setHistoryCampaign(null)} className="text-slate-400 hover:text-white p-1">
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            {(!historyCampaign.history || historyCampaign.history.length === 0) ? (
-              <div className="py-8 text-center text-slate-500">
-                No execution runs logged for this campaign yet.
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                {historyCampaign.history.map((run) => (
-                  <div key={run.runId} className="p-3.5 bg-slate-950 border border-slate-800 rounded-xl space-y-1 font-mono tabular-nums">
-                    <div className="flex items-center justify-between text-white font-bold">
-                      <span>Run {run.runId}</span>
-                      <span className={`uppercase text-[11px] ${run.failedCount > 0 ? 'text-amber-300' : 'text-sky-400'}`}>
-                        {run.status}
-                      </span>
-                    </div>
-                    <div className="text-slate-400 text-[11px]">
-                      Executed: {new Date(run.executedAt).toLocaleString()} · Broadcast: {run.broadcastId}
-                    </div>
-                    <div className="text-slate-300 text-[11px]">
-                      Recipients: {run.recipientCount} · Sent: {run.sentCount} · Delivered: {run.deliveredCount} · Failed: {run.failedCount}
-                    </div>
-                    {run.error && <div className="text-rose-400 text-[11px]">Error: {run.error}</div>}
+            {historyCampaign && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                  <div>
+                    <h4 className="text-white font-display font-bold text-sm">
+                      Delivery History &amp; Failed Reports — {historyCampaign.title || historyCampaign.subject}
+                    </h4>
+                    <p className="text-slate-400 font-mono text-[11px] mt-0.5">Campaign ID: {historyCampaign.id}</p>
                   </div>
-                ))}
+                  <div className="flex items-center gap-2">
+                    {((historyCampaign.stats?.failed || 0) > 0 || historyCampaign.status === 'failed' || historyCampaign.status === 'partially_failed') && (
+                      <button
+                        type="button"
+                        disabled={actionBusyId === historyCampaign.id}
+                        onClick={() => handleCampaignAction(historyCampaign, 'retry-failed')}
+                        className="px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Resend Failed Only</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleExportHistoryCsv(historyCampaign)}
+                      className="px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5 text-sky-400" />
+                      <span>Export CSV Report</span>
+                    </button>
+                    <button type="button" onClick={() => setHistoryCampaign(null)} className="text-slate-400 hover:text-white p-1">
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+                </div>
+
+                {(!historyCampaign.history || historyCampaign.history.length === 0) ? (
+                  <div className="py-8 text-center text-slate-500">
+                    No execution runs logged for this campaign yet.
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {historyCampaign.history.map((run) => (
+                      <div key={run.runId} className="p-3.5 bg-slate-950 border border-slate-800 rounded-xl space-y-1 font-mono tabular-nums">
+                        <div className="flex items-center justify-between text-white font-bold">
+                          <span>Run {run.runId}</span>
+                          <span className={`uppercase text-[11px] ${run.failedCount > 0 ? 'text-amber-300' : 'text-sky-400'}`}>
+                            {run.status}
+                          </span>
+                        </div>
+                        <div className="text-slate-400 text-[11px]">
+                          Executed: {new Date(run.executedAt).toLocaleString()} · Broadcast: {run.broadcastId}
+                        </div>
+                        <div className="text-slate-300 text-[11px]">
+                          Recipients: {run.recipientCount} · Sent: {run.sentCount} · Delivered: {run.deliveredCount} · Failed: {run.failedCount}
+                        </div>
+                        {run.error && <div className="text-rose-400 text-[11px]">Error: {run.error}</div>}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
-        </div>
-      )}
+      </CenteredViewportModal>
 
       {/* =====================================================================
           MODAL 5: CSV / SUBSCRIBER IMPORT MODAL
           ===================================================================== */}
-      {importModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setImportModalOpen(false)}
-        >
+      <CenteredViewportModal
+        isOpen={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
+        maxWidthClass="max-w-lg"
+      >
           <form
             onSubmit={handleImportSubscribers}
-            onClick={(e) => e.stopPropagation()}
-            className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl text-xs"
+            className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-6 space-y-4 shadow-2xl text-xs"
           >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h4 className="text-white font-display font-bold text-sm flex items-center gap-2">
@@ -3645,8 +3474,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               </button>
             </div>
           </form>
-        </div>
-      )}
+      </CenteredViewportModal>
     </div>
   );
 };

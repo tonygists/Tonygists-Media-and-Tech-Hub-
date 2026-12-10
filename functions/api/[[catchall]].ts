@@ -322,7 +322,7 @@ const PUBLIC_CACHEABLE_COLLECTIONS = new Set([
 const PAGES_PUBLIC_ORIGIN = 'https://tonygists-media-tech-hub.tonygiststv.workers.dev';
 const PAGES_CHUNK_MAX_EMAILS = 12;
 const PAGES_CHUNK_MAX_MS = 12000;
-const PAGES_STALE_LEASE_MS = 30000;
+const PAGES_STALE_LEASE_MS = 15000;
 let d1TablesEnsuredPages = false;
 
 // Helper: Ensure D1 tables exist (cached once per warm isolate)
@@ -744,6 +744,7 @@ async function isEligibleNewsletterRecipientPages(
     suppressionMap?: Map<string, any>;
     subsByEmail?: Map<string, any>;
     liveCheck?: boolean;
+    skipFullScan?: boolean;
   }
 ): Promise<RecipientEligibilityResult> {
   const cleanEmail = normalizeNewsletterEmail(email);
@@ -771,8 +772,30 @@ async function isEligibleNewsletterRecipientPages(
         }
       }
     } else if (!preloaded?.subsByEmail) {
-      const unified = reconcileSubscribers(await getAllD1SubscribersUnified(db), suppMap);
-      subRecord = unified.find((u: any) => normalizeNewsletterEmail(u?.email) === cleanEmail) || null;
+      let sqlSub: any = null;
+      try {
+        const row = await db.prepare('SELECT * FROM subscribers WHERE LOWER(email) = ? LIMIT 1').bind(cleanEmail).first();
+        if (row) {
+          let parsed: any = null;
+          if (row.data) {
+            try { parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data; } catch {}
+          }
+          const st = String(parsed?.status || row.status || 'active').toLowerCase();
+          sqlSub = {
+            ...(parsed || {}),
+            id: parsed?.id || row.id || canonicalId,
+            email: cleanEmail,
+            status: st,
+            subscribed: parsed?.subscribed !== undefined ? parsed.subscribed : !NEWSLETTER_INELIGIBLE_STATUSES.has(st),
+          };
+        }
+      } catch {}
+      if (sqlSub) {
+        subRecord = sqlSub;
+      } else if (!preloaded?.skipFullScan) {
+        const unified = reconcileSubscribers(await getAllD1SubscribersUnified(db), suppMap);
+        subRecord = unified.find((u: any) => normalizeNewsletterEmail(u?.email) === cleanEmail) || null;
+      }
     }
   }
 
@@ -2001,14 +2024,15 @@ function generateNewsletterHtmlPages(options: {
   <title>${escapeHtmlPages(subject)}</title>
   <style>
     :root { color-scheme: light dark; supported-color-schemes: light dark; }
-    .nl-body-content { font-size: 16px !important; line-height: 1.7 !important; color: ${bodyTextColor} !important; word-break: break-word; }
+    .nl-body-content { font-size: 16px; line-height: 1.7; color: ${bodyTextColor}; word-break: break-word; }
     .nl-body-content a { color: ${linkColor}; text-decoration: underline; }
+    .nl-body-content img { max-width: 100% !important; height: auto !important; }
     @media (prefers-color-scheme: dark) {
       .nl-adaptive-outer { background-color: #020617 !important; }
       .nl-adaptive-card { background-color: #0f172a !important; border-color: #334155 !important; }
       .nl-adaptive-heading { color: #f8fafc !important; }
-      .nl-adaptive-body, .nl-adaptive-body p, .nl-adaptive-body li, .nl-adaptive-body span, .nl-adaptive-body div { color: #e2e8f0 !important; }
-      .nl-adaptive-body h1, .nl-adaptive-body h2, .nl-adaptive-body h3, .nl-adaptive-body strong { color: #f8fafc !important; }
+      .nl-adaptive-body :not([style*="color"]) { color: #e2e8f0; }
+      .nl-adaptive-body h1:not([style*="color"]), .nl-adaptive-body h2:not([style*="color"]), .nl-adaptive-body h3:not([style*="color"]) { color: #f8fafc !important; }
       .nl-adaptive-footer { background-color: #1e293b !important; border-top-color: #334155 !important; color: #cbd5e1 !important; }
     }
   </style>
@@ -2132,6 +2156,7 @@ async function sendEmailViaResendPages(
     text?: string;
     from?: string;
     attachments?: Array<{ filename: string; content: string; content_type?: string; content_id?: string }>;
+    idempotencyKey?: string;
     maxRetries?: number;
     maxAttempts?: number;
   }
@@ -2149,7 +2174,7 @@ async function sendEmailViaResendPages(
     };
   }
 
-  if (!cleanEmail || !cleanEmail.includes('@')) {
+  if (!isValidEmailStrict(cleanEmail)) {
     return {
       success: false,
       code: 'INVALID_EMAIL',
@@ -2186,16 +2211,21 @@ async function sendEmailViaResendPages(
         ? Math.max(1, Math.min(6, Number(options.maxRetries) + 1))
         : 4);
 
+  const reqHeaders: Record<string, string> = {
+    'Authorization': `Bearer ${apiKey}`,
+    'Content-Type': 'application/json'
+  };
+  if (options.idempotencyKey) {
+    reqHeaders['Idempotency-Key'] = options.idempotencyKey;
+  }
+
   let attemptsMade = 0;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     attemptsMade = attempt;
     try {
       const fetchInit: RequestInit = {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json'
-        },
+        headers: reqHeaders,
         body: JSON.stringify(payload)
       };
       if (typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function') {
@@ -2289,11 +2319,15 @@ async function runPagesBroadcastTask(
     const chunkStartMs = Date.now();
     const startIso = new Date(chunkStartMs).toISOString();
     const suppressionMap = await getD1SuppressionMap(env.DB);
-    const reconciledSubs = reconcileSubscribers(await getAllD1SubscribersUnified(env.DB), suppressionMap);
-    const subsByEmail = new Map<string, any>();
-    for (const s of reconciledSubs) {
-      const em = normalizeNewsletterEmail(s?.email);
-      if (em) subsByEmail.set(em, s);
+    const skipBulkSubScan = job.sendToMode === 'specificEmail' || job.recipients.length <= 5;
+    let subsByEmail: Map<string, any> | undefined;
+    if (!skipBulkSubScan) {
+      const reconciledSubs = reconcileSubscribers(await getAllD1SubscribersUnified(env.DB), suppressionMap);
+      subsByEmail = new Map<string, any>();
+      for (const s of reconciledSubs) {
+        const em = normalizeNewsletterEmail(s?.email);
+        if (em) subsByEmail.set(em, s);
+      }
     }
     const deliveryMethod = String(job.imageDeliveryMethod || 'embed');
     const imgPosition = String(job.imagePosition || 'top');
@@ -2365,6 +2399,7 @@ async function runPagesBroadcastTask(
         suppressionMap,
         subsByEmail,
         liveCheck: true,
+        skipFullScan: skipBulkSubScan,
       });
       if (!liveElig.eligible) {
         const nowIso = new Date().toISOString();
@@ -2404,7 +2439,8 @@ async function runPagesBroadcastTask(
         subject: job.subject,
         html: htmlContent,
         text: stripHtmlToPlainText(job.body) || job.subject,
-        attachments: emailAttachments
+        attachments: emailAttachments,
+        idempotencyKey: `bcast-${broadcastId}-${recipientEmail}`
       });
 
       chunkProcessedCount++;
@@ -6726,16 +6762,34 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         });
       }
 
-      const audience = await getEligibleSubscribersPages(env.DB, category);
-      const combinedSuppressionSet = buildCombinedSuppressionSet(audience.suppressionMap, audience.allReconciled);
       let eligibleSubscribers: any[] = [];
       let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
-      let totalCandidatesCount = audience.totalCandidatesCount;
-      let preExcludedCount = audience.unsubscribedExcludedCount;
-      let blockedUnsubscribedEmails: string[] = [...audience.blockedUnsubscribedEmails];
+      let totalCandidatesCount = 0;
+      let preExcludedCount = 0;
+      let blockedUnsubscribedEmails: string[] = [];
 
       if (sendToMode === 'specificEmail') {
-        parsedSpecific = parseSpecificEmailList(rawSpecificInput, combinedSuppressionSet);
+        const rawParsed = parseSpecificEmailList(rawSpecificInput, new Set());
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        const suppressedList: string[] = [];
+        const eligibleList: string[] = [];
+        for (const candidateEmail of rawParsed.valid) {
+          const elig = await isEligibleNewsletterRecipientPages(env.DB, candidateEmail, {
+            suppressionMap,
+            liveCheck: true,
+            skipFullScan: true,
+          });
+          if (elig.eligible) {
+            eligibleList.push(candidateEmail);
+          } else {
+            suppressedList.push(candidateEmail);
+          }
+        }
+        parsedSpecific = {
+          ...rawParsed,
+          eligible: eligibleList,
+          suppressed: suppressedList,
+        };
         totalCandidatesCount = parsedSpecific.valid.length;
         preExcludedCount = parsedSpecific.suppressed.length;
         blockedUnsubscribedEmails = [...parsedSpecific.suppressed];
@@ -6765,6 +6819,10 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           subscribed: true
         }));
       } else {
+        const audience = await getEligibleSubscribersPages(env.DB, category);
+        totalCandidatesCount = audience.totalCandidatesCount;
+        preExcludedCount = audience.unsubscribedExcludedCount;
+        blockedUnsubscribedEmails = [...audience.blockedUnsubscribedEmails];
         eligibleSubscribers = audience.eligible;
       }
 
@@ -6858,6 +6916,31 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         context.waitUntil(task);
       } else {
         task.catch(e => console.error('[Broadcast dispatch error]:', e));
+      }
+
+      if (recipients.length > 0 && recipients.length <= 5) {
+        await Promise.race([task, new Promise<void>(resolve => setTimeout(resolve, 8000))]);
+        const latestRecord = (await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId)) || broadcastRecord;
+        recomputeBroadcastCountersPages(latestRecord);
+        return new Response(JSON.stringify({
+          success: true,
+          broadcastId,
+          totalCandidatesCount: latestRecord.totalCandidatesCount ?? broadcastRecord.totalCandidatesCount,
+          eligibleCount: latestRecord.eligibleCount ?? broadcastRecord.eligibleCount,
+          unsubscribedExcludedCount: latestRecord.unsubscribedExcludedCount ?? broadcastRecord.unsubscribedExcludedCount,
+          blockedUnsubscribedEmails,
+          warning: blockedUnsubscribedEmails.length > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : undefined,
+          broadcast: latestRecord,
+          validation: parsedSpecific || undefined,
+          message: latestRecord.status === 'Completed'
+            ? `Dispatched ${latestRecord.acceptedCount || recipients.length} of ${recipients.length} email(s) to Resend.`
+            : (latestRecord.status === 'Failed'
+                ? (latestRecord.errorMessage || 'Broadcast dispatch failed via Resend.')
+                : `Broadcast initiated for ${recipients.length} eligible active subscribers.${preExcludedCount > 0 ? ` Excluded ${preExcludedCount} unsubscribed/suppressed address(es).` : ''}`)
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
       }
 
       return new Response(JSON.stringify({
@@ -7059,26 +7142,54 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       }
+      const suppressionMap = await getD1SuppressionMap(env.DB);
       const nowIso = new Date().toISOString();
+      let queuedCount = 0;
       for (const r of failedRecs) {
+        const elig = await isEligibleNewsletterRecipientPages(env.DB, r.email, {
+          suppressionMap,
+          liveCheck: true,
+          skipFullScan: true,
+        });
+        if (!elig.eligible) {
+          r.status = 'Suppressed';
+          r.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
+          r.updatedAt = nowIso;
+          continue;
+        }
         r.status = 'Queued';
         r.updatedAt = nowIso;
         delete r.lastError;
+        queuedCount++;
       }
       recomputeBroadcastCountersPages(job);
+      if (queuedCount === 0) {
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+        return new Response(JSON.stringify({
+          success: true,
+          message: 'All previously failed recipients are unsubscribed or suppressed and were excluded.',
+          broadcast: job
+        }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+      const newLeaseId = `bcast_retry_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
       job.status = 'Sending';
+      job.chunkState = 'running';
+      job.chunkLeaseId = newLeaseId;
+      job.chunkStartedAt = nowIso;
       job.completionTime = undefined;
       job.lastUpdatedAt = nowIso;
       await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
-      const task = runPagesBroadcastTask(env, broadcastId, { retryOnlyFailed: true, origin: url.origin }, context?.waitUntil);
+      const task = runPagesBroadcastTask(env, broadcastId, { retryOnlyFailed: true, expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
       if (context && typeof context.waitUntil === 'function') {
         context.waitUntil(task);
       } else {
         task.catch(e => console.error('[Broadcast retry-failed error]:', e));
       }
 
-      return new Response(JSON.stringify({ success: true, message: `Retrying ${failedRecs.length} failed recipients.`, broadcast: job }), {
+      return new Response(JSON.stringify({ success: true, message: `Retrying ${queuedCount} failed recipients.`, broadcast: job }), {
         headers: { 'Content-Type': 'application/json', ...corsHeaders }
       });
     } catch (err: any) {

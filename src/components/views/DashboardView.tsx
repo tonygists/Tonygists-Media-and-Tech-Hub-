@@ -57,14 +57,14 @@ import {
   fetchNewsletterDrafts, saveNewsletterDraft, deleteNewsletterDraft,
   fetchNewsletterBatchState, startNewsletterBatchJob, deriveCampaignKey, parseRangeInput,
   unsubscribeSubscriber, fetchApiWithWorkerFallback,
-  getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBatchHistory as fetchBroadcastHistory, fetchNewsletterBatchDetail as fetchBroadcastById
+  getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBroadcastHistory as fetchBroadcastHistory, fetchNewsletterBroadcastDetail as fetchBroadcastById
 } from '../../lib/db';
 import {
   BLOCKED_UNSUBSCRIBED_WARNING,
   buildCombinedSuppressionSet,
   parseSpecificEmailList,
 } from '../../lib/newsletterHelpers';
-import { renderNewsletterEmailHtml } from '../../lib/newsletterScheduling';
+import { renderNewsletterEmailHtml, stripHtmlToPlainText } from '../../lib/newsletterScheduling';
 import {
   NewsletterEmailImageItem,
   validateNewsletterImageFile,
@@ -84,6 +84,8 @@ import { NewsletterSubscribersSection } from '../admin/NewsletterSubscribersSect
 import { NewsletterSchedulingSection } from '../admin/NewsletterSchedulingSection';
 import { NewsletterBatchSection } from './admin/NewsletterBatchSection';
 import { BroadcastProgressPanel, BroadcastJob } from '../admin/BroadcastProgressPanel';
+import { RichTextNewsletterEditor } from '../admin/RichTextNewsletterEditor';
+import { CenteredViewportModal } from '../common/CenteredViewportModal';
 
 import { AdvertAdminView } from './AdvertAdminView';
 import { BloggerImportAdminSection } from './BloggerImportAdminSection';
@@ -1534,14 +1536,14 @@ const AdminDashboard: React.FC<{
       if (!isBroadcasting) {
         return; // Don't run repeating interval if nothing is actively broadcasting
       }
-      const pollInterval = 2000;
+      const pollInterval = 1500;
       const timer = setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         fetchActiveBroadcast();
       }, pollInterval);
       return () => clearInterval(timer);
     }
-  }, [activeAdminSection, activeBroadcast?.status]);
+  }, [activeAdminSection, activeBroadcast?.status, activeBroadcast?.id]);
 
   const handleCopySubscriberEmail = async (email: string) => {
     if (!email) return;
@@ -4196,7 +4198,8 @@ const AdminDashboard: React.FC<{
     setNewsletterErrorMsg('');
     setNewsletterSuccessMsg('');
 
-    if (!newsletterSubject.trim() || !newsletterBody.trim()) {
+    const hasBodyContent = Boolean(stripHtmlToPlainText(newsletterBody).trim() || /<img\b/i.test(newsletterBody || ''));
+    if (!newsletterSubject.trim() || !hasBodyContent) {
       setNewsletterErrorMsg("Please provide both Subject and Message Content for the newsletter.");
       return;
     }
@@ -4309,11 +4312,7 @@ const AdminDashboard: React.FC<{
           sendToMode
         };
         if (sendToMode === 'specificEmail') {
-          bcastPayload.specificRecipientEmails = specificEmailAnalysis.rawTokens.length > 0
-            ? specificEmailAnalysis.valid.length > 0
-              ? specificEmailAnalysis.validEmails
-              : specificEmailAnalysis.valid
-            : specificEmailAnalysis.validEmails;
+          bcastPayload.specificRecipientEmails = specificEmailAnalysis.validEmails;
           bcastPayload.specificRecipientEmail = bcastPayload.specificRecipientEmails[0] || '';
         }
 
@@ -4436,7 +4435,8 @@ const AdminDashboard: React.FC<{
       setNewsletterErrorMsg(BLOCKED_UNSUBSCRIBED_WARNING);
       return;
     }
-    if (!newsletterSubject.trim() || !newsletterBody.trim()) {
+    const hasBodyContent = Boolean(stripHtmlToPlainText(newsletterBody).trim() || /<img\b/i.test(newsletterBody || ''));
+    if (!newsletterSubject.trim() || !hasBodyContent) {
       setNewsletterErrorMsg("Please enter both Subject and Message Content before dispatching a test email.");
       return;
     }
@@ -8514,14 +8514,32 @@ const AdminDashboard: React.FC<{
                     </div>
 
                     <div>
-                      <label className="block text-slate-400 font-mono text-[10px] uppercase mb-1 font-bold">Message Content *</label>
-                      <textarea
-                        required
-                        rows={4}
-                        placeholder="Write your broadcast newsletter message here..."
+                      <RichTextNewsletterEditor
+                        label="Message Content *"
                         value={newsletterBody}
-                        onChange={(e) => setNewsletterBody(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-xl p-3 text-white placeholder-slate-500 focus:outline-none focus:border-rose-500 font-medium"
+                        onChange={setNewsletterBody}
+                        defaultCanvasTheme="light"
+                        placeholder="Write or paste your formatted broadcast newsletter, business proposal, or announcement here..."
+                        minHeightPx={280}
+                        isUploadingImage={isUploadingEmailImage}
+                        onUploadInlineImage={async (file) => {
+                          const validation = validateNewsletterImageFile(file);
+                          if (!validation.valid) {
+                            setNewsletterErrorMsg(validation.error || 'Unsupported image format.');
+                            return null;
+                          }
+                          try {
+                            setIsUploadingEmailImage(true);
+                            setNewsletterErrorMsg('');
+                            const uploaded = await uploadNewsletterImageAsset(file);
+                            return { url: uploaded.url, filename: file.name };
+                          } catch (err: any) {
+                            setNewsletterErrorMsg('Error uploading inline image: ' + (err?.message || 'Upload failed.'));
+                            return null;
+                          } finally {
+                            setIsUploadingEmailImage(false);
+                          }
+                        }}
                       />
                     </div>
 
@@ -8949,282 +8967,295 @@ const AdminDashboard: React.FC<{
                 </div>
 
                 {/* DISPATCH CONFIRMATION MODAL */}
-                {showSendConfirmModal && (
-                  <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-                    <div className="bg-slate-900 border border-rose-500/30 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-                      <div className="flex items-center space-x-3 text-rose-500 border-b border-slate-800 pb-3">
+                <CenteredViewportModal
+                  isOpen={showSendConfirmModal}
+                  onClose={() => setShowSendConfirmModal(false)}
+                  ariaLabelledBy="confirm-broadcast-dispatch-title"
+                  maxWidthClass="max-w-md"
+                >
+                  <div className="bg-slate-900 border border-rose-500/30 rounded-2xl w-full p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                      <div className="flex items-center space-x-3 text-rose-500">
                         <AlertTriangle className="w-6 h-6 text-rose-500 shrink-0" />
-                        <h3 className="text-white font-bold text-base">Confirm Broadcast Dispatch</h3>
+                        <h3 id="confirm-broadcast-dispatch-title" className="text-white font-bold text-base">
+                          Confirm Broadcast Dispatch
+                        </h3>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowSendConfirmModal(false)}
+                        className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer"
+                        aria-label="Close confirmation dialog"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
 
-                      <div className="space-y-3 text-xs text-slate-300">
-                        {sendToMode === 'specificEmail' ? (
-                          <>
-                            <p className="text-sm text-white font-semibold">
-                              Send this newsletter to <span className="text-rose-400 font-mono font-bold underline">{specificEmailAnalysis.validEmails.length}</span> validated manual recipient{specificEmailAnalysis.validEmails.length === 1 ? '' : 's'}?
-                            </p>
-                            <p className="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-400 font-mono text-[11px] max-h-24 overflow-y-auto break-all">
-                              {specificEmailAnalysis.validEmails.slice(0, 6).join(', ')}
-                              {specificEmailAnalysis.validEmails.length > 6 ? ` ... (+${specificEmailAnalysis.validEmails.length - 6} more)` : ''}
-                            </p>
-                          </>
-                        ) : sendToMode === 'batch' ? (
-                          <>
-                            <p className="text-sm text-white font-semibold">
-                              Send this newsletter using <span className="text-amber-400 font-mono font-bold">Sequential Batch Sending</span> for category <span className="text-white font-bold">{newsletterCategory}</span>?
-                            </p>
-                            <p className="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-400 font-mono text-[11px]">
-                              The batch sending system will deliver to your sequential subscriber cursor range. You can also prepare custom batch sizes directly in the batch module.
-                            </p>
-                          </>
-                        ) : (
-                          <>
-                            <p className="text-sm text-white font-semibold">
-                              Send this newsletter to the <span className="text-rose-400 font-mono font-bold">Entire Audience</span> ({
-                                formatSubscriberCount(getNewsletterSubscriberCount(subscribers, newsletterCategory))
-                              })?
-                            </p>
-                            <p className="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-400 font-mono text-[11px]">
-                              The newsletter will be delivered via Resend to active subscribers matching the selected audience category.
-                            </p>
-                          </>
-                        )}
-                      </div>
+                    <div className="space-y-3 text-xs text-slate-300">
+                      {sendToMode === 'specificEmail' ? (
+                        <>
+                          <p className="text-sm text-white font-semibold">
+                            Send this newsletter to <span className="text-rose-400 font-mono font-bold underline">{specificEmailAnalysis.validEmails.length}</span> validated manual recipient{specificEmailAnalysis.validEmails.length === 1 ? '' : 's'}?
+                          </p>
+                          <p className="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-400 font-mono text-[11px] max-h-24 overflow-y-auto break-all">
+                            {specificEmailAnalysis.validEmails.slice(0, 6).join(', ')}
+                            {specificEmailAnalysis.validEmails.length > 6 ? ` ... (+${specificEmailAnalysis.validEmails.length - 6} more)` : ''}
+                          </p>
+                        </>
+                      ) : sendToMode === 'batch' ? (
+                        <>
+                          <p className="text-sm text-white font-semibold">
+                            Send this newsletter using <span className="text-amber-400 font-mono font-bold">Sequential Batch Sending</span> for category <span className="text-white font-bold">{newsletterCategory}</span>?
+                          </p>
+                          <p className="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-400 font-mono text-[11px]">
+                            The batch sending system will deliver to your sequential subscriber cursor range. You can also prepare custom batch sizes directly in the batch module.
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <p className="text-sm text-white font-semibold">
+                            Send this newsletter to the <span className="text-rose-400 font-mono font-bold">Entire Audience</span> ({
+                              formatSubscriberCount(getNewsletterSubscriberCount(subscribers, newsletterCategory))
+                            })?
+                          </p>
+                          <p className="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-400 font-mono text-[11px]">
+                            The newsletter will be delivered via Resend to active subscribers matching the selected audience category.
+                          </p>
+                        </>
+                      )}
+                    </div>
 
-                      <div className="flex items-center justify-end space-x-3 pt-2 border-t border-slate-800">
-                        <button
-                          type="button"
-                          onClick={() => setShowSendConfirmModal(false)}
-                          className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition-all cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isSendingNewsletter}
-                          onClick={handleConfirmDispatch}
-                          className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold rounded-xl text-xs transition-all shadow-lg shadow-rose-950/50 flex items-center space-x-1.5 cursor-pointer"
-                        >
-                          <Send className="w-3.5 h-3.5" />
-                          <span>{isSendingNewsletter ? 'Sending...' : 'Confirm & Send'}</span>
-                        </button>
-                      </div>
+                    <div className="flex items-center justify-end space-x-3 pt-2 border-t border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setShowSendConfirmModal(false)}
+                        className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition-all cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSendingNewsletter}
+                        onClick={handleConfirmDispatch}
+                        className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold rounded-xl text-xs transition-all shadow-lg shadow-rose-950/50 flex items-center space-x-1.5 cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>{isSendingNewsletter ? 'Sending...' : 'Confirm & Send'}</span>
+                      </button>
                     </div>
                   </div>
-                )}
+                </CenteredViewportModal>
 
                 {/* NEWSLETTER DRAFTS MODAL */}
-                {showDraftsModal && (
-                  <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-                    <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 space-y-4 shadow-2xl max-h-[85vh] flex flex-col">
-                      <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                        <div className="flex items-center space-x-2.5">
-                          <div className="p-2 bg-rose-500/10 rounded-xl text-rose-400">
-                            <FolderPlus className="w-5 h-5" />
-                          </div>
-                          <div>
-                            <h3 className="text-white font-bold text-base font-display">Saved Newsletter Drafts</h3>
-                            <p className="text-xs text-slate-400">Select a saved draft to load it directly into the composer.</p>
-                          </div>
+                <CenteredViewportModal
+                  isOpen={showDraftsModal}
+                  onClose={() => setShowDraftsModal(false)}
+                  maxWidthClass="max-w-2xl"
+                >
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-6 space-y-4 shadow-2xl max-h-[85vh] flex flex-col">
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                      <div className="flex items-center space-x-2.5">
+                        <div className="p-2 bg-rose-500/10 rounded-xl text-rose-400">
+                          <FolderPlus className="w-5 h-5" />
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setShowDraftsModal(false)}
-                          className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-850 cursor-pointer"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
+                        <div>
+                          <h3 className="text-white font-bold text-base font-display">Saved Newsletter Drafts</h3>
+                          <p className="text-xs text-slate-400">Select a saved draft to load it directly into the composer.</p>
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowDraftsModal(false)}
+                        className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-850 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
 
-                      <div className="overflow-y-auto flex-1 space-y-3 pr-1">
-                        {newsletterDrafts.length === 0 ? (
-                          <div className="text-center py-12 text-slate-500 space-y-2">
-                            <FileEdit className="w-8 h-8 mx-auto text-slate-600" />
-                            <p className="text-xs font-semibold">No saved drafts found.</p>
-                            <p className="text-[11px] text-slate-600">Click &quot;Save Draft&quot; in the composer to save your work here.</p>
-                          </div>
-                        ) : (
-                          newsletterDrafts.map((draft) => (
-                            <div
-                              key={draft.id}
-                              className="p-4 bg-slate-950/80 border border-slate-800 hover:border-slate-700 rounded-xl space-y-2.5 transition-all text-left"
-                            >
-                              <div className="flex items-start justify-between gap-3">
-                                <div className="space-y-1">
-                                  <h4 className="text-sm font-bold text-white font-sans">
-                                    {draft.subject || draft.title || 'Untitled Draft'}
-                                  </h4>
-                                  {draft.heading && (
-                                    <p className="text-xs text-slate-400 font-medium">{draft.heading}</p>
+                    <div className="overflow-y-auto flex-1 space-y-3 pr-1">
+                      {newsletterDrafts.length === 0 ? (
+                        <div className="text-center py-12 text-slate-500 space-y-2">
+                          <FileEdit className="w-8 h-8 mx-auto text-slate-600" />
+                          <p className="text-xs font-semibold">No saved drafts found.</p>
+                          <p className="text-[11px] text-slate-600">Click &quot;Save Draft&quot; in the composer to save your work here.</p>
+                        </div>
+                      ) : (
+                        newsletterDrafts.map((draft) => (
+                          <div
+                            key={draft.id}
+                            className="p-4 bg-slate-950/80 border border-slate-800 hover:border-slate-700 rounded-xl space-y-2.5 transition-all text-left"
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="space-y-1">
+                                <h4 className="text-sm font-bold text-white font-sans">
+                                  {draft.subject || draft.title || 'Untitled Draft'}
+                                </h4>
+                                {draft.heading && (
+                                  <p className="text-xs text-slate-400 font-medium">{draft.heading}</p>
+                                )}
+                                <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono text-slate-400">
+                                  <span className="flex items-center gap-1 text-slate-500">
+                                    <Clock className="w-3 h-3" />
+                                    {draft.updatedAt ? new Date(draft.updatedAt).toLocaleDateString() : 'Recent'}
+                                  </span>
+                                  <span>•</span>
+                                  <span className="text-rose-400">
+                                    {draft.sendToMode === 'specificEmail'
+                                      ? `Specific: ${draft.specificRecipientEmail || 'email'}`
+                                      : `Audience: ${draft.category || 'all'}`}
+                                  </span>
+                                  {Array.isArray(draft.emailImages) && draft.emailImages.length > 0 && (
+                                    <>
+                                      <span>•</span>
+                                      <span className="text-amber-400">
+                                        📎 {draft.emailImages.length} image{draft.emailImages.length === 1 ? '' : 's'}
+                                      </span>
+                                    </>
                                   )}
-                                  <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono text-slate-400">
-                                    <span className="flex items-center gap-1 text-slate-500">
-                                      <Clock className="w-3 h-3" />
-                                      {draft.updatedAt ? new Date(draft.updatedAt).toLocaleDateString() : 'Recent'}
-                                    </span>
-                                    <span>•</span>
-                                    <span className="text-rose-400">
-                                      {draft.sendToMode === 'specificEmail'
-                                        ? `Specific: ${draft.specificRecipientEmail || 'email'}`
-                                        : `Audience: ${draft.category || 'all'}`}
-                                    </span>
-                                    {Array.isArray(draft.emailImages) && draft.emailImages.length > 0 && (
-                                      <>
-                                        <span>•</span>
-                                        <span className="text-amber-400">
-                                          📎 {draft.emailImages.length} image{draft.emailImages.length === 1 ? '' : 's'}
-                                        </span>
-                                      </>
-                                    )}
-                                  </div>
-                                </div>
-
-                                <div className="flex items-center gap-2 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleLoadDraft(draft)}
-                                    className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
-                                  >
-                                    <FileEdit className="w-3.5 h-3.5" />
-                                    <span>Load</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => handleDeleteDraft(draft.id, e)}
-                                    className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-900 rounded-lg transition-colors cursor-pointer"
-                                    title="Delete draft"
-                                  >
-                                    <Trash2 className="w-4 h-4" />
-                                  </button>
                                 </div>
                               </div>
 
-                              {draft.body && (
-                                <p className="text-xs text-slate-400 line-clamp-2 bg-slate-900/60 p-2 rounded-lg border border-slate-850">
-                                  {draft.body}
-                                </p>
-                              )}
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleLoadDraft(draft)}
+                                  className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+                                >
+                                  <FileEdit className="w-3.5 h-3.5" />
+                                  <span>Load</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleDeleteDraft(draft.id, e)}
+                                  className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-900 rounded-lg transition-colors cursor-pointer"
+                                  title="Delete draft"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
                             </div>
-                          ))
-                        )}
-                      </div>
 
-                      <div className="flex items-center justify-end pt-3 border-t border-slate-800">
+                            {draft.body && (
+                              <p className="text-xs text-slate-400 line-clamp-2 bg-slate-900/60 p-2 rounded-lg border border-slate-850">
+                                {stripHtmlToPlainText(draft.body)}
+                              </p>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-end pt-3 border-t border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setShowDraftsModal(false)}
+                        className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition-all cursor-pointer"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                </CenteredViewportModal>
+
+                {/* Live HTML Email Preview Modal */}
+                <CenteredViewportModal
+                  isOpen={isEmailPreviewOpen}
+                  onClose={() => setIsEmailPreviewOpen(false)}
+                  maxWidthClass="max-w-3xl"
+                >
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+                    <div className="p-4 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center space-x-2">
+                          <Eye className="w-4 h-4 text-rose-500 shrink-0" />
+                          <h3 className="text-white font-bold text-sm truncate">
+                            {newsletterSubject.trim() || 'Newsletter Preview'}
+                          </h3>
+                        </div>
+                        <p className="text-[11px] text-slate-400 font-mono truncate mt-0.5">
+                          From: Tonygists Digest &lt;Digest@tonygists.name.ng&gt;
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => setShowDraftsModal(false)}
-                          className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs transition-all cursor-pointer"
+                          onClick={() => handleOpenPreview('light')}
+                          disabled={isLoadingPreviewHtml}
+                          className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer flex items-center gap-1 ${previewThemeMode === 'light' ? 'bg-amber-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'}`}
                         >
-                          Close
+                          <Sun className="w-3.5 h-3.5" />
+                          <span>Light Background</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenPreview('dark')}
+                          disabled={isLoadingPreviewHtml}
+                          className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer flex items-center gap-1 ${previewThemeMode === 'dark' ? 'bg-sky-600 text-white' : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'}`}
+                        >
+                          <Moon className="w-3.5 h-3.5" />
+                          <span>Dark Background</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewDeviceMode('desktop')}
+                          className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer ${previewDeviceMode === 'desktop' ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' : 'text-slate-400 hover:text-white'}`}
+                        >
+                          Desktop
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewDeviceMode('mobile')}
+                          className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer ${previewDeviceMode === 'mobile' ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' : 'text-slate-400 hover:text-white'}`}
+                        >
+                          Mobile
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsEmailPreviewOpen(false)}
+                          className="p-1.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
+                          aria-label="Close email preview"
+                        >
+                          <X className="w-5 h-5" />
                         </button>
                       </div>
                     </div>
-                  </div>
-                )}
 
-                {/* Live HTML Email Preview Modal */}
-                {isEmailPreviewOpen && (
-                  <div
-                    className="fixed inset-0 z-[9999] bg-slate-950/85 backdrop-blur-sm flex items-start sm:items-center justify-center p-2 sm:p-4 overflow-y-auto"
-                    onClick={() => setIsEmailPreviewOpen(false)}
-                  >
-                    <div
-                      className="bg-slate-900 border border-slate-800 rounded-2xl max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl my-auto"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <div className="p-4 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center space-x-2">
-                            <Eye className="w-4 h-4 text-rose-500 shrink-0" />
-                            <h3 className="text-white font-bold text-sm truncate">
-                              {newsletterSubject.trim() || 'Newsletter Preview'}
-                            </h3>
-                          </div>
-                          <p className="text-[11px] text-slate-400 font-mono truncate mt-0.5">
-                            From: Tonygists Digest &lt;Digest@tonygists.name.ng&gt;
-                          </p>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenPreview('light')}
-                            disabled={isLoadingPreviewHtml}
-                            className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer flex items-center gap-1 ${previewThemeMode === 'light' ? 'bg-amber-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'}`}
-                          >
-                            <Sun className="w-3.5 h-3.5" />
-                            <span>Light Background</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenPreview('dark')}
-                            disabled={isLoadingPreviewHtml}
-                            className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer flex items-center gap-1 ${previewThemeMode === 'dark' ? 'bg-sky-600 text-white' : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'}`}
-                          >
-                            <Moon className="w-3.5 h-3.5" />
-                            <span>Dark Background</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPreviewDeviceMode('desktop')}
-                            className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer ${previewDeviceMode === 'desktop' ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' : 'text-slate-400 hover:text-white'}`}
-                          >
-                            Desktop
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPreviewDeviceMode('mobile')}
-                            className={`px-2.5 py-1.5 text-xs rounded-lg font-mono font-bold transition-colors cursor-pointer ${previewDeviceMode === 'mobile' ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' : 'text-slate-400 hover:text-white'}`}
-                          >
-                            Mobile
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setIsEmailPreviewOpen(false)}
-                            className="p-1.5 hover:bg-slate-800 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
-                            aria-label="Close email preview"
-                          >
-                            <X className="w-5 h-5" />
-                          </button>
-                        </div>
+                    {previewWarning && (
+                      <div className="px-4 py-2.5 bg-amber-950/60 border-b border-amber-500/30 text-amber-200 text-xs flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>{previewWarning}</span>
+                      </div>
+                    )}
+
+                    <div className={`p-3 sm:p-6 overflow-y-auto flex flex-col items-center flex-1 ${previewThemeMode === 'dark' ? 'bg-slate-950' : 'bg-slate-200'}`}>
+                      <div className={`transition-all rounded-xl shadow-xl overflow-hidden ${previewThemeMode === 'dark' ? 'bg-slate-950 border border-slate-800' : 'bg-white border border-slate-300'} ${previewDeviceMode === 'mobile' ? 'w-full max-w-[360px]' : 'w-full max-w-[600px]'}`}>
+                        <iframe
+                          srcDoc={previewHtml}
+                          className={`w-full h-[520px] rounded-xl border-0 ${previewThemeMode === 'dark' ? 'bg-slate-950' : 'bg-white'}`}
+                          title="Live Email Template Preview"
+                        />
                       </div>
 
-                      {previewWarning && (
-                        <div className="px-4 py-2.5 bg-amber-950/60 border-b border-amber-500/30 text-amber-200 text-xs flex items-center gap-2">
-                          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                          <span>{previewWarning}</span>
+                      {/* ATTACHMENTS BADGE IN PREVIEW MODAL */}
+                      {(imageDeliveryMethod === 'attach' || imageDeliveryMethod === 'both') && emailImages.length > 0 && (
+                        <div className="mt-4 p-3 bg-slate-900 border border-slate-800 rounded-xl max-w-[600px] w-full">
+                          <div className="text-[10px] font-mono text-rose-400 uppercase font-bold mb-1.5 flex items-center space-x-1.5">
+                            <span>📎 Attached Email Files ({emailImages.length}):</span>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {emailImages.map((img) => (
+                              <span key={img.id} className="px-2.5 py-1 bg-slate-950 border border-slate-800 text-slate-200 rounded-lg text-xs font-mono font-bold flex items-center space-x-1.5">
+                                <span>📎</span>
+                                <span className="truncate max-w-[180px]">{img.filename}</span>
+                                <span className="text-[10px] text-slate-500">({img.size})</span>
+                              </span>
+                            ))}
+                          </div>
                         </div>
                       )}
-
-                      <div className={`p-3 sm:p-6 overflow-y-auto flex flex-col items-center flex-1 ${previewThemeMode === 'dark' ? 'bg-slate-950' : 'bg-slate-200'}`}>
-                        <div className={`transition-all rounded-xl shadow-xl overflow-hidden ${previewThemeMode === 'dark' ? 'bg-slate-950 border border-slate-800' : 'bg-white border border-slate-300'} ${previewDeviceMode === 'mobile' ? 'w-full max-w-[360px]' : 'w-full max-w-[600px]'}`}>
-                          <iframe
-                            srcDoc={previewHtml}
-                            className={`w-full h-[520px] rounded-xl border-0 ${previewThemeMode === 'dark' ? 'bg-slate-950' : 'bg-white'}`}
-                            title="Live Email Template Preview"
-                          />
-                        </div>
-
-                        {/* ATTACHMENTS BADGE IN PREVIEW MODAL */}
-                        {(imageDeliveryMethod === 'attach' || imageDeliveryMethod === 'both') && emailImages.length > 0 && (
-                          <div className="mt-4 p-3 bg-slate-900 border border-slate-800 rounded-xl max-w-[600px] w-full">
-                            <div className="text-[10px] font-mono text-rose-400 uppercase font-bold mb-1.5 flex items-center space-x-1.5">
-                              <span>📎 Attached Email Files ({emailImages.length}):</span>
-                            </div>
-                            <div className="flex flex-wrap gap-2">
-                              {emailImages.map((img) => (
-                                <span key={img.id} className="px-2.5 py-1 bg-slate-950 border border-slate-800 text-slate-200 rounded-lg text-xs font-mono font-bold flex items-center space-x-1.5">
-                                  <span>📎</span>
-                                  <span className="truncate max-w-[180px]">{img.filename}</span>
-                                  <span className="text-[10px] text-slate-500">({img.size})</span>
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
                     </div>
                   </div>
-                )}
+                </CenteredViewportModal>
 
                 {/* Resend Delivery Logs & Audit Trail */}
                 <div className="p-6 bg-slate-950 border border-slate-800 rounded-2xl space-y-4 text-left">

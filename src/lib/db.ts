@@ -9135,6 +9135,40 @@ export async function importNewsletterSubscribers(payload: {
   };
 }
 
+export async function fetchNewsletterBroadcastDetail(broadcastId: string): Promise<any | null> {
+  if (!broadcastId) return null;
+  try {
+    const headers = await getAdminAuthHeaders(false);
+    const res = await fetchApiWithWorkerFallback(`/api/newsletter/broadcast/${encodeURIComponent(broadcastId)}`, { headers });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.success && data.broadcast) {
+        return data.broadcast;
+      }
+    }
+  } catch (err) {
+    console.warn('fetchNewsletterBroadcastDetail warning:', err);
+  }
+  return null;
+}
+
+export async function fetchNewsletterBroadcastHistory(): Promise<any[]> {
+  try {
+    const headers = await getAdminAuthHeaders(false);
+    const res = await fetchApiWithWorkerFallback('/api/newsletter/broadcast/history', { headers });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.history)) {
+        return data.history;
+      }
+    }
+  } catch (err) {
+    console.warn('fetchNewsletterBroadcastHistory warning:', err);
+  }
+  return [];
+}
+
+
 
 
 
