@@ -15,6 +15,7 @@ export const ContactSection: React.FC<ContactSectionProps> = ({
 }) => {
   const contactEmail = siteSettings?.contactEmail || 'tonygists@gmail.com';
   const contactPhone = siteSettings?.contactPhone || '+234 705 801 6223';
+  const contactAddress = siteSettings?.contactAddress || 'Lagos, Nigeria';
 
   return (
     <section
@@ -102,7 +103,7 @@ export const ContactSection: React.FC<ContactSectionProps> = ({
                 <p className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
                   Headquarters
                 </p>
-                <p className="text-sm font-semibold text-white truncate">Lagos, Nigeria</p>
+                <p className="text-sm font-semibold text-white truncate">{contactAddress}</p>
               </div>
             </div>
           </div>

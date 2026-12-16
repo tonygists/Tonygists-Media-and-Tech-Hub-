@@ -8,6 +8,7 @@ import { AUTHORITATIVE_COPYRIGHT_RECORDS } from '../../src/data/authoritativeCop
 import { AUTHORITATIVE_HTML_SNIPPETS } from '../../src/data/authoritativeHtmlSnippets';
 import { BACKUP_SUBSCRIBERS_SNAPSHOT, BACKUP_UNSUBSCRIBED_EMAILS } from '../../src/data/backupSubscribersSnapshot';
 import { validateAndBuildHtmlSnippetSave } from '../../src/lib/htmlSnippetStore';
+import { sanitizeAndValidateSiteSettingsPayload } from '../../src/lib/siteSettingsValidation';
 import {
   authorizeAdminRequestWeb,
   deriveContinuationSecret,
@@ -9242,6 +9243,32 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
             ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
           `).bind('html_snippets', targetId, JSON.stringify(validation.snippet), validation.snippet.updatedAt).run();
           return new Response(JSON.stringify(validation.snippet), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+          });
+        }
+
+        if (collectionName === 'site_settings') {
+          const existingRow = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('site_settings', targetId).first();
+          let existingDoc: any = null;
+          if (existingRow?.data) {
+            try { existingDoc = JSON.parse(existingRow.data); } catch {}
+          }
+          const validation = sanitizeAndValidateSiteSettingsPayload(body as any, existingDoc, targetId);
+          if (!validation.ok) {
+            return new Response(JSON.stringify({
+              success: false,
+              error: validation.error,
+            }), {
+              status: validation.status,
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+            });
+          }
+          await env.DB.prepare(`
+            INSERT INTO documents (collection, id, data, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+          `).bind('site_settings', targetId, JSON.stringify(validation.settings), validation.settings.updatedAt).run();
+          return new Response(JSON.stringify(validation.settings), {
             headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
           });
         }

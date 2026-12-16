@@ -35,8 +35,8 @@ export function useCustomHtmlInjections() {
       try {
         const siteSet = await fetchSiteSettings();
         if (active && siteSet) {
-          const metaTitle = siteSet.heroTitle || "TonyGists Media & Tech Hub";
-          const metaDesc = siteSet.heroSubtitle || "Independent Nigerian technology journalism, software engineering guides, cybersecurity briefings, and educational CBT tools.";
+          const metaTitle = siteSet.globalSeoTitle || siteSet.heroTitle || siteSet.siteTitle || "TonyGists Media & Tech Hub";
+          const metaDesc = siteSet.globalSeoDescription || siteSet.heroSubtitle || siteSet.siteDescription || "Independent Nigerian technology journalism, software engineering guides, cybersecurity briefings, and educational CBT tools.";
 
           const metaTagsToInject = [
             { name: 'description', content: metaDesc },
@@ -44,7 +44,7 @@ export function useCustomHtmlInjections() {
             { property: 'og:title', content: metaTitle },
             { property: 'og:description', content: metaDesc },
             { property: 'og:type', content: 'website' },
-            { property: 'og:site_name', content: 'TonyGists Media & Tech Hub' },
+            { property: 'og:site_name', content: siteSet.siteTitle || 'TonyGists Media & Tech Hub' },
             { name: 'twitter:card', content: 'summary_large_image' },
             { name: 'twitter:title', content: metaTitle },
             { name: 'twitter:description', content: metaDesc }
@@ -62,12 +62,12 @@ export function useCustomHtmlInjections() {
             injectedElements.push(el);
           });
 
-          if (siteSet.googleAnalyticsActive && siteSet.googleAnalyticsId) {
-            const gaId = siteSet.googleAnalyticsId;
-
+          const rawGaId = String(siteSet.googleAnalyticsId || '').trim();
+          const safeGaId = /^(G|UA|GT|AW)-[A-Z0-9-]+$/i.test(rawGaId) ? rawGaId : '';
+          if (siteSet.googleAnalyticsActive && safeGaId) {
             const scriptSrc = document.createElement('script');
             scriptSrc.async = true;
-            scriptSrc.src = `https://www.googletagmanager.com/gtag/js?id=${gaId}`;
+            scriptSrc.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(safeGaId)}`;
             scriptSrc.setAttribute('data-injected-ga', 'true');
             document.head.appendChild(scriptSrc);
             injectedElements.push(scriptSrc);
@@ -77,7 +77,7 @@ export function useCustomHtmlInjections() {
               window.dataLayer = window.dataLayer || [];
               function gtag(){dataLayer.push(arguments);}
               gtag('js', new Date());
-              gtag('config', '${gaId}');
+              gtag('config', ${JSON.stringify(safeGaId)});
             `;
             scriptConf.setAttribute('data-injected-ga', 'true');
             document.head.appendChild(scriptConf);
@@ -161,12 +161,23 @@ export function useCustomHtmlInjections() {
       });
     };
 
-    fetchHtmlSnippets().then(applySnippetsToDom).catch(() => {});
-    const unsubSnippets = subscribeToHtmlSnippets(applySnippetsToDom);
+    let latestSnippets: CustomHtmlSnippet[] = [];
+    const applyAll = (list: CustomHtmlSnippet[]) => {
+      latestSnippets = list;
+      return applySnippetsToDom(list);
+    };
+
+    fetchHtmlSnippets().then(applyAll).catch(() => {});
+    const unsubSnippets = subscribeToHtmlSnippets(applyAll);
+    const onSettingsUpdated = () => {
+      applySnippetsToDom(latestSnippets).catch(() => {});
+    };
+    window.addEventListener('tonygists:site-settings-updated', onSettingsUpdated);
 
     return () => {
       active = false;
       unsubSnippets();
+      window.removeEventListener('tonygists:site-settings-updated', onSettingsUpdated);
       clearInjected();
     };
   }, []);

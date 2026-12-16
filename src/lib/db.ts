@@ -3095,6 +3095,17 @@ export const DEFAULT_SITE_SETTINGS: SiteSettings = {
   id: 'main',
   heroTitle: 'TonyGists Media & Tech Hub',
   heroSubtitle: 'Technology insights, software engineering tutorials, cybersecurity guidance, and practical digital learning systems built in Nigeria.',
+  siteTitle: 'TonyGists Media & Tech Hub',
+  siteDescription: 'Technology. Creativity. Productivity. Connected.',
+  logoUrl: '',
+  faviconUrl: '',
+  footerCopyrightText: '',
+  adsenseClientId: 'ca-pub-2828177243285851',
+  maintenanceMode: false,
+  globalSeoTitle: 'TonyGists Media & Tech Hub | Digital Ecosystem & Tech Portal',
+  globalSeoDescription: 'Connecting Premium Media Stories with Modern Software Infrastructure, Educational CBT Tools & Engineering Solutions.',
+  globalSeoKeywords: 'TonyGists, Nigeria Tech, Smart Test Hub, CBT Software, App Store, Software Engineering',
+  globalOgImageUrl: '',
   contactPhone: '+234 705 801 6223',
   contactEmail: 'tonygists@gmail.com',
   whatsappNumber: '2347058016223',
@@ -3113,6 +3124,7 @@ export const DEFAULT_SITE_SETTINGS: SiteSettings = {
   socialGithubUrl: 'https://github.com/tonygists',
   socialDiscordUrl: '',
   socialWebsiteUrl: 'https://www.tonygists.name.ng',
+  presetSocialMeta: {},
   customSocialLinks: [],
 
   // Default Donations / Payment Configuration
@@ -3172,6 +3184,9 @@ function saveLocalSiteSettingsCache(settings: Partial<SiteSettings>): void {
     const current = getLocalSiteSettingsCache();
     const updated = { ...DEFAULT_SITE_SETTINGS, ...current, ...settings };
     localStorage.setItem('tonygists_site_settings', JSON.stringify(updated));
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      sessionStorage.setItem('tg_site_settings', JSON.stringify(updated));
+    }
   } catch (e) {
     // Ignore storage write error
   }
@@ -3187,7 +3202,7 @@ export async function fetchSiteSettings(): Promise<SiteSettings> {
       if (merged.smartTestHubOnline === undefined) {
         merged.smartTestHubOnline = true;
       }
-      localStorage.setItem('tonygists_site_settings', JSON.stringify(merged));
+      saveLocalSiteSettingsCache(merged);
       return merged;
     }
     const localCache = getLocalSiteSettingsCache();
@@ -3200,38 +3215,67 @@ export async function fetchSiteSettings(): Promise<SiteSettings> {
   }
 }
 
-export async function updateSiteSettings(settings: Partial<SiteSettings>): Promise<void> {
+export async function updateSiteSettings(settings: Partial<SiteSettings>): Promise<SiteSettings> {
   try {
     const ref = doc(db, COLL_SETTINGS, 'main');
-    // Save to Firestore first and await confirmation
-    await setDoc(ref, settings, { merge: true });
-    
-    // Update local cache with the latest settings
+    const payload = {
+      ...settings,
+      id: 'main',
+      updatedAt: new Date().toISOString(),
+    };
+    // Save to backend DB first and await confirmation
+    const saved = await setDoc(ref, payload, { merge: true });
+
     const currentCache = getLocalSiteSettingsCache();
-    const updatedCache = { ...DEFAULT_SITE_SETTINGS, ...currentCache, ...settings };
-    localStorage.setItem('tonygists_site_settings', JSON.stringify(updatedCache));
+    const updatedCache: SiteSettings = {
+      ...DEFAULT_SITE_SETTINGS,
+      ...currentCache,
+      ...(saved && typeof saved === 'object' ? saved : {}),
+      ...payload,
+    };
+    saveLocalSiteSettingsCache(updatedCache);
+
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('tonygists:site-settings-updated', { detail: updatedCache }));
+    }
+    return updatedCache;
   } catch (error) {
     return handleFirestoreError(error, OperationType.UPDATE, `${COLL_SETTINGS}/main`);
   }
 }
 
 export function subscribeToSiteSettings(callback: (settings: SiteSettings) => void): () => void {
+  const handleBrowserEvent = (e: Event) => {
+    const detail = (e as CustomEvent<SiteSettings>)?.detail;
+    if (detail) {
+      callback({ ...DEFAULT_SITE_SETTINGS, ...detail });
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('tonygists:site-settings-updated', handleBrowserEvent as EventListener);
+  }
+
   if (!isUserAdmin(auth.currentUser)) {
     fetchSiteSettings().then(callback).catch(() => {
       const localCache = getLocalSiteSettingsCache();
       callback({ ...DEFAULT_SITE_SETTINGS, ...localCache });
     });
-    return () => {};
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('tonygists:site-settings-updated', handleBrowserEvent as EventListener);
+      }
+    };
   }
   const ref = doc(db, COLL_SETTINGS, 'main');
-  return onSnapshot(ref, (snap) => {
+  const unsubSnapshot = onSnapshot(ref, (snap) => {
     if (snap.exists()) {
       const data = snap.data() as SiteSettings;
       const merged = { ...DEFAULT_SITE_SETTINGS, ...data };
       if (merged.smartTestHubOnline === undefined) {
         merged.smartTestHubOnline = true;
       }
-      localStorage.setItem('tonygists_site_settings', JSON.stringify(merged));
+      saveLocalSiteSettingsCache(merged);
       callback(merged);
     } else {
       const localCache = getLocalSiteSettingsCache();
@@ -3243,6 +3287,13 @@ export function subscribeToSiteSettings(callback: (settings: SiteSettings) => vo
     const localCache = getLocalSiteSettingsCache();
     callback({ ...DEFAULT_SITE_SETTINGS, ...localCache });
   });
+
+  return () => {
+    unsubSnapshot();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('tonygists:site-settings-updated', handleBrowserEvent as EventListener);
+    }
+  };
 }
 
 // ==========================================

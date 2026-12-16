@@ -15,6 +15,7 @@ import compression from 'compression';
 import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { d1Database, r2Storage, getCloudflareConfig } from './src/lib/cloudflareD1';
 import { validateAndBuildHtmlSnippetSave } from './src/lib/htmlSnippetStore';
+import { sanitizeAndValidateSiteSettingsPayload } from './src/lib/siteSettingsValidation';
 import {
   parseSpecificEmailList,
   recomputeBroadcastCounters,
@@ -488,6 +489,20 @@ app.post('/api/data/:collection', async (req, res) => {
       return res.status(201).json(validation.snippet);
     }
 
+    if (collection === 'site_settings') {
+      const idx = list.findIndex((d: any) => d.id === id);
+      const existing = idx >= 0 ? list[idx] : null;
+      const validation = sanitizeAndValidateSiteSettingsPayload(payload || {}, existing, id);
+      if (!validation.ok) {
+        return res.status(validation.status).json({ success: false, error: validation.error });
+      }
+      if (idx >= 0) list[idx] = validation.settings;
+      else list.push(validation.settings);
+      writeLocalCollection(collection, list);
+      await d1Database.saveDocument(collection, id, validation.settings);
+      return res.status(201).json(validation.settings);
+    }
+
     const newItem = { ...payload, id, createdAt: payload.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString() };
     list.push(newItem);
     writeLocalCollection(collection, list);
@@ -543,6 +558,19 @@ const handleExpressDataUpsert = async (req: express.Request, res: express.Respon
       writeLocalCollection(collection, list);
       await d1Database.saveDocument(collection, id, validation.snippet);
       return res.status(200).json(validation.snippet);
+    }
+
+    if (collection === 'site_settings') {
+      const existing = idx >= 0 ? list[idx] : null;
+      const validation = sanitizeAndValidateSiteSettingsPayload(req.body || {}, existing, id);
+      if (!validation.ok) {
+        return res.status(validation.status).json({ success: false, error: validation.error });
+      }
+      if (idx >= 0) list[idx] = validation.settings;
+      else list.push(validation.settings);
+      writeLocalCollection(collection, list);
+      await d1Database.saveDocument(collection, id, validation.settings);
+      return res.status(200).json(validation.settings);
     }
 
     if (idx === -1) {

@@ -3415,43 +3415,49 @@ const AdminDashboard: React.FC<{
   };
 
   // Site Settings mutations
+  const handlePersistSiteSettingsObject = async (nextSettings: SiteSettings): Promise<SiteSettings> => {
+    const saved = await updateSiteSettings(nextSettings);
+    const freshSettings = await fetchSiteSettings().catch(() => saved);
+    setSiteSettings(freshSettings);
+    try {
+      if (typeof window !== 'undefined' && freshSettings) {
+        sessionStorage.setItem('tg_site_settings', JSON.stringify(freshSettings));
+      }
+    } catch {}
+    if (onSettingsSaved) {
+      await Promise.resolve(onSettingsSaved());
+    }
+    return freshSettings;
+  };
+
   const handleSaveSiteSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!siteSettings) {
       alert("Error: Settings are not loaded yet.");
-      return;
+      return false;
     }
     
     // Validate data
     if (!siteSettings.contactPhone || siteSettings.contactPhone.trim() === '') {
       alert("Validation Error: Contact phone number cannot be empty.");
-      return;
+      return false;
     }
     if (!siteSettings.contactEmail || siteSettings.contactEmail.trim() === '') {
       alert("Validation Error: Contact email address cannot be empty.");
-      return;
+      return false;
     }
     if (!siteSettings.whatsappNumber || siteSettings.whatsappNumber.trim() === '') {
       alert("Validation Error: WhatsApp number cannot be empty.");
-      return;
+      return false;
     }
 
     try {
-      // Write new data to the permanent database
-      await updateSiteSettings(siteSettings);
-      
-      // Reload data from database
-      const freshSettings = await fetchSiteSettings();
-      
-      // Update state
-      setSiteSettings(freshSettings);
-      
+      await handlePersistSiteSettingsObject(siteSettings);
       alert("Saved successfully. Settings updated on the cloud database!");
-      if (onSettingsSaved) {
-        onSettingsSaved();
-      }
+      return true;
     } catch (err: any) {
       alert(`Settings write failed: ${err?.message || err}`);
+      return false;
     }
   };
 
@@ -12335,6 +12341,7 @@ const AdminDashboard: React.FC<{
               <GlobalSettingsAdminSection
                 siteSettings={siteSettings}
                 onSaveSettings={handleSaveSiteSettings}
+                onPersistSettings={handlePersistSiteSettingsObject}
                 setSiteSettings={setSiteSettings}
                 onRefreshData={reloadAllAdminData}
               />

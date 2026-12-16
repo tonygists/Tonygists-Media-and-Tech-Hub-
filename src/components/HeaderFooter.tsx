@@ -20,7 +20,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { User as FirebaseUser } from 'firebase/auth';
-import { fetchContactHubs, fetchSiteSettings, subscribeToContactHubs } from '../lib/db';
+import { fetchContactHubs, fetchSiteSettings, subscribeToContactHubs, subscribeToSiteSettings } from '../lib/db';
 import { resolveAllSocialLinks, SocialIcon } from '../lib/socialUtils';
 import { ContactHub, SiteSettings, SitePage } from '../types';
 import { CustomHtmlRenderer } from './CustomHtmlInjections';
@@ -285,15 +285,31 @@ export const Header: React.FC<HeaderProps> = ({
               onClick={(e) => handleInternalLink(e, 'home')}
               className="flex items-center gap-3 shrink-0 group"
             >
-              <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-[#315BFF] via-[#4D47EC] to-[#6C35D9] shadow-sm text-white font-display font-extrabold text-sm tracking-tight group-hover:scale-105 transition-transform">
-                TG
-              </div>
+              {siteSettings?.logoUrl ? (
+                <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-slate-950/90 border border-slate-200/80 dark:border-slate-700 overflow-hidden shadow-sm group-hover:scale-105 transition-transform">
+                  <img
+                    src={siteSettings.logoUrl}
+                    alt={siteSettings.siteTitle || 'TonyGists'}
+                    className="w-full h-full object-contain p-1"
+                  />
+                </div>
+              ) : (
+                <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-[#315BFF] via-[#4D47EC] to-[#6C35D9] shadow-sm text-white font-display font-extrabold text-sm tracking-tight group-hover:scale-105 transition-transform">
+                  TG
+                </div>
+              )}
               <div className="text-left">
                 <span className="font-display font-extrabold text-lg tracking-tight text-[#10152B] dark:text-white block leading-none">
-                  Tony<span className="text-[#315BFF] dark:text-[#7FA0FF]">Gists</span>
+                  {siteSettings?.siteTitle && siteSettings.siteTitle.trim() && siteSettings.siteTitle.trim().toLowerCase() !== 'tonygists' ? (
+                    siteSettings.siteTitle.trim()
+                  ) : (
+                    <>
+                      Tony<span className="text-[#315BFF] dark:text-[#7FA0FF]">Gists</span>
+                    </>
+                  )}
                 </span>
                 <span className="text-[10px] font-mono uppercase tracking-[0.16em] text-slate-500 dark:text-slate-400 block mt-1 leading-none">
-                  Media &amp; Tech Hub
+                  {siteSettings?.siteDescription?.trim() || 'Media & Tech Hub'}
                 </span>
               </div>
             </a>
@@ -1177,6 +1193,12 @@ export const Footer: React.FC<FooterProps> = ({ setTab, siteSettings }) => {
       }
     });
 
+    const unsubscribeSettings = subscribeToSiteSettings((updated) => {
+      if (updated) {
+        setSettings(updated);
+      }
+    });
+
     async function loadData() {
       try {
         const list = await fetchContactHubs();
@@ -1185,18 +1207,19 @@ export const Footer: React.FC<FooterProps> = ({ setTab, siteSettings }) => {
         console.warn('Failed to load footer hubs:', err);
       }
 
-      if (!siteSettings) {
-        try {
-          const siteSet = await fetchSiteSettings();
-          setSettings(siteSet);
-        } catch (err) {
-          console.warn('Failed to load footer settings:', err);
-        }
+      try {
+        const siteSet = await fetchSiteSettings();
+        if (siteSet) setSettings(siteSet);
+      } catch (err) {
+        console.warn('Failed to load footer settings:', err);
       }
     }
     loadData();
 
-    return () => unsubscribeHubs();
+    return () => {
+      unsubscribeHubs();
+      unsubscribeSettings();
+    };
   }, [siteSettings]);
 
   const socialLinks = resolveAllSocialLinks(settings);
@@ -1286,7 +1309,7 @@ export const Footer: React.FC<FooterProps> = ({ setTab, siteSettings }) => {
                     aria-label={social.platform}
                     className="p-2.5 rounded-xl bg-slate-900/90 hover:bg-[#315BFF] text-slate-300 hover:text-white border border-slate-800 transition-colors"
                   >
-                    <SocialIcon platform={social.platform} className="w-4 h-4" />
+                    <SocialIcon platform={social.platform} url={social.url} emoji={social.iconEmoji} className="w-4 h-4" />
                   </a>
                 ))}
               </div>
@@ -1466,7 +1489,7 @@ export const Footer: React.FC<FooterProps> = ({ setTab, siteSettings }) => {
 
         {/* Bottom Legal Bar */}
         <div className="pt-8 border-t border-slate-800/80 flex flex-col md:flex-row items-center justify-between gap-4 text-xs text-slate-400">
-          <p>&copy; {currentYear} TonyGists. All rights reserved.</p>
+          <p>{settings?.footerCopyrightText?.trim() || `© ${currentYear} TonyGists. All rights reserved.`}</p>
           <div className="flex flex-wrap items-center gap-4">
             <a
               href="/copyright-policy"

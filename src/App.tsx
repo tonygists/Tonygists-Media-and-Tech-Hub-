@@ -14,6 +14,7 @@ import { useCustomHtmlInjections, CustomHtmlRenderer } from './components/Custom
 import { LiveChatWidget } from './components/LiveChatWidget';
 import { GlobalReaderActivityWidget } from './components/GlobalReaderActivityWidget';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { resolveAllSocialLinks } from './lib/socialUtils';
 
 // Helper for robust code-splitting with automatic network-retry
 function lazyWithRetry<T extends React.ComponentType<any>>(
@@ -516,10 +517,11 @@ export default function App() {
   useEffect(() => {
     const canonicalOrigin = 'https://www.tonygists.name.ng';
     const currentPath = typeof window !== 'undefined' ? window.location.pathname : '/';
-    let pageTitle = "TonyGists Media & Tech Hub - Technology, AI, Software & Digital Learning";
-    let pageDesc = "Independent Nigerian technology journalism, AI guides, software development tutorials, cybersecurity briefings, and educational CBT software solutions.";
-    let pageKeywords = "TonyGists, Nigerian Technology, Software Development, Artificial Intelligence, Cybersecurity, Mobile Applications, CBT Software, Digital Skills";
-    let pageImage = `${canonicalOrigin}/images/editorial/cloud-infra.jpg`;
+    const configuredTitle = siteSettings?.globalSeoTitle?.trim() || (siteSettings?.siteTitle?.trim() ? `${siteSettings.siteTitle.trim()} - Media & Tech Hub` : '');
+    let pageTitle = configuredTitle || "TonyGists Media & Tech Hub - Technology, AI, Software & Digital Learning";
+    let pageDesc = siteSettings?.globalSeoDescription?.trim() || siteSettings?.siteDescription?.trim() || "Independent Nigerian technology journalism, AI guides, software development tutorials, cybersecurity briefings, and educational CBT software solutions.";
+    let pageKeywords = siteSettings?.globalSeoKeywords?.trim() || "TonyGists, Nigerian Technology, Software Development, Artificial Intelligence, Cybersecurity, Mobile Applications, CBT Software, Digital Skills";
+    let pageImage = siteSettings?.globalOgImageUrl?.trim() || `${canonicalOrigin}/images/editorial/cloud-infra.jpg`;
     let pageUrl = `${canonicalOrigin}${currentPath === '/' ? '/' : currentPath.replace(/\/+$/, '')}`;
     let schemaMarkup: any = null;
 
@@ -814,20 +816,26 @@ export default function App() {
     updateMetaTag('meta[name="twitter:description"]', 'name', 'twitter:description', pageDesc);
     updateMetaTag('meta[name="twitter:image"]', 'name', 'twitter:image', pageImage);
 
+    if (siteSettings?.faviconUrl?.trim()) {
+      updateLinkTag('link[rel="icon"]', 'rel', 'icon', siteSettings.faviconUrl.trim());
+    }
+
+    const dynamicSameAs = resolveAllSocialLinks(siteSettings).map(l => l.url).filter(Boolean);
+
     const orgSchema = {
       "@context": "https://schema.org",
       "@type": "Organization",
       "@id": `${canonicalOrigin}/#organization`,
-      "name": "TonyGists Media & Tech Hub",
+      "name": siteSettings?.siteTitle?.trim() || "TonyGists Media & Tech Hub",
       "url": canonicalOrigin,
-      "logo": `${canonicalOrigin}/images/editorial/cloud-infra.jpg`,
-      "sameAs": [
+      "logo": siteSettings?.logoUrl?.trim() || `${canonicalOrigin}/images/editorial/cloud-infra.jpg`,
+      "sameAs": dynamicSameAs.length > 0 ? dynamicSameAs : [
         "https://facebook.com/tonygists",
         "https://www.tonygistsmail.name.ng/"
       ],
       "contactPoint": {
         "@type": "ContactPoint",
-        "email": "tonygists@gmail.com",
+        "email": siteSettings?.contactEmail?.trim() || "tonygists@gmail.com",
         "contactType": "customer service"
       }
     };
@@ -889,7 +897,7 @@ export default function App() {
     }
     schemaScript.innerHTML = JSON.stringify(combinedGraph, null, 2);
 
-  }, [tab, selectedPostId, selectedItemId]);
+  }, [tab, selectedPostId, selectedItemId, siteSettings]);
 
   // Launch initial Firestores seeding checks and session locks
   useEffect(() => {
@@ -1044,7 +1052,27 @@ export default function App() {
       {/* Main viewport Container with fade routing */}
       <main className="flex-1 w-full relative">
         <div key={tab} className="mx-auto tg-page-transition">
-          
+          {siteSettings?.maintenanceMode && !isAdmin && tab !== 'dashboard' ? (
+            <div className="min-h-[65vh] flex flex-col items-center justify-center px-4 py-16 text-center max-w-2xl mx-auto space-y-5">
+              <div className="w-16 h-16 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-500 text-2xl font-bold">
+                !
+              </div>
+              <h1 className="font-display font-extrabold text-3xl text-slate-900 dark:text-white">
+                Scheduled Maintenance in Progress
+              </h1>
+              <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                {siteSettings?.siteTitle || 'TonyGists Media & Tech Hub'} is currently undergoing scheduled platform maintenance. Please check back shortly.
+              </p>
+              <button
+                type="button"
+                onClick={() => handleLogin(true)}
+                className="px-5 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white text-xs font-bold transition-colors cursor-pointer"
+              >
+                Staff / Admin Sign In
+              </button>
+            </div>
+          ) : (
+            <>
           {tab === 'home' && (
             <ErrorBoundary inline onReset={() => handleNavigate('home')}>
               <HomeView 
@@ -1291,6 +1319,8 @@ export default function App() {
             }
             return null;
           })()}
+            </>
+          )}
 
         </div>
       </main>

@@ -317,6 +317,20 @@ export interface SiteSettings {
   // Smart Test Hub Page Status (Online / Offline control)
   smartTestHubOnline?: boolean;
 
+  // Site Identity, Branding, SEO, AdSense & Operations
+  siteTitle?: string;
+  siteDescription?: string;
+  logoUrl?: string;
+  faviconUrl?: string;
+  footerCopyrightText?: string;
+  adsenseClientId?: string;
+  maintenanceMode?: boolean;
+  globalSeoTitle?: string;
+  globalSeoDescription?: string;
+  globalSeoKeywords?: string;
+  globalOgImageUrl?: string;
+  updatedAt?: string;
+
   // Social Auto-Syndication Configurations
   socialFbPageId1?: string;
   socialFbPageToken1?: string;
@@ -342,6 +356,11 @@ export interface SiteSettings {
   socialGithubUrl?: string;
   socialDiscordUrl?: string;
   socialWebsiteUrl?: string;
+  presetSocialMeta?: Record<string, {
+    icon?: string;
+    active?: boolean;
+    platform?: string;
+  }>;
   customSocialLinks?: Array<{
     id: string;
     platform: string;

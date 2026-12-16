@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { fetchSiteSettings } from '../lib/db';
+import { fetchSiteSettings, subscribeToSiteSettings } from '../lib/db';
 
 interface AdSenseSlotProps {
   client?: string;
@@ -24,25 +24,32 @@ export const AdSenseSlot: React.FC<AdSenseSlotProps> = ({
   label = 'Advertisement'
 }) => {
   const [adsEnabled, setAdsEnabled] = useState(false);
+  const [clientId, setClientId] = useState(client);
   const adRef = useRef<HTMLDivElement>(null);
   const insRef = useRef<HTMLModElement>(null);
   const pushedRef = useRef<boolean>(false);
 
   useEffect(() => {
     let active = true;
+    const apply = (settings: any) => {
+      if (!active) return;
+      setAdsEnabled(Boolean(settings?.adsEnabled));
+      const configured = String(settings?.adsenseClientId || '').trim();
+      setClientId(configured || client);
+    };
+
     fetchSiteSettings()
-      .then((settings) => {
-        if (active) {
-          setAdsEnabled(Boolean(settings?.adsEnabled));
-        }
-      })
+      .then(apply)
       .catch(() => {
         if (active) setAdsEnabled(false);
       });
+
+    const unsub = subscribeToSiteSettings(apply);
     return () => {
       active = false;
+      unsub();
     };
-  }, []);
+  }, [client]);
 
   useEffect(() => {
     if (!adsEnabled || pushedRef.current) return;
@@ -109,7 +116,7 @@ export const AdSenseSlot: React.FC<AdSenseSlotProps> = ({
           ref={insRef}
           className="adsbygoogle"
           style={{ display: 'block', minWidth: '250px', width: '100%' }}
-          data-ad-client={client}
+          data-ad-client={clientId}
           data-ad-slot={slot}
           data-ad-format={format}
           data-full-width-responsive={responsive ? 'true' : 'false'}

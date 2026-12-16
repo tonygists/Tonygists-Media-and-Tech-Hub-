@@ -342,18 +342,19 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
     contactBranches: settings?.contactBranches || 'Serving readers & institutions nationwide via digital channels',
     aboutPhoto: settings?.aboutPhoto || settings?.aboutImage || '',
     contactPhoto: settings?.contactPhoto || settings?.contactImage || '',
-    socialFacebookUrl: settings?.socialFacebookUrl || 'https://facebook.com/tonygists',
-    socialTwitterUrl: settings?.socialTwitterUrl || 'https://twitter.com/tonygists1',
-    socialLinkedinUrl: settings?.socialLinkedinUrl || 'https://linkedin.com/in/tonygists',
-    socialYoutubeUrl: settings?.socialYoutubeUrl || 'https://youtube.com/@tonygiststv',
-    socialWhatsappUrl: settings?.socialWhatsappUrl || 'https://wa.me/2347058016223',
-    socialInstagramUrl: settings?.socialInstagramUrl || 'https://instagram.com/tonygists',
-    socialTikTokUrl: settings?.socialTikTokUrl || '',
-    socialTelegramUrl: settings?.socialTelegramUrl || '',
-    socialThreadsUrl: settings?.socialThreadsUrl || '',
-    socialGithubUrl: settings?.socialGithubUrl || 'https://github.com/tonygists',
-    socialDiscordUrl: settings?.socialDiscordUrl || '',
-    socialWebsiteUrl: settings?.socialWebsiteUrl || 'https://www.tonygists.name.ng',
+    socialFacebookUrl: settings ? (settings.socialFacebookUrl ?? '') : 'https://facebook.com/tonygists',
+    socialTwitterUrl: settings ? (settings.socialTwitterUrl ?? '') : 'https://twitter.com/tonygists1',
+    socialLinkedinUrl: settings ? (settings.socialLinkedinUrl ?? '') : 'https://linkedin.com/in/tonygists',
+    socialYoutubeUrl: settings ? (settings.socialYoutubeUrl ?? '') : 'https://youtube.com/@tonygiststv',
+    socialWhatsappUrl: settings ? (settings.socialWhatsappUrl ?? '') : 'https://wa.me/2347058016223',
+    socialInstagramUrl: settings ? (settings.socialInstagramUrl ?? '') : 'https://instagram.com/tonygists',
+    socialTikTokUrl: settings?.socialTikTokUrl ?? '',
+    socialTelegramUrl: settings?.socialTelegramUrl ?? '',
+    socialThreadsUrl: settings?.socialThreadsUrl ?? '',
+    socialGithubUrl: settings ? (settings.socialGithubUrl ?? '') : 'https://github.com/tonygists',
+    socialDiscordUrl: settings?.socialDiscordUrl ?? '',
+    socialWebsiteUrl: settings ? (settings.socialWebsiteUrl ?? '') : 'https://www.tonygists.name.ng',
+    presetSocialMeta: settings?.presetSocialMeta || {},
     customSocialLinks: settings?.customSocialLinks || []
   };
 
@@ -820,10 +821,10 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
                   <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-6 space-y-2">
                     <div className="flex items-center space-x-2 text-rose-500">
                       <MapPin className="w-5 h-5" />
-                      <h4 className="font-display font-bold text-sm text-slate-900 dark:text-white">Operations Base: Lagos, Nigeria</h4>
+                      <h4 className="font-display font-bold text-sm text-slate-900 dark:text-white">Operations Base: {currentSettings.contactAddress}</h4>
                     </div>
                     <p className="text-slate-600 dark:text-slate-400 text-xs leading-relaxed">
-                      Serving Nigerian readers, schools, and software teams online across all 36 states and the FCT. For formal notices or copyright inquiries, write to <a href="mailto:tonygists@gmail.com" className="text-rose-500 underline font-semibold">tonygists@gmail.com</a>.
+                      Serving Nigerian readers, schools, and software teams online across all 36 states and the FCT. For formal notices or copyright inquiries, write to <a href={`mailto:${currentSettings.contactEmail}`} className="text-rose-500 underline font-semibold">{currentSettings.contactEmail}</a>.
                     </p>
                   </div>
                 )}
