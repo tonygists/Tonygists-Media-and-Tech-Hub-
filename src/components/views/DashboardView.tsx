@@ -16,7 +16,7 @@ import {
   BlogPost, Comment, TechService, TechProduct, PortfolioItem, 
   Order, Inquiry, Subscriber, SiteSettings, AdPlacement, AboutMember,
   CustomHtmlSnippet, Certification, ContactHub, Testimonial, DownloadItem,
-  InfoPage, AppStoreItem, SiteUser, SubscriberCategoryPreferences,
+  InfoPage, SiteUser, SubscriberCategoryPreferences,
   SitePage, PageAuditLog,
   GallerySection, GalleryImage, GalleryUploadSettings,
   GenerationJob, GenerationJobItem, GenerationJobLog,
@@ -99,7 +99,6 @@ import { PortfolioAdminSection } from './admin/PortfolioAdminSection';
 import { CertificationsAdminSection } from './admin/CertificationsAdminSection';
 import { GalleryPicturesAdminSection } from './admin/GalleryPicturesAdminSection';
 import { DownloadsAdminSection } from './admin/DownloadsAdminSection';
-import { AppStoreMirrorAdminSection } from './admin/AppStoreMirrorAdminSection';
 import { AboutUsAdminSection } from './admin/AboutUsAdminSection';
 import { GlobalSettingsAdminSection } from './admin/GlobalSettingsAdminSection';
 import { CopyrightAdminSection } from './admin/CopyrightAdminSection';
@@ -257,7 +256,7 @@ type AdminSection =
   | 'services' | 'products' | 'portfolio' | 'specialists'
   | 'comments' | 'inquiries' | 'subscribers' | 'newsletter_batch' | 'newsletter_scheduling'
   | 'ads' | 'settings' | 'about_us_manager' | 'post_template'
-  | 'html_snippets' | 'google_analytics' | 'certifications' | 'contact_hubs' | 'testimonials' | 'downloads' | 'seo_resources' | 'info_hub' | 'community_guidelines' | 'apps' | 'gallery_pictures' | 'donations_payment' | 'countdown_manager';
+  | 'html_snippets' | 'google_analytics' | 'certifications' | 'contact_hubs' | 'testimonials' | 'downloads' | 'seo_resources' | 'info_hub' | 'community_guidelines' | 'gallery_pictures' | 'donations_payment' | 'countdown_manager';
 
 const toInputDateString = (timestamp: any): string => {
   if (!timestamp) return '';
@@ -560,7 +559,7 @@ const AdminDashboard: React.FC<{
             'services', 'products', 'portfolio', 'specialists', 'comments', 'inquiries', 
             'subscribers', 'ads', 'settings', 'about_us_manager',
             'html_snippets', 'google_analytics', 'certifications', 'contact_hubs', 'testimonials', 
-            'downloads', 'seo_resources', 'info_hub', 'apps', 'gallery_pictures', 'donations_payment'
+            'downloads', 'seo_resources', 'info_hub', 'gallery_pictures', 'donations_payment'
           ];
           if (knownSections.includes(seg as AdminSection)) {
             setActiveAdminSection(seg as AdminSection);
@@ -585,225 +584,6 @@ const AdminDashboard: React.FC<{
     if (sec === 'newsletter_scheduling') url = '/admin/newsletter-scheduling';
     if (sec === 'copyright_registration') url = '/admin/copyright';
     window.history.pushState(null, '', url);
-  };
-
-  // ==========================================
-  // APP STORE MIRROR SYNC STATES & UTILITIES
-  // ==========================================
-  const [adminApps, setAdminApps] = useState<AppStoreItem[]>([]);
-  const [adminAppsLoading, setAdminAppsLoading] = useState(false);
-  const [appsAnalytics, setAppsAnalytics] = useState<any[]>([]);
-  const [appsSearch, setAppsSearch] = useState('');
-  const [appsCategoryFilter, setAppsCategoryFilter] = useState('All');
-  const [appsStatusFilter, setAppsStatusFilter] = useState('All'); // All, Published, Unpublished, Deleted
-  const [isAppModalOpen, setIsAppModalOpen] = useState(false);
-  const [editingApp, setEditingApp] = useState<Partial<AppStoreItem>>({});
-  const [isUploadingAppFile, setIsUploadingAppFile] = useState<string | null>(null); // 'icon' | 'apk' | 'screenshot'
-  const [screenshotUrlInput, setScreenshotUrlInput] = useState('');
-
-  const [lastSyncTime, setLastSyncTime] = useState<string>(() => new Date().toLocaleTimeString());
-  const [isSyncingAppStore, setIsSyncingAppStore] = useState<boolean>(false);
-
-  const fetchAdminApps = async () => {
-    try {
-      setAdminAppsLoading(true);
-      const res = await fetchAdminApi('/api/apps?all=true');
-      if (res.ok) {
-        const data = await res.json();
-        setAdminApps(data);
-      }
-      
-      const logsRes = await fetchAdminApi('/api/apps-analytics');
-      if (logsRes.ok) {
-        const logs = await logsRes.json();
-        setAppsAnalytics(logs);
-      }
-      
-      setLastSyncTime(new Date().toLocaleTimeString());
-    } catch (err) {
-      console.error("Failed to load admin apps catalog:", err);
-    } finally {
-      setAdminAppsLoading(false);
-    }
-  };
-
-  const handleForceSyncAppStore = async () => {
-    setIsSyncingAppStore(true);
-    try {
-      // Call the server-side sync endpoint with verified admin auth
-      const syncRes = await fetchAdminApi('/api/apps/sync', {
-        method: 'POST'
-      });
-      if (!syncRes.ok) {
-        console.warn("Server-side sync failed:", await syncRes.text());
-      }
-      await fetchAdminApps();
-      await reloadAllAdminData();
-    } catch (e) {
-      console.warn("Force-sync issue:", e);
-    } finally {
-      setTimeout(() => {
-        setIsSyncingAppStore(false);
-      }, 500);
-    }
-  };
-
-  useEffect(() => {
-    if (activeAdminSection === 'apps' || activeAdminSection === 'downloads') {
-      fetchAdminApps();
-    }
-  }, [activeAdminSection]);
-
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, field: 'icon' | 'apk' | 'screenshot') => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    
-    try {
-      setIsUploadingAppFile(field);
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        const base64Content = reader.result as string;
-        const uploadRes = await fetchAdminApi('/api/upload', {
-          method: 'POST',
-          body: JSON.stringify({
-            name: file.name,
-            type: file.type,
-            content: base64Content
-          })
-        });
-        
-        if (uploadRes.ok) {
-          const result = await uploadRes.json();
-          if (field === 'icon') {
-            setEditingApp(prev => ({ ...prev, iconUrl: result.url }));
-          } else if (field === 'apk') {
-            setEditingApp(prev => ({ 
-              ...prev, 
-              downloadUrl: result.url,
-              apkSize: (file.size / (1024 * 1024)).toFixed(1) + ' MB'
-            }));
-          } else if (field === 'screenshot') {
-            setEditingApp(prev => ({ 
-              ...prev, 
-              screenshots: [...(prev.screenshots || []), result.url] 
-            }));
-          }
-        } else {
-          alert("File upload failed. Please verify connection/permissions.");
-        }
-        setIsUploadingAppFile(null);
-      };
-      reader.readAsDataURL(file);
-    } catch (err: any) {
-      console.error("Upload handler error:", err);
-      setIsUploadingAppFile(null);
-      alert("Error: " + err.message);
-    }
-  };
-
-  const handleSaveApp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingApp.name || !editingApp.packageName) {
-      alert("Please fill in required fields (Name and Package Name).");
-      return;
-    }
-    
-    try {
-      const isEdit = !!editingApp.id;
-      const url = isEdit ? `/api/apps/${editingApp.id}` : '/api/apps';
-      const method = isEdit ? 'PUT' : 'POST';
-      
-      const res = await fetchAdminApi(url, {
-        method,
-        body: JSON.stringify({
-          ...editingApp,
-          starRating: editingApp.starRating || 4.5,
-          downloadsCount: editingApp.downloadsCount || 0
-        })
-      });
-      
-      if (res.ok) {
-        setIsAppModalOpen(false);
-        fetchAdminApps();
-      } else {
-        const err = await res.json();
-        alert("Failed to save: " + (err.error || "Unknown Error"));
-      }
-    } catch (err: any) {
-      alert("Save operation exception: " + err.message);
-    }
-  };
-
-  const handleTogglePublish = async (app: AppStoreItem) => {
-    try {
-      const endpoint = app.isPublished ? `/api/apps/${app.id}/unpublish` : `/api/apps/${app.id}/publish`;
-      const res = await fetchAdminApi(endpoint, {
-        method: 'POST'
-      });
-      if (res.ok) {
-        fetchAdminApps();
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const handleSoftDelete = async (id: string) => {
-    if (!confirm("Are you sure you want to soft-delete this application? It will be hidden from the public download page but remains in your registry database for restoration.")) return;
-    try {
-      const res = await fetchAdminApi(`/api/apps/${id}`, {
-        method: 'DELETE'
-      });
-      if (res.ok) {
-        fetchAdminApps();
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const handleRestoreApp = async (id: string) => {
-    try {
-      const res = await fetchAdminApi(`/api/apps/${id}/restore`, {
-        method: 'POST'
-      });
-      if (res.ok) {
-        fetchAdminApps();
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const handleOpenAppCreate = () => {
-    setEditingApp({
-      name: '',
-      packageName: '',
-      category: 'Tools',
-      developer: 'TonyGists',
-      version: '1.0.0',
-      apkSize: '5.0 MB',
-      minAndroidVersion: 'Android 5.0+',
-      shortDescription: '',
-      fullDescription: '',
-      changelog: '',
-      starRating: 4.5,
-      downloadsCount: 0,
-      isPublished: true,
-      isFeatured: false,
-      isTrending: false,
-      screenshots: [],
-      iconUrl: '',
-      downloadUrl: ''
-    });
-    setScreenshotUrlInput('');
-    setIsAppModalOpen(true);
-  };
-
-  const handleOpenAppEdit = (app: AppStoreItem) => {
-    setEditingApp({ ...app });
-    setScreenshotUrlInput('');
-    setIsAppModalOpen(true);
   };
 
   // Loaded database entities states
@@ -4722,7 +4502,6 @@ const AdminDashboard: React.FC<{
             { id: 'contact_hubs', label: 'Brand Cards', icon: Phone },
             { id: 'testimonials', label: 'Client Testimonials', icon: Users },
             { id: 'downloads', label: 'Manage Downloads', icon: Download },
-            { id: 'apps', label: 'App Store Mirror Sync', icon: Smartphone },
             { id: 'donations_payment', label: 'Donations / Payment', icon: HeartHandshake },
             { id: 'info_hub', label: 'Policies & Help Pages', icon: FileText },
             { id: 'community_guidelines', label: 'Community Guidelines', icon: ShieldCheck },
@@ -11667,22 +11446,6 @@ const AdminDashboard: React.FC<{
                 onOpenCreate={handleOpenDownloadCreate}
                 onOpenEdit={handleOpenDownloadEdit}
                 onDelete={handleDeleteDownloadBtn}
-              />
-            )}
-
-            {/* ==========================================
-                APP STORE MIRROR SYNC
-                ========================================== */}
-            {activeAdminSection === 'apps' && (
-              <AppStoreMirrorAdminSection
-                adminApps={adminApps}
-                isSyncing={isSyncingAppStore}
-                onForceSync={handleForceSyncAppStore}
-                onOpenCreate={handleOpenAppCreate}
-                onOpenEdit={handleOpenAppEdit}
-                onTogglePublish={handleTogglePublish}
-                onSoftDelete={handleSoftDelete}
-                onRestore={handleRestoreApp}
               />
             )}
 

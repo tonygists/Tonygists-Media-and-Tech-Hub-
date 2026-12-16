@@ -277,16 +277,16 @@ export const Header: React.FC<HeaderProps> = ({
         ref={navContainerRef}
         className="sticky top-0 z-50 backdrop-blur-md bg-white/92 dark:bg-[#10152B]/92 border-b border-slate-200/80 dark:border-slate-800/80 text-[#10152B] dark:text-slate-100 transition-colors duration-200"
       >
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex items-center justify-between h-16 sm:h-[72px] gap-3">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 lg:px-5">
+          <div className="flex items-center justify-between min-h-16 sm:min-h-[72px] py-1.5 gap-1.5 xl:gap-2.5">
             {/* Brand Logo */}
             <a
               href="/"
               onClick={(e) => handleInternalLink(e, 'home')}
-              className="flex items-center gap-3 shrink-0 group"
+              className="flex items-center gap-2 min-w-0 flex-1 lg:flex-initial lg:max-w-[205px] xl:max-w-[260px] 2xl:max-w-[310px] group"
             >
               {siteSettings?.logoUrl ? (
-                <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-slate-950/90 border border-slate-200/80 dark:border-slate-700 overflow-hidden shadow-sm group-hover:scale-105 transition-transform">
+                <div className="flex items-center justify-center w-9 h-9 xl:w-10 xl:h-10 rounded-xl bg-slate-950/90 border border-slate-200/80 dark:border-slate-700 overflow-hidden shadow-sm shrink-0 group-hover:scale-105 transition-transform">
                   <img
                     src={siteSettings.logoUrl}
                     alt={siteSettings.siteTitle || 'TonyGists'}
@@ -294,12 +294,12 @@ export const Header: React.FC<HeaderProps> = ({
                   />
                 </div>
               ) : (
-                <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-[#315BFF] via-[#4D47EC] to-[#6C35D9] shadow-sm text-white font-display font-extrabold text-sm tracking-tight group-hover:scale-105 transition-transform">
+                <div className="flex items-center justify-center w-9 h-9 xl:w-10 xl:h-10 rounded-xl bg-gradient-to-br from-[#315BFF] via-[#4D47EC] to-[#6C35D9] shadow-sm text-white font-display font-extrabold text-xs xl:text-sm tracking-tight shrink-0 group-hover:scale-105 transition-transform">
                   TG
                 </div>
               )}
-              <div className="text-left">
-                <span className="font-display font-extrabold text-lg tracking-tight text-[#10152B] dark:text-white block leading-none">
+              <div className="text-left min-w-0">
+                <span className="font-display font-extrabold text-[13px] sm:text-sm xl:text-[15px] tracking-tight text-[#10152B] dark:text-white block leading-tight break-words">
                   {siteSettings?.siteTitle && siteSettings.siteTitle.trim() && siteSettings.siteTitle.trim().toLowerCase() !== 'tonygists' ? (
                     siteSettings.siteTitle.trim()
                   ) : (
@@ -308,18 +308,18 @@ export const Header: React.FC<HeaderProps> = ({
                     </>
                   )}
                 </span>
-                <span className="text-[10px] font-mono uppercase tracking-[0.16em] text-slate-500 dark:text-slate-400 block mt-1 leading-none">
+                <span className="text-[8px] sm:text-[8.5px] xl:text-[9px] font-mono uppercase tracking-[0.04em] xl:tracking-[0.06em] text-slate-500 dark:text-slate-400 block mt-0.5 leading-snug break-words">
                   {siteSettings?.siteDescription?.trim() || 'Media & Tech Hub'}
                 </span>
               </div>
             </a>
 
             {/* Desktop Primary Navigation */}
-            <nav aria-label="Primary navigation" className="hidden lg:flex items-center gap-0.5 xl:gap-1">
+            <nav aria-label="Primary navigation" className="hidden lg:flex items-center gap-0.5 shrink-0">
               <a
                 href="/"
                 onClick={(e) => handleInternalLink(e, 'home')}
-                className={`px-2.5 xl:px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap transition-colors ${
+                className={`px-1.5 xl:px-2.5 py-2 rounded-lg text-[11px] xl:text-xs font-display font-bold whitespace-nowrap transition-colors ${
                   activeTab === 'home'
                     ? 'bg-[#EFF6FF] dark:bg-slate-800 text-[#315BFF] dark:text-[#7FA0FF]'
                     : 'text-slate-600 dark:text-slate-300 hover:text-[#10152B] dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
@@ -340,7 +340,7 @@ export const Header: React.FC<HeaderProps> = ({
                     e.stopPropagation();
                     setOpenDropdown(openDropdown === 'explore' ? null : 'explore');
                   }}
-                  className={`px-2.5 xl:px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
+                  className={`px-1.5 xl:px-2.5 py-2 rounded-lg text-[11px] xl:text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
                     ECOSYSTEM_CATEGORY_HUBS.some((h) => h.tabId === activeTab)
                       ? 'bg-[#EFF6FF] dark:bg-slate-800 text-[#315BFF] dark:text-[#7FA0FF]'
                       : 'text-slate-600 dark:text-slate-300 hover:text-[#10152B] dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
@@ -445,7 +445,7 @@ export const Header: React.FC<HeaderProps> = ({
                     e.stopPropagation();
                     setOpenDropdown(openDropdown === 'products' ? null : 'products');
                   }}
-                  className={`px-2.5 xl:px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
+                  className={`px-1.5 xl:px-2.5 py-2 rounded-lg text-[11px] xl:text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
                     activeTab === 'products'
                       ? 'bg-[#EFF6FF] dark:bg-slate-800 text-[#315BFF] dark:text-[#7FA0FF]'
                       : 'text-slate-600 dark:text-slate-300 hover:text-[#10152B] dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
@@ -503,7 +503,7 @@ export const Header: React.FC<HeaderProps> = ({
                     e.stopPropagation();
                     setOpenDropdown(openDropdown === 'services' ? null : 'services');
                   }}
-                  className={`px-2.5 xl:px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
+                  className={`px-1.5 xl:px-2.5 py-2 rounded-lg text-[11px] xl:text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
                     serviceSubLinks.some((s) => s.id === activeTab)
                       ? 'bg-[#EFF6FF] dark:bg-slate-800 text-[#315BFF] dark:text-[#7FA0FF]'
                       : 'text-slate-600 dark:text-slate-300 hover:text-[#10152B] dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
@@ -547,7 +547,7 @@ export const Header: React.FC<HeaderProps> = ({
                     e.stopPropagation();
                     setOpenDropdown(openDropdown === 'solutions' ? null : 'solutions');
                   }}
-                  className={`px-2.5 xl:px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
+                  className={`px-1.5 xl:px-2.5 py-2 rounded-lg text-[11px] xl:text-xs font-display font-bold whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer ${
                     activeTab === 'blog' || activeTab === 'info-hub' || activeTab === 'support'
                       ? 'bg-[#EFF6FF] dark:bg-slate-800 text-[#315BFF] dark:text-[#7FA0FF]'
                       : 'text-slate-600 dark:text-slate-300 hover:text-[#10152B] dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
@@ -604,7 +604,7 @@ export const Header: React.FC<HeaderProps> = ({
               <a
                 href="/about"
                 onClick={(e) => handleInternalLink(e, 'about')}
-                className={`px-2.5 xl:px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap transition-colors ${
+                className={`px-1.5 xl:px-2.5 py-2 rounded-lg text-[11px] xl:text-xs font-display font-bold whitespace-nowrap transition-colors ${
                   activeTab === 'about'
                     ? 'bg-[#EFF6FF] dark:bg-slate-800 text-[#315BFF] dark:text-[#7FA0FF]'
                     : 'text-slate-600 dark:text-slate-300 hover:text-[#10152B] dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
@@ -616,7 +616,7 @@ export const Header: React.FC<HeaderProps> = ({
               <a
                 href="/contact"
                 onClick={(e) => handleInternalLink(e, 'contact')}
-                className={`px-2.5 xl:px-3 py-2 rounded-lg text-xs font-display font-bold whitespace-nowrap transition-colors ${
+                className={`px-1.5 xl:px-2.5 py-2 rounded-lg text-[11px] xl:text-xs font-display font-bold whitespace-nowrap transition-colors ${
                   activeTab === 'contact'
                     ? 'bg-[#EFF6FF] dark:bg-slate-800 text-[#315BFF] dark:text-[#7FA0FF]'
                     : 'text-slate-600 dark:text-slate-300 hover:text-[#10152B] dark:hover:text-white hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
@@ -627,17 +627,17 @@ export const Header: React.FC<HeaderProps> = ({
             </nav>
 
             {/* Right Controls */}
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1 xl:gap-1.5 shrink-0">
               {/* Quick Search Trigger */}
               <button
                 type="button"
                 onClick={() => setSearchModalOpen(true)}
                 aria-label="Search TonyGists ecosystem"
                 title="Search TonyGists products, services, and pages (Ctrl+K)"
-                className="inline-flex items-center gap-2 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 hover:bg-slate-100 dark:bg-slate-900 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
               >
-                <Search className="w-4 h-4" />
-                <span className="hidden xl:inline text-[11px] font-mono text-slate-400">Ctrl+K</span>
+                <Search className="w-4 h-4 shrink-0" />
+                <span className="hidden xl:inline text-[10px] font-mono text-slate-400">Ctrl+K</span>
               </button>
 
               {/* Dark / Light Mode Toggle */}
@@ -656,16 +656,16 @@ export const Header: React.FC<HeaderProps> = ({
                 <button
                   type="button"
                   onClick={() => setTab('dashboard')}
-                  className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#315BFF] hover:bg-[#2348DB] text-white font-display font-bold text-xs shadow-sm transition-colors cursor-pointer"
+                  className="hidden sm:inline-flex items-center gap-1 px-2 xl:px-2.5 py-2 rounded-xl bg-[#315BFF] hover:bg-[#2348DB] text-white font-display font-bold text-[11px] xl:text-xs shadow-sm transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                   <span>Admin</span>
                 </button>
               )}
 
               {user ? (
-                <div className="flex items-center gap-1.5">
-                  <div className="hidden xl:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 max-w-[140px]">
+                <div className="flex items-center gap-1 xl:gap-1.5">
+                  <div className="hidden md:flex items-center gap-1.5 px-2 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] xl:text-xs font-medium text-slate-700 dark:text-slate-200 max-w-[84px] xl:max-w-[108px]">
                     <User className="w-3.5 h-3.5 text-[#315BFF] dark:text-[#7FA0FF] shrink-0" />
                     <span className="truncate">{user.displayName || user.email?.split('@')[0]}</span>
                   </div>
@@ -673,9 +673,9 @@ export const Header: React.FC<HeaderProps> = ({
                     type="button"
                     onClick={onLogout}
                     aria-label="Sign out"
-                    className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-[#EC4899] dark:hover:text-[#F472B6] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-[11px] xl:text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-[#EC4899] dark:hover:text-[#F472B6] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    <LogOut className="w-3.5 h-3.5" />
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
                     <span className="hidden sm:inline">Out</span>
                   </button>
                 </div>
@@ -683,9 +683,9 @@ export const Header: React.FC<HeaderProps> = ({
                 <button
                   type="button"
                   onClick={() => onLogin(true)}
-                  className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#10152B] hover:bg-[#315BFF] dark:bg-[#315BFF] dark:hover:bg-[#2348DB] text-white font-display font-bold text-xs shadow-sm transition-colors cursor-pointer"
+                  className="hidden sm:inline-flex items-center gap-1.5 px-2.5 xl:px-3 py-2 rounded-xl bg-[#10152B] hover:bg-[#315BFF] dark:bg-[#315BFF] dark:hover:bg-[#2348DB] text-white font-display font-bold text-[11px] xl:text-xs shadow-sm transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <LogIn className="w-3.5 h-3.5" />
+                  <LogIn className="w-3.5 h-3.5 shrink-0" />
                   <span>Admin Login</span>
                 </button>
               )}
@@ -913,31 +913,52 @@ export const Header: React.FC<HeaderProps> = ({
               )}
             </div>
 
-            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2">
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTab('dashboard');
-                    setMobileOpen(false);
-                  }}
-                  className="flex-1 py-2.5 rounded-xl bg-[#315BFF] text-white font-display font-bold text-xs cursor-pointer"
-                >
-                  Admin Dashboard
-                </button>
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              {user && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-200">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <User className="w-3.5 h-3.5 text-[#315BFF] dark:text-[#7FA0FF] shrink-0" />
+                    <span className="truncate font-medium">{user.displayName || user.email}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onLogout();
+                      setMobileOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#EC4899] shrink-0 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
               )}
-              {!user && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onLogin(true);
-                    setMobileOpen(false);
-                  }}
-                  className="flex-1 py-2.5 rounded-xl bg-[#10152B] dark:bg-[#315BFF] text-white font-display font-bold text-xs cursor-pointer"
-                >
-                  Admin Login
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('dashboard');
+                      setMobileOpen(false);
+                    }}
+                    className="flex-1 py-2.5 rounded-xl bg-[#315BFF] text-white font-display font-bold text-xs cursor-pointer"
+                  >
+                    Admin Dashboard
+                  </button>
+                )}
+                {!user && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onLogin(true);
+                      setMobileOpen(false);
+                    }}
+                    className="flex-1 py-2.5 rounded-xl bg-[#10152B] dark:bg-[#315BFF] text-white font-display font-bold text-xs cursor-pointer"
+                  >
+                    Admin Login
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}
