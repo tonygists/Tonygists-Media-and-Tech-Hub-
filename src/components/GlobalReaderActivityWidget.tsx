@@ -1,12 +1,17 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Globe, X, MessageSquare, Shield, Activity, ChevronRight } from 'lucide-react';
+import { Globe, X } from 'lucide-react';
 import { User as FirebaseUser } from 'firebase/auth';
 import { 
   initVisitorHeartbeat, 
   subscribeToVisitorSessions, 
-  calculateVisitorMetrics,
-  getCountryFlagEmoji 
+  calculateVisitorMetrics 
 } from '../lib/visitorTracking';
+import {
+  READER_ACTIVITY_DISMISSED_KEY,
+  getReaderActivityVisibilityState,
+  saveReaderActivityDismissal,
+  clearReaderActivityDismissal
+} from '../lib/readerActivityStorage';
 import { VisitorSession } from '../types';
 
 const VisitorMonitoringModal = React.lazy(() => 
@@ -21,30 +26,20 @@ interface GlobalReaderActivityWidgetProps {
   onAdminLogin?: () => void;
 }
 
-// Master fallback pool of countries for smooth live visitor displays
-const COUNTRY_POOL = [
-  'Nigeria', 'Australia', 'Japan', 'USA', 'UK', 'Canada', 
-  'Ghana', 'Germany', 'South Africa', 'Kenya', 'France', 
-  'Brazil', 'UAE', 'Singapore', 'Ireland', 'Netherlands'
-];
-
 /**
  * GlobalReaderActivityWidget
- * A modern, animated floating widget fixed at the bottom-right of the screen.
- * Displays live global reader activity metrics, glowing pulses, smooth count-up 
- * number updates, country rotations, and an attached quick-access chat trigger button.
- * 
- * Clicking the panel opens the real-time Live Visitor Monitoring Dashboard.
+ * Displays live global reader activity metrics, glowing pulses, smooth count-up
+ * number updates, and country rotations cleanly alongside the support chat launcher.
+ * Clicking X minimizes the bar to a compact floating globe button and automatically
+ * restores the full bar after 24 hours (or immediately when clicking the globe icon).
  */
 export const GlobalReaderActivityWidget: React.FC<GlobalReaderActivityWidgetProps> = ({ 
-  setTab,
-  onOpenChat,
   user = null,
   isAdmin = false,
   onAdminLogin
 }) => {
-  // 1. Visibility & Modal State
-  const [isVisible, setIsVisible] = useState<boolean>(true);
+  // 1. Visibility & Modal State (hydrated safely across browsers)
+  const [isVisible, setIsVisible] = useState<boolean>(() => !getReaderActivityVisibilityState().isDismissed);
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   
   // 2. Metric States
@@ -56,7 +51,26 @@ export const GlobalReaderActivityWidget: React.FC<GlobalReaderActivityWidgetProp
 
   const prevCountRef = useRef<number>(321);
   const animFrameRef = useRef<number | null>(null);
-  const baseCountRef = useRef<number>(321);
+  const autoRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Helper to schedule automatic restoration when the 24-hour window expires
+  const syncVisibilityFromStorage = () => {
+    if (autoRestoreTimerRef.current) {
+      clearTimeout(autoRestoreTimerRef.current);
+      autoRestoreTimerRef.current = null;
+    }
+
+    const state = getReaderActivityVisibilityState();
+    setIsVisible(!state.isDismissed);
+
+    if (state.isDismissed && state.remainingMs > 0) {
+      const safeDelay = Math.min(state.remainingMs, 2_147_483_647);
+      autoRestoreTimerRef.current = setTimeout(() => {
+        clearReaderActivityDismissal();
+        setIsVisible(true);
+      }, safeDelay);
+    }
+  };
 
   // 3. Initialize Visitor Session Heartbeat during idle time to avoid blocking First Paint
   useEffect(() => {
@@ -127,23 +141,36 @@ export const GlobalReaderActivityWidget: React.FC<GlobalReaderActivityWidgetProp
     };
   }, []);
 
-  // A. Check localStorage persistence on mount (24-hour expiration rule)
+  // A. Check cross-browser storage persistence on mount & sync across tabs
   useEffect(() => {
-    const closedTimeStr = localStorage.getItem('tonygists_reader_activity_closed_time');
-    if (closedTimeStr) {
-      const closedTime = parseInt(closedTimeStr, 10);
-      const now = Date.now();
-      const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
-      
-      // If closed less than 24 hours ago, hide widget
-      if (!isNaN(closedTime) && (now - closedTime < TWENTY_FOUR_HOURS)) {
-        setIsVisible(false);
-      } else {
-        // Reset timestamp if 24h passed
-        localStorage.removeItem('tonygists_reader_activity_closed_time');
-        setIsVisible(true);
+    syncVisibilityFromStorage();
+
+    const handleStorageChange = (e: StorageEvent) => {
+      if (!e.key || e.key === READER_ACTIVITY_DISMISSED_KEY) {
+        syncVisibilityFromStorage();
       }
+    };
+
+    const handleVisibilityCheck = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        syncVisibilityFromStorage();
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', handleStorageChange);
+      document.addEventListener('visibilitychange', handleVisibilityCheck);
     }
+
+    return () => {
+      if (autoRestoreTimerRef.current) {
+        clearTimeout(autoRestoreTimerRef.current);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', handleStorageChange);
+        document.removeEventListener('visibilitychange', handleVisibilityCheck);
+      }
+    };
   }, []);
 
   // C. Smooth Count-Up & Count-Down Animation with Easing
@@ -182,24 +209,33 @@ export const GlobalReaderActivityWidget: React.FC<GlobalReaderActivityWidgetProp
     };
   }, [targetCount]);
 
-  // D. Close Widget Handler
+  // D. Minimize / Dismiss Bar Handler (stores timestamp, shows restore icon)
   const handleClose = (e: React.MouseEvent) => {
     e.stopPropagation();
-    localStorage.setItem('tonygists_reader_activity_closed_time', Date.now().toString());
+    const state = saveReaderActivityDismissal(Date.now());
     setIsVisible(false);
+
+    if (autoRestoreTimerRef.current) {
+      clearTimeout(autoRestoreTimerRef.current);
+    }
+    if (state.remainingMs > 0) {
+      const safeDelay = Math.min(state.remainingMs, 2_147_483_647);
+      autoRestoreTimerRef.current = setTimeout(() => {
+        clearReaderActivityDismissal();
+        setIsVisible(true);
+      }, safeDelay);
+    }
   };
 
-  // E. Trigger Chat Action
-  const handleChatClick = (e: React.MouseEvent) => {
+  // E. Immediate Restore Handler (from floating globe button)
+  const handleRestore = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (onOpenChat) {
-      onOpenChat();
-    } else {
-      window.dispatchEvent(new CustomEvent('open-tonygists-chat'));
-      if (setTab) {
-        // Fallback tab navigation
-      }
+    clearReaderActivityDismissal();
+    if (autoRestoreTimerRef.current) {
+      clearTimeout(autoRestoreTimerRef.current);
+      autoRestoreTimerRef.current = null;
     }
+    setIsVisible(true);
   };
 
   // F. Open Visitor Monitoring Dashboard
@@ -207,106 +243,106 @@ export const GlobalReaderActivityWidget: React.FC<GlobalReaderActivityWidgetProp
     setIsModalOpen(true);
   };
 
-  if (!isVisible) return null;
-
   return (
     <>
-      <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-30 pointer-events-auto transition-all duration-500 ease-out animate-fade-in select-none">
-        
-        {/* Outer Wrapper with glowing pulse and responsive layout */}
-        <div className="relative flex items-center group">
-          
-          {/* Glow backdrop pulse effect */}
-          <div className="absolute -inset-1 rounded-[26px] bg-gradient-to-r from-sky-500/30 via-emerald-500/20 to-blue-600/30 blur-md opacity-75 group-hover:opacity-100 transition duration-1000 group-hover:duration-200 animate-pulse pointer-events-none" />
+      {/* Anchored cleanly to the left of LiveChatWidget (right-4/right-6) with zero overlap */}
+      <div
+        data-visitor-monitor="true"
+        className="fixed bottom-4 right-[4.5rem] sm:bottom-6 sm:right-[5.5rem] z-30 pointer-events-auto select-none max-w-[calc(100vw-5.5rem)] sm:max-w-md transition-all duration-300 ease-out"
+      >
+        {isVisible ? (
+          <div className="relative flex items-center group transition-all duration-300 ease-out animate-fadeIn">
+            {/* Glow backdrop pulse effect */}
+            <div className="absolute -inset-1 rounded-[26px] bg-gradient-to-r from-sky-500/30 via-emerald-500/20 to-blue-600/30 blur-md opacity-75 group-hover:opacity-100 transition duration-500 animate-pulse pointer-events-none" />
 
-          {/* Main Dark Glassmorphism Card (Clickable) */}
-          <div 
-            onClick={handleCardClick}
-            className="relative flex items-center justify-between gap-3 px-4 sm:px-5 py-3 rounded-[24px] bg-[#0F172A]/95 backdrop-blur-md border border-slate-700/80 hover:border-sky-500/70 shadow-2xl shadow-slate-950/80 text-white max-w-[calc(100vw-40px)] sm:max-w-md transition-all duration-300 transform hover:scale-[1.02] active:scale-[0.99] cursor-pointer"
-            style={{ backgroundColor: '#0F172A' }}
-            role="button"
-            tabIndex={0}
-            title="Click to open Live Visitor Monitoring Dashboard"
-            aria-label="Open global reader visitor monitoring dashboard"
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                handleCardClick();
-              }
-            }}
-          >
-            
-            {/* Content Column */}
-            <div className="space-y-1.5 text-left pr-8 sm:pr-10 truncate">
-              
-              {/* Header Row: Globe icon, Title & Live Status Dot */}
-              <div className="flex items-center space-x-2">
-                <Globe className="w-4 h-4 text-sky-400 shrink-0 animate-spin-slow" />
-                
-                <span className="font-mono font-bold text-[11px] sm:text-xs text-sky-400 uppercase tracking-widest truncate">
-                  GLOBAL READER ACTIVITY
-                </span>
-
-                {/* Live Status Green Dot Indicator */}
-                <span className="relative flex h-2.5 w-2.5 shrink-0" title="Service Live & Synchronized">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500 border border-slate-900"></span>
-                </span>
-              </div>
-
-              {/* Live Stats Row with Fade and Slide Animation */}
-              <div className={`transition-all duration-300 ease-in-out ${
-                isTextAnimating ? 'opacity-0 -translate-y-1' : 'opacity-100 translate-y-0'
-              }`}>
-                <p className="text-xs sm:text-sm font-medium text-slate-200 truncate leading-tight flex items-center">
-                  <span>Visitors Online: </span>
-                  <strong className={`text-white font-mono font-bold text-sm tracking-wide px-2 py-0.5 rounded transition-all duration-500 inline-block min-w-[42px] text-center ml-1 ${
-                    hasPulse 
-                      ? 'bg-sky-500/30 border border-sky-400/80 text-sky-200 shadow-sm shadow-sky-500/50 scale-105' 
-                      : 'bg-slate-800/90 border border-slate-700/60 scale-100'
-                  }`}>
-                    {displayedCount}
-                  </strong>
-                  <span className="text-emerald-400 font-bold ml-1.5 flex items-center">
-                    <span>Active</span>
-                  </span>
-                  <span className="text-slate-400 font-normal ml-1 truncate">
-                    ({activeCountries.join(', ')}...)
-                  </span>
-                </p>
-              </div>
-
-            </div>
-
-            {/* Close Button (top-right of card) */}
-            <button
-              onClick={handleClose}
-              className="absolute top-2.5 right-2.5 p-1 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/80 transition-all cursor-pointer z-10"
-              title="Dismiss widget (Appears again in 24 hours)"
-              aria-label="Close activity widget"
+            {/* Main Dark Glassmorphism Card (Clickable) */}
+            <div 
+              onClick={handleCardClick}
+              className="relative flex items-center justify-between gap-2.5 px-3.5 sm:px-5 py-2.5 sm:py-3 rounded-[22px] sm:rounded-[24px] bg-[#0F172A]/95 backdrop-blur-md border border-slate-700/80 hover:border-sky-500/70 shadow-2xl shadow-slate-950/80 text-white w-full transition-all duration-300 transform hover:scale-[1.01] active:scale-[0.99] cursor-pointer"
+              role="button"
+              tabIndex={0}
+              title="Click to open Live Visitor Monitoring Dashboard"
+              aria-label="Open global reader visitor monitoring dashboard"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  handleCardClick();
+                }
+              }}
             >
-              <X className="w-3.5 h-3.5" />
-            </button>
+              {/* Content Column */}
+              <div className="space-y-1 text-left pr-7 sm:pr-8 min-w-0">
+                {/* Header Row: Globe icon, Title & Live Status Dot */}
+                <div className="flex items-center space-x-1.5 sm:space-x-2">
+                  <Globe className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-400 shrink-0 animate-spin-slow" />
+                  
+                  <span className="font-mono font-bold text-[10px] sm:text-xs text-sky-400 uppercase tracking-wider sm:tracking-widest truncate">
+                    GLOBAL READER ACTIVITY
+                  </span>
 
+                  {/* Live Status Green Dot Indicator */}
+                  <span className="relative flex h-2 w-2 sm:h-2.5 sm:w-2.5 shrink-0" title="Service Live & Synchronized">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                    <span className="relative inline-flex rounded-full h-2 w-2 sm:h-2.5 sm:w-2.5 bg-emerald-500 border border-slate-900"></span>
+                  </span>
+                </div>
+
+                {/* Live Stats Row with Fade and Slide Animation */}
+                <div className={`transition-all duration-300 ease-in-out ${
+                  isTextAnimating ? 'opacity-0 -translate-y-1' : 'opacity-100 translate-y-0'
+                }`}>
+                  <p className="text-[11px] sm:text-sm font-medium text-slate-200 truncate leading-tight flex items-center">
+                    <span className="shrink-0">Visitors Online: </span>
+                    <strong className={`text-white font-mono font-bold text-xs sm:text-sm tracking-wide px-1.5 sm:px-2 py-0.5 rounded transition-all duration-500 inline-block min-w-[36px] sm:min-w-[42px] text-center ml-1 shrink-0 ${
+                      hasPulse 
+                        ? 'bg-sky-500/30 border border-sky-400/80 text-sky-200 shadow-sm shadow-sky-500/50 scale-105' 
+                        : 'bg-slate-800/90 border border-slate-700/60 scale-100'
+                    }`}>
+                      {displayedCount}
+                    </strong>
+                    <span className="text-emerald-400 font-bold ml-1.5 shrink-0">
+                      Active
+                    </span>
+                    <span className="text-slate-400 font-normal ml-1 truncate">
+                      ({activeCountries.join(', ')}...)
+                    </span>
+                  </p>
+                </div>
+              </div>
+
+              {/* Minimize / Dismiss Button (top-right of card) */}
+              <button
+                type="button"
+                onClick={handleClose}
+                className="absolute top-2 right-2 p-1 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/80 transition-all cursor-pointer z-10"
+                title="Minimize Global Reader Activity (Auto-restores in 24 hours)"
+                aria-label="Minimize Global Reader Activity"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
-
-          {/* Attached Floating Chat / Help Button on the right side */}
+        ) : (
+          /* Minimized Floating Globe Restore Button */
           <button
-            onClick={handleChatClick}
-            className="relative -ml-3 sm:-ml-4 z-20 w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-gradient-to-tr from-rose-600 via-rose-500 to-pink-500 hover:from-rose-500 hover:to-pink-600 text-white shadow-lg shadow-rose-950/50 border-2 border-[#0F172A] flex items-center justify-center transition-all duration-300 transform hover:scale-110 active:scale-95 cursor-pointer group/chat"
-            title="Open TonyGists Live Support Chat"
-            aria-label="Open support chat"
+            type="button"
+            onClick={handleRestore}
+            title="Restore Global Reader Activity"
+            aria-label="Restore Global Reader Activity"
+            className="relative group flex items-center gap-2 px-3 py-2.5 sm:px-3.5 sm:py-3 rounded-full bg-[#0F172A]/95 hover:bg-slate-900 backdrop-blur-md border border-slate-700/80 hover:border-sky-500/80 text-sky-400 shadow-xl shadow-slate-950/60 transition-all duration-300 transform hover:scale-105 active:scale-95 cursor-pointer animate-fadeIn"
           >
-            <MessageSquare className="w-5 h-5 text-white transform group-hover/chat:rotate-12 transition-transform" />
-
-            {/* Green Online Badge Indicator on Chat Button */}
-            <span className="absolute -top-0.5 -right-0.5 flex h-3.5 w-3.5">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-emerald-500 border-2 border-[#0F172A]"></span>
+            <span className="relative flex items-center justify-center">
+              <Globe className="w-5 h-5 text-sky-400 group-hover:text-sky-300 transition-colors" />
+              <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500 border border-[#0F172A]"></span>
+              </span>
+            </span>
+            <span className="hidden sm:inline font-mono font-bold text-[11px] text-slate-200 tracking-wide">
+              {displayedCount}
             </span>
           </button>
-
-        </div>
-
+        )}
       </div>
 
       {/* Live Visitor Intelligence & Monitoring Modal (Loaded dynamically on demand) */}
