@@ -5,8 +5,44 @@
  * without forced redirect collisions, maintaining full SPA routing and API access.
  */
 
+import { EXPANDED_BLOG_POSTS } from '../src/data/blogArticles';
+import {
+  resolvePageSeoMetadata,
+  injectSeoMetadataIntoHtml,
+} from '../src/lib/seoMetadata';
+
 interface Env {
   [key: string]: any;
+}
+
+async function queryD1DocSafe(db: any, collection: string, id: string): Promise<any | null> {
+  if (!db || typeof db.prepare !== 'function') return null;
+  try {
+    const row = await db.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind(collection, id).first();
+    if (row && row.data) {
+      return typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+    }
+  } catch {}
+  return null;
+}
+
+async function queryD1CollectionSafe(db: any, collection: string): Promise<any[]> {
+  if (!db || typeof db.prepare !== 'function') return [];
+  try {
+    const res = await db.prepare('SELECT data FROM documents WHERE collection = ? LIMIT 1000').bind(collection).all();
+    if (res && Array.isArray(res.results)) {
+      return res.results
+        .map((r: any) => {
+          try {
+            return typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+    }
+  } catch {}
+  return [];
 }
 
 export const onRequest = async (context: {
@@ -26,6 +62,7 @@ export const onRequest = async (context: {
   }
 
   const path = url.pathname;
+  const method = context.request.method.toUpperCase();
 
   // Intercept and reverse-proxy Firebase Auth endpoints on custom domain
   if (path.startsWith('/__/auth')) {
@@ -69,6 +106,70 @@ export const onRequest = async (context: {
     }
   }
 
+  const injectPagesSeoMetadata = async (res: Response, reqPath: string): Promise<Response> => {
+    if (method !== 'GET' && method !== 'HEAD') return res;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const isHtml = contentType.includes('text/html') || reqPath === '/' || reqPath === '/index.html';
+    if (!isHtml || res.status !== 200) return res;
+
+    try {
+      const lowerPath = reqPath.toLowerCase();
+      const queryPostId = (url.searchParams.get('postId') || '').trim();
+      const isArticleRoute =
+        ((lowerPath.startsWith('/blog/') && !lowerPath.startsWith('/blog/category/') && !lowerPath.startsWith('/blog/tag/')) ||
+          lowerPath.startsWith('/post/') ||
+          lowerPath.startsWith('/posts/') ||
+          (Boolean(queryPostId) && (lowerPath === '/' || lowerPath === '/index.html')));
+      const isAuthorRoute = lowerPath === '/author' || lowerPath.startsWith('/author/');
+      const isServiceDetail = lowerPath.startsWith('/services/');
+      const isProductDetail = lowerPath.startsWith('/products/');
+
+      let siteSettings: any | null = null;
+      let members: any[] = [];
+      let services: any[] = [];
+      let products: any[] = [];
+      let posts: any[] = isArticleRoute ? [...EXPANDED_BLOG_POSTS] : [];
+
+      const db = context.env?.DB;
+      if (db && typeof db.prepare === 'function') {
+        siteSettings = await queryD1DocSafe(db, 'site_settings', 'main');
+        if (isAuthorRoute) members = await queryD1CollectionSafe(db, 'about_members');
+        if (isServiceDetail) services = await queryD1CollectionSafe(db, 'services');
+        if (isProductDetail) products = await queryD1CollectionSafe(db, 'products');
+        if (isArticleRoute) {
+          const d1Posts = await queryD1CollectionSafe(db, 'posts');
+          if (d1Posts.length > 0) posts = [...d1Posts, ...posts];
+        }
+      }
+
+      const rawHtml = await res.text();
+      const seoMeta = resolvePageSeoMetadata({
+        pathname: reqPath,
+        search: url.search || '',
+        siteSettings,
+        posts,
+        members,
+        services,
+        products,
+      });
+      const enrichedHtml = injectSeoMetadataIntoHtml(rawHtml, seoMeta);
+
+      const headers = new Headers(res.headers);
+      headers.set('Content-Type', 'text/html; charset=utf-8');
+      headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+      headers.delete('content-length');
+      headers.delete('etag');
+      headers.delete('content-encoding');
+
+      return new Response(method === 'HEAD' ? null : enrichedHtml, {
+        status: 200,
+        headers,
+      });
+    } catch {
+      return res;
+    }
+  };
+
   const applyPublicCachePolicy = (res: Response, reqPath: string): Response => {
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     const isHtml = contentType.includes('text/html') || reqPath === '/' || reqPath === '/index.html';
@@ -107,10 +208,15 @@ export const onRequest = async (context: {
           headers: context.request.headers
         }));
         if (indexRes && indexRes.status === 200) {
-          return applyPublicCachePolicy(indexRes, '/index.html');
+          return await injectPagesSeoMetadata(indexRes, path);
         }
       } catch (e) {}
     }
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (response.status === 200 && (contentType.includes('text/html') || path === '/' || path === '/index.html')) {
+    return await injectPagesSeoMetadata(response, path);
   }
   return applyPublicCachePolicy(response, path);
 };

@@ -73,20 +73,9 @@ export const CommunityGuidelinesView: React.FC<CommunityGuidelinesViewProps> = (
   const [activeSection, setActiveSection] = useState<string>('section-1');
   const [showShareModal, setShowShareModal] = useState(false);
 
-  const pageUrl = typeof window !== 'undefined' ? `${window.location.origin}/community-guidelines` : 'https://tonygists.name.ng/community-guidelines';
+  const pageUrl = 'https://www.tonygists.name.ng/community-guidelines';
 
   useEffect(() => {
-    // Set Document Title and Meta tags
-    document.title = "Community Guidelines | Tonygists";
-    
-    let metaDesc = document.querySelector('meta[name="description"]');
-    if (!metaDesc) {
-      metaDesc = document.createElement('meta');
-      metaDesc.setAttribute('name', 'description');
-      document.head.appendChild(metaDesc);
-    }
-    metaDesc.setAttribute('content', 'Community Guidelines for Tonygists.name.ng. Learn our community standards for safety, respect, authenticity, privacy, responsible AI use, and enforcement.');
-
     // Initial load
     fetchCommunityGuidelines().then(data => {
       if (data && data.length > 0) {

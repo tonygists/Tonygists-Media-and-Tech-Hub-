@@ -15,6 +15,11 @@ import { LiveChatWidget } from './components/LiveChatWidget';
 import { GlobalReaderActivityWidget } from './components/GlobalReaderActivityWidget';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { resolveAllSocialLinks } from './lib/socialUtils';
+import {
+  resolvePageSeoMetadata,
+  applySeoMetadataToDocument,
+  CANONICAL_ORIGIN,
+} from './lib/seoMetadata';
 
 // Helper for robust code-splitting with automatic network-retry
 function lazyWithRetry<T extends React.ComponentType<any>>(
@@ -513,390 +518,46 @@ export default function App() {
     }
   }, [isDarkMode]);
 
-  // Dynamic SEO & Search Engine Optimization Metadata Sync
+  // Dynamic SEO, Open Graph & Twitter Card Sync (Single Source of Truth)
   useEffect(() => {
-    const canonicalOrigin = 'https://www.tonygists.name.ng';
     const currentPath = typeof window !== 'undefined' ? window.location.pathname : '/';
-    const configuredTitle = siteSettings?.globalSeoTitle?.trim() || (siteSettings?.siteTitle?.trim() ? `${siteSettings.siteTitle.trim()} - Media & Tech Hub` : '');
-    let pageTitle = configuredTitle || "TonyGists Media & Tech Hub - Technology, AI, Software & Digital Learning";
-    let pageDesc = siteSettings?.globalSeoDescription?.trim() || siteSettings?.siteDescription?.trim() || "Independent Nigerian technology journalism, AI guides, software development tutorials, cybersecurity briefings, and educational CBT software solutions.";
-    let pageKeywords = siteSettings?.globalSeoKeywords?.trim() || "TonyGists, Nigerian Technology, Software Development, Artificial Intelligence, Cybersecurity, Mobile Applications, CBT Software, Digital Skills";
-    let pageImage = siteSettings?.globalOgImageUrl?.trim() || `${canonicalOrigin}/images/editorial/cloud-infra.jpg`;
-    let pageUrl = `${canonicalOrigin}${currentPath === '/' ? '/' : currentPath.replace(/\/+$/, '')}`;
-    let schemaMarkup: any = null;
-
+    const currentSearch = typeof window !== 'undefined' ? window.location.search : '';
     const allKnownPosts: any[] = [...FALLBACK_POSTS, ...(Array.isArray(IMPORTED_POSTS) ? IMPORTED_POSTS : [])];
 
-    // Determine current metadata based on tab, postId or itemId
-    if (tab === 'blog' && selectedPostId) {
-      const activePost = allKnownPosts.find(p => p.id === selectedPostId || p.slug === selectedPostId);
-      if (activePost) {
-        pageTitle = activePost.seoTitle || `${activePost.title} | TonyGists`;
-        pageDesc = activePost.seoDescription || activePost.summary || activePost.content.replace(/<[^>]*>/g, '').substring(0, 160);
-        if (activePost.tags && activePost.tags.length > 0) {
-          pageKeywords = activePost.tags.join(', ');
-        }
-        const resolvedImg = activePost.imageUrl && activePost.imageUrl.startsWith('/')
-          ? `${canonicalOrigin}${activePost.imageUrl}`
-          : (activePost.imageUrl || pageImage);
-        pageImage = resolvedImg;
-        pageUrl = `${canonicalOrigin}/blog/${activePost.slug || activePost.id}`;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "Article",
-          "mainEntityOfPage": {
-            "@type": "WebPage",
-            "@id": pageUrl
-          },
-          "headline": activePost.title,
-          "description": pageDesc,
-          "image": pageImage,
-          "author": {
-            "@type": "Person",
-            "name": activePost.authorName || 'Tony Odijie',
-            "url": `${canonicalOrigin}/author/tony-odijie`
-          },
-          "publisher": {
-            "@type": "Organization",
-            "name": "TonyGists Media & Tech Hub",
-            "logo": {
-              "@type": "ImageObject",
-              "url": `${canonicalOrigin}/images/editorial/cloud-infra.jpg`
-            }
-          },
-          "datePublished": activePost.publishedAt || "2026-08-01T00:00:00Z",
-          "dateModified": activePost.updatedAt || activePost.publishedAt || "2026-08-30T00:00:00Z"
-        };
-      }
-    } else if (tab === 'services' && selectedItemId) {
-      const activeService = FALLBACK_SERVICES.find(s => s.id === selectedItemId || s.slug === selectedItemId);
-      if (activeService) {
-        pageTitle = `${activeService.title} | TonyGists Tech Services`;
-        pageDesc = activeService.description;
-        pageImage = `${canonicalOrigin}/images/editorial/software-dev.jpg`;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "Service",
-          "name": activeService.title,
-          "description": activeService.description,
-          "provider": {
-            "@type": "Organization",
-            "name": "TonyGists Media & Tech Hub"
-          }
-        };
-      }
-    } else if (tab === 'products' && selectedItemId) {
-      const activeProduct = FALLBACK_PRODUCTS.find(p => p.id === selectedItemId || p.slug === selectedItemId);
-      if (activeProduct) {
-        pageTitle = `${activeProduct.title} | TonyGists Applications Directory`;
-        pageDesc = activeProduct.description;
-        pageImage = activeProduct.screenshots?.[0] || pageImage;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "Product",
-          "name": activeProduct.title,
-          "description": activeProduct.description,
-          "image": pageImage,
-          "offers": {
-            "@type": "Offer",
-            "price": activeProduct.numericPrice || 0,
-            "priceCurrency": "NGN",
-            "availability": "https://schema.org/InStock"
-          }
-        };
-      }
-    } else {
-      if (tab === 'blog') {
-        pageTitle = "Technology, AI & Digital Skills Editorial | TonyGists";
-        pageDesc = "In-depth Nigerian technology guides, software engineering tutorials, cybersecurity advice, and education technology coverage.";
-        pageUrl = `${canonicalOrigin}/blog`;
-      } else if (tab === 'downloads') {
-        pageTitle = "Software Downloads & Android Utilities | TonyGists";
-        pageDesc = "Download official TonyGists desktop utilities, CBT packages, and Android applications.";
-        pageUrl = `${canonicalOrigin}/downloads`;
-      } else if (tab === 'rss-feed') {
-        pageTitle = "Editorial Feed & Updates | TonyGists Media & Tech Hub";
-        pageDesc = "Follow recent TonyGists technology briefings, tutorials, and software releases.";
-        pageUrl = `${canonicalOrigin}/rss`;
-      } else if (tab === 'smart-test-hub') {
-        pageTitle = "TonyGists Smart Test Hub | Interactive CBT Practice";
-        pageDesc = "Practice timed Computer-Based Tests for JAMB UTME, WAEC, and institutional aptitude assessments.";
-        pageUrl = `${canonicalOrigin}/smart-test-hub`;
-      } else if (tab === 'gallery-pictures') {
-        pageTitle = "Gallery & Visual Showcase | TonyGists";
-        pageDesc = "Explore product interfaces, technical workshops, and community milestones from TonyGists.";
-        pageUrl = `${canonicalOrigin}/gallery-pictures`;
-      } else if (tab === 'research') {
-        pageTitle = "Technical Research & Systems Architecture | TonyGists";
-        pageDesc = "Field notes on cybersecurity, offline LAN assessment systems, and Nigerian digital education infrastructure.";
-        pageUrl = `${canonicalOrigin}/research`;
-      } else if (tab === 'tonygists-mail') {
-        pageTitle = "TonyGists Mail | Webmail & Communication Portal";
-        pageDesc = "Access TonyGists Mail for organization email and workflow communication.";
-        pageUrl = `${canonicalOrigin}/tonygists-mail`;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "WebApplication",
-          "name": "TonyGists Mail",
-          "url": "https://www.tonygistsmail.name.ng/",
-          "applicationCategory": "BusinessApplication",
-          "description": "Access TonyGists Mail to send, receive, and manage your emails from any device."
-        };
-      } else if (tab === 'donations-payment') {
-        const donationTitle = siteSettings?.donationPageTitle || "Donations / Payment";
-        pageTitle = `${donationTitle} | TonyGists Media & Tech Hub`;
-        pageDesc = "Support TonyGists and help sustain independent educational resources, CBT utilities, and open technical publishing.";
-        pageUrl = `${canonicalOrigin}/donations-payment`;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "WebPage",
-          "name": donationTitle,
-          "url": pageUrl,
-          "description": pageDesc
-        };
-      } else if (tab === 'about') {
-        pageTitle = "About Us | TonyGists Media & Tech Hub";
-        pageDesc = "Learn about TonyGists Media & Tech Hub, our editorial mission, publisher Tony Odijie, and educational technology work in Nigeria.";
-        pageUrl = `${canonicalOrigin}/about`;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "AboutPage",
-          "name": "About TonyGists Media & Tech Hub",
-          "url": pageUrl,
-          "description": pageDesc
-        };
-      } else if (tab === 'contact') {
-        pageTitle = "Contact Us | TonyGists Media & Tech Hub";
-        pageDesc = "Reach TonyGists Media & Tech Hub in Lagos, Nigeria via official email, WhatsApp support, or the direct inquiry form.";
-        pageUrl = `${canonicalOrigin}/contact`;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "ContactPage",
-          "name": "Contact TonyGists Media & Tech Hub",
-          "url": pageUrl,
-          "description": pageDesc
-        };
-      } else if (tab === 'author') {
-        pageTitle = "Tony Odijie - Founder & Technology Author | TonyGists";
-        pageDesc = "Tony Odijie is a Nigerian technology entrepreneur, software developer, and founder of TonyGists Media & Tech Hub.";
-        pageUrl = `${canonicalOrigin}/author/tony-odijie`;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "ProfilePage",
-          "mainEntity": {
-            "@type": "Person",
-            "@id": `${canonicalOrigin}/author/tony-odijie#person`,
-            "name": "Tony Odijie",
-            "url": `${canonicalOrigin}/author/tony-odijie`,
-            "jobTitle": "Technology Entrepreneur and Software Developer",
-            "description": "Nigerian technology entrepreneur, software developer, and founder of TonyGists Media & Tech Hub.",
-            "worksFor": {
-              "@type": "Organization",
-              "name": "TonyGists Media & Tech Hub",
-              "url": canonicalOrigin
-            }
-          }
-        };
-      } else if (tab === 'info-hub') {
-        const subTitleMap: Record<string, string> = {
-          privacy: 'Privacy Policy',
-          terms: 'Terms and Conditions',
-          editorial: 'Editorial Policy',
-          corrections: 'Corrections Policy',
-          'fact-checking': 'Fact-Checking Policy',
-          dmca: 'Copyright & DMCA Policy',
-          disclaimer: 'Disclaimer',
-          cookies: 'Cookie Policy',
-          'adsense-policy': 'Advertising Disclosure',
-          accessibility: 'Accessibility Statement',
-          support: 'Support & FAQs',
-          sitemap: 'Sitemap'
-        };
-        const label = subTitleMap[selectedItemId || 'privacy'] || 'Legal & Editorial Policies';
-        pageTitle = `${label} | TonyGists Media & Tech Hub`;
-        pageDesc = `${label} for TonyGists Media & Tech Hub (${canonicalOrigin}).`;
-      } else if (tab === 'community-guidelines') {
-        pageTitle = "Community Guidelines | TonyGists";
-        pageDesc = "Community participation standards for respectful, authentic technical discussions on TonyGists.";
-        pageUrl = `${canonicalOrigin}/community-guidelines`;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "WebPage",
-          "name": pageTitle,
-          "url": pageUrl,
-          "description": pageDesc
-        };
-      } else if (tab === 'tonygists-money-transfer') {
-        pageTitle = "Fintech & Payment Integration Solutions | TonyGists";
-        pageDesc = "Payment workflow and institutional billing integration services from TonyGists Media & Tech Hub.";
-        pageUrl = `${canonicalOrigin}/services/tonygists-money-transfer`;
-      } else if (tab === 'communication') {
-        pageTitle = "Communication Platforms | TonyGists Talkio & Mail";
-        pageDesc = "Connect teams, classrooms, and communities with TonyGists Talkio video meetings, TonyGists Mail, and browser video calling.";
-        pageUrl = `${canonicalOrigin}/communication`;
-      } else if (tab === 'productivity') {
-        pageTitle = "Productivity Tools | TonyGists Keep Digital Notes";
-        pageDesc = "Organize ideas, pinned notes, task checklists, and digital reminders cleanly across your devices with TonyGists Keep.";
-        pageUrl = `${canonicalOrigin}/productivity`;
-      } else if (tab === 'business') {
-        pageTitle = "Business Solutions & Admin Portal | TonyGists";
-        pageDesc = "Smarter workforce management, employee onboarding, attendance, payroll coordination, and enterprise systems via TonyGists Admin Portal.";
-        pageUrl = `${canonicalOrigin}/business`;
-      } else if (tab === 'education') {
-        pageTitle = "Education Platforms | Smart Test Hub & Research";
-        pageDesc = "Interactive Computer-Based Test (CBT) exam preparation, progress review, and structured research support tools on TonyGists.";
-        pageUrl = `${canonicalOrigin}/education`;
-      } else if (tab === 'creative-tech') {
-        pageTitle = "Creative & Tech Solutions | Copyright & Portfolio";
-        pageDesc = "Explore independent copyright documentation and verification alongside Tony Odijie's software development portfolio.";
-        pageUrl = `${canonicalOrigin}/creative-tech`;
-      } else if (tab === 'app-store') {
-        pageTitle = "TonyGists App Store | Digital Products & Downloads";
-        pageDesc = "Discover and download mobile applications, software tools, and desktop utilities built across the TonyGists ecosystem.";
-        pageUrl = `${canonicalOrigin}/app-store`;
-      } else if (tab === 'support' || tab === 'faq') {
-        pageTitle = "Help & Support Center | TonyGists Media & Tech Hub";
-        pageDesc = "Search frequently asked questions across TonyGists communication tools, apps, education systems, business portals, and access.";
-        pageUrl = `${canonicalOrigin}/${tab === 'faq' ? 'faq' : 'support'}`;
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "WebPage",
-          "name": pageTitle,
-          "url": pageUrl,
-          "description": pageDesc
-        };
-      }
+    const meta = resolvePageSeoMetadata({
+      pathname: currentPath,
+      search: currentSearch,
+      siteSettings,
+      posts: allKnownPosts,
+      services: FALLBACK_SERVICES,
+      products: FALLBACK_PRODUCTS,
+      tabHint: tab,
+      selectedItemId,
+      selectedPostId,
+    });
 
-      if (!schemaMarkup) {
-        schemaMarkup = {
-          "@context": "https://schema.org",
-          "@type": "WebSite",
-          "name": "TonyGists Media & Tech Hub",
-          "url": canonicalOrigin,
-          "description": pageDesc
-        };
+    // Enrich Organization schema sameAs with live social links from Site Settings when present
+    if (meta.jsonLd && Array.isArray(meta.jsonLd['@graph'])) {
+      const dynamicSameAs = resolveAllSocialLinks(siteSettings).map(l => l.url).filter(Boolean);
+      if (dynamicSameAs.length > 0) {
+        const orgNode = meta.jsonLd['@graph'].find((n: any) => n && n['@id'] === `${CANONICAL_ORIGIN}/#organization`);
+        if (orgNode) {
+          orgNode.sameAs = Array.from(new Set([...(Array.isArray(orgNode.sameAs) ? orgNode.sameAs : []), ...dynamicSameAs]));
+        }
       }
     }
 
-    // Apply document and header updates
-    document.title = pageTitle;
-
-    const updateMetaTag = (selector: string, attributeName: string, attributeValue: string, contentValue: string) => {
-      let metaNode = document.head.querySelector(selector);
-      if (!metaNode) {
-        metaNode = document.createElement('meta');
-        metaNode.setAttribute(attributeName, attributeValue);
-        document.head.appendChild(metaNode);
-      }
-      metaNode.setAttribute('content', contentValue);
-    };
-
-    const updateLinkTag = (selector: string, attributeName: string, attributeValue: string, hrefValue: string) => {
-      let linkNode = document.head.querySelector(selector);
-      if (!linkNode) {
-        linkNode = document.createElement('link');
-        linkNode.setAttribute(attributeName, attributeValue);
-        document.head.appendChild(linkNode);
-      }
-      linkNode.setAttribute('href', hrefValue);
-    };
-
-    updateLinkTag('link[rel="canonical"]', 'rel', 'canonical', pageUrl);
-    updateMetaTag('meta[name="description"]', 'name', 'description', pageDesc);
-    updateMetaTag('meta[name="keywords"]', 'name', 'keywords', pageKeywords);
-
-    updateMetaTag('meta[property="og:title"]', 'property', 'og:title', pageTitle);
-    updateMetaTag('meta[property="og:description"]', 'property', 'og:description', pageDesc);
-    updateMetaTag('meta[property="og:image"]', 'property', 'og:image', pageImage);
-    updateMetaTag('meta[property="og:url"]', 'property', 'og:url', pageUrl);
-    updateMetaTag('meta[property="og:type"]', 'property', 'og:type', tab === 'blog' && selectedPostId ? 'article' : 'website');
-
-    updateMetaTag('meta[name="twitter:card"]', 'name', 'twitter:card', 'summary_large_image');
-    updateMetaTag('meta[name="twitter:title"]', 'name', 'twitter:title', pageTitle);
-    updateMetaTag('meta[name="twitter:description"]', 'name', 'twitter:description', pageDesc);
-    updateMetaTag('meta[name="twitter:image"]', 'name', 'twitter:image', pageImage);
+    applySeoMetadataToDocument(meta);
 
     if (siteSettings?.faviconUrl?.trim()) {
-      updateLinkTag('link[rel="icon"]', 'rel', 'icon', siteSettings.faviconUrl.trim());
-    }
-
-    const dynamicSameAs = resolveAllSocialLinks(siteSettings).map(l => l.url).filter(Boolean);
-
-    const orgSchema = {
-      "@context": "https://schema.org",
-      "@type": "Organization",
-      "@id": `${canonicalOrigin}/#organization`,
-      "name": siteSettings?.siteTitle?.trim() || "TonyGists Media & Tech Hub",
-      "url": canonicalOrigin,
-      "logo": siteSettings?.logoUrl?.trim() || `${canonicalOrigin}/images/editorial/cloud-infra.jpg`,
-      "sameAs": dynamicSameAs.length > 0 ? dynamicSameAs : [
-        "https://facebook.com/tonygists",
-        "https://www.tonygistsmail.name.ng/"
-      ],
-      "contactPoint": {
-        "@type": "ContactPoint",
-        "email": siteSettings?.contactEmail?.trim() || "tonygists@gmail.com",
-        "contactType": "customer service"
+      let iconLink = document.head.querySelector('link[rel="icon"]') as HTMLLinkElement | null;
+      if (!iconLink) {
+        iconLink = document.createElement('link');
+        iconLink.setAttribute('rel', 'icon');
+        document.head.appendChild(iconLink);
       }
-    };
-
-    const websiteSchema = {
-      "@context": "https://schema.org",
-      "@type": "WebSite",
-      "@id": `${canonicalOrigin}/#website`,
-      "name": "TonyGists Media & Tech Hub",
-      "url": canonicalOrigin,
-      "description": pageDesc,
-      "publisher": { "@id": `${canonicalOrigin}/#organization` },
-      "potentialAction": {
-        "@type": "SearchAction",
-        "target": {
-          "@type": "EntryPoint",
-          "urlTemplate": `${canonicalOrigin}/blog?search={search_term_string}`
-        },
-        "query-input": "required name=search_term_string"
-      }
-    };
-
-    const tabNameFormatted = tab === 'home' ? 'Home' : tab.split('-').map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ');
-    const breadcrumbSchema = {
-      "@context": "https://schema.org",
-      "@type": "BreadcrumbList",
-      "itemListElement": [
-        {
-          "@type": "ListItem",
-          "position": 1,
-          "name": "Home",
-          "item": `${canonicalOrigin}/`
-        },
-        ...(tab !== 'home' ? [{
-          "@type": "ListItem",
-          "position": 2,
-          "name": tabNameFormatted,
-          "item": pageUrl
-        }] : [])
-      ]
-    };
-
-    const combinedGraph = {
-      "@context": "https://schema.org",
-      "@graph": [
-        orgSchema,
-        websiteSchema,
-        breadcrumbSchema,
-        ...(schemaMarkup ? [schemaMarkup] : [])
-      ]
-    };
-
-    let schemaScript = document.getElementById('tonygists-jsonld') as HTMLScriptElement;
-    if (!schemaScript) {
-      schemaScript = document.createElement('script');
-      schemaScript.id = 'tonygists-jsonld';
-      schemaScript.type = 'application/ld+json';
-      document.head.appendChild(schemaScript);
+      iconLink.setAttribute('href', siteSettings.faviconUrl.trim());
     }
-    schemaScript.innerHTML = JSON.stringify(combinedGraph, null, 2);
-
   }, [tab, selectedPostId, selectedItemId, siteSettings]);
 
   // Launch initial Firestores seeding checks and session locks

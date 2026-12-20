@@ -31,36 +31,10 @@ export function useCustomHtmlInjections() {
       const activeSnippets = (snippetsList || []).filter(s => Boolean(s.isActive ?? s.enabled ?? false));
       setSnippets(activeSnippets);
 
-      // Google Analytics & Global Clean SEO Meta Tag Injection Setup
+      // Google Analytics Setup (SEO & Open Graph tags are managed exclusively by seoMetadata)
       try {
         const siteSet = await fetchSiteSettings();
         if (active && siteSet) {
-          const metaTitle = siteSet.globalSeoTitle || siteSet.heroTitle || siteSet.siteTitle || "TonyGists Media & Tech Hub";
-          const metaDesc = siteSet.globalSeoDescription || siteSet.heroSubtitle || siteSet.siteDescription || "Independent Nigerian technology journalism, software engineering guides, cybersecurity briefings, and educational CBT tools.";
-
-          const metaTagsToInject = [
-            { name: 'description', content: metaDesc },
-            { name: 'robots', content: 'index, follow, max-image-preview:large, max-snippet:-1' },
-            { property: 'og:title', content: metaTitle },
-            { property: 'og:description', content: metaDesc },
-            { property: 'og:type', content: 'website' },
-            { property: 'og:site_name', content: siteSet.siteTitle || 'TonyGists Media & Tech Hub' },
-            { name: 'twitter:card', content: 'summary_large_image' },
-            { name: 'twitter:title', content: metaTitle },
-            { name: 'twitter:description', content: metaDesc }
-          ];
-
-          metaTagsToInject.forEach(tagInfo => {
-            const selector = 'name' in tagInfo && tagInfo.name
-              ? `meta[name="${tagInfo.name}"]`
-              : `meta[property="${(tagInfo as any).property}"]`;
-            if (document.head.querySelector(selector)) return;
-            const el = document.createElement('meta');
-            Object.entries(tagInfo).forEach(([k, v]) => el.setAttribute(k, v));
-            el.setAttribute('data-injected-seo', 'true');
-            document.head.appendChild(el);
-            injectedElements.push(el);
-          });
 
           const rawGaId = String(siteSet.googleAnalyticsId || '').trim();
           const safeGaId = /^(G|UA|GT|AW)-[A-Z0-9-]+$/i.test(rawGaId) ? rawGaId : '';

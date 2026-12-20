@@ -31,16 +31,6 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
   const [copiedLink, setCopiedLink] = useState(false);
   const [visibleArticleCount, setVisibleArticleCount] = useState(6);
 
-  useEffect(() => {
-    // Update document title for SEO
-    const prevTitle = document.title;
-    document.title = `${author.name} - ${author.jobTitle} | TonyGists`;
-
-    return () => {
-      document.title = prevTitle;
-    };
-  }, []);
-
   // Fetch articles written by Tony Odijie
   useEffect(() => {
     let isMounted = true;

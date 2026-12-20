@@ -10,6 +10,11 @@
 
 import { AUTHORITATIVE_COPYRIGHT_RECORDS } from './src/data/authoritativeCopyright';
 import { AUTHORITATIVE_HTML_SNIPPETS } from './src/data/authoritativeHtmlSnippets';
+import { EXPANDED_BLOG_POSTS } from './src/data/blogArticles';
+import {
+  resolvePageSeoMetadata,
+  injectSeoMetadataIntoHtml,
+} from './src/lib/seoMetadata';
 import { BACKUP_SUBSCRIBERS_SNAPSHOT, BACKUP_UNSUBSCRIBED_EMAILS } from './src/data/backupSubscribersSnapshot';
 import { validateAndBuildHtmlSnippetSave } from './src/lib/htmlSnippetStore';
 import { sanitizeAndValidateSiteSettingsPayload } from './src/lib/siteSettingsValidation';
@@ -9739,6 +9744,90 @@ export default {
     // ------------------------------------------------------------------------
     // 5. STATIC ASSETS & SPA ROUTING VIA ASSETS BINDING
     // ------------------------------------------------------------------------
+    const injectWorkerSeoMetadata = async (res: Response, reqPath: string): Promise<Response> => {
+      if (method !== 'GET' && method !== 'HEAD') return res;
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const isHtml = contentType.includes('text/html') || reqPath === '/' || reqPath === '/index.html';
+      if (!isHtml || res.status !== 200) return res;
+
+      try {
+        const lowerPath = reqPath.toLowerCase();
+        const search = url.search || '';
+        const queryPostId = (url.searchParams.get('postId') || '').trim();
+        const isArticleRoute =
+          ((lowerPath.startsWith('/blog/') && !lowerPath.startsWith('/blog/category/') && !lowerPath.startsWith('/blog/tag/')) ||
+            lowerPath.startsWith('/post/') ||
+            lowerPath.startsWith('/posts/') ||
+            (Boolean(queryPostId) && (lowerPath === '/' || lowerPath === '/index.html')));
+        const isAuthorRoute = lowerPath === '/author' || lowerPath.startsWith('/author/');
+        const isServiceDetail = lowerPath.startsWith('/services/');
+        const isProductDetail = lowerPath.startsWith('/products/');
+
+        let siteSettings: any | null = null;
+        let members: any[] = [];
+        let services: any[] = [];
+        let products: any[] = [];
+        let posts: any[] = isArticleRoute ? [...EXPANDED_BLOG_POSTS] : [];
+
+        if (env.DB && env.DB.prepare) {
+          try {
+            siteSettings = await getD1Doc(env.DB, 'site_settings', 'main');
+          } catch {}
+
+          if (isAuthorRoute) {
+            try {
+              members = await getAllD1CollectionDocs(env.DB, 'about_members');
+            } catch {}
+          }
+          if (isServiceDetail) {
+            try {
+              services = await getAllD1CollectionDocs(env.DB, 'services');
+            } catch {}
+          }
+          if (isProductDetail) {
+            try {
+              products = await getAllD1CollectionDocs(env.DB, 'products');
+            } catch {}
+          }
+          if (isArticleRoute) {
+            try {
+              const d1Posts = await getAllD1CollectionDocs(env.DB, 'posts');
+              if (Array.isArray(d1Posts) && d1Posts.length > 0) {
+                posts = [...d1Posts, ...posts];
+              }
+            } catch {}
+          }
+        }
+
+        const rawHtml = await res.text();
+        const seoMeta = resolvePageSeoMetadata({
+          pathname: reqPath === '/index.html' ? path : reqPath,
+          search,
+          siteSettings,
+          posts,
+          members,
+          services,
+          products,
+        });
+        const enrichedHtml = injectSeoMetadataIntoHtml(rawHtml, seoMeta);
+
+        const headers = new Headers(res.headers);
+        headers.set('Content-Type', 'text/html; charset=utf-8');
+        headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+        headers.delete('content-length');
+        headers.delete('etag');
+        headers.delete('content-encoding');
+
+        return new Response(method === 'HEAD' ? null : enrichedHtml, {
+          status: 200,
+          headers,
+        });
+      } catch (seoErr) {
+        console.warn('[Worker SEO Injection Warning]:', seoErr);
+        return res;
+      }
+    };
+
     const applyWorkerAssetCachePolicy = (res: Response, reqPath: string): Response => {
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
       const isHtml = contentType.includes('text/html') || reqPath === '/' || reqPath === '/index.html';
@@ -9766,6 +9855,10 @@ export default {
       try {
         const assetResponse = await env.ASSETS.fetch(request);
         if (assetResponse.status !== 404) {
+          const contentType = (assetResponse.headers.get('content-type') || '').toLowerCase();
+          if (contentType.includes('text/html') || path === '/' || path === '/index.html') {
+            return await injectWorkerSeoMetadata(assetResponse, path);
+          }
           return applyWorkerAssetCachePolicy(assetResponse, path);
         }
 
@@ -9777,7 +9870,7 @@ export default {
                              /\.(js|mjs|cjs|css|json|png|jpg|jpeg|gif|svg|ico|webp|woff|woff2|ttf|eot|apk|pdf|xml|txt)$/i.test(path);
 
         if (!isAssetOrApi) {
-          // For client-side routes (e.g. /blog, /services, /admin, /copyright, /about, /contact), return index.html for SPA routing
+          // For client-side routes (e.g. /blog, /services, /author/tony-odijie, /about, /contact), serve SEO-enriched index.html
           const indexUrl = new URL('/index.html', request.url);
           const indexRequest = new Request(indexUrl.toString(), {
             method: 'GET',
@@ -9785,7 +9878,7 @@ export default {
           });
           const indexResponse = await env.ASSETS.fetch(indexRequest);
           if (indexResponse && indexResponse.status !== 404) {
-            return applyWorkerAssetCachePolicy(indexResponse, '/index.html');
+            return await injectWorkerSeoMetadata(indexResponse, path);
           }
         }
       } catch (assetErr) {

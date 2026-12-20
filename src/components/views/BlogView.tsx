@@ -30,6 +30,10 @@ import {
 } from '../../lib/authRedirect';
 import { fixBloggerTemplateLinks } from '../../lib/linkUtils';
 import { AuthorBox } from '../AuthorBox';
+import {
+  resolvePageSeoMetadata,
+  applySeoMetadataToDocument,
+} from '../../lib/seoMetadata';
 
 const LEGACY_URL_ALIASES: Record<string, string> = {
   'check-out-some-of-tony-gists-graphics': 'tony-gists-graphics-design',
@@ -428,41 +432,13 @@ export const BlogView: React.FC<BlogViewProps> = ({
   // Synchronize client-side SEO and social sharing meta tags when viewing a blog post
   useEffect(() => {
     if (!currentPost) return;
-    const title = `${currentPost.title} - TonyGists Media Hub`;
-    const desc = currentPost.summary || (currentPost.content ? currentPost.content.replace(/<[^>]*>/g, '').substring(0, 160) : 'Tony Gists Media Hub');
-    let img = getUniquePostImage(currentPost.title, currentPost.category, currentPost.imageUrl, currentPost.content);
-    if (!img && currentPost.content) {
-      const match = currentPost.content.match(/<img[^>]+src=["']([^"']+)["']/i);
-      if (match && match[1]) img = match[1];
-    }
-    if (!img) img = '/images/editorial/cloud-infra.jpg';
-    if (img.startsWith('data:image/')) {
-      img = `${window.location.origin}/api/post-images/${currentPost.id || currentPost.slug}/cover.jpg`;
-    } else if (img.startsWith('/')) {
-      img = `${window.location.origin}${img}`;
-    }
-
-    document.title = title;
-
-    const setMeta = (selector: string, attr: string, key: string, val: string) => {
-      let el = document.querySelector(selector);
-      if (!el) {
-        el = document.createElement('meta');
-        el.setAttribute(attr, key);
-        document.head.appendChild(el);
-      }
-      el.setAttribute('content', val);
-    };
-
-    setMeta('meta[property="og:title"]', 'property', 'og:title', title);
-    setMeta('meta[property="og:description"]', 'property', 'og:description', desc);
-    setMeta('meta[property="og:image"]', 'property', 'og:image', img);
-    setMeta('meta[property="og:url"]', 'property', 'og:url', window.location.href);
-
-    setMeta('meta[name="twitter:card"]', 'name', 'twitter:card', 'summary_large_image');
-    setMeta('meta[name="twitter:title"]', 'name', 'twitter:title', title);
-    setMeta('meta[name="twitter:description"]', 'name', 'twitter:description', desc);
-    setMeta('meta[name="twitter:image"]', 'name', 'twitter:image', img);
+    const slugOrId = currentPost.slug || currentPost.id;
+    const resolvedImg = getUniquePostImage(currentPost.title, currentPost.category, currentPost.imageUrl, currentPost.content);
+    const meta = resolvePageSeoMetadata({
+      pathname: `/blog/${encodeURIComponent(slugOrId)}`,
+      post: { ...currentPost, imageUrl: currentPost.imageUrl || resolvedImg },
+    });
+    applySeoMetadataToDocument(meta);
   }, [currentPost]);
 
   // Parent and Child posts calculation

@@ -8,6 +8,10 @@ import { generateHighQualityFallbackArticle } from './fallbackGenerator';
 import { deriveMeaningfulTitleFromContent, isPlaceholderTitle } from './src/lib/postTitleGenerator';
 import { deduplicateBlogPosts, analyzeDuplicatePosts, getSmartCategoryFeaturedImage, isRestrictedTopic } from './src/lib/blogDeduplication';
 import { EXPANDED_BLOG_POSTS } from './src/data/blogArticles';
+import {
+  resolvePageSeoMetadata,
+  injectSeoMetadataIntoHtml,
+} from './src/lib/seoMetadata';
 import { generateCopyrightPdf } from './src/lib/pdfGenerator';
 import dotenv from 'dotenv';
 import nodemailer from 'nodemailer';
@@ -766,18 +770,25 @@ app.get([
   '/apple-touch-icon.png', 
   '/apple-touch-icon-precomposed.png'
 ], (req, res) => {
-  const iconPath = path.join(process.cwd(), 'src', 'assets', 'images', 'favicon_1781940628989.jpg');
-  if (fs.existsSync(iconPath)) {
-    // Set appropriate image content types
-    const ext = path.extname(req.path).toLowerCase();
-    if (ext === '.ico') {
+  const ext = path.extname(req.path).toLowerCase();
+  const publicDir = path.join(process.cwd(), 'public');
+  const candidates =
+    ext === '.ico'
+      ? [path.join(publicDir, 'favicon.ico')]
+      : ext === '.png'
+      ? [path.join(publicDir, 'favicon.png')]
+      : [path.join(publicDir, 'favicon.jpg')];
+  const fallbackJpg = path.join(process.cwd(), 'src', 'assets', 'images', 'favicon_1781940628989.jpg');
+  const iconPath = candidates.find(p => fs.existsSync(p)) || (fs.existsSync(fallbackJpg) ? fallbackJpg : '');
+
+  if (iconPath) {
+    if (ext === '.ico' && iconPath.endsWith('.ico')) {
       res.set('Content-Type', 'image/x-icon');
-    } else if (ext === '.png') {
+    } else if (ext === '.png' && iconPath.endsWith('.png')) {
       res.set('Content-Type', 'image/png');
     } else {
       res.set('Content-Type', 'image/jpeg');
     }
-    // High cache-control headers so crawling bots cache it perfectly
     res.set('Cache-Control', 'public, max-age=31536000, immutable');
     return res.sendFile(iconPath);
   }
@@ -14813,6 +14824,24 @@ async function getAllCatalogPostsServer(): Promise<any[]> {
     }
   } catch (e) {}
 
+  // 4. Include curated flagship editorial articles from EXPANDED_BLOG_POSTS
+  try {
+    if (Array.isArray(EXPANDED_BLOG_POSTS)) {
+      EXPANDED_BLOG_POSTS.forEach((rawP: any) => {
+        if (rawP && rawP.id && !deletedIds.has(rawP.id) && !deletedIds.has(rawP.slug)) {
+          const enriched = enrichIfEmpty({ ...rawP, published: true, status: 'published' });
+          if (isValidArticle(enriched)) {
+            const existingInMap = mergedMap.get(enriched.id) || (enriched.slug ? mergedMap.get(enriched.slug) : null);
+            if (!existingInMap || !isValidArticle(existingInMap)) {
+              mergedMap.set(enriched.id, enriched);
+              if (enriched.slug) mergedMap.set(enriched.slug, enriched);
+            }
+          }
+        }
+      });
+    }
+  } catch (e) {}
+
   const rawList = Array.from(new Set(mergedMap.values())).filter((p: any) => isValidArticle(p));
   rawList.sort((a: any, b: any) => new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime());
   
@@ -14821,260 +14850,202 @@ async function getAllCatalogPostsServer(): Promise<any[]> {
   return uniqueList;
 }
 
-// Reusable SEO Dynamic Metadata Handler for Social Media Bots & Crawlers (Twitter, Facebook, LinkedIn, WhatsApp)
-async function serveSeoHtmlForPost(idOrSlug: string, req: express.Request, res: express.Response, next: express.NextFunction) {
-  try {
-    const decoded = decodeURIComponent(idOrSlug).trim();
-    console.log(`[SEO Interceptor] Serving social preview request for post ID/slug: ${decoded}`);
-    
-    const posts = await getAllCatalogPostsServer();
-    let post = posts.find((p: any) => p.id === decoded || p.slug === decoded || p.bloggerId === decoded);
+// Short-TTL server cache for non-article SEO metadata collections (settings, authors, services, products)
+let seoMetaCache: {
+  ts: number;
+  siteSettings: any | null;
+  members: any[];
+  services: any[];
+  products: any[];
+} = { ts: 0, siteSettings: null, members: [], services: [], products: [] };
 
-    // If the post exists and the request was made using an internal ID (like ai_gen_*), document ID or legacy URL,
-    // permanently redirect (301) to the clean canonical slug URL.
-    if (post && post.slug && post.slug !== idOrSlug) {
-      console.log(`[SEO 301 Permanent Redirect] Redirecting from legacy/ID "${idOrSlug}" to clean slug "/blog/${post.slug}"`);
-      return res.redirect(301, `/blog/${encodeURIComponent(post.slug)}`);
+const SEO_STATIC_EXT_RE = /\.(js|mjs|cjs|css|json|png|jpg|jpeg|gif|svg|ico|webp|woff|woff2|ttf|eot|apk|pdf|xml|txt|map|ts|tsx)$/i;
+
+function isSkippableForSeoHtml(reqPath: string): boolean {
+  const lower = (reqPath || '').toLowerCase();
+  if (
+    lower.startsWith('/api/') ||
+    lower.startsWith('/assets/') ||
+    lower.startsWith('/uploads/') ||
+    lower.startsWith('/__/') ||
+    lower.startsWith('/@') ||
+    lower.startsWith('/src/') ||
+    lower.startsWith('/node_modules/') ||
+    lower.startsWith('/images/')
+  ) {
+    return true;
+  }
+  return SEO_STATIC_EXT_RE.test(lower);
+}
+
+async function loadSeoCollectionsServer() {
+  const now = Date.now();
+  if (now - seoMetaCache.ts < 60_000 && seoMetaCache.ts > 0) {
+    return seoMetaCache;
+  }
+  let siteSettings: any | null = seoMetaCache.siteSettings;
+  let members: any[] = seoMetaCache.members;
+  let services: any[] = seoMetaCache.services;
+  let products: any[] = seoMetaCache.products;
+
+  try {
+    const [settingsRes, membersRes, servicesRes, productsRes] = await Promise.allSettled([
+      d1Database.getDocument('site_settings', 'main'),
+      d1Database.queryDocuments('about_members'),
+      d1Database.queryDocuments('services'),
+      d1Database.queryDocuments('products'),
+    ]);
+    if (settingsRes.status === 'fulfilled' && settingsRes.value) siteSettings = settingsRes.value;
+    if (membersRes.status === 'fulfilled' && Array.isArray(membersRes.value)) members = membersRes.value;
+    if (servicesRes.status === 'fulfilled' && Array.isArray(servicesRes.value)) services = servicesRes.value;
+    if (productsRes.status === 'fulfilled' && Array.isArray(productsRes.value)) products = productsRes.value;
+  } catch {
+    // Graceful fallback to static defaults
+  }
+
+  seoMetaCache = { ts: now, siteSettings, members, services, products };
+  return seoMetaCache;
+}
+
+// Unified server-side HTML + Open Graph + Twitter + Canonical injector for all page routes
+async function serveSeoHtmlForRequest(req: express.Request, res: express.Response, next: express.NextFunction) {
+  try {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    const reqPath = req.path || '/';
+    if (isSkippableForSeoHtml(reqPath)) return next();
+
+    const lowerPath = reqPath.toLowerCase();
+    const queryPostId = typeof req.query.postId === 'string' ? req.query.postId.trim() : '';
+    const isArticleRoute =
+      ((lowerPath.startsWith('/blog/') && !lowerPath.startsWith('/blog/category/') && !lowerPath.startsWith('/blog/tag/')) ||
+        lowerPath.startsWith('/post/') ||
+        lowerPath.startsWith('/posts/') ||
+        (Boolean(queryPostId) && (lowerPath === '/' || lowerPath === '/index.html')));
+
+    let posts: any[] = [];
+    if (isArticleRoute) {
+      posts = await getAllCatalogPostsServer();
+      // Preserve 301 permanent redirect from internal ID / legacy slug to clean canonical slug URL
+      const postRouteMatch = reqPath.match(/^\/(?:blog|post|posts)\/([^/?#]+)/i);
+      const rawIdOrSlug = postRouteMatch ? postRouteMatch[1] : '';
+      if (rawIdOrSlug) {
+        const decoded = decodeURIComponent(rawIdOrSlug).trim();
+        const lowerDecoded = decoded.toLowerCase();
+        const matched = posts.find(
+          (p: any) =>
+            p &&
+            ((p.id && String(p.id).toLowerCase() === lowerDecoded) ||
+              (p.slug && String(p.slug).toLowerCase() === lowerDecoded) ||
+              (p.bloggerId && String(p.bloggerId).toLowerCase() === lowerDecoded))
+        );
+        if (matched && matched.slug && matched.slug !== decoded && matched.slug !== rawIdOrSlug) {
+          return res.redirect(301, `/blog/${encodeURIComponent(matched.slug)}`);
+        }
+      }
     }
+
+    const { siteSettings, members, services, products } = await loadSeoCollectionsServer();
 
     let htmlPath = process.env.NODE_ENV === 'production'
       ? path.join(process.cwd(), 'dist', 'index.html')
       : path.join(process.cwd(), 'index.html');
-      
     if (!fs.existsSync(htmlPath)) {
       htmlPath = path.join(process.cwd(), 'index.html');
     }
-    
+
     let html = await fs.promises.readFile(htmlPath, 'utf-8');
-    
-    // Apply Vite transform in development
     if (process.env.NODE_ENV !== 'production' && typeof viteInstance !== 'undefined' && viteInstance) {
-      html = await viteInstance.transformIndexHtml(req.url, html);
+      html = await viteInstance.transformIndexHtml(req.originalUrl || req.url, html);
     }
-    
-    if (post) {
-      console.log(`[SEO match] Injecting social preview tags for post URL: https://tonygists.name.ng/blog/${idOrSlug}`);
-      
-      const title = post.title;
-      // Get elegant text-only summary
-      const description = post.summary ? post.summary.replace(/<[^>]*>?/gm, '').trim() : (post.content ? post.content.replace(/<[^>]*>?/gm, '').trim().substring(0, 160) : 'Tony Gists Media & Tech Hub');
-      
-      // Determine image URL with high-fidelity extraction
-      let imageUrl = post.imageUrl || '';
-      if (!imageUrl && post.content) {
-        const match = post.content.match(/<img[^>]+src=["']([^"']+)["']/i) || post.content.match(/<img[^>]+src=([^>\s"']+)/i);
-        if (match && (match[1] || match[2])) {
-          imageUrl = (match[1] || match[2]).trim();
-        }
-      }
-      
-      // Ensure absolute HTTP/HTTPS URL or proxy base64 images via backend image route
-      if (imageUrl && imageUrl.startsWith('data:image/')) {
-        imageUrl = `https://tonygists.name.ng/api/post-images/${post.id || post.slug}/cover.jpg`;
-      } else if (imageUrl && imageUrl.startsWith('/')) {
-        imageUrl = `https://tonygists.name.ng${imageUrl}`;
-      } else if (imageUrl && !imageUrl.startsWith('http')) {
-        imageUrl = `https://tonygists.name.ng/${imageUrl}`;
-      } else if (!imageUrl) {
-        imageUrl = 'https://images.unsplash.com/photo-1499750310107-5fef28a66643?w=800';
-      }
 
-      const canonicalUrl = `https://tonygists.name.ng/blog/${post.slug || post.id || idOrSlug}`;
-      let publishedIso = '2026-08-01T12:00:00.000Z';
-      if (post.publishedAt) {
-        try {
-          publishedIso = new Date(getMs(post.publishedAt)).toISOString();
-        } catch (e) {}
-      }
-      const updatedIso = post.updatedAt ? (getMs(post.updatedAt) > 0 ? new Date(getMs(post.updatedAt)).toISOString() : publishedIso) : publishedIso;
+    const rawUrl = req.originalUrl || req.url || '/';
+    const qIdx = rawUrl.indexOf('?');
+    const search = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
 
-      // Clean up any existing static duplicate SEO tags to avoid crawler confusion
-      html = html
-        .replace(/<meta property="og:title"[^>]*>/gi, '')
-        .replace(/<meta property="og:description"[^>]*>/gi, '')
-        .replace(/<meta property="og:image"[^>]*>/gi, '')
-        .replace(/<meta property="og:url"[^>]*>/gi, '')
-        .replace(/<meta name="description"[^>]*>/gi, '')
-        .replace(/<link rel="canonical"[^>]*>/gi, '')
-        .replace(/<meta name="twitter:card"[^>]*>/gi, '')
-        .replace(/<meta name="twitter:title"[^>]*>/gi, '')
-        .replace(/<meta name="twitter:description"[^>]*>/gi, '')
-        .replace(/<meta name="twitter:image"[^>]*>/gi, '');
-      
-      const schemaMarkup = {
-        "@context": "https://schema.org",
-        "@type": "BlogPosting",
-        "headline": title,
-        "description": description.substring(0, 160),
-        "image": imageUrl,
-        "datePublished": publishedIso,
-        "dateModified": updatedIso,
-        "author": {
-          "@type": "Person",
-          "name": post.authorName || "Tony Odijie"
-        },
-        "publisher": {
-          "@type": "Organization",
-          "name": "TonyGists Media and Tech Hub",
-          "logo": {
-            "@type": "ImageObject",
-            "url": "https://tonygists.name.ng/assets/logo.png"
-          }
-        },
-        "mainEntityOfPage": {
-          "@type": "WebPage",
-          "@id": canonicalUrl
-        }
-      };
+    const seoMeta = resolvePageSeoMetadata({
+      pathname: reqPath,
+      search,
+      siteSettings,
+      posts,
+      members,
+      services,
+      products,
+    });
 
-      const ogTags = `
-  <!-- Search Engine Optimizations & Page-1 Crawling Directives -->
-  <meta name="description" content="${escapeHtml(description.substring(0, 160))}" />
-  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
-  <link rel="canonical" href="${canonicalUrl}" />
-  <meta property="og:type" content="article" />
-  <meta property="og:title" content="${escapeHtml(title)}" />
-  <meta property="og:description" content="${escapeHtml(description)}" />
-  <meta property="og:image" content="${escapeHtml(imageUrl)}" />
-  <meta property="og:url" content="${canonicalUrl}" />
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="${escapeHtml(title)}" />
-  <meta name="twitter:description" content="${escapeHtml(description)}" />
-  <meta name="twitter:image" content="${escapeHtml(imageUrl)}" />
-
-  <!-- Rich Schema Markup for Google Search Prominence -->
-  <script type="application/ld+json">
-  ${JSON.stringify(schemaMarkup, null, 2)}
-  </script>
-`;
-      // Inject tags right before </head> or inside <head>
-      html = html.replace('<head>', `<head>${ogTags}`);
-      // Replace original title tag for crawlers
-      html = html.replace(/<title>[^<]+<\/title>/i, `<title>${escapeHtml(title)} - Tony Gists Media Hub</title>`);
-    } else {
-      console.log(`[SEO miss] Post "${idOrSlug}" not matched in Blogger catalog. Serving standard shell.`);
-    }
-    
-    return res.type('text/html').send(html);
+    const enrichedHtml = injectSeoMetadataIntoHtml(html, seoMeta);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    return res.status(200).send(enrichedHtml);
   } catch (error) {
-    console.warn("[SEO Interceptor Warning] Failed injecting OpenGraph payload, continuing standard fallback:", error);
-    next();
+    console.warn('[SEO Interceptor Warning] Continuing standard fallback:', error);
+    return next();
   }
 }
 
-async function serveSeoHtmlForAuthor(req: express.Request, res: express.Response, next: express.NextFunction) {
-  try {
-    let htmlPath = process.env.NODE_ENV === 'production'
-      ? path.join(process.cwd(), 'dist', 'index.html')
-      : path.join(process.cwd(), 'index.html');
-      
-    if (!fs.existsSync(htmlPath)) {
-      htmlPath = path.join(process.cwd(), 'index.html');
-    }
-    
-    let html = await fs.promises.readFile(htmlPath, 'utf-8');
-    
-    if (process.env.NODE_ENV !== 'production' && typeof viteInstance !== 'undefined' && viteInstance) {
-      html = await viteInstance.transformIndexHtml(req.url, html);
-    }
-    
-    const title = "Tony Odijie - Technology Entrepreneur and Software Developer | TonyGists";
-    const description = "Tony Odijie is a Nigerian technology entrepreneur, software developer, and digital solutions professional. Discover official biography, software projects, CBT platforms, and technical articles.";
-    const canonicalUrl = "https://tonygists.name.ng/author/tony-odijie";
-    const imageUrl = "https://tonygists.name.ng/favicon.png";
-
-    const schemaMarkup = {
-      "@context": "https://schema.org",
-      "@type": "ProfilePage",
-      "mainEntity": {
-        "@type": "Person",
-        "@id": "https://tonygists.name.ng/author/tony-odijie#person",
-        "name": "Tony Odijie",
-        "url": "https://tonygists.name.ng/author/tony-odijie",
-        "jobTitle": "Technology Entrepreneur and Software Developer",
-        "description": "Nigerian technology entrepreneur, software developer, and digital solutions professional.",
-        "alumniOf": {
-          "@type": "CollegeOrUniversity",
-          "name": "University of Benin",
-          "alternateName": "UNIBEN"
-        },
-        "knowsAbout": [
-          "Web Development",
-          "Android Application Development",
-          "Software Development",
-          "Cybersecurity",
-          "Network Engineering",
-          "Systems Administration",
-          "Cloud Computing",
-          "DevOps",
-          "Digital Solutions",
-          "Educational Software",
-          "CBT Exam Software"
-        ],
-        "worksFor": {
-          "@type": "Organization",
-          "name": "TonyGists Media and Tech Hub",
-          "url": "https://tonygists.name.ng"
-        }
-      }
-    };
-
-    html = html
-      .replace(/<meta property="og:title"[^>]*>/gi, '')
-      .replace(/<meta property="og:description"[^>]*>/gi, '')
-      .replace(/<meta property="og:image"[^>]*>/gi, '')
-      .replace(/<meta property="og:url"[^>]*>/gi, '')
-      .replace(/<meta name="description"[^>]*>/gi, '')
-      .replace(/<link rel="canonical"[^>]*>/gi, '')
-      .replace(/<meta name="twitter:card"[^>]*>/gi, '')
-      .replace(/<meta name="twitter:title"[^>]*>/gi, '')
-      .replace(/<meta name="twitter:description"[^>]*>/gi, '')
-      .replace(/<meta name="twitter:image"[^>]*>/gi, '');
-
-    const ogTags = `
-  <!-- Search Engine Optimizations & Page-1 Crawling Directives -->
-  <meta name="description" content="${description}" />
-  <meta name="robots" content="index, follow, max-image-preview:large" />
-  <link rel="canonical" href="${canonicalUrl}" />
-  <meta property="og:type" content="profile" />
-  <meta property="og:title" content="${title}" />
-  <meta property="og:description" content="${description}" />
-  <meta property="og:image" content="${imageUrl}" />
-  <meta property="og:url" content="${canonicalUrl}" />
-  <meta name="twitter:card" content="summary" />
-  <meta name="twitter:title" content="${title}" />
-  <meta name="twitter:description" content="${description}" />
-  <meta name="twitter:image" content="${imageUrl}" />
-
-  <!-- Rich Schema Markup for Author Profile & E-E-A-T Credibility -->
-  <script type="application/ld+json">
-  ${JSON.stringify(schemaMarkup, null, 2)}
-  </script>
-`;
-    html = html.replace('<head>', `<head>${ogTags}`);
-    html = html.replace(/<title>[^<]+<\/title>/i, `<title>${title}</title>`);
-    
-    return res.type('text/html').send(html);
-  } catch (error) {
-    console.warn("[SEO Author Interceptor Warning]:", error);
-    next();
-  }
-}
-
-// SEO Dynamic Metadata Routes for Social Media Preview Injections
-app.get('/author', (req, res, next) => serveSeoHtmlForAuthor(req, res, next));
-app.get('/author/:slug', (req, res, next) => serveSeoHtmlForAuthor(req, res, next));
-app.get('/blog/:slugOrId', (req, res, next) => serveSeoHtmlForPost(req.params.slugOrId, req, res, next));
-app.get('/post/:slugOrId', (req, res, next) => serveSeoHtmlForPost(req.params.slugOrId, req, res, next));
-
-// Catch shared query URLs (e.g. /?tab=blog&postId=blogger_12345 or /?postId=12345)
-app.use((req, res, next) => {
-  const postId = req.query.postId as string;
-  if (req.method === 'GET' && postId && (req.path === '/' || req.path === '/index.html')) {
-    return serveSeoHtmlForPost(postId, req, res, next);
-  }
-  next();
-});
+// SEO Dynamic Metadata Routes for Social Media Preview Injections (all crawlers, no JS required)
+app.get([
+  '/',
+  '/index.html',
+  '/author',
+  '/author/:slug',
+  '/blog',
+  '/blog/*',
+  '/post/:slugOrId',
+  '/posts/:slugOrId',
+  '/category/:slug',
+  '/tag/:slug',
+  '/search',
+  '/services',
+  '/services/*',
+  '/products',
+  '/products/*',
+  '/about',
+  '/about-us',
+  '/contact',
+  '/contact-us',
+  '/smart-test-hub',
+  '/test-hub',
+  '/downloads',
+  '/gallery-pictures',
+  '/gallery',
+  '/research',
+  '/tonygists-mail',
+  '/donations-payment',
+  '/rss',
+  '/rss-feed',
+  '/portfolio',
+  '/certifications',
+  '/community-guidelines',
+  '/communication',
+  '/productivity',
+  '/business',
+  '/education',
+  '/creative-tech',
+  '/app-store',
+  '/support',
+  '/faq',
+  '/copyright',
+  '/advert-booking',
+  '/privacy',
+  '/privacy-policy',
+  '/terms',
+  '/terms-and-conditions',
+  '/editorial-policy',
+  '/corrections',
+  '/fact-checking',
+  '/copyright-policy',
+  '/dmca',
+  '/disclaimer',
+  '/cookie-policy',
+  '/adsense-policy',
+  '/accessibility',
+  '/sitemap',
+  '/info-hub',
+  '/admin',
+  '/admin/*',
+  '/dashboard',
+  '/dashboard/*',
+], (req, res, next) => serveSeoHtmlForRequest(req, res, next));
 
 // C. Simulation route for sending support notification emails to tonygists@gmail.com
 app.post('/api/chat/send-email', async (req, res) => {
@@ -15516,6 +15487,7 @@ app.get(['/robots.txt', '/robots'], (req, res) => {
   const appBaseUrl = resolveCanonicalBaseUrl(req);
   const content = `User-agent: *
 Allow: /
+Allow: /api/post-images/
 Disallow: /admin
 Disallow: /dashboard
 Disallow: /api/
@@ -15936,6 +15908,13 @@ async function startServer() {
       }
     });
 
+    app.use((req, res, next) => {
+      if (req.method === 'GET' && !isSkippableForSeoHtml(req.path || '/')) {
+        return serveSeoHtmlForRequest(req, res, next);
+      }
+      return next();
+    });
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
@@ -15980,10 +15959,7 @@ async function startServer() {
       res.status(404).type('text/plain').send('Asset not found');
     });
 
-    app.get('*', (req, res) => {
-      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=86400');
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    app.get('*', (req, res, next) => serveSeoHtmlForRequest(req, res, next));
   }
 
   // Auto-recover any stuck newsletter batches on startup
