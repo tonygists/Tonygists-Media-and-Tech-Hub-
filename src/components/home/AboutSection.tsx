@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   ArrowRight,
 } from 'lucide-react';
+import { COMPANY_PROFILE } from '../../data/companyProfile';
 
 interface AboutSectionProps {
   onOpenAbout: () => void;
@@ -95,13 +96,13 @@ export const AboutSection: React.FC<AboutSectionProps> = ({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
             <div className="lg:col-span-5 space-y-5 text-left">
               <p className="text-xs font-mono font-semibold uppercase tracking-[0.18em] text-blue-600 dark:text-blue-400">
-                About TonyGists
+                About {COMPANY_PROFILE.name}
               </p>
               <h2 className="font-display font-extrabold text-3xl sm:text-4xl text-slate-950 dark:text-white tracking-tight leading-tight">
-                A Growing Digital Ecosystem Built for Everyday Innovation
+                {COMPANY_PROFILE.tagline}
               </h2>
               <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed">
-                TonyGists is an umbrella technology ecosystem created by Tony Odijie to bring essential communication, productivity, educational testing, workforce administration, and creative documentation tools together in one unified hub.
+                {COMPANY_PROFILE.description}
               </p>
               <div className="flex flex-wrap items-center gap-3 pt-1">
                 <button

@@ -14,6 +14,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
+import { COMPANY_PROFILE } from '../../data/companyProfile';
 
 interface HeroSectionProps {
   onExploreEcosystem: () => void;
@@ -105,7 +106,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
             className="lg:col-span-7 space-y-5 text-left"
           >
             <p className="text-xs font-mono font-semibold uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF]">
-              TonyGists Media &amp; Tech Hub &middot; tonygists.name.ng
+              {COMPANY_PROFILE.name} &middot; tonygists.name.ng
             </p>
 
             <h1 className="font-display font-extrabold text-4xl sm:text-5xl lg:text-[3.35rem] tracking-tight text-[#10152B] dark:text-white leading-[1.08]">
@@ -113,16 +114,16 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                 ? heroTitleOverride
                 : (
                   <>
-                    Technology. Creativity.{' '}
+                    Innovating Technology.{' '}
                     <span className="bg-gradient-to-r from-[#315BFF] via-[#4D47EC] to-[#6C35D9] dark:from-[#7FA0FF] dark:via-[#9E8CFF] dark:to-[#B494FF] bg-clip-text text-transparent">
-                      Productivity. Connected.
+                      Empowering People.
                     </span>
                   </>
                 )}
             </h1>
 
             <p className="font-display font-bold text-lg sm:text-xl text-slate-800 dark:text-slate-200">
-              Explore the TonyGists Digital Ecosystem.
+              {COMPANY_PROFILE.tagline}
             </p>
 
             <p className="text-base text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl font-normal">
@@ -130,7 +131,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
               heroSubtitleOverride.trim().length > 20 &&
               !heroSubtitleOverride.includes("Nigeria's tier-one")
                 ? heroSubtitleOverride
-                : 'A connected gateway of digital products, communication tools, educational systems, workforce administration portals, software releases, and creative verification services.'}
+                : COMPANY_PROFILE.positioning}
             </p>
 
             {/* Primary & Secondary Action Buttons */}

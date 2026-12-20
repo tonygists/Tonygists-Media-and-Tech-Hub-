@@ -491,28 +491,28 @@ export const InfoHubView: React.FC<InfoHubViewProps> = ({ isDarkMode, initialSub
               {activeSubTab === 'about' && (
                 <div className="space-y-6 text-sm leading-relaxed text-slate-600 dark:text-slate-300 animate-fadeIn">
                   <div className="space-y-2 pb-4 border-b border-slate-100 dark:border-slate-800/60">
-                    <span className="text-xs font-bold text-rose-600 dark:text-rose-400 font-mono uppercase tracking-wider">Editorial Overview</span>
-                    <h2 className="text-2xl sm:text-3xl font-display font-bold text-slate-900 dark:text-white">About TonyGists Media & Tech Hub</h2>
-                    <p className="text-xs text-slate-400">Verified Publishing Entity & Educational Technology Provider</p>
+                    <span className="text-xs font-bold text-rose-600 dark:text-rose-400 font-mono uppercase tracking-wider">Company Overview</span>
+                    <h2 className="text-2xl sm:text-3xl font-display font-bold text-slate-900 dark:text-white">About Tonygists Media and Tech Hub</h2>
+                    <p className="text-xs text-slate-400">Innovating Technology. Empowering People. Connecting Possibilities.</p>
                   </div>
 
                   <p>
-                    <strong>TonyGists Media &amp; Tech Hub</strong> (accessible at <code>https://www.tonygists.name.ng</code>) is a Nigerian digital technology publication, software engineering studio, and educational platform founded by <strong>Tony Odijie</strong>.
+                    <strong>Tonygists Media and Tech Hub</strong> (accessible at <code>https://www.tonygists.name.ng</code>) is a digital media, software engineering, and technology solutions company committed to developing innovative digital products, providing professional technology services, and delivering information-driven media experiences.
                   </p>
 
                   <div className="space-y-3">
-                    <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">1. Core Editorial &amp; Engineering Focus</h3>
+                    <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">1. Core Focus Areas</h3>
                     <ul className="list-disc pl-5 space-y-2">
-                      <li><strong>Technology, AI &amp; Software Engineering:</strong> Original guides on modern web architecture, cloud deployment, artificial intelligence adoption, mobile applications, and cybersecurity for African developers and businesses.</li>
-                      <li><strong>Digital Skills &amp; Nigerian Business Technology:</strong> Practical tutorials covering business automation, software licensing, student record systems, and SME digital growth.</li>
-                      <li><strong>Education &amp; CBT Assessment Platforms:</strong> Reliable Computer-Based Testing (CBT) software tools and practice assessments through Smart Test Hub.</li>
+                      <li><strong>Software Engineering, Web &amp; Mobile Development:</strong> Practical websites, custom software, and Android applications built for individuals, businesses, and institutions.</li>
+                      <li><strong>Educational Technology &amp; School Systems:</strong> Computer-Based Testing (CBT) platforms through Smart Test Hub, school management systems, and academic research support.</li>
+                      <li><strong>Digital Media &amp; Technology Education:</strong> Original technology journalism, artificial intelligence analysis, software guides, cybersecurity briefings, and practical digital skills resources.</li>
                     </ul>
                   </div>
 
                   <div className="space-y-3">
-                    <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">2. Publisher &amp; Editorial Oversight</h3>
+                    <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">2. Editorial Leadership</h3>
                     <p>
-                      Founded and edited by Nigerian technology entrepreneur and software developer <a href="/author/tony-odijie" onClick={(e) => { if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) { e.preventDefault(); setTab('author', 'tony-odijie'); } }} className="font-bold text-rose-600 dark:text-rose-400 hover:underline">Tony Odijie</a>, every guide published on TonyGists undergoes editorial review, source attribution, and accuracy maintenance.
+                      Founded and edited by Nigerian technology entrepreneur and software engineer <a href="/author/tony-odijie" onClick={(e) => { if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) { e.preventDefault(); setTab('author', 'tony-odijie'); } }} className="font-bold text-rose-600 dark:text-rose-400 hover:underline">Tony Odijie</a>, every publication on Tonygists Media and Tech Hub undergoes editorial review, clear attribution, and ongoing accuracy maintenance.
                     </p>
                   </div>
 
@@ -520,7 +520,8 @@ export const InfoHubView: React.FC<InfoHubViewProps> = ({ isDarkMode, initialSub
                     <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">3. Direct Contact</h3>
                     <ul className="list-disc pl-5 space-y-1">
                       <li><strong>Email:</strong> tonygists@gmail.com</li>
-                      <li><strong>Official Domain:</strong> https://www.tonygists.name.ng</li>
+                      <li><strong>Phone:</strong> +234 705 801 6223</li>
+                      <li><strong>Official Website:</strong> https://www.tonygists.name.ng</li>
                       <li><strong>Operations Base:</strong> Lagos, Nigeria.</li>
                     </ul>
                   </div>

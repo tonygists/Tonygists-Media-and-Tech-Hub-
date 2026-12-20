@@ -8,6 +8,7 @@ import {
 import { TechService } from '../../types';
 import { fetchServices, saveInquiry, subscribeToServices } from '../../lib/db';
 import { FALLBACK_SERVICES } from '../../data/mockData';
+import { COMPANY_PROFILE } from '../../data/companyProfile';
 
 // Dynamic Icon Lookup
 const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -132,12 +133,42 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
       <div className="text-center max-w-3xl mx-auto space-y-4">
         <span className="text-[#315BFF] dark:text-blue-400 font-mono text-xs uppercase tracking-widest font-bold">Solutions Portfolio</span>
         <h1 className="text-3xl md:text-5xl font-display font-bold text-slate-900 dark:text-white tracking-tight">
-          Professional Tech Services
+          Professional Technology Services
         </h1>
         <p className="text-slate-600 dark:text-slate-400 text-sm md:text-base leading-relaxed">
-          TonyGists Media provides state-of-the-art software systems engineering, e-commerce storefronts, anti-cheat CBT suites, educational portals, and premium branding capabilities.
+          {COMPANY_PROFILE.name} delivers software engineering, web and mobile development, educational technology and CBT solutions, digital media, business automation, and technology consulting.
         </p>
       </div>
+
+      {/* 10 Official Service Categories */}
+      <section className="space-y-5">
+        <div className="space-y-1 text-left">
+          <p className="text-xs font-mono uppercase tracking-[0.18em] text-[#315BFF] dark:text-blue-400 font-semibold">
+            Core Capabilities
+          </p>
+          <h2 className="text-2xl font-display font-bold text-slate-900 dark:text-white">
+            Our Official Service Categories
+          </h2>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          {COMPANY_PROFILE.services.map((cat) => (
+            <div
+              key={cat.number}
+              className="rounded-2xl bg-white dark:bg-slate-900/60 border border-slate-200 dark:border-white/10 p-4 space-y-1.5"
+            >
+              <span className="text-[11px] font-mono font-bold text-[#315BFF] dark:text-blue-400">
+                {cat.number}
+              </span>
+              <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white leading-snug">
+                {cat.title}
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                {cat.description}
+              </p>
+            </div>
+          ))}
+        </div>
+      </section>
 
       {/* Services Grid (Spans 10 items) */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">

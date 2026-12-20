@@ -1295,15 +1295,15 @@ export const Footer: React.FC<FooterProps> = ({ setTab, siteSettings }) => {
                   </div>
                   <div>
                     <h3 className="font-display font-bold text-lg text-white leading-tight">
-                      TonyGists
+                      Tonygists Media and Tech Hub
                     </h3>
                     <p className="text-[10px] uppercase font-mono tracking-wider text-[#7FA0FF]">
-                      Media &amp; Tech Hub
+                      Innovating Technology. Empowering People.
                     </p>
                   </div>
                 </div>
                 <p className="text-sm leading-relaxed text-slate-400">
-                  A connected ecosystem of digital products, technology services, educational platforms, communication solutions, and business technologies at tonygists.name.ng.
+                  A modern digital technology company delivering solutions that make businesses smarter, education more accessible and everyday digital experiences better.
                 </p>
                 <div className="space-y-2 pt-1">
                   <div className="flex items-center gap-2.5 text-sm text-slate-400">
@@ -1510,7 +1510,7 @@ export const Footer: React.FC<FooterProps> = ({ setTab, siteSettings }) => {
 
         {/* Bottom Legal Bar */}
         <div className="pt-8 border-t border-slate-800/80 flex flex-col md:flex-row items-center justify-between gap-4 text-xs text-slate-400">
-          <p>{settings?.footerCopyrightText?.trim() || `© ${currentYear} TonyGists. All rights reserved.`}</p>
+          <p>{settings?.footerCopyrightText?.trim() || `© ${currentYear} Tonygists Media and Tech Hub. All rights reserved.`}</p>
           <div className="flex flex-wrap items-center gap-4">
             <a
               href="/copyright-policy"

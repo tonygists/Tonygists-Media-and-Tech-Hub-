@@ -9,6 +9,7 @@ import { TechProduct, SiteSettings } from '../../types';
 import { fetchProducts, createClientOrder, subscribeToProducts } from '../../lib/db';
 import { User as FirebaseUser } from 'firebase/auth';
 import { FALLBACK_PRODUCTS } from '../../data/mockData';
+import { COMPANY_PROFILE } from '../../data/companyProfile';
 
 const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
   MonitorCheck: Monitor,
@@ -206,14 +207,73 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
       
       {/* Tab Header */}
       <div className="text-center max-w-3xl mx-auto space-y-4">
-        <span className="text-rose-500 font-mono text-xs uppercase tracking-widest font-bold">Tech store digital</span>
+        <span className="text-rose-500 font-mono text-xs uppercase tracking-widest font-bold">Digital Products &amp; Platforms</span>
         <h1 className="text-3xl md:text-5xl font-display font-bold text-slate-900 dark:text-white tracking-tight">
-          {siteSettings?.applicationsDirectoryTitle || "TonyGists Applications Directory"}
+          {siteSettings?.applicationsDirectoryTitle || "Tonygists Digital Products & Applications"}
         </h1>
         <p className="text-slate-600 dark:text-slate-400 text-sm md:text-base leading-relaxed">
-          {siteSettings?.applicationsDirectorySubtitle || "Acquire standalone software licenses, custom school automation packages, result checkers, and telecommunication VTU scripts with complete, secure, instant source code downloads."}
+          {siteSettings?.applicationsDirectorySubtitle || COMPANY_PROFILE.positioning}
         </p>
       </div>
+
+      {/* Categorized Official Digital Ecosystem Directory */}
+      <section className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 space-y-6">
+        <div className="space-y-1">
+          <p className="text-xs font-mono uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF] font-semibold">
+            {COMPANY_PROFILE.name}
+          </p>
+          <h2 className="text-xl sm:text-2xl font-display font-bold text-slate-900 dark:text-white">
+            Product &amp; Platform Ecosystem
+          </h2>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+          {COMPANY_PROFILE.productEcosystem.map((group) => (
+            <div
+              key={group.category}
+              className="rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 p-4 space-y-3"
+            >
+              <div>
+                <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                  {group.category}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">{group.subtitle}</p>
+              </div>
+              <ul className="space-y-2">
+                {group.items.map((item) => (
+                  <li key={item.name} className="text-xs flex items-start justify-between gap-2">
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      {item.name}
+                    </span>
+                    {item.url ? (
+                      <a
+                        href={item.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[#315BFF] dark:text-[#7FA0FF] hover:underline font-semibold shrink-0"
+                      >
+                        Open
+                      </a>
+                    ) : item.internalPath && item.internalTab ? (
+                      <a
+                        href={item.internalPath}
+                        onClick={(e) => {
+                          if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+                            e.preventDefault();
+                            setTab(item.internalTab!);
+                          }
+                        }}
+                        className="text-[#315BFF] dark:text-[#7FA0FF] hover:underline font-semibold shrink-0"
+                      >
+                        View
+                      </a>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </section>
 
       {/* Bento Grid Store Layout with Sidebar Filters */}
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">

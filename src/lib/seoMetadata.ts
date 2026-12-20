@@ -24,7 +24,7 @@ export const HOMEPAGE_SEO = {
   description:
     'Practical technology guides, artificial intelligence analysis, software engineering insights, digital innovation and educational technology.',
   keywords:
-    'TonyGists, TonyGists Media & Tech Hub, technology, artificial intelligence, software engineering, EdTech, cybersecurity, mobile applications, digital innovation, CBT software',
+    'Tonygists Media and Tech Hub, TonyGists, software development company, web development services, mobile app development, CBT examination software, educational technology solutions, school management systems, digital media and technology, business technology solutions, digital innovation company in Nigeria',
 };
 
 export const TONY_ODIJIE_SEO = {
@@ -99,28 +99,28 @@ const STATIC_PAGE_SEO: Record<string, { title: string; description: string; imag
   '/about': {
     title: 'About Us | TonyGists Media & Tech Hub',
     description:
-      'Learn about TonyGists Media & Tech Hub, our editorial mission, founder Tony Odijie, software solutions, and educational technology work in Nigeria.',
+      'Learn about Tonygists Media and Tech Hub — our vision, mission, core values, software engineering services, educational technology solutions, and digital product ecosystem.',
     pageType: 'AboutPage',
     canonicalPath: '/about',
   },
   '/contact': {
     title: 'Contact Us | TonyGists Media & Tech Hub',
     description:
-      'Reach TonyGists Media & Tech Hub in Lagos, Nigeria via official email, WhatsApp support, or our direct inquiry form.',
+      'Contact Tonygists Media and Tech Hub in Lagos, Nigeria for software development, web and mobile solutions, CBT systems, school management software, and digital media inquiries.',
     pageType: 'ContactPage',
     canonicalPath: '/contact',
   },
   '/services': {
     title: 'Tech Services & Digital Solutions | TonyGists Media & Tech Hub',
     description:
-      'Explore custom web development, Android apps, CBT systems, cloud deployment, cybersecurity hardening, and digital solutions by TonyGists.',
+      'Explore software engineering, web development services, mobile app development, CBT examination software, school management systems, AI solutions, and business automation by Tonygists Media and Tech Hub.',
     image: `${CANONICAL_ORIGIN}/images/editorial/software-dev.jpg`,
     canonicalPath: '/services',
   },
   '/products': {
-    title: 'Applications Directory & Software Products | TonyGists',
+    title: 'Digital Products & Platforms | TonyGists Media & Tech Hub',
     description:
-      'Browse software applications, educational CBT tools, productivity systems, and digital products built by TonyGists Media & Tech Hub.',
+      'Explore digital products and platforms from Tonygists Media and Tech Hub across education, communication, productivity, mobile applications, and digital services.',
     image: `${CANONICAL_ORIGIN}/images/editorial/mobile-dev.jpg`,
     canonicalPath: '/products',
   },

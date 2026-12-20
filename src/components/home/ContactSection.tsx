@@ -41,7 +41,7 @@ export const ContactSection: React.FC<ContactSectionProps> = ({
               Need Help Finding the Right Service?
             </h2>
             <p className="text-sm sm:text-base text-slate-300 leading-relaxed max-w-xl">
-              Have questions about TonyGists platforms, school CBT deployments, custom software development, or copyright record verification? Reach our team directly.
+              Have questions about software development, web and mobile solutions, school CBT and management systems, or any platform from Tonygists Media and Tech Hub? Reach our team directly.
             </p>
 
             <div className="flex flex-wrap items-center gap-3 pt-2">

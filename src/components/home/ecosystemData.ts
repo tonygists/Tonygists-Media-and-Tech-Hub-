@@ -96,7 +96,7 @@ export const ECOSYSTEM_CATEGORY_HUBS: EcosystemCategoryHub[] = [
     headline: 'Organize Your Digital Life.',
     summary:
       'Capture thoughts, structure checklists, organize folders, and launch practical daily workflow apps.',
-    platforms: ['TonyGists Keep', 'TonyGists App Store'],
+    platforms: ['TonyGists Keep', 'Tonygists Forms', 'TonyGists App Store'],
     accent: 'blue',
   },
   {
@@ -225,6 +225,14 @@ export const ECOSYSTEM_PAGES: EcosystemSearchPageItem[] = [
     description: 'Direct releases, study tools, and offline CBT installers.',
     tabId: 'downloads',
     path: '/downloads',
+  },
+  {
+    id: 'page-forms',
+    name: 'Tonygists Forms',
+    categoryTag: 'Productivity',
+    description: 'Online form builder and survey tool for structured submissions, registrations, and feedback.',
+    tabId: 'forms',
+    path: '/forms',
   },
 ];
 

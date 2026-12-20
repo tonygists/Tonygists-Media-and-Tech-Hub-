@@ -10,6 +10,7 @@ import { fetchPortfolio, fetchSiteSettings, saveInquiry, fetchAboutMembers, subs
 import { FALLBACK_PORTFOLIO } from '../../data/mockData';
 import { TestimonialCarousel } from '../TestimonialCarousel';
 import { resolveAllSocialLinks, SocialIcon } from '../../lib/socialUtils';
+import { COMPANY_PROFILE } from '../../data/companyProfile';
 
 export function formatWhatsAppNumber(num: string): string {
   if (!num) return '2347058016223';
@@ -325,21 +326,21 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
 
   const currentSettings = {
     id: 'main',
-    heroTitle: settings?.heroTitle || 'TonyGists Media & Tech Hub',
-    heroSubtitle: settings?.heroSubtitle || 'Independent Nigerian technology publishing, software engineering, and educational systems.',
-    contactPhone: settings?.contactPhone || '+234 705 801 6223',
-    contactEmail: settings?.contactEmail || 'tonygists@gmail.com',
+    heroTitle: settings?.heroTitle || COMPANY_PROFILE.name,
+    heroSubtitle: settings?.heroSubtitle || COMPANY_PROFILE.tagline,
+    contactPhone: settings?.contactPhone || COMPANY_PROFILE.phone,
+    contactEmail: settings?.contactEmail || COMPANY_PROFILE.email,
     whatsappNumber: settings?.whatsappNumber || '2347058016223',
-    aboutMission: settings?.aboutMission || 'To build connected, practical digital products, communication platforms, productivity tools, and educational software that make everyday collaboration and learning simpler and more reliable.',
-    aboutVision: settings?.aboutVision || 'To serve as an accessible technology ecosystem empowering students, creators, educators, and organizations with clear tools and dependable software.',
-    aboutHeroTitle: settings?.aboutHeroTitle || 'Building Technology for a Connected World.',
-    aboutHeroSubtitle: settings?.aboutHeroSubtitle || 'TonyGists brings together communication platforms, productivity applications, educational CBT tools, business portals, and creative documentation services inside one coherent digital hub.',
+    aboutMission: settings?.aboutMission || COMPANY_PROFILE.mission,
+    aboutVision: settings?.aboutVision || COMPANY_PROFILE.vision,
+    aboutHeroTitle: settings?.aboutHeroTitle || COMPANY_PROFILE.tagline,
+    aboutHeroSubtitle: settings?.aboutHeroSubtitle || COMPANY_PROFILE.positioning,
     aboutWhoWeAreTitle: settings?.aboutWhoWeAreTitle || 'Who We Are',
-    aboutWhoWeAreText: settings?.aboutWhoWeAreText || 'Created and edited by software engineer Tony Odijie, TonyGists Media & Tech Hub connects web platforms, communication software, Android utilities, Computer-Based Testing (CBT) infrastructure, and original technology guides in one gateway at tonygists.name.ng.',
-    aboutSystemsCardTitle: settings?.aboutSystemsCardTitle || 'Connected Ecosystem Engineering',
-    aboutSystemsCardText: settings?.aboutSystemsCardText || 'Every platform in the TonyGists ecosystem focuses on speed, clean interfaces, straightforward workflows, and real operational value across mobile and desktop screens.',
-    contactAddress: settings?.contactAddress || 'Lagos, Nigeria',
-    contactBranches: settings?.contactBranches || 'Serving readers & institutions nationwide via digital channels',
+    aboutWhoWeAreText: settings?.aboutWhoWeAreText || COMPANY_PROFILE.whoWeAreParagraphs.join('\n\n'),
+    aboutSystemsCardTitle: settings?.aboutSystemsCardTitle || COMPANY_PROFILE.name,
+    aboutSystemsCardText: settings?.aboutSystemsCardText || COMPANY_PROFILE.description,
+    contactAddress: settings?.contactAddress || COMPANY_PROFILE.location,
+    contactBranches: settings?.contactBranches || 'Serving individuals, schools & organisations online nationwide',
     aboutPhoto: settings?.aboutPhoto || settings?.aboutImage || '',
     contactPhoto: settings?.contactPhoto || settings?.contactImage || '',
     socialFacebookUrl: settings ? (settings.socialFacebookUrl ?? '') : 'https://facebook.com/tonygists',
@@ -445,14 +446,14 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
                 
                 <div className="grid grid-cols-2 gap-4 pt-2">
                   <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 space-y-1">
-                    <p className="font-display font-bold text-lg text-[#315BFF] dark:text-[#7FA0FF]">Connected Hub</p>
-                    <h4 className="text-[#10152B] dark:text-white text-xs font-bold font-mono uppercase">Ecosystem Architecture</h4>
-                    <p className="text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">Unified access across communication, productivity, CBT education, and enterprise tools.</p>
+                    <p className="font-display font-bold text-lg text-[#315BFF] dark:text-[#7FA0FF]">Connected Ecosystem</p>
+                    <h4 className="text-[#10152B] dark:text-white text-xs font-bold font-mono uppercase">Digital Platforms</h4>
+                    <p className="text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">Education, communication, productivity, mobile applications, and digital services under one brand.</p>
                   </div>
                   <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 space-y-1">
-                    <p className="font-display font-bold text-lg text-[#11B7A4]">EdTech &amp; Dev</p>
-                    <h4 className="text-[#10152B] dark:text-white text-xs font-bold font-mono uppercase">Practical Platforms</h4>
-                    <p className="text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">Web portals, Android packages, workforce management, and editorial publications.</p>
+                    <p className="font-display font-bold text-lg text-[#11B7A4]">Media &amp; Engineering</p>
+                    <h4 className="text-[#10152B] dark:text-white text-xs font-bold font-mono uppercase">Practical Solutions</h4>
+                    <p className="text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">Software engineering, web and mobile apps, CBT systems, and information-driven publishing.</p>
                   </div>
                 </div>
               </div>
@@ -507,59 +508,121 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
               </div>
             </div>
 
-            {/* 7 Core Ecosystem Values */}
+            {/* 7 Core Company Values */}
             <div className="space-y-6 border-t border-slate-100 dark:border-slate-800/80 pt-10">
               <div className="space-y-1">
                 <p className="text-xs font-mono uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF] font-semibold">
                   Guiding Principles
                 </p>
-                <h2 className="font-display font-bold text-2xl text-[#10152B] dark:text-white">Our Core Values</h2>
+                <h2 className="font-display font-bold text-2xl text-[#10152B] dark:text-white">Core Values</h2>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                {[
-                  { title: 'Innovation', desc: 'Solving real everyday workflow challenges with purposeful software.' },
-                  { title: 'Accessibility', desc: 'Responsive, lightweight platforms across mobile, tablet, and desktop.' },
-                  { title: 'Creativity', desc: 'Encouraging independent authorship, expression, and modern engineering.' },
-                  { title: 'Productivity', desc: 'Focused interfaces that reduce clutter and speed up execution.' },
-                  { title: 'Integrity', desc: 'Transparent disclosures, clear legal notices, and honest product scope.' },
-                  { title: 'User Experience', desc: 'Consistent navigation, typography, and readability in every view.' },
-                  { title: 'Continuous Improvement', desc: 'Steady refinement of tools, guides, and ecosystem reliability.' },
-                ].map((val) => (
+                {COMPANY_PROFILE.coreValues.map((val) => (
                   <div
                     key={val.title}
                     className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 space-y-1.5"
                   >
                     <h4 className="font-display font-bold text-sm text-[#10152B] dark:text-white">{val.title}</h4>
-                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{val.desc}</p>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{val.description}</p>
                   </div>
                 ))}
               </div>
             </div>
 
-            {/* Core Services Breakdown */}
+            {/* 10 Official Company Services */}
             <div className="space-y-6 border-t border-slate-100 dark:border-slate-800/80 pt-10">
-              <h2 className="font-display font-bold text-2xl text-slate-900 dark:text-white">Our Core Services</h2>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-                <div className="p-6 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-3">
-                  <Cpu className="w-7 h-7 text-rose-600 dark:text-rose-400" />
-                  <h4 className="font-display font-bold text-base text-slate-900 dark:text-white">CBT Exam Software</h4>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">Custom offline/online practice testing systems with instant grading and randomized question databases.</p>
-                </div>
-                <div className="p-6 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-3">
-                  <Code className="w-7 h-7 text-blue-600 dark:text-blue-400" />
-                  <h4 className="font-display font-bold text-base text-slate-900 dark:text-white">Portal & Result Systems</h4>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">Automated result checker scratch pin generators, student portal gradebooks, and school record software.</p>
-                </div>
-                <div className="p-6 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-3">
-                  <ShieldCheck className="w-7 h-7 text-emerald-600 dark:text-emerald-400" />
-                  <h4 className="font-display font-bold text-base text-slate-900 dark:text-white">VTU & Billing Scripts</h4>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">Production-ready data reselling scripts, automated airtime dispensing portals, and wallet integrations.</p>
-                </div>
-                    <div className="p-6 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-3">
-                  <BookOpen className="w-7 h-7 text-purple-600 dark:text-purple-400" />
-                  <h4 className="font-display font-bold text-base text-slate-900 dark:text-white">Independent Tech Publishing</h4>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">Original software engineering tutorials, AI guides, cybersecurity advice, and Nigerian tech coverage.</p>
-                </div>
+              <div className="space-y-1">
+                <p className="text-xs font-mono uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF] font-semibold">
+                  What We Deliver
+                </p>
+                <h2 className="font-display font-bold text-2xl text-slate-900 dark:text-white">Our Official Services</h2>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                {COMPANY_PROFILE.services.map((service) => (
+                  <div
+                    key={service.number}
+                    className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-2"
+                  >
+                    <span className="text-xs font-mono font-bold text-[#315BFF] dark:text-[#7FA0FF]">
+                      {service.number}
+                    </span>
+                    <h4 className="font-display font-bold text-base text-slate-900 dark:text-white leading-snug">
+                      {service.title}
+                    </h4>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {service.description}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Digital Products and Platforms Ecosystem */}
+            <div className="space-y-6 border-t border-slate-100 dark:border-slate-800/80 pt-10">
+              <div className="space-y-1">
+                <p className="text-xs font-mono uppercase tracking-[0.18em] text-[#315BFF] dark:text-[#7FA0FF] font-semibold">
+                  Ecosystem Directory
+                </p>
+                <h2 className="font-display font-bold text-2xl text-slate-900 dark:text-white">
+                  Digital Products and Platforms
+                </h2>
+              </div>
+              <div className="space-y-6">
+                {COMPANY_PROFILE.productEcosystem.map((group) => (
+                  <div key={group.category} className="space-y-3">
+                    <div>
+                      <h3 className="font-display font-bold text-lg text-[#10152B] dark:text-white">
+                        {group.category}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">{group.subtitle}</p>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {group.items.map((item) => (
+                        <div
+                          key={item.name}
+                          className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 flex flex-col justify-between gap-2.5"
+                        >
+                          <div className="space-y-1.5">
+                            <h4 className="font-display font-bold text-sm text-[#10152B] dark:text-white">
+                              {item.name}
+                            </h4>
+                            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                              {item.description}
+                            </p>
+                            {item.note && (
+                              <p className="text-[11px] text-slate-500 dark:text-slate-500 italic leading-snug">
+                                {item.note}
+                              </p>
+                            )}
+                          </div>
+                          {item.url ? (
+                            <a
+                              href={item.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-xs font-semibold text-[#315BFF] dark:text-[#7FA0FF] hover:underline w-fit"
+                            >
+                              Visit Platform &rarr;
+                            </a>
+                          ) : item.internalPath && setTab && item.internalTab ? (
+                            <a
+                              href={item.internalPath}
+                              onClick={(e) => {
+                                if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+                                  e.preventDefault();
+                                  setTab(item.internalTab!);
+                                }
+                              }}
+                              className="text-xs font-semibold text-[#315BFF] dark:text-[#7FA0FF] hover:underline w-fit"
+                            >
+                              Open Service &rarr;
+                            </a>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
 
@@ -716,10 +779,10 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
           <div className="bg-white dark:bg-[#10152B] border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-10 md:p-14 shadow-sm space-y-12">
             
             <div className="text-center max-w-3xl mx-auto space-y-4">
-              <span className="text-[#315BFF] dark:text-[#7FA0FF] font-mono text-xs uppercase tracking-widest font-bold">Contact TonyGists</span>
+              <span className="text-[#315BFF] dark:text-[#7FA0FF] font-mono text-xs uppercase tracking-widest font-bold">Contact {COMPANY_PROFILE.name}</span>
               <h1 className="text-3xl sm:text-4xl md:text-5xl font-display font-extrabold text-[#10152B] dark:text-white tracking-tight">Let&apos;s Connect.</h1>
               <p className="text-slate-600 dark:text-slate-300 text-sm md:text-base leading-relaxed">
-                Whether you have questions about TonyGists Mail, Keep, Talkio, Admin Portal, Smart Test Hub, App Store, Copyright Verification, or custom engineering, our support coordinators are ready to assist.
+                Reach {COMPANY_PROFILE.name} for inquiries about software engineering, web and mobile development, CBT and school management systems, digital media, consulting, or any platform in our digital ecosystem.
               </p>
             </div>
 
@@ -893,14 +956,18 @@ export const OtherViews: React.FC<OtherViewsProps> = ({ viewType, isDarkMode, se
                           onChange={(e) => setContactData({ ...contactData, serviceRequested: e.target.value })}
                           className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl p-3 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#315BFF]"
                         >
-                          <option value="TonyGists Mail">TonyGists Mail</option>
-                          <option value="TonyGists Keep">TonyGists Keep</option>
-                          <option value="TonyGists Talkio">TonyGists Talkio</option>
-                          <option value="TonyGists Admin Portal">TonyGists Admin Portal</option>
-                          <option value="Smart Test Hub">Smart Test Hub</option>
-                          <option value="App Store">App Store</option>
-                          <option value="Copyright Services">Copyright Services</option>
-                          <option value="Research Services">Research Services</option>
+                          <option value="Software Engineering & Development">Software Engineering &amp; Development</option>
+                          <option value="Website Design & Development">Website Design &amp; Development</option>
+                          <option value="Mobile Application Development">Mobile Application Development</option>
+                          <option value="Smart Test Hub / CBT Solutions">Smart Test Hub / CBT Solutions</option>
+                          <option value="School Management Systems">School Management Systems</option>
+                          <option value="Digital Media & Publishing">Digital Media &amp; Publishing</option>
+                          <option value="AI & Business Automation">AI &amp; Business Automation</option>
+                          <option value="Technology Consulting & Training">Technology Consulting &amp; Training</option>
+                          <option value="TonyGists Mail / Keep / Talkio">TonyGists Mail / Keep / Talkio</option>
+                          <option value="TonyGists Forms / App Store">TonyGists Forms / App Store</option>
+                          <option value="Copyright Documentation Service">Copyright Documentation Service</option>
+                          <option value="Research & Assignment Assistance">Research &amp; Assignment Assistance</option>
                           <option value="Other">Other</option>
                         </select>
                       </div>
