@@ -887,6 +887,7 @@ export default function App() {
                   setTab={handleNavigate}
                   setSelectedPostId={setSelectedPostId}
                   onSettingsSaved={loadSiteSettings}
+                  siteSettings={siteSettings}
                 />
               </React.Suspense>
             </ErrorBoundary>

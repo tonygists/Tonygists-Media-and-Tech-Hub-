@@ -111,6 +111,7 @@ import { isSuperAdmin } from '../../lib/copyrightDb';
 import { FALLBACK_SERVICES, FALLBACK_PRODUCTS, FALLBACK_PORTFOLIO, FALLBACK_POSTS } from '../../data/mockData';
 import { SafeHtmlEmbedRenderer } from '../common/SafeHtmlEmbedRenderer';
 import { AdminLoginPortal } from '../admin/AdminLoginPortal';
+import { DashboardGreetingCard } from '../dashboard/DashboardGreetingCard';
 
 function htmlToNormalText(html: string): string {
   if (!html) return '';
@@ -248,6 +249,7 @@ interface DashboardViewProps {
   setTab?: (tab: string, itemId?: string | null, postId?: string | null) => void;
   setSelectedPostId?: (id: string | null) => void;
   onSettingsSaved?: () => void;
+  siteSettings?: SiteSettings | null;
 }
 
 type AdminSection = 
@@ -283,7 +285,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   isDarkMode,
   setTab,
   setSelectedPostId,
-  onSettingsSaved
+  onSettingsSaved,
+  siteSettings
 }) => {
   // If no user is authenticated, render the dedicated Admin Login Portal
   if (!user) {
@@ -324,6 +327,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         setTab={setTab} 
         setSelectedPostId={setSelectedPostId} 
         onSettingsSaved={onSettingsSaved}
+        initialSiteSettings={siteSettings}
       />
     </div>
   );
@@ -369,13 +373,14 @@ const ClientDashboard: React.FC<{ user: FirebaseUser, onLogout: () => void, isDa
 
   return (
     <div className="space-y-10 animate-fadeIn">
-      
-      {/* Welcome header widget */}
+      <DashboardGreetingCard user={user} />
+
+      {/* Client account summary bar */}
       <div className="flex flex-col md:flex-row items-center justify-between bg-slate-950/20 dark:bg-white/5 border border-slate-805 dark:border-white/10 p-6 rounded-2xl gap-4">
         <div className="flex items-center space-x-3 text-left">
-          {user.photoURL && <img referrerPolicy="no-referrer" className="w-12 h-12 rounded-xl object-cover border border-rose-500" src={user.photoURL} alt="photo" />}
+          {user.photoURL && <img referrerPolicy="no-referrer" className="w-12 h-12 rounded-xl object-cover border border-purple-500" src={user.photoURL} alt="photo" />}
           <div>
-            <h2 className="font-display font-medium text-lg text-white">Welcome Back, {user.displayName || 'Client'}</h2>
+            <h2 className="font-display font-medium text-lg text-white">Account Workspace</h2>
             <p className="text-xs text-slate-400 leading-none">Access license downloads and track pending payments &mdash; <span className="font-mono text-xs font-bold text-slate-300">{user.email}</span></p>
           </div>
         </div>
@@ -504,14 +509,16 @@ const AdminDashboard: React.FC<{
   isDarkMode: boolean,
   setTab?: (tab: string, itemId?: string | null, postId?: string | null) => void,
   setSelectedPostId?: (id: string | null) => void,
-  onSettingsSaved?: () => void
+  onSettingsSaved?: () => void,
+  initialSiteSettings?: SiteSettings | null
 }> = ({
   user,
   onLogout,
   isDarkMode,
   setTab,
   setSelectedPostId,
-  onSettingsSaved
+  onSettingsSaved,
+  initialSiteSettings
 }) => {
   const [activeAdminSection, setActiveAdminSection] = useState<AdminSection>('overview');
 
@@ -4434,8 +4441,21 @@ const AdminDashboard: React.FC<{
     reader.readAsDataURL(file);
   };
 
+  const currentSiteUserProfile = siteUsers.find(
+    (u) =>
+      u.uid === user.uid ||
+      (user.email && u.email && u.email.toLowerCase() === user.email.toLowerCase())
+  );
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-4 gap-8 items-start select-none">
+    <div className="space-y-6">
+      <DashboardGreetingCard
+        user={user}
+        profileDisplayName={currentSiteUserProfile?.displayName}
+        siteSettings={siteSettings?.logoUrl ? siteSettings : initialSiteSettings}
+      />
+
+      <div className="grid grid-cols-1 lg:grid-cols-4 gap-8 items-start select-none">
       
       {/* 1. ADMINISTRATION SIDEBAR MENU */}
       <div className="lg:col-span-1 space-y-4 bg-slate-950 border border-slate-850 p-6 rounded-3xl">
@@ -12245,6 +12265,7 @@ const AdminDashboard: React.FC<{
           await loadManagedCategories();
         }}
       />
+      </div>
     </div>
   );
 };
