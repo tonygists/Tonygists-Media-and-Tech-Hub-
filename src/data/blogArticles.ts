@@ -556,6 +556,132 @@ export const EXPANDED_BLOG_POSTS: BlogPost[] = [
     seoTitle: 'Responsible AI Workflows for Nigerian Publishers & Teams | TonyGists',
     seoDescription: 'Practical guidelines for integrating generative AI into editorial newsrooms, schools, and software teams with human verification.',
     status: 'published'
+  },
+
+  // =========================================================================
+  // 9. Awards & Recognition
+  // =========================================================================
+  {
+    id: 'article-award-csuite-2026',
+    title: 'Tonygists Recognised as Leader of the Year (Digital Media) – Lagos 2026',
+    subtitle: 'Tonygists celebrates another milestone in digital innovation, technology leadership and media excellence.',
+    slug: 'tonygists-leader-of-the-year-digital-media-lagos-2026',
+    summary: 'Tonygists Media & Tech Hub celebrates recognition by C-Suite Insider as Leader of the Year (Digital Media) – Lagos 2026, reflecting sustained excellence under Engr. Tony Odijie.',
+    content: `
+      <p>Tonygists Media &amp; Tech Hub is proud to celebrate its recognition as <strong>Leader of the Year (Digital Media) – Lagos 2026</strong>, an achievement awarded by <strong>C-Suite Insider</strong> that highlights its continued commitment to digital innovation, technology development, and media excellence.</p>
+
+      <p>Led by <a href="/author/tony-odijie">Engr. Tony Odijie</a>, Founder and CEO of Tonygists Media &amp; Tech Hub, the organisation continues to develop innovative digital solutions designed to address real-world challenges faced by individuals, businesses, schools, and institutions across Nigeria and beyond.</p>
+
+      <h2>Expanding Impact Across Technology and Digital Media</h2>
+      <p>Tonygists has continued to expand its presence across several areas of technology, including software engineering, website development, mobile application development, educational technology, business automation, cloud computing, and digital media. Explore our complete capabilities across <a href="/services">Tonygists Technology Services</a> and <a href="/products">digital product platforms</a>.</p>
+
+      <p>Among its notable innovations is <a href="/smart-test-hub">Tonygists Smart Test Hub</a>, an educational technology platform designed to improve computer-based examinations, school administration, and assessment management for modern academic institutions.</p>
+
+      <h2>A Growing Ecosystem of Practical Digital Solutions</h2>
+      <p>The organisation also develops and manages a growing ecosystem of digital products and services, including the <a href="/app-store">Tonygists App Store</a>, productivity applications, communication solutions, online platforms, and customised software systems tailored to organisational workflows.</p>
+
+      <ul>
+        <li><strong>Educational Technology:</strong> Computer-based testing and streamlined institutional administration via <a href="/smart-test-hub">Tonygists Smart Test Hub</a>.</li>
+        <li><strong>Software &amp; Web Engineering:</strong> Reliable web applications, portals, and cloud systems delivered through <a href="/services">Tonygists Services</a>.</li>
+        <li><strong>Mobile &amp; Productivity Ecosystem:</strong> Curated everyday tools accessible through the <a href="/app-store">Tonygists App Store</a> and <a href="/downloads">Downloads Hub</a>.</li>
+      </ul>
+
+      <h2>Looking Ahead to Nigeria's Digital Future</h2>
+      <p>This recognition represents an important milestone in the journey of Tonygists and reinforces its commitment to building practical technology solutions that improve productivity, accessibility, and digital transformation.</p>
+
+      <p>Speaking on the recognition, Tonygists remains committed to expanding its technology ecosystem, developing innovative solutions, and contributing meaningfully to the growth of Nigeria's digital economy. Organisations seeking digital transformation partnerships can reach our team directly via the <a href="/contact">Tonygists Contact Portal</a>.</p>
+
+      <h2>Official Recognition</h2>
+      <p>Read the original award publication on C-Suite Insider: <a href="https://www.c-suiteinsider.com/award-winner-2026/tonygysts-4o1ost" target="_blank" rel="noopener noreferrer">https://www.c-suiteinsider.com/award-winner-2026/tonygysts-4o1ost</a></p>
+    `,
+    category: 'Awards & Recognition',
+    tags: [
+      'Tonygists Awards',
+      'Tony Odijie Awards',
+      'Tonygists CEO',
+      'Leader of the Year Digital Media Lagos 2026',
+      'C-Suite Insider',
+      'Tonygists Media and Tech Hub',
+      'Nigerian Technology Entrepreneur',
+      'Digital Media Leadership Nigeria'
+    ],
+    authorName: 'Tony Odijie',
+    authorEmail: 'tonygists@gmail.com',
+    imageUrl: '/images/editorial/award-leader-digital-media-2026.jpg',
+    imageAlt: 'Sculpted brushed-gold ribbons and deep royal purple architectural glass artwork celebrating Tonygists recognition as Leader of the Year Digital Media Lagos 2026',
+    awardTitle: 'Leader of the Year (Digital Media)',
+    awardYear: '2026',
+    awardLocation: 'Lagos, Nigeria',
+    awardPlatform: 'C-Suite Insider',
+    awardOfficialUrl: 'https://www.c-suiteinsider.com/award-winner-2026/tonygysts-4o1ost',
+    publishedAt: '2026-12-22T09:00:00.000Z',
+    updatedAt: '2026-12-22T09:00:00.000Z',
+    isFeatured: true,
+    isPopular: true,
+    seoTitle: 'Leader of the Year (Digital Media) – Lagos 2026 | TonyGists',
+    seoDescription: 'Tonygists Media & Tech Hub celebrates recognition by C-Suite Insider as Leader of the Year (Digital Media) – Lagos 2026, led by Engr. Tony Odijie.',
+    seoKeywords: 'Tonygists Awards, Tony Odijie Awards, Tonygists CEO, Leader of the Year Digital Media Lagos 2026, Tonygists Media and Tech Hub, Nigerian Technology Entrepreneur, Digital Media Leadership Nigeria',
+    status: 'published'
+  },
+  {
+    id: 'article-award-ceo-review-2025',
+    title: 'Tonygists Wins Most Influential CEO 2025 – Web Development (Nigeria)',
+    subtitle: "Recognising leadership, innovation and outstanding contributions to Nigeria's web development and digital technology industry.",
+    slug: 'tonygists-most-influential-ceo-2025-web-development-nigeria',
+    summary: "Tonygists Media & Tech Hub celebrates recognition as Most Influential CEO 2025 – Web Development (Nigeria) by CEO Review / CEO Monthly Awards, honouring Engr. Tony Odijie's leadership.",
+    content: `
+      <p>Tonygists is delighted to celebrate its recognition in the <strong>Most Influential CEO 2025 – Web Development (Nigeria)</strong> awards by <strong>CEO Review / CEO Monthly Awards</strong>, a milestone that highlights the leadership and technological contributions associated with <a href="/author/tony-odijie">Engr. Tony Odijie</a>.</p>
+
+      <p>As the Founder and CEO of Tonygists Media &amp; Tech Hub, Tony Odijie has continued to demonstrate a strong commitment to developing digital platforms, software applications, and technology solutions that serve individuals, businesses, and institutions.</p>
+
+      <h2>Engineering Excellence Across Core Technology Disciplines</h2>
+      <p>His work spans website design and development, software engineering, mobile applications, cybersecurity, networking, digital media, and educational technology. Through <a href="/services">Tonygists Technology Services</a>, he continues to champion technology-driven solutions that simplify operations, improve efficiency, and create opportunities for digital growth.</p>
+
+      <h2>The Expanding Tonygists Product Ecosystem</h2>
+      <p>The Tonygists ecosystem includes several technology products and services designed for everyday productivity, education, and organisational collaboration:</p>
+
+      <ul>
+        <li><strong><a href="/smart-test-hub">Tonygists Smart Test Hub</a>:</strong> Computer-based testing and institutional assessment management platform.</li>
+        <li><strong><a href="/app-store">Tonygists App Store</a>:</strong> Curated suite of mobile utilities and productivity applications.</li>
+        <li><strong><a href="/products">Tonygists Forms, Keep &amp; Talkio</a>:</strong> Integrated form workflows, smart note organisation, and communication platforms built for reliability and ease of use.</li>
+      </ul>
+
+      <h2>Commitment to Nigeria's Web &amp; Digital Technology Sector</h2>
+      <p>The recognition as Most Influential CEO 2025 – Web Development (Nigeria) represents an important achievement in the organisation's growth and its commitment to contributing to Nigeria's technology industry.</p>
+
+      <p>Tonygists remains focused on building reliable, scalable, and accessible digital solutions while supporting businesses, schools, and organisations through technology. Learn more about our story on the <a href="/about">About Tonygists</a> page or connect with our engineering team via <a href="/contact">Contact Us</a>.</p>
+
+      <h2>Official Recognition</h2>
+      <p>Read the original award publication on CEO Review: <a href="https://www.ceo-review.com/winners/tonygists/" target="_blank" rel="noopener noreferrer">https://www.ceo-review.com/winners/tonygists/</a></p>
+    `,
+    category: 'Awards & Recognition',
+    tags: [
+      'Tonygists Awards',
+      'Tony Odijie Awards',
+      'Tonygists CEO',
+      'Most Influential CEO 2025 Nigeria',
+      'Web Development Nigeria',
+      'CEO Review',
+      'Tonygists Media and Tech Hub',
+      'Nigerian Technology Entrepreneur'
+    ],
+    authorName: 'Tony Odijie',
+    authorEmail: 'tonygists@gmail.com',
+    imageUrl: '/images/editorial/award-most-influential-ceo-2025.jpg',
+    imageAlt: 'Deep indigo architectural glass and fine brushed-gold wireframe artwork celebrating Tonygists Most Influential CEO 2025 Web Development Nigeria award',
+    awardTitle: 'Most Influential CEO 2025 – Web Development (Nigeria)',
+    awardYear: '2025',
+    awardLocation: 'Nigeria',
+    awardPlatform: 'CEO Review / CEO Monthly Awards',
+    awardOfficialUrl: 'https://www.ceo-review.com/winners/tonygists/',
+    publishedAt: '2026-12-21T09:00:00.000Z',
+    updatedAt: '2026-12-22T09:00:00.000Z',
+    isFeatured: true,
+    isPopular: true,
+    seoTitle: 'Most Influential CEO 2025 – Web Development (Nigeria) | TonyGists',
+    seoDescription: 'Tonygists Media & Tech Hub and Engr. Tony Odijie celebrate Most Influential CEO 2025 – Web Development (Nigeria) recognition by CEO Review / CEO Monthly.',
+    seoKeywords: 'Tonygists Awards, Tony Odijie Awards, Tonygists CEO, Most Influential CEO 2025 Nigeria, Web Development Nigeria, Tonygists Media and Tech Hub, Nigerian Technology Entrepreneur',
+    status: 'published'
   }
 ];
 

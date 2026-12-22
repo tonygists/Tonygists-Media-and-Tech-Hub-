@@ -4,7 +4,7 @@ import {
   Share2, Send, LogIn, Sparkles, Facebook, Bookmark,
   Link, Check, Instagram, Twitter, SlidersHorizontal, RotateCcw, ChevronDown,
   Rss, FolderTree, Volume2, ArrowRight, Clock, BookOpen, ChevronRight,
-  AlertCircle, ExternalLink, CheckCircle
+  AlertCircle, ExternalLink, CheckCircle, Award, Linkedin
 } from 'lucide-react';
 import { BlogPost, Comment, AdPlacement, SiteSettings, SidebarSettings } from '../../types';
 import { 
@@ -268,7 +268,11 @@ export const BlogView: React.FC<BlogViewProps> = ({
             "url": "https://www.tonygists.name.ng/favicon.png"
           }
         },
-        "description": currentPost.summary || currentPost.title
+        "description": currentPost.seoDescription || currentPost.summary || currentPost.title,
+        "articleSection": currentPost.category,
+        ...(currentPost.seoKeywords || (currentPost.tags && currentPost.tags.length > 0)
+          ? { "keywords": currentPost.seoKeywords || currentPost.tags?.join(', ') }
+          : {})
       };
 
       const script = document.createElement('script');
@@ -566,7 +570,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
     }
   };
 
-  const handleSocialShare = (platform: 'whatsapp' | 'facebook' | 'twitter' | 'telegram' | 'reddit' | 'pinterest' | 'instagram' | 'copy') => {
+  const handleSocialShare = (platform: 'whatsapp' | 'facebook' | 'linkedin' | 'twitter' | 'telegram' | 'reddit' | 'pinterest' | 'instagram' | 'copy') => {
     if (!currentPost) return;
     const shareId = currentPost.slug || currentPost.id;
     const rawUrl = `${window.location.origin}/blog/${shareId}`;
@@ -576,16 +580,19 @@ export const BlogView: React.FC<BlogViewProps> = ({
     let url = '';
     if (platform === 'whatsapp') {
       url = `https://api.whatsapp.com/send?text=${shareText}%20${shareUrl}`;
-      window.open(url, '_blank');
+      window.open(url, '_blank', 'noopener,noreferrer');
     } else if (platform === 'facebook') {
       url = `https://www.facebook.com/sharer/sharer.php?u=${shareUrl}`;
-      window.open(url, '_blank');
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } else if (platform === 'linkedin') {
+      url = `https://www.linkedin.com/sharing/share-offsite/?url=${shareUrl}`;
+      window.open(url, '_blank', 'noopener,noreferrer');
     } else if (platform === 'twitter') {
       url = `https://twitter.com/intent/tweet?text=${shareText}&url=${shareUrl}`;
-      window.open(url, '_blank');
+      window.open(url, '_blank', 'noopener,noreferrer');
     } else if (platform === 'telegram') {
       url = `https://t.me/share/url?url=${shareUrl}&text=${shareText}`;
-      window.open(url, '_blank');
+      window.open(url, '_blank', 'noopener,noreferrer');
     } else if (platform === 'reddit') {
       url = `https://www.reddit.com/submit?url=${shareUrl}&title=${shareText}`;
       window.open(url, '_blank');
@@ -735,7 +742,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
               className="inline-flex items-center space-x-2 text-xs font-mono font-bold text-rose-500 hover:text-rose-600 active:scale-95 transition-all w-fit cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
-              <span>RETURN TO ALL POSTS</span>
+              <span>Back to Blog</span>
             </button>
           </div>
 
@@ -774,19 +781,34 @@ export const BlogView: React.FC<BlogViewProps> = ({
           )}
 
           {/* Hero Banner / Thumbnail */}
-          <div className="relative rounded-2xl overflow-hidden h-64 md:h-[450px] border border-slate-800/10">
+          <div className={`relative rounded-2xl overflow-hidden h-72 sm:h-80 md:h-[460px] border ${
+            currentPost.category === 'Awards & Recognition' || currentPost.awardOfficialUrl
+              ? 'border-amber-500/40 dark:border-amber-400/35'
+              : 'border-slate-800/10'
+          }`}>
             <img 
               referrerPolicy="no-referrer"
               src={getUniquePostImage(currentPost.title, currentPost.category, currentPost.imageUrl, currentPost.content)} 
               alt={currentPost.imageAlt || currentPost.title} 
               className="w-full h-full object-cover"
             />
-            <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/20 to-transparent"></div>
+            <div className={`absolute inset-0 ${
+              currentPost.category === 'Awards & Recognition' || currentPost.awardOfficialUrl
+                ? 'bg-gradient-to-t from-[#120721] via-[#120721]/55 to-transparent'
+                : 'bg-gradient-to-t from-slate-950 via-slate-950/20 to-transparent'
+            }`}></div>
             <div className="absolute bottom-6 inset-x-6 space-y-3">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="bg-rose-600 text-white text-xs font-bold font-mono px-3 py-1 rounded-full uppercase tracking-wider shadow-sm">
-                  {currentPost.category}
-                </span>
+                {currentPost.category === 'Awards & Recognition' || currentPost.awardOfficialUrl ? (
+                  <span className="inline-flex items-center space-x-1.5 bg-purple-950/90 text-amber-300 border border-amber-400/45 text-xs font-bold font-mono px-3 py-1 rounded-full uppercase tracking-wider">
+                    <Award className="w-3.5 h-3.5" />
+                    <span>{currentPost.category}{currentPost.awardYear ? ` · ${currentPost.awardYear}` : ''}</span>
+                  </span>
+                ) : (
+                  <span className="bg-rose-600 text-white text-xs font-bold font-mono px-3 py-1 rounded-full uppercase tracking-wider shadow-sm">
+                    {currentPost.category}
+                  </span>
+                )}
                 <span className="inline-flex items-center space-x-1.5 bg-slate-950/80 backdrop-blur-sm text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10">
                   <Calendar className="w-3.5 h-3.5 text-rose-400" />
                   <span>{formatDate(currentPost.publishedAt)}</span>
@@ -803,6 +825,11 @@ export const BlogView: React.FC<BlogViewProps> = ({
               <h1 className="text-2xl sm:text-3.5xl md:text-4xl font-display font-medium text-white tracking-tight leading-tight max-w-4xl">
                 {currentPost.title}
               </h1>
+              {currentPost.subtitle && (
+                <p className="text-sm sm:text-base md:text-lg text-amber-100/95 max-w-3xl leading-relaxed font-normal">
+                  {currentPost.subtitle}
+                </p>
+              )}
             </div>
           </div>
 
@@ -901,6 +928,16 @@ export const BlogView: React.FC<BlogViewProps> = ({
                   >
                     <Facebook className="w-3 h-3" />
                     <span>Facebook</span>
+                  </button>
+
+                  {/* LinkedIn */}
+                  <button 
+                    onClick={() => handleSocialShare('linkedin')}
+                    className="p-2 rounded-lg bg-[#0A66C2] hover:bg-[#084e96] text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
+                    title="Share via LinkedIn"
+                  >
+                    <Linkedin className="w-3 h-3" />
+                    <span>LinkedIn</span>
                   </button>
 
                   {/* Twitter / X */}
@@ -1054,6 +1091,75 @@ export const BlogView: React.FC<BlogViewProps> = ({
                 </div>
               )}
 
+              {/* Official Award Recognition Details Panel */}
+              {(currentPost.category === 'Awards & Recognition' || currentPost.awardOfficialUrl || currentPost.awardTitle) && (
+                <section
+                  aria-label="Official Award Details"
+                  className="rounded-2xl border border-amber-500/45 bg-gradient-to-br from-[#1d0e33] via-[#170b29] to-slate-950 text-white p-6 sm:p-7 space-y-5 shadow-lg"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-mono font-bold uppercase tracking-[0.16em] text-amber-300 flex items-center space-x-2">
+                        <Award className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>Official Award Recognition</span>
+                      </p>
+                      <h2 className="text-xl sm:text-2xl font-display font-bold text-white leading-snug">
+                        {currentPost.awardTitle || currentPost.title}
+                      </h2>
+                    </div>
+                    {currentPost.awardYear && (
+                      <span className="self-start text-sm font-mono font-bold text-amber-300 border border-amber-400/40 px-3 py-1 rounded-lg bg-amber-400/10 tabular-nums">
+                        {currentPost.awardYear}
+                      </span>
+                    )}
+                  </div>
+
+                  <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-4 border-t border-white/10 text-sm">
+                    {currentPost.awardTitle && (
+                      <div>
+                        <dt className="text-[10px] font-mono uppercase tracking-wider text-purple-200/75">Award Title</dt>
+                        <dd className="font-semibold text-white mt-0.5 leading-snug">{currentPost.awardTitle}</dd>
+                      </div>
+                    )}
+                    {currentPost.awardYear && (
+                      <div>
+                        <dt className="text-[10px] font-mono uppercase tracking-wider text-purple-200/75">Recognition Year</dt>
+                        <dd className="font-semibold text-white mt-0.5 tabular-nums">{currentPost.awardYear}</dd>
+                      </div>
+                    )}
+                    {currentPost.awardLocation && (
+                      <div>
+                        <dt className="text-[10px] font-mono uppercase tracking-wider text-purple-200/75">Location / Country</dt>
+                        <dd className="font-semibold text-white mt-0.5">{currentPost.awardLocation}</dd>
+                      </div>
+                    )}
+                    {currentPost.awardPlatform && (
+                      <div>
+                        <dt className="text-[10px] font-mono uppercase tracking-wider text-purple-200/75">Award Platform</dt>
+                        <dd className="font-semibold text-white mt-0.5">{currentPost.awardPlatform}</dd>
+                      </div>
+                    )}
+                  </dl>
+
+                  <div className="pt-4 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <p className="text-xs text-purple-100/80">
+                      Honouree: <span className="font-semibold text-white">Engr. Tony Odijie &amp; Tonygists Media &amp; Tech Hub</span>
+                    </p>
+                    {currentPost.awardOfficialUrl && (
+                      <a
+                        href={currentPost.awardOfficialUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center space-x-2 px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#160a28] font-bold text-sm transition-colors shadow-sm"
+                      >
+                        <span>View Official Award Recognition</span>
+                        <ExternalLink className="w-4 h-4" />
+                      </a>
+                    )}
+                  </div>
+                </section>
+              )}
+
               {/* HTML Content injection with Safe Third-Party Embeds (Credly, AdSense, etc.) */}
               <article 
                 className="prose max-w-none text-base md:text-lg leading-relaxed text-slate-800 dark:text-slate-200 space-y-6"
@@ -1112,6 +1218,71 @@ export const BlogView: React.FC<BlogViewProps> = ({
                   })()}
                 />
               </article>
+
+              {/* Closing Official Award Verification & Share Strip */}
+              {(currentPost.category === 'Awards & Recognition' || currentPost.awardOfficialUrl) && (
+                <div className="rounded-2xl border border-amber-500/40 dark:border-amber-400/35 bg-purple-50/70 dark:bg-[#190c2c]/80 p-5 sm:p-6 flex flex-col gap-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <p className="text-[11px] font-mono uppercase tracking-wider font-bold text-purple-900 dark:text-amber-300 flex items-center space-x-1.5">
+                        <Award className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                        <span>Verified External Recognition</span>
+                      </p>
+                      <p className="text-sm text-slate-700 dark:text-slate-200">
+                        Read the original publication directly on {currentPost.awardPlatform || 'the official award website'}.
+                      </p>
+                    </div>
+                    {currentPost.awardOfficialUrl && (
+                      <a
+                        href={currentPost.awardOfficialUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center space-x-2 px-5 py-2.5 rounded-xl bg-purple-950 hover:bg-purple-900 dark:bg-amber-400 dark:hover:bg-amber-300 text-amber-300 dark:text-[#160a28] font-bold text-sm transition-colors shrink-0"
+                      >
+                        <span>View Official Award Recognition</span>
+                        <ExternalLink className="w-4 h-4" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="pt-4 border-t border-purple-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
+                    <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">Share this milestone:</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSocialShare('facebook')}
+                        className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        <Facebook className="w-3.5 h-3.5" />
+                        <span>Facebook</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSocialShare('whatsapp')}
+                        className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>WhatsApp</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSocialShare('linkedin')}
+                        className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-[#0A66C2] hover:bg-[#084e96] text-white text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        <Linkedin className="w-3.5 h-3.5" />
+                        <span>LinkedIn</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSocialShare('twitter')}
+                        className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        <Twitter className="w-3.5 h-3.5 text-sky-400" />
+                        <span>X</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Middle / In-Article Custom Banner Ads */}
               {adsApproved && ads.filter(a => (a.slot === 'post-inline' || a.slot === 'inline') && a.isActive).map(ad => (
@@ -1571,21 +1742,32 @@ export const BlogView: React.FC<BlogViewProps> = ({
             
             {/* Category tabs */}
             <div className="flex flex-wrap gap-1.5">
-              {categories.map(cat => (
-                <button
-                  key={cat}
-                  onClick={() => { setActiveCategory(cat); setActiveTag(null); }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all ${
-                    activeCategory === cat && !activeTag
-                      ? 'bg-[#315BFF] text-white shadow'
-                      : isDarkMode 
-                        ? 'bg-slate-900 text-slate-300 hover:bg-slate-800' 
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  {cat}
-                </button>
-              ))}
+              {categories.map(cat => {
+                const isAwardTab = cat === 'Awards & Recognition';
+                const isActive = activeCategory === cat && !activeTag;
+                return (
+                  <button
+                    key={cat}
+                    onClick={() => { setActiveCategory(cat); setActiveTag(null); }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all inline-flex items-center space-x-1.5 cursor-pointer ${
+                      isAwardTab
+                        ? isActive
+                          ? 'bg-purple-950 text-amber-300 border border-amber-400/60 shadow'
+                          : isDarkMode
+                            ? 'bg-purple-950/60 text-amber-300 border border-amber-400/30 hover:bg-purple-900/80'
+                            : 'bg-purple-50 text-purple-950 border border-amber-500/45 hover:bg-purple-100'
+                        : isActive
+                          ? 'bg-[#315BFF] text-white shadow'
+                          : isDarkMode 
+                            ? 'bg-slate-900 text-slate-300 hover:bg-slate-800' 
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {isAwardTab && <Award className="w-3.5 h-3.5 text-amber-500 dark:text-amber-300" />}
+                    <span>{cat}</span>
+                  </button>
+                );
+              })}
             </div>
 
             {/* Search Input & Advanced Toggle */}
@@ -1751,8 +1933,17 @@ export const BlogView: React.FC<BlogViewProps> = ({
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   {filteredPosts.length > 0 ? (
-                    filteredPosts.slice((currentPage - 1) * POSTS_PER_PAGE, currentPage * POSTS_PER_PAGE).map((post, postIndex) => (
-                      <article key={post.id || post.slug || `post-card-${postIndex}`} className="group bg-slate-950/20 dark:bg-white/5 border border-slate-800/15 dark:border-white/10 rounded-2xl overflow-hidden hover:border-rose-500/20 transition-all flex flex-col justify-between text-left">
+                    filteredPosts.slice((currentPage - 1) * POSTS_PER_PAGE, currentPage * POSTS_PER_PAGE).map((post, postIndex) => {
+                      const isAwardPost = post.category === 'Awards & Recognition' || Boolean(post.awardTitle || post.awardOfficialUrl);
+                      return (
+                      <article
+                        key={post.id || post.slug || `post-card-${postIndex}`}
+                        className={`group rounded-2xl overflow-hidden transition-all flex flex-col justify-between text-left border ${
+                          isAwardPost
+                            ? 'bg-white dark:bg-[#140a24] border-amber-500/50 dark:border-amber-400/40 hover:border-amber-400 shadow-sm hover:shadow-md'
+                            : 'bg-slate-950/20 dark:bg-white/5 border-slate-800/15 dark:border-white/10 hover:border-rose-500/20'
+                        }`}
+                      >
                         <div className="relative h-44 overflow-hidden">
                           <img 
                             referrerPolicy="no-referrer"
@@ -1760,28 +1951,40 @@ export const BlogView: React.FC<BlogViewProps> = ({
                             alt={post.imageAlt || post.title} 
                             className="w-full h-full object-cover group-hover:scale-102 transition-transform duration-500"
                           />
-                          <span className="absolute bottom-3 left-3 bg-slate-950/80 text-white font-semibold text-[10px] px-2 py-0.5 rounded-md uppercase">
-                            {post.category}
-                          </span>
+                          {isAwardPost ? (
+                            <span className="absolute bottom-3 left-3 inline-flex items-center space-x-1.5 bg-purple-950/95 text-amber-300 border border-amber-400/45 font-semibold text-[10px] px-2.5 py-1 rounded-md uppercase tracking-wide">
+                              <Award className="w-3 h-3" />
+                              <span>{post.category}{post.awardYear ? ` · ${post.awardYear}` : ''}</span>
+                            </span>
+                          ) : (
+                            <span className="absolute bottom-3 left-3 bg-slate-950/80 text-white font-semibold text-[10px] px-2 py-0.5 rounded-md uppercase">
+                              {post.category}
+                            </span>
+                          )}
                         </div>
                         <div className="p-5 flex-1 flex flex-col justify-between space-y-4">
                           <div className="space-y-2">
-                            <p className="text-[10px] text-slate-500 font-mono flex items-center flex-wrap gap-x-2.5 gap-y-1">
+                            <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono flex items-center flex-wrap gap-x-2.5 gap-y-1">
                               <span className="flex items-center space-x-1">
-                                <Calendar className="w-3 h-3 text-rose-500" />
+                                <Calendar className={`w-3 h-3 ${isAwardPost ? 'text-amber-600 dark:text-amber-400' : 'text-rose-500'}`} />
                                 <span>{formatDate(post.publishedAt)}</span>
                               </span>
-                              <span className="text-slate-700 dark:text-slate-600">•</span>
+                              <span className="text-slate-400 dark:text-slate-600">•</span>
                               <span className="flex items-center space-x-1 font-semibold text-slate-700 dark:text-slate-200">
-                                <Clock className="w-3.5 h-3.5 text-rose-500" />
+                                <Clock className={`w-3.5 h-3.5 ${isAwardPost ? 'text-amber-600 dark:text-amber-400' : 'text-rose-500'}`} />
                                 <span>{Math.max(2, Math.ceil((post.content || '').replace(/<[^>]*>/g, '').split(/\s+/).filter(Boolean).length / 200))} min read</span>
                               </span>
-                              <span className="text-slate-700 dark:text-slate-600">•</span>
+                              <span className="text-slate-400 dark:text-slate-600">•</span>
                               <span className="flex items-center space-x-1" title={`${formatExactCommentCount(getPostCommentsCount(post, allComments))} comments`}>
-                                <MessageSquare className="w-3 h-3 text-rose-500" />
+                                <MessageSquare className={`w-3 h-3 ${isAwardPost ? 'text-amber-600 dark:text-amber-400' : 'text-rose-500'}`} />
                                 <span>{formatCommentCount(getPostCommentsCount(post, allComments))} comments</span>
                               </span>
                             </p>
+                            {isAwardPost && post.awardTitle && (
+                              <p className="text-[11px] font-semibold uppercase tracking-wide text-purple-900 dark:text-amber-300">
+                                {post.awardTitle}
+                              </p>
+                            )}
                             <a 
                               href={`/blog/${post.slug || post.id}`}
                               onClick={(e) => {
@@ -1792,15 +1995,25 @@ export const BlogView: React.FC<BlogViewProps> = ({
                                   setTab('blog', null, targetSlug);
                                 }
                               }}
-                              className="text-base font-bold font-display hover:text-rose-500 cursor-pointer line-clamp-2 leading-snug transition-colors block"
+                              className={`text-base font-bold font-display cursor-pointer line-clamp-2 leading-snug transition-colors block ${
+                                isAwardPost
+                                  ? 'text-slate-950 dark:text-white group-hover:text-purple-800 dark:group-hover:text-amber-300'
+                                  : 'hover:text-rose-500'
+                              }`}
                             >
                               {post.title}
                             </a>
-                            <p className="text-xs text-slate-400 line-clamp-3 leading-relaxed">
+                            <p className={`text-xs line-clamp-3 leading-relaxed ${
+                              isAwardPost
+                                ? 'text-slate-600 dark:text-slate-300'
+                                : 'text-slate-400'
+                            }`}>
                               {post.summary}
                             </p>
                           </div>
-                          <div className="flex items-center justify-between pt-4 border-t border-slate-800/10 dark:border-white/5">
+                          <div className={`flex items-center justify-between pt-4 border-t ${
+                            isAwardPost ? 'border-amber-500/25 dark:border-amber-400/20' : 'border-slate-800/10 dark:border-white/5'
+                          }`}>
                             <a 
                               href="/author/tony-odijie"
                               onClick={(e) => {
@@ -1810,9 +2023,9 @@ export const BlogView: React.FC<BlogViewProps> = ({
                                   setTab('author', 'tony-odijie');
                                 }
                               }}
-                              className="text-[10px] font-mono font-bold text-slate-500 dark:text-slate-400 hover:text-rose-500 transition-colors"
+                              className="text-[10px] font-mono font-bold text-slate-600 dark:text-slate-300 hover:text-rose-500 transition-colors"
                             >
-                              Written by Tony Odijie
+                              Tony Odijie
                             </a>
                             <a 
                               href={post.originalUrl || `/blog/${post.slug || post.id}`}
@@ -1826,15 +2039,20 @@ export const BlogView: React.FC<BlogViewProps> = ({
                                   setTab('blog', null, targetSlug);
                                 }
                               }}
-                              className="text-xs font-bold text-rose-500 inline-flex items-center space-x-1 hover:underline cursor-pointer"
+                              className={`text-xs font-bold inline-flex items-center space-x-1 hover:underline cursor-pointer ${
+                                isAwardPost
+                                  ? 'text-purple-900 dark:text-amber-300'
+                                  : 'text-rose-500'
+                              }`}
                             >
-                              <span>Read More</span>
-                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>{isAwardPost ? 'Read Full Story' : 'Read More'}</span>
+                              {isAwardPost ? <ArrowRight className="w-3.5 h-3.5" /> : <ExternalLink className="w-3.5 h-3.5" />}
                             </a>
                           </div>
                         </div>
                       </article>
-                    ))
+                      );
+                    })
                   ) : (
                     <div className="md:col-span-2 text-center py-12 space-y-2">
                       <p className="text-sm text-slate-400">{posts.length === 0 ? "No posts published yet." : "No blog posts found matching your current filters."}</p>

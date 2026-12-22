@@ -869,6 +869,11 @@ function normalizeEditorialPostCategory(rawCategory?: string, slug?: string, tit
     'Business': 'Nigerian Technology and Business',
     'Education': 'Education and Digital Learning',
     'Telecom': 'Cybersecurity',
+    'Awards': 'Awards & Recognition',
+    'Awards and Recognition': 'Awards & Recognition',
+    'Awards & Recognition': 'Awards & Recognition',
+    'Tonygists News': 'Awards & Recognition',
+    'Tonygists News / Awards & Recognition': 'Awards & Recognition',
   };
   if (map[c]) return map[c];
   const valid8 = [
@@ -880,10 +885,12 @@ function normalizeEditorialPostCategory(rawCategory?: string, slug?: string, tit
     'Digital Skills and Tutorials',
     'Nigerian Technology and Business',
     'Education and Digital Learning',
+    'Awards & Recognition',
     'App Privacy Policies',
   ];
   if (valid8.includes(c)) return c;
   const text = `${c} ${title || ''}`.toLowerCase();
+  if (text.includes('award') || text.includes('recognition') || text.includes('most influential ceo') || text.includes('leader of the year')) return 'Awards & Recognition';
   if (text.includes('artificial intelligence') || /\bai\b/.test(text)) return 'Artificial Intelligence';
   if (text.includes('cyber') || text.includes('privacy') || text.includes('password')) return 'Cybersecurity';
   if (text.includes('mobile') || text.includes('android') || text.includes('app')) return 'Mobile Applications';

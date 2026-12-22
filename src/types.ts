@@ -13,6 +13,12 @@ export interface BlogPost {
   authorEmail: string;
   imageUrl: string;
   imageAlt?: string;
+  subtitle?: string;
+  awardTitle?: string;
+  awardYear?: string;
+  awardLocation?: string;
+  awardPlatform?: string;
+  awardOfficialUrl?: string;
   isComplianceDocument?: boolean;
   publishedAt: any; // Firestore Timestamp or Date
   createdAt?: any;

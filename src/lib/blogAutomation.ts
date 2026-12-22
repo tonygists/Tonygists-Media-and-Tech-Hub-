@@ -33,6 +33,7 @@ export const PRIORITY_EDITORIAL_CATEGORIES: string[] = [
   'Digital Skills and Tutorials',
   'Nigerian Technology and Business',
   'Education and Digital Learning',
+  'Awards & Recognition',
 ];
 
 export const MASTER_BLOG_CATEGORIES: CategoryDefinition[] = [
@@ -106,6 +107,15 @@ export const MASTER_BLOG_CATEGORIES: CategoryDefinition[] = [
     description: 'Computer-Based Testing (CBT) software selection, student digital productivity habits, blended classrooms, and exam preparation systems.',
     keywords: ['education', 'learning', 'student', 'school', 'cbt', 'exam', 'jamb', 'waec', 'neco', 'edtech', 'classroom', 'academic'],
     color: 'sky',
+    isDefault: true,
+  },
+  {
+    id: 'cat_awards_recognition',
+    name: 'Awards & Recognition',
+    slug: 'awards-recognition',
+    description: 'Official award announcements, industry honours, and leadership milestones celebrating Tonygists Media & Tech Hub and Engr. Tony Odijie.',
+    keywords: ['awards', 'recognition', 'tonygists awards', 'tony odijie', 'leader of the year', 'most influential ceo', 'c-suite insider', 'ceo review', 'milestone'],
+    color: 'amber',
     isDefault: true,
   },
 ];

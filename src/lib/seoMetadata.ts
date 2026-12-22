@@ -930,7 +930,8 @@ export function resolvePageSeoMetadata(ctx: SeoResolutionContext): SeoMetadata {
       const tags = Array.isArray(matchedPost.tags)
         ? matchedPost.tags.map((t: any) => String(t).trim()).filter(Boolean)
         : [];
-      const keywords = tags.length > 0 ? tags.join(', ') : `${section}, TonyGists, ${SITE_TAGLINE}`;
+      const keywords = String(matchedPost.seoKeywords || '').trim()
+        || (tags.length > 0 ? tags.join(', ') : `${section}, TonyGists, ${SITE_TAGLINE}`);
 
       return makeMeta({
         title: pageTitle,

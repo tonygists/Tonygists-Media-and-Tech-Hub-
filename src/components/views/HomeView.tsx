@@ -523,13 +523,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   {editorialPosts.slice(0, 6).map((post) => {
                     const targetSlug = post.slug || post.id;
                     const postUrl = `/blog/${targetSlug}`;
+                    const isAwardPost = post.category === 'Awards & Recognition' || Boolean(post.awardTitle || post.awardOfficialUrl);
                     return (
                       <motion.article
                         key={post.id}
                         initial={prefersReducedMotion ? false : { opacity: 0 }}
                         whileInView={{ opacity: 1 }}
                         viewport={{ once: true }}
-                        className="group rounded-2xl overflow-hidden bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 hover:border-blue-300 dark:hover:border-blue-500/40 shadow-xs hover:shadow-lg transition-all duration-300 flex flex-col justify-between"
+                        className={`group rounded-2xl overflow-hidden border shadow-xs hover:shadow-lg transition-all duration-300 flex flex-col justify-between ${
+                          isAwardPost
+                            ? 'bg-white dark:bg-[#140a24] border-amber-500/50 dark:border-amber-400/40 hover:border-amber-400'
+                            : 'bg-white dark:bg-slate-900 border-slate-200/90 dark:border-slate-800 hover:border-blue-300 dark:hover:border-blue-500/40'
+                        }`}
                       >
                         <div>
                           <div className="relative h-48 overflow-hidden bg-slate-100 dark:bg-slate-950">
@@ -540,7 +545,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                                 post.imageUrl,
                                 post.content
                               )}
-                              alt={post.title}
+                              alt={post.imageAlt || post.title}
                               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                               referrerPolicy="no-referrer"
                             />
@@ -558,12 +563,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           </div>
 
                           <div className="p-5 space-y-2.5 text-left">
-                            <p className="text-[11px] font-mono uppercase tracking-wider text-blue-600 dark:text-blue-400 font-semibold">
-                              {post.category} &middot; {formatDate(post.publishedAt)} &middot;{' '}
+                            <p className={`text-[11px] font-mono uppercase tracking-wider font-semibold ${
+                              isAwardPost
+                                ? 'text-purple-900 dark:text-amber-300'
+                                : 'text-blue-600 dark:text-blue-400'
+                            }`}>
+                              {post.category}{isAwardPost && post.awardYear ? ` (${post.awardYear})` : ''} &middot; {formatDate(post.publishedAt)} &middot;{' '}
                               {getReadingTime(post.content, post.summary)}
                             </p>
 
-                            <h3 className="font-display font-bold text-base sm:text-lg text-slate-950 dark:text-white group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors line-clamp-2 leading-snug">
+                            <h3 className={`font-display font-bold text-base sm:text-lg text-slate-950 dark:text-white transition-colors line-clamp-2 leading-snug ${
+                              isAwardPost
+                                ? 'group-hover:text-purple-800 dark:group-hover:text-amber-300'
+                                : 'group-hover:text-blue-600 dark:group-hover:text-blue-400'
+                            }`}>
                               <a
                                 href={postUrl}
                                 onClick={(e) => {
@@ -589,7 +602,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           </div>
                         </div>
 
-                        <div className="px-5 pb-5 pt-3 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-xs gap-2">
+                        <div className={`px-5 pb-5 pt-3 border-t flex items-center justify-between text-xs gap-2 ${
+                          isAwardPost ? 'border-amber-500/25 dark:border-amber-400/20' : 'border-slate-100 dark:border-slate-800/80'
+                        }`}>
                           <span
                             className="text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate"
                             title={`${formatExactCommentCount(
@@ -615,9 +630,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
                               setSelectedPostId(targetSlug);
                               setTab('blog', null, targetSlug);
                             }}
-                            className="text-blue-600 dark:text-blue-400 hover:underline font-display font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                            className={`hover:underline font-display font-bold flex items-center gap-1 shrink-0 cursor-pointer ${
+                              isAwardPost
+                                ? 'text-purple-900 dark:text-amber-300'
+                                : 'text-blue-600 dark:text-blue-400'
+                            }`}
                           >
-                            <span>Read</span>
+                            <span>{isAwardPost ? 'Read Full Story' : 'Read'}</span>
                             <ArrowRight className="w-3.5 h-3.5" />
                           </button>
                         </div>
