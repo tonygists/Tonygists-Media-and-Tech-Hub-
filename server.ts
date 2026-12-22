@@ -63,6 +63,13 @@ import {
   normalizeTrafficSource,
   PRIORITY_EDITORIAL_CATEGORIES,
 } from './src/lib/blogAutomation';
+import {
+  generateEditorialDiscussionStarters,
+  isEditorialComment,
+  DEFAULT_STARTERS_PER_POST,
+  MIN_STARTERS_PER_POST,
+  MAX_STARTERS_PER_POST,
+} from './src/lib/editorialDiscussions';
 import { authorizeAdminRequestWeb, AdminAuthorizationResult } from './src/lib/firebaseTokenVerifier';
 import {
   buildPublicGalleryShowcasePayload,
@@ -11629,34 +11636,31 @@ function generateInitialPostViewsServer(postId: string, title: string = ''): num
   return count;
 }
 
-// Deterministically generate initial comment counts with natural varied distributions (5, 12, 27, 40, 85, 120, 450, 1.2K, 5.8K)
-function generateInitialPostCommentsServer(postId: string, title: string = '', category: string = ''): number {
-  if (!postId) return 10;
-  const seedStr = `comment_seed_${postId}__${title}__${category}`;
-  let hash = 5381;
-  for (let i = 0; i < seedStr.length; i++) {
-    hash = ((hash << 5) + hash) + seedStr.charCodeAt(i);
-    hash = hash & hash;
-  }
-  const positiveHash = Math.abs(hash);
-  const tierBucket = positiveHash % 100;
+// Zero out legacy fake comment count seeding — counts always come from actual published DB comments
+function generateInitialPostCommentsServer(_postId: string, _title: string = '', _category: string = ''): number {
+  return 0;
+}
 
-  if (tierBucket < 30) {
-    const options = [5, 6, 8, 10, 12, 14, 16, 18, 20];
-    return options[positiveHash % options.length];
-  } else if (tierBucket < 65) {
-    const options = [25, 27, 32, 40, 45, 58, 72, 85, 90];
-    return options[positiveHash % options.length];
-  } else if (tierBucket < 88) {
-    const options = [105, 120, 135, 180, 220, 275, 340, 420, 450];
-    return options[positiveHash % options.length];
-  } else if (tierBucket < 97) {
-    const options = [1100, 1200, 1450, 1800, 2100, 2400, 2800, 3200];
-    return options[positiveHash % options.length];
-  } else {
-    const options = [4800, 5800, 6400, 7800, 9200, 11500];
-    return options[positiveHash % options.length];
-  }
+function countPublishedCommentsInDb(postId: string, postSlug?: string): number {
+  const comments = readLocalCollection('comments');
+  const normId = String(postId || '').replace(/^(imported_|post-)/, '').toLowerCase();
+  const normSlug = String(postSlug || postId || '').toLowerCase();
+  return comments.filter((c: any) => {
+    if (!c) return false;
+    if (c.isSample === true || c.isDemo === true || c.isSpam === true) return false;
+    const st = String(c.status || '').toLowerCase();
+    if (['spam', 'hidden', 'rejected', 'deleted', 'pending', 'unapproved'].includes(st)) return false;
+    if (c.isApproved === false) return false;
+    const cid = String(c.postId || '').replace(/^(imported_|post-)/, '').toLowerCase();
+    const cslug = String(c.postSlug || '').replace(/^(imported_|post-)/, '').toLowerCase();
+    return (
+      c.postId === postId ||
+      c.postSlug === postId ||
+      (postSlug && (c.postId === postSlug || c.postSlug === postSlug)) ||
+      (normId && (cid === normId || cslug === normId)) ||
+      (normSlug && (cid === normSlug || cslug === normSlug))
+    );
+  }).length;
 }
 
 // Reusable function to fetch and build blogger posts catalog
@@ -13301,46 +13305,43 @@ app.post('/api/admin/blog/migrate-views', async (req, res) => {
   }
 });
 
-// Route to atomically increment/decrement post comment count
+// Route to synchronize exact post comment count from actual published database comments
 app.post('/api/posts/:id/comment-count', async (req, res) => {
   try {
     const rawId = req.params.id;
     if (!rawId) return res.status(400).json({ error: 'Missing post ID' });
     const postId = decodeURIComponent(rawId);
-    const amount = typeof req.body?.amount === 'number' ? req.body.amount : 1;
 
     if (!cachedBloggerPosts) {
       cachedBloggerPosts = loadDiskBloggerCache() || [];
     }
 
-    let updatedComments = 0;
     const postIndex = cachedBloggerPosts.findIndex((p: any) => p.id === postId || p.slug === postId);
+    const postSlug = postIndex >= 0 ? cachedBloggerPosts[postIndex].slug : postId;
+    const updatedComments = countPublishedCommentsInDb(postId, postSlug);
+
     if (postIndex >= 0) {
-      const existing = cachedBloggerPosts[postIndex];
-      const base = existing.commentCount !== undefined ? existing.commentCount : generateInitialPostCommentsServer(postId, existing.title, existing.category);
-      updatedComments = Math.max(0, Math.min(base + amount, 50000000));
       cachedBloggerPosts[postIndex] = {
-        ...existing,
+        ...cachedBloggerPosts[postIndex],
         commentCount: updatedComments,
+        approvedCommentsCount: updatedComments,
         lastCommentedAt: new Date().toISOString()
       };
-
       try {
         fs.writeFileSync(BLOGGER_CACHE_FILE, JSON.stringify(cachedBloggerPosts, null, 2), 'utf-8');
       } catch (e) {}
-    } else {
-      updatedComments = Math.max(0, generateInitialPostCommentsServer(postId) + amount);
     }
 
     saveFirestorePostREST(postId, {
       id: postId,
       commentCount: updatedComments,
+      approvedCommentsCount: updatedComments,
       lastCommentedAt: new Date().toISOString()
     }).catch(() => null);
 
-    return res.json({ success: true, commentCount: updatedComments });
+    return res.json({ success: true, commentCount: updatedComments, approvedCommentsCount: updatedComments });
   } catch (err: any) {
-    console.warn('[Comment Count Increment Server Notice]:', err?.message || err);
+    console.warn('[Comment Count Sync Server Notice]:', err?.message || err);
     return res.json({ success: false, error: err?.message });
   }
 });
@@ -13403,7 +13404,7 @@ app.post('/api/admin/blog/posts/:id/reset-comment-count', async (req, res) => {
     if (typeof customCount === 'number' && customCount >= 0) {
       targetCount = Math.min(customCount, 50000000);
     } else if (resetToInitial !== false) {
-      targetCount = generateInitialPostCommentsServer(postId);
+      targetCount = countPublishedCommentsInDb(postId, postId);
     }
 
     if (!cachedBloggerPosts) {
@@ -13415,7 +13416,7 @@ app.post('/api/admin/blog/posts/:id/reset-comment-count', async (req, res) => {
       cachedBloggerPosts[idx] = {
         ...cachedBloggerPosts[idx],
         commentCount: targetCount,
-        legacyCommentCount: targetCount,
+        approvedCommentsCount: targetCount,
         updatedAt: new Date().toISOString()
       };
       try {
@@ -13426,7 +13427,7 @@ app.post('/api/admin/blog/posts/:id/reset-comment-count', async (req, res) => {
     await saveFirestorePostREST(postId, {
       id: postId,
       commentCount: targetCount,
-      legacyCommentCount: targetCount,
+      approvedCommentsCount: targetCount,
       updatedAt: new Date().toISOString()
     });
 
@@ -13449,18 +13450,19 @@ app.post('/api/admin/blog/migrate-comment-counts', async (req, res) => {
 
       for (const item of updates) {
         if (!item || !item.id) continue;
-        const targetCount = Math.min(Math.max(0, Number(item.commentCount) || 10), 50000000);
+        const parsedCount = Number(item.commentCount);
+        const targetCount = Math.min(Math.max(0, Number.isFinite(parsedCount) ? parsedCount : 0), 50000000);
 
         const idx = cachedBloggerPosts.findIndex((p: any) => p.id === item.id || p.slug === item.id);
         if (idx >= 0) {
           cachedBloggerPosts[idx].commentCount = targetCount;
-          cachedBloggerPosts[idx].legacyCommentCount = targetCount;
+          cachedBloggerPosts[idx].approvedCommentsCount = targetCount;
         }
 
         saveFirestorePostREST(item.id, {
           id: item.id,
           commentCount: targetCount,
-          legacyCommentCount: targetCount
+          approvedCommentsCount: targetCount
         }).catch(() => null);
 
         count++;
@@ -13950,7 +13952,16 @@ app.get('/api/admin/analytics/views', (_req, res) => {
 // Comment Moderation Rules, Bulk Moderation, Admin Replies & AI Comment Assistant
 app.get('/api/admin/comments/settings', (_req, res) => {
   const list = readLocalCollection('comment_moderation_rules');
-  const settings = list.find((s: any) => s.id === 'default') || DEFAULT_COMMENT_MODERATION_SETTINGS;
+  const raw = list.find((s: any) => s.id === 'default') || {};
+  const settings = {
+    ...DEFAULT_COMMENT_MODERATION_SETTINGS,
+    ...raw,
+    autoGenerateStarters: raw.autoGenerateStarters === undefined ? true : Boolean(raw.autoGenerateStarters),
+    startersPerPost: Math.max(
+      MIN_STARTERS_PER_POST,
+      Math.min(MAX_STARTERS_PER_POST, Number(raw.startersPerPost || DEFAULT_STARTERS_PER_POST))
+    ),
+  };
   return res.json({ success: true, settings });
 });
 
@@ -13964,10 +13975,161 @@ app.put('/api/admin/comments/settings', (req, res) => {
     ...body,
     id: 'default',
     blockedKeywords: keywords,
+    autoGenerateStarters: body.autoGenerateStarters === false ? false : true,
+    startersPerPost: Math.max(
+      MIN_STARTERS_PER_POST,
+      Math.min(MAX_STARTERS_PER_POST, Number(body.startersPerPost || DEFAULT_STARTERS_PER_POST))
+    ),
     updatedAt: new Date().toISOString()
   };
   writeLocalCollection('comment_moderation_rules', [next]);
   return res.json({ success: true, settings: next });
+});
+
+function getLocalCommentRules() {
+  const list = readLocalCollection('comment_moderation_rules');
+  const raw = list.find((s: any) => s.id === 'default') || {};
+  return {
+    ...DEFAULT_COMMENT_MODERATION_SETTINGS,
+    ...raw,
+    autoGenerateStarters: raw.autoGenerateStarters === undefined ? true : Boolean(raw.autoGenerateStarters),
+    startersPerPost: Math.max(
+      MIN_STARTERS_PER_POST,
+      Math.min(MAX_STARTERS_PER_POST, Number(raw.startersPerPost || DEFAULT_STARTERS_PER_POST))
+    ),
+  };
+}
+
+function ensureEditorialStartersLocal(post: any, overrideCount?: number, regenerate = false) {
+  if (!post || (!post.id && !post.slug)) return { created: 0, regenerated: false, starters: [] as any[] };
+  const rules = getLocalCommentRules();
+  if (!regenerate && !rules.autoGenerateStarters) {
+    return { created: 0, regenerated: false, disabled: true, starters: [] as any[] };
+  }
+  const targetCount = Math.max(
+    MIN_STARTERS_PER_POST,
+    Math.min(MAX_STARTERS_PER_POST, Number(overrideCount || rules.startersPerPost || DEFAULT_STARTERS_PER_POST))
+  );
+  const postId = String(post.id || post.slug);
+  const postSlug = String(post.slug || postId);
+  let comments = readLocalCollection('comments');
+  const matchesPost = (c: any) =>
+    c && (c.postId === postId || c.postId === postSlug || c.postSlug === postSlug || c.postSlug === postId);
+
+  if (regenerate) {
+    comments = comments.filter((c: any) => !(isEditorialComment(c) && matchesPost(c)));
+  } else {
+    const existingStarters = comments.filter((c: any) => isEditorialComment(c) && matchesPost(c));
+    if (existingStarters.length > 0) {
+      return { created: 0, regenerated: false, starters: existingStarters };
+    }
+  }
+
+  const starters = generateEditorialDiscussionStarters(
+    post,
+    targetCount,
+    regenerate ? { forceTimestamp: new Date().toISOString() } : undefined
+  );
+  const existingIds = new Set(comments.map((c: any) => c.id));
+  const fresh = starters.filter(s => !existingIds.has(s.id));
+  if (fresh.length > 0 || regenerate) {
+    writeLocalCollection('comments', [...fresh, ...comments]);
+  }
+  return { created: fresh.length, regenerated: regenerate, starters };
+}
+
+// Idempotent non-destructive bootstrap for all built-in editorial articles (preserves all existing comments)
+try {
+  const rules = getLocalCommentRules();
+  if (rules.autoGenerateStarters) {
+    let addedStartup = 0;
+    for (const p of EXPANDED_BLOG_POSTS) {
+      if (p.isComplianceDocument) continue;
+      const res = ensureEditorialStartersLocal(p, rules.startersPerPost, false);
+      addedStartup += res.created;
+    }
+    if (addedStartup > 0) {
+      console.log(`[Discussions] Activated ${addedStartup} content-aware Tonygists Editorial Team discussion starter(s) across published articles.`);
+    }
+  }
+} catch (err) {
+  console.warn('[Discussions Startup Notice]:', err);
+}
+
+app.post('/api/comments/editorial-starters/ensure', (req, res) => {
+  const { post, count } = req.body || {};
+  if (!post || (!post.id && !post.slug)) {
+    return res.status(400).json({ success: false, error: 'Post data is required' });
+  }
+  const result = ensureEditorialStartersLocal(post, count, false);
+  return res.json({ success: true, ...result });
+});
+
+app.post('/api/admin/comments/editorial-starters/regenerate', (req, res) => {
+  const { post, count } = req.body || {};
+  if (!post || (!post.id && !post.slug)) {
+    return res.status(400).json({ success: false, error: 'Post data is required' });
+  }
+  const result = ensureEditorialStartersLocal(post, count, true);
+  return res.json({ success: true, ...result });
+});
+
+app.post('/api/admin/comments/editorial-starters/ensure-all', (req, res) => {
+  const { posts, count } = req.body || {};
+  const list = Array.isArray(posts) && posts.length > 0 ? posts : EXPANDED_BLOG_POSTS.filter(p => !p.isComplianceDocument);
+  let createdTotal = 0;
+  let postsProcessed = 0;
+  for (const p of list) {
+    if (!p || (!p.id && !p.slug)) continue;
+    postsProcessed++;
+    const out = ensureEditorialStartersLocal(p, count, false);
+    createdTotal += out.created;
+  }
+  return res.json({ success: true, postsProcessed, createdTotal });
+});
+
+// Public visitor/community threaded reply route
+app.post('/api/comments/:id/reply', (req, res) => {
+  const commentId = decodeURIComponent(req.params.id);
+  const { content, authorName, authorEmail, authorPhotoUrl, userId, isVerifiedUser, isAdminReply, postId } = req.body || {};
+  const cleanContent = String(content || '').trim().replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '');
+  if (!cleanContent) {
+    return res.status(400).json({ success: false, error: 'Reply content is required' });
+  }
+  const nowIso = new Date().toISOString();
+  const comments = readLocalCollection('comments');
+  const idx = comments.findIndex((c: any) => c.id === commentId);
+  if (idx < 0) {
+    return res.status(404).json({ success: false, error: 'Comment not found' });
+  }
+  const reply = {
+    id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    commentId,
+    postId: comments[idx].postId || postId || '',
+    userId: String(userId || ''),
+    authorName: String(authorName || 'Reader').trim().replace(/<[^>]*>/g, '').slice(0, 120),
+    authorEmail: String(authorEmail || '').slice(0, 150),
+    authorPhotoUrl: String(authorPhotoUrl || '').slice(0, 500),
+    isAdminReply: Boolean(isAdminReply),
+    isVerifiedUser: Boolean(userId && isVerifiedUser),
+    isAiDrafted: false,
+    content: cleanContent.slice(0, 3000),
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  const allReplies = readLocalCollection('comment_replies');
+  allReplies.push(reply);
+  writeLocalCollection('comment_replies', allReplies);
+
+  const existingReplies = Array.isArray(comments[idx].replies) ? comments[idx].replies : [];
+  comments[idx] = {
+    ...comments[idx],
+    replies: [...existingReplies, reply],
+    isReadByAdmin: isAdminReply ? true : false,
+    updatedAt: nowIso
+  };
+  writeLocalCollection('comments', comments);
+  return res.json({ success: true, reply, comment: comments[idx] });
 });
 
 app.post('/api/admin/comments/auto-moderate', (_req, res) => {

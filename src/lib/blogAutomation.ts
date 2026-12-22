@@ -139,6 +139,8 @@ export const DEFAULT_COMMENT_MODERATION_SETTINGS: CommentModerationSettings = {
     'buy followers',
   ],
   requireAuth: true,
+  autoGenerateStarters: true,
+  startersPerPost: 3,
 };
 
 export function getCategorySlug(name: string): string {

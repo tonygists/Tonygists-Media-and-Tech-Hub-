@@ -21,6 +21,13 @@ import {
   parseAndNormalizeAiArticle,
 } from './blogAutomation';
 import {
+  generateEditorialDiscussionStarters,
+  isEditorialComment,
+  DEFAULT_STARTERS_PER_POST,
+  MIN_STARTERS_PER_POST,
+  MAX_STARTERS_PER_POST,
+} from './editorialDiscussions';
+import {
   getContentFingerprint,
   getNaturalTitleVariant,
   getNormalizedTitleKey,
@@ -129,6 +136,8 @@ export async function ensureAutomationTables(db: any): Promise<void> {
       block_links_threshold INTEGER NOT NULL DEFAULT 3,
       blocked_keywords TEXT,
       require_auth INTEGER NOT NULL DEFAULT 1,
+      auto_generate_starters INTEGER NOT NULL DEFAULT 1,
+      starters_per_post INTEGER NOT NULL DEFAULT 3,
       updated_at TEXT NOT NULL
     )`,
     `CREATE TABLE IF NOT EXISTS comment_replies (
@@ -1431,6 +1440,8 @@ export async function handleWorkerBlogAutomationRoutes(
   // ===========================================================================
   if (path === '/api/admin/comments/settings') {
     await ensureAutomationTables(env.DB);
+    await env.DB.prepare('ALTER TABLE comment_moderation_rules ADD COLUMN auto_generate_starters INTEGER NOT NULL DEFAULT 1').run().catch(() => {});
+    await env.DB.prepare('ALTER TABLE comment_moderation_rules ADD COLUMN starters_per_post INTEGER NOT NULL DEFAULT 3').run().catch(() => {});
     if (method === 'GET') {
       const row = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
       const settings: CommentModerationSettings = row
@@ -1442,6 +1453,8 @@ export async function handleWorkerBlogAutomationRoutes(
             blockLinksThreshold: Number(row.block_links_threshold || 3),
             blockedKeywords: safeJsonParse(row.blocked_keywords, DEFAULT_COMMENT_MODERATION_SETTINGS.blockedKeywords),
             requireAuth: Boolean(row.require_auth),
+            autoGenerateStarters: row.auto_generate_starters === undefined ? true : Boolean(row.auto_generate_starters),
+            startersPerPost: Math.max(MIN_STARTERS_PER_POST, Math.min(MAX_STARTERS_PER_POST, Number(row.starters_per_post || DEFAULT_STARTERS_PER_POST))),
             updatedAt: row.updated_at,
           }
         : DEFAULT_COMMENT_MODERATION_SETTINGS;
@@ -1454,9 +1467,14 @@ export async function handleWorkerBlogAutomationRoutes(
       const keywords = Array.isArray(body.blockedKeywords)
         ? body.blockedKeywords
         : String(body.blockedKeywords || '').split(',').map((s: string) => s.trim()).filter(Boolean);
+      const autoGen = body.autoGenerateStarters === false ? 0 : 1;
+      const startersPerPost = Math.max(
+        MIN_STARTERS_PER_POST,
+        Math.min(MAX_STARTERS_PER_POST, Number(body.startersPerPost || DEFAULT_STARTERS_PER_POST))
+      );
       await env.DB.prepare(`
-        INSERT INTO comment_moderation_rules (id, auto_approve_clean, auto_hide_spam, spam_score_threshold, block_links_threshold, blocked_keywords, require_auth, updated_at)
-        VALUES ('default', ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO comment_moderation_rules (id, auto_approve_clean, auto_hide_spam, spam_score_threshold, block_links_threshold, blocked_keywords, require_auth, auto_generate_starters, starters_per_post, updated_at)
+        VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           auto_approve_clean = excluded.auto_approve_clean,
           auto_hide_spam = excluded.auto_hide_spam,
@@ -1464,6 +1482,8 @@ export async function handleWorkerBlogAutomationRoutes(
           block_links_threshold = excluded.block_links_threshold,
           blocked_keywords = excluded.blocked_keywords,
           require_auth = excluded.require_auth,
+          auto_generate_starters = excluded.auto_generate_starters,
+          starters_per_post = excluded.starters_per_post,
           updated_at = excluded.updated_at
       `).bind(
         body.autoApproveClean === false ? 0 : 1,
@@ -1472,10 +1492,189 @@ export async function handleWorkerBlogAutomationRoutes(
         Number(body.blockLinksThreshold || 3),
         JSON.stringify(keywords),
         body.requireAuth === false ? 0 : 1,
+        autoGen,
+        startersPerPost,
         nowIso
       ).run();
       return jsonResp({ success: true }, corsHeaders);
     }
+  }
+
+  // Public idempotent endpoint to ensure a published article has editorial discussion starters
+  if (path === '/api/comments/editorial-starters/ensure' && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    await env.DB.prepare('ALTER TABLE comment_moderation_rules ADD COLUMN auto_generate_starters INTEGER NOT NULL DEFAULT 1').run().catch(() => {});
+    await env.DB.prepare('ALTER TABLE comment_moderation_rules ADD COLUMN starters_per_post INTEGER NOT NULL DEFAULT 3').run().catch(() => {});
+    const body: any = await request.json().catch(() => ({}));
+    const post = body?.post;
+    if (!post || (!post.id && !post.slug)) {
+      return jsonResp({ success: false, error: 'Post data required' }, corsHeaders, 400);
+    }
+    const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
+    const autoEnabled = rulesRow?.auto_generate_starters === undefined ? true : Boolean(rulesRow.auto_generate_starters);
+    const configuredCount = Math.max(
+      MIN_STARTERS_PER_POST,
+      Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
+    );
+    if (!autoEnabled) {
+      return jsonResp({ success: true, disabled: true, created: 0, starters: [] }, corsHeaders);
+    }
+
+    const postId = String(post.id || post.slug);
+    const postSlug = String(post.slug || postId);
+    const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
+    const existingForPost = (cRes?.results || [])
+      .map((r: any) => safeJsonParse<Comment | null>(r.data, null))
+      .filter((c: Comment | null): c is Comment => Boolean(c && (c.postId === postId || c.postId === postSlug || c.postSlug === postSlug || c.postSlug === postId)));
+    const existingStarters = existingForPost.filter(c => isEditorialComment(c));
+
+    if (existingStarters.length > 0) {
+      return jsonResp({ success: true, created: 0, starters: existingStarters }, corsHeaders);
+    }
+
+    const starters = generateEditorialDiscussionStarters(post, configuredCount);
+    const nowIso = new Date().toISOString();
+    for (const s of starters) {
+      await env.DB.prepare(`
+        INSERT INTO documents (collection, id, data, updated_at)
+        VALUES ('comments', ?, ?, ?)
+        ON CONFLICT(collection, id) DO NOTHING
+      `).bind(s.id, JSON.stringify(s), nowIso).run();
+    }
+    return jsonResp({ success: true, created: starters.length, starters }, corsHeaders);
+  }
+
+  // Admin endpoint to regenerate editorial starters for a single post (never touches real visitor comments)
+  if (path === '/api/admin/comments/editorial-starters/regenerate' && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const post = body?.post;
+    if (!post || (!post.id && !post.slug)) {
+      return jsonResp({ success: false, error: 'Post data required' }, corsHeaders, 400);
+    }
+    const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
+    const configuredCount = Math.max(
+      MIN_STARTERS_PER_POST,
+      Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
+    );
+    const postId = String(post.id || post.slug);
+    const postSlug = String(post.slug || postId);
+
+    const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
+    for (const r of cRes?.results || []) {
+      const c = safeJsonParse<Comment | null>(r.data, null);
+      if (c && isEditorialComment(c) && (c.postId === postId || c.postId === postSlug || c.postSlug === postSlug || c.postSlug === postId)) {
+        await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('comments', r.id).run();
+      }
+    }
+
+    const starters = generateEditorialDiscussionStarters(post, configuredCount, { forceTimestamp: new Date().toISOString() });
+    const nowIso = new Date().toISOString();
+    for (const s of starters) {
+      await env.DB.prepare(`
+        INSERT INTO documents (collection, id, data, updated_at)
+        VALUES ('comments', ?, ?, ?)
+        ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+      `).bind(s.id, JSON.stringify(s), nowIso).run();
+    }
+    return jsonResp({ success: true, regenerated: true, count: starters.length, starters }, corsHeaders);
+  }
+
+  // Admin endpoint to activate editorial starters across all supplied published posts missing them
+  if (path === '/api/admin/comments/editorial-starters/ensure-all' && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const postsList: any[] = Array.isArray(body?.posts) ? body.posts : [];
+    const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
+    const configuredCount = Math.max(
+      MIN_STARTERS_PER_POST,
+      Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
+    );
+    const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
+    const existingComments = (cRes?.results || [])
+      .map((r: any) => safeJsonParse<Comment | null>(r.data, null))
+      .filter((c: Comment | null): c is Comment => Boolean(c));
+
+    let createdTotal = 0;
+    let postsProcessed = 0;
+    const nowIso = new Date().toISOString();
+
+    for (const p of postsList) {
+      if (!p || (!p.id && !p.slug)) continue;
+      postsProcessed++;
+      const pid = String(p.id || p.slug);
+      const pslug = String(p.slug || pid);
+      const hasStarter = existingComments.some(
+        c => isEditorialComment(c) && (c.postId === pid || c.postId === pslug || c.postSlug === pslug || c.postSlug === pid)
+      );
+      if (hasStarter) continue;
+
+      const starters = generateEditorialDiscussionStarters(p, configuredCount);
+      for (const s of starters) {
+        await env.DB.prepare(`
+          INSERT INTO documents (collection, id, data, updated_at)
+          VALUES ('comments', ?, ?, ?)
+          ON CONFLICT(collection, id) DO NOTHING
+        `).bind(s.id, JSON.stringify(s), nowIso).run();
+        createdTotal++;
+      }
+    }
+    return jsonResp({ success: true, postsProcessed, createdTotal }, corsHeaders);
+  }
+
+  // Public visitor/editorial threaded reply route
+  if (path.match(/^\/api\/comments\/[^/]+\/reply$/) && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const parts = path.split('/').filter(Boolean);
+    const commentId = decodeURIComponent(parts[2] || '');
+    const body: any = await request.json().catch(() => ({}));
+    const content = String(body.content || '').trim().replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '');
+    if (!content) return jsonResp({ success: false, error: 'Reply content required' }, corsHeaders, 400);
+
+    const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('comments', commentId).first().catch(() => null);
+    if (!row?.data) return jsonResp({ success: false, error: 'Comment not found' }, corsHeaders, 404);
+    const comment = safeJsonParse<Comment>(row.data, {} as Comment);
+    const nowIso = new Date().toISOString();
+
+    const authorName = String(body.authorName || 'Reader').trim().replace(/<[^>]*>/g, '').slice(0, 120);
+    const reply = {
+      id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      commentId,
+      postId: comment.postId || body.postId || '',
+      userId: String(body.userId || ''),
+      authorName,
+      authorEmail: String(body.authorEmail || '').slice(0, 150),
+      authorPhotoUrl: String(body.authorPhotoUrl || '').slice(0, 500),
+      isAdminReply: Boolean(body.isAdminReply),
+      isVerifiedUser: Boolean(body.userId && body.isVerifiedUser),
+      isAiDrafted: false,
+      content: content.slice(0, 3000),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    await env.DB.prepare(`
+      INSERT INTO comment_replies (id, comment_id, post_id, author_name, author_email, is_admin_reply, is_ai_drafted, content, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      reply.id,
+      reply.commentId,
+      reply.postId,
+      reply.authorName,
+      reply.authorEmail,
+      reply.isAdminReply ? 1 : 0,
+      0,
+      reply.content,
+      nowIso,
+      nowIso
+    ).run().catch(() => {});
+
+    const replies = Array.isArray(comment.replies) ? [...comment.replies, reply] : [reply];
+    const updatedComment = { ...comment, replies, isReadByAdmin: false, updatedAt: nowIso };
+    await env.DB.prepare('UPDATE documents SET data = ?, updated_at = ? WHERE collection = ? AND id = ?')
+      .bind(JSON.stringify(updatedComment), nowIso, 'comments', commentId).run();
+
+    return jsonResp({ success: true, reply, comment: updatedComment }, corsHeaders);
   }
 
   if (path === '/api/admin/comments/auto-moderate' && method === 'POST') {

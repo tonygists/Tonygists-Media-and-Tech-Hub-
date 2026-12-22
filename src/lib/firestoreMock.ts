@@ -294,7 +294,10 @@ export async function getDocs(ref: any) {
     'sidebarWidgets',
     'site_pages',
     'sitePages',
-    'site_settings'
+    'site_settings',
+    'comments',
+    'comment_replies',
+    'comment_moderation_rules'
   ]);
 
   let list: any[] = [];
@@ -454,7 +457,10 @@ export function onSnapshot(ref: any, onNext: any, onError?: any) {
       'sidebarWidgets',
       'site_pages',
       'sitePages',
-      'site_settings'
+      'site_settings',
+      'comments',
+      'comment_replies',
+      'comment_moderation_rules'
     ]);
 
     fetchApi('GET', `/api/data/${collectionName}`)

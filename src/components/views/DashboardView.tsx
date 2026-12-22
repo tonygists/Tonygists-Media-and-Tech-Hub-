@@ -57,7 +57,8 @@ import {
   fetchNewsletterDrafts, saveNewsletterDraft, deleteNewsletterDraft,
   fetchNewsletterBatchState, startNewsletterBatchJob, deriveCampaignKey, parseRangeInput,
   unsubscribeSubscriber, fetchApiWithWorkerFallback,
-  getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBroadcastHistory as fetchBroadcastHistory, fetchNewsletterBroadcastDetail as fetchBroadcastById
+  getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBroadcastHistory as fetchBroadcastHistory, fetchNewsletterBroadcastDetail as fetchBroadcastById,
+  isEditorialComment, isRealVisitorComment
 } from '../../lib/db';
 import {
   BLOCKED_UNSUBSCRIBED_WARNING,
@@ -598,7 +599,7 @@ const AdminDashboard: React.FC<{
   const [comments, setComments] = useState<Comment[]>([]);
   const [commentSearchQuery, setCommentSearchQuery] = useState('');
   const [commentPostFilter, setCommentPostFilter] = useState<string>('all');
-  const [commentStatusFilter, setCommentStatusFilter] = useState<'all' | 'unread' | 'approved' | 'pending' | 'spam' | 'hidden' | 'sample'>('all');
+  const [commentStatusFilter, setCommentStatusFilter] = useState<'all' | 'visitor' | 'editorial' | 'unread' | 'approved' | 'pending' | 'spam' | 'hidden' | 'sample'>('all');
   const [selectedCommentIds, setSelectedCommentIds] = useState<Set<string>>(new Set());
   const [commentSettings, setCommentSettings] = useState<CommentModerationSettings>(DEFAULT_COMMENT_MODERATION_SETTINGS);
   const [showCommentSettings, setShowCommentSettings] = useState(false);
@@ -607,9 +608,10 @@ const AdminDashboard: React.FC<{
   const [replyDraftText, setReplyDraftText] = useState('');
   const [aiReplyTone, setAiReplyTone] = useState<'professional' | 'helpful' | 'friendly'>('professional');
   const [isSuggestingReply, setIsSuggestingReply] = useState(false);
-  const [sampleGenPostId, setSampleGenPostId] = useState<string>('');
-  const [sampleGenCount, setSampleGenCount] = useState<number>(3);
-  const [isGeneratingSamples, setIsGeneratingSamples] = useState(false);
+  const [editorialRegenPostId, setEditorialRegenPostId] = useState<string>('');
+  const [isRegeneratingStarters, setIsRegeneratingStarters] = useState(false);
+  const [isEnsuringAllStarters, setIsEnsuringAllStarters] = useState(false);
+  const [isSavingDiscussionRules, setIsSavingDiscussionRules] = useState(false);
   const [commentActionNotice, setCommentActionNotice] = useState<string | null>(null);
   const [services, setServices] = useState<TechService[]>([]);
   const [products, setProducts] = useState<TechProduct[]>([]);
@@ -4588,10 +4590,10 @@ const AdminDashboard: React.FC<{
             { id: 'community_guidelines', label: 'Community Guidelines', icon: ShieldCheck },
             {
               id: 'comments',
-              label: 'Moderate Comments',
+              label: 'Blog Discussion',
               icon: MessageSquare,
               badge: (() => {
-                const unread = comments.filter(c => !c.isReadByAdmin && !c.isSample).length;
+                const unread = comments.filter(c => !c.isReadByAdmin && !c.isSample && !c.isDemo && !isEditorialComment(c)).length;
                 return unread > 0 ? `${unread} New` : undefined;
               })()
             },
@@ -7087,16 +7089,25 @@ const AdminDashboard: React.FC<{
             )}
 
             {/* ==========================================
-                B-6: COMMENTS MODERATION LOGS
+                B-6: BLOG DISCUSSION & COMMENT MANAGEMENT
                 ========================================== */}
             {activeAdminSection === 'comments' && (() => {
-              const genuineComments = comments.filter(c => !c.isSample && !c.isDemo);
-              const unreadCount = genuineComments.filter(c => !c.isReadByAdmin).length;
-              const approvedCount = genuineComments.filter(c => c.isApproved && !c.isSpam && c.status !== 'hidden' && c.status !== 'rejected' && c.status !== 'spam').length;
-              const pendingCount = genuineComments.filter(c => !c.isSpam && (c.status === 'pending' || (!c.isApproved && c.status !== 'hidden' && c.status !== 'rejected'))).length;
+              const nonSampleComments = comments.filter(c => !c.isSample && !c.isDemo);
+              const editorialStarters = nonSampleComments.filter(c => isEditorialComment(c));
+              const visitorComments = nonSampleComments.filter(c => isRealVisitorComment(c));
+
+              const unreadVisitorCount = visitorComments.filter(c => !c.isReadByAdmin).length;
+              const approvedVisitorCount = visitorComments.filter(c => c.isApproved && !c.isSpam && c.status !== 'hidden' && c.status !== 'rejected' && c.status !== 'spam').length;
+              const publishedEditorialCount = editorialStarters.filter(c => c.isApproved !== false && !c.isSpam && c.status !== 'hidden' && c.status !== 'rejected' && c.status !== 'spam').length;
+              const totalPublicDiscussionCount = approvedVisitorCount + publishedEditorialCount;
+              const pendingVisitorCount = visitorComments.filter(c => !c.isSpam && (c.status === 'pending' || (!c.isApproved && c.status !== 'hidden' && c.status !== 'rejected'))).length;
               const spamCount = comments.filter(c => c.isSpam || c.status === 'spam').length;
               const hiddenCount = comments.filter(c => c.status === 'hidden' || c.status === 'rejected').length;
               const sampleCount = comments.filter(c => c.isSample || c.isDemo).length;
+              const totalRepliesCount = nonSampleComments.reduce((sum, item) => sum + (Array.isArray(item.replies) ? item.replies.length : 0), 0);
+
+              const publishedEditorialPosts = posts.filter(p => !p.isComplianceDocument && p.status !== 'draft');
+              const activeRegenPostId = editorialRegenPostId || (publishedEditorialPosts[0]?.id || posts[0]?.id || '');
 
               const filteredComments = comments.filter(c => {
                 if (commentPostFilter !== 'all') {
@@ -7105,12 +7116,14 @@ const AdminDashboard: React.FC<{
                   if (!matchesId) return false;
                 }
 
-                if (commentStatusFilter === 'unread' && (c.isReadByAdmin || c.isSample)) return false;
+                if (commentStatusFilter === 'visitor' && (c.isSample || c.isDemo || isEditorialComment(c))) return false;
+                if (commentStatusFilter === 'editorial' && (c.isSample || c.isDemo || !isEditorialComment(c))) return false;
+                if (commentStatusFilter === 'unread' && (c.isReadByAdmin || c.isSample || c.isDemo || isEditorialComment(c))) return false;
                 if (commentStatusFilter === 'sample' && !c.isSample && !c.isDemo) return false;
                 if (commentStatusFilter === 'spam' && !c.isSpam && c.status !== 'spam') return false;
-                if (commentStatusFilter === 'approved' && (c.isSample || c.isSpam || !c.isApproved || c.status === 'hidden' || c.status === 'rejected' || c.status === 'spam')) return false;
+                if (commentStatusFilter === 'approved' && (c.isSample || c.isDemo || c.isSpam || c.isApproved === false || c.status === 'hidden' || c.status === 'rejected' || c.status === 'spam' || c.status === 'pending')) return false;
                 if (commentStatusFilter === 'hidden' && c.status !== 'hidden' && c.status !== 'rejected') return false;
-                if (commentStatusFilter === 'pending' && (c.isSample || c.isApproved || c.status === 'hidden' || c.status === 'rejected' || c.status === 'spam')) return false;
+                if (commentStatusFilter === 'pending' && (c.isSample || c.isDemo || c.isApproved || c.status === 'hidden' || c.status === 'rejected' || c.status === 'spam')) return false;
 
                 if (commentSearchQuery.trim()) {
                   const q = commentSearchQuery.toLowerCase();
@@ -7129,7 +7142,7 @@ const AdminDashboard: React.FC<{
               const runBulkCommentAction = async (action: 'approve' | 'hide' | 'reject' | 'spam' | 'delete' | 'mark_read', ids?: string[]) => {
                 const targetIds = ids || Array.from(selectedCommentIds);
                 if (targetIds.length === 0) return;
-                if (action === 'delete' && !confirm(`Permanently delete ${targetIds.length} comment(s)?`)) return;
+                if (action === 'delete' && !confirm(`Permanently delete ${targetIds.length} discussion entry(ies)?`)) return;
                 try {
                   const res = await fetchAdminApi('/api/admin/comments/bulk-action', {
                     method: 'POST',
@@ -7138,7 +7151,7 @@ const AdminDashboard: React.FC<{
                   const data = await res.json();
                   if (res.ok && data?.success) {
                     setSelectedCommentIds(new Set());
-                    setCommentActionNotice(`Applied "${action}" to ${data.updatedCount || targetIds.length} comment(s).`);
+                    setCommentActionNotice(`Applied "${action}" to ${data.updatedCount || targetIds.length} entry(ies). Live counters synchronized.`);
                     await reloadAllAdminData();
                   } else if (!res.ok) {
                     alert(data?.error || 'Unauthorized administrator access required.');
@@ -7148,28 +7161,55 @@ const AdminDashboard: React.FC<{
                 }
               };
 
+              const handleSaveDiscussionRules = async () => {
+                setIsSavingDiscussionRules(true);
+                try {
+                  const payload: CommentModerationSettings = {
+                    ...commentSettings,
+                    autoGenerateStarters: commentSettings.autoGenerateStarters !== false,
+                    startersPerPost: Math.max(1, Math.min(6, Number(commentSettings.startersPerPost) || 3))
+                  };
+                  const res = await fetchAdminApi('/api/admin/comments/settings', {
+                    method: 'PUT',
+                    body: JSON.stringify(payload)
+                  });
+                  if (res.ok) {
+                    const data = await res.json().catch(() => null);
+                    if (data?.settings) setCommentSettings(data.settings);
+                    setCommentActionNotice('Blog discussion & automatic editorial starter settings saved.');
+                  } else {
+                    const errData = await res.json().catch(() => ({}));
+                    alert(errData?.error || 'Failed to save discussion settings.');
+                  }
+                } finally {
+                  setIsSavingDiscussionRules(false);
+                }
+              };
+
               return (
                 <div className="space-y-5 text-left">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-800 gap-3">
                     <div>
                       <h3 className="text-white text-base font-display font-bold flex items-center gap-2">
-                        <span>Comment Management &amp; AI Moderation</span>
-                        {unreadCount > 0 && (
+                        <span>Blog Discussion Management</span>
+                        {unreadVisitorCount > 0 && (
                           <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white font-mono text-[10px] font-bold">
-                            {unreadCount} New
+                            {unreadVisitorCount} New Visitor
                           </span>
                         )}
                       </h3>
-                      <p className="text-xs text-slate-400 mt-0.5">Auto-spam filtering, bulk moderation, official replies with AI suggestions, and strict separation of AI test samples.</p>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Manage real visitor comments separately from Tonygists Editorial Team discussion starters, configure automatic discussion activation, and keep live post counters synchronized.
+                      </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      {unreadCount > 0 && (
+                      {unreadVisitorCount > 0 && (
                         <button
                           type="button"
-                          onClick={() => runBulkCommentAction('mark_read', genuineComments.filter(c => !c.isReadByAdmin).map(c => c.id))}
+                          onClick={() => runBulkCommentAction('mark_read', visitorComments.filter(c => !c.isReadByAdmin).map(c => c.id))}
                           className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 hover:bg-slate-800 text-slate-200 font-bold text-xs cursor-pointer"
                         >
-                          Mark All Read ({unreadCount})
+                          Mark Visitor Read ({unreadVisitorCount})
                         </button>
                       )}
                       <button
@@ -7181,7 +7221,7 @@ const AdminDashboard: React.FC<{
                             const res = await fetchAdminApi('/api/admin/comments/auto-moderate', { method: 'POST' });
                             const data = await res.json();
                             if (res.ok && data?.success) {
-                              setCommentActionNotice(`AI Spam Scan complete: ${data.flaggedSpam || 0} spam flagged, ${data.autoApproved || 0} clean approved.`);
+                              setCommentActionNotice(`Spam Scan complete: ${data.flaggedSpam || 0} spam flagged, ${data.autoApproved || 0} clean approved.`);
                               await reloadAllAdminData();
                             } else if (!res.ok) {
                               alert(data?.error || 'Unauthorized administrator access required.');
@@ -7193,14 +7233,14 @@ const AdminDashboard: React.FC<{
                         className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         <ShieldAlert className="w-3.5 h-3.5" />
-                        <span>{commentSpamScanning ? 'Scanning...' : 'Run AI Spam Scan'}</span>
+                        <span>{commentSpamScanning ? 'Scanning...' : 'Run Spam Scan'}</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => setShowCommentSettings(prev => !prev)}
                         className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300 font-bold text-xs cursor-pointer"
                       >
-                        Auto-Moderation Rules
+                        Moderation Rules
                       </button>
                     </div>
                   </div>
@@ -7212,27 +7252,177 @@ const AdminDashboard: React.FC<{
                     </div>
                   )}
 
-                  {/* Summary Metric Counters */}
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                    <div className="bg-slate-950 border border-slate-800 p-3 rounded-xl">
-                      <span className="text-[10px] font-mono uppercase text-slate-400 block">Genuine Reader</span>
-                      <span className="text-lg font-bold font-mono text-white mt-0.5 block">{genuineComments.length}</span>
+                  {/* Separated Discussion Metrics */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                    <div className="bg-slate-950 border border-emerald-500/30 p-3 rounded-xl">
+                      <span className="text-[10px] font-mono uppercase text-emerald-400 block">Real Visitor Comments</span>
+                      <span className="text-lg font-bold font-mono text-white mt-0.5 block">{visitorComments.length}</span>
+                      <span className="text-[10px] font-mono text-emerald-400/80">{approvedVisitorCount} live • {pendingVisitorCount} pending</span>
                     </div>
-                    <div className="bg-slate-950 border border-emerald-500/20 p-3 rounded-xl">
-                      <span className="text-[10px] font-mono uppercase text-emerald-400 block">Approved</span>
-                      <span className="text-lg font-bold font-mono text-emerald-400 mt-0.5 block">{approvedCount}</span>
+                    <div className="bg-slate-950 border border-purple-500/30 p-3 rounded-xl">
+                      <span className="text-[10px] font-mono uppercase text-purple-300 block">Editorial Starters</span>
+                      <span className="text-lg font-bold font-mono text-purple-200 mt-0.5 block">{editorialStarters.length}</span>
+                      <span className="text-[10px] font-mono text-purple-300/75">{publishedEditorialCount} published by Editorial Team</span>
+                    </div>
+                    <div className="bg-slate-950 border border-sky-500/25 p-3 rounded-xl">
+                      <span className="text-[10px] font-mono uppercase text-sky-400 block">Total Public Count</span>
+                      <span className="text-lg font-bold font-mono text-sky-300 mt-0.5 block">{totalPublicDiscussionCount}</span>
+                      <span className="text-[10px] font-mono text-slate-400">Matches public article headers</span>
+                    </div>
+                    <div className="bg-slate-950 border border-slate-800 p-3 rounded-xl">
+                      <span className="text-[10px] font-mono uppercase text-slate-400 block">In-Thread Replies</span>
+                      <span className="text-lg font-bold font-mono text-white mt-0.5 block">{totalRepliesCount}</span>
+                      <span className="text-[10px] font-mono text-slate-500">Visitor &amp; admin replies</span>
                     </div>
                     <div className="bg-slate-950 border border-amber-500/20 p-3 rounded-xl">
                       <span className="text-[10px] font-mono uppercase text-amber-400 block">Pending Review</span>
-                      <span className="text-lg font-bold font-mono text-amber-400 mt-0.5 block">{pendingCount}</span>
+                      <span className="text-lg font-bold font-mono text-amber-400 mt-0.5 block">{pendingVisitorCount}</span>
+                      <span className="text-[10px] font-mono text-slate-500">{unreadVisitorCount} unread by admin</span>
                     </div>
                     <div className="bg-slate-950 border border-rose-500/20 p-3 rounded-xl">
-                      <span className="text-[10px] font-mono uppercase text-rose-400 block">Flagged Spam</span>
-                      <span className="text-lg font-bold font-mono text-rose-400 mt-0.5 block">{spamCount}</span>
+                      <span className="text-[10px] font-mono uppercase text-rose-400 block">Spam / Hidden</span>
+                      <span className="text-lg font-bold font-mono text-rose-400 mt-0.5 block">{spamCount + hiddenCount}</span>
+                      <span className="text-[10px] font-mono text-slate-500">{spamCount} spam • {hiddenCount} hidden</span>
                     </div>
-                    <div className="bg-slate-950 border border-indigo-500/20 p-3 rounded-xl">
-                      <span className="text-[10px] font-mono uppercase text-indigo-400 block">AI Test Samples</span>
-                      <span className="text-lg font-bold font-mono text-indigo-400 mt-0.5 block">{sampleCount}</span>
+                  </div>
+
+                  {/* Editorial Discussion Starters Control Panel */}
+                  <div className="bg-slate-950 border border-purple-500/30 rounded-2xl p-4 space-y-4 text-xs">
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2 font-bold text-purple-300">
+                          <Sparkles className="w-4 h-4 text-amber-400" />
+                          <span>Automatic Editorial Discussion Starters (Tonygists Editorial Team)</span>
+                        </div>
+                        <p className="text-[11px] text-slate-400">
+                          Automatically activates content-relevant discussion starters when articles are published. Attributed strictly to Tonygists Editorial Team with zero fictional visitors or fake verified badges.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isEnsuringAllStarters}
+                        onClick={async () => {
+                          setIsEnsuringAllStarters(true);
+                          try {
+                            const res = await fetchAdminApi('/api/admin/comments/editorial-starters/ensure-all', {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                count: Math.max(1, Math.min(6, Number(commentSettings.startersPerPost) || 3))
+                              })
+                            });
+                            const data = await res.json();
+                            if (res.ok && data?.success) {
+                              setCommentActionNotice(`Activated ${data.totalCreated || 0} editorial discussion starter(s) across ${data.postsActivated || 0} article(s).`);
+                              await reloadAllAdminData();
+                            } else {
+                              alert(data?.error || 'Failed to activate editorial discussion starters.');
+                            }
+                          } finally {
+                            setIsEnsuringAllStarters(false);
+                          }
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isEnsuringAllStarters ? 'animate-spin' : ''}`} />
+                        <span>{isEnsuringAllStarters ? 'Activating...' : 'Activate Missing Starters (All Posts)'}</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+                      <label className="flex items-center gap-2.5 p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={commentSettings.autoGenerateStarters !== false}
+                          onChange={(e) => setCommentSettings(prev => ({ ...prev, autoGenerateStarters: e.target.checked }))}
+                          className="rounded text-purple-600"
+                        />
+                        <div>
+                          <span className="font-bold block">Auto-generate starters on publish</span>
+                          <span className="text-[10px] text-slate-400 block">Runs automatically for new &amp; active articles</span>
+                        </div>
+                      </label>
+
+                      <div className="flex items-end gap-2">
+                        <div className="flex-1">
+                          <label className="text-[10px] font-mono uppercase text-slate-400 block mb-1">Starters Per Article (1–6)</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={6}
+                            value={commentSettings.startersPerPost ?? 3}
+                            onChange={(e) => setCommentSettings(prev => ({
+                              ...prev,
+                              startersPerPost: Math.max(1, Math.min(6, Number(e.target.value) || 3))
+                            }))}
+                            className="w-full px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-white font-mono"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isSavingDiscussionRules}
+                          onClick={handleSaveDiscussionRules}
+                          className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          {isSavingDiscussionRules ? 'Saving...' : 'Save Setting'}
+                        </button>
+                      </div>
+
+                      <div className="flex items-end gap-2">
+                        <div className="flex-1 min-w-0">
+                          <label className="text-[10px] font-mono uppercase text-slate-400 block mb-1">Regenerate Starters for Article</label>
+                          <select
+                            value={activeRegenPostId}
+                            onChange={(e) => setEditorialRegenPostId(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-white truncate"
+                          >
+                            {publishedEditorialPosts.slice(0, 60).map(p => (
+                              <option key={p.id} value={p.id}>{p.title.slice(0, 48)}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isRegeneratingStarters || !activeRegenPostId}
+                          onClick={async () => {
+                            const targetPost = posts.find(p => p.id === activeRegenPostId || p.slug === activeRegenPostId);
+                            if (!targetPost) return;
+                            setIsRegeneratingStarters(true);
+                            try {
+                              const res = await fetchAdminApi('/api/admin/comments/editorial-starters/regenerate', {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  post: {
+                                    id: targetPost.id,
+                                    slug: targetPost.slug,
+                                    title: targetPost.title,
+                                    subtitle: targetPost.subtitle,
+                                    excerpt: targetPost.excerpt,
+                                    category: targetPost.category,
+                                    tags: targetPost.tags,
+                                    content: targetPost.content,
+                                    status: targetPost.status
+                                  },
+                                  count: Math.max(1, Math.min(6, Number(commentSettings.startersPerPost) || 3))
+                                })
+                              });
+                              const data = await res.json();
+                              if (res.ok && data?.success) {
+                                setCommentStatusFilter('editorial');
+                                setCommentPostFilter(targetPost.id);
+                                setCommentActionNotice(`Regenerated ${data.created || 0} editorial discussion starter(s) for "${targetPost.title}". All real visitor comments were preserved.`);
+                                await reloadAllAdminData();
+                              } else {
+                                alert(data?.error || 'Failed to regenerate editorial starters.');
+                              }
+                            } finally {
+                              setIsRegeneratingStarters(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/40 font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {isRegeneratingStarters ? 'Updating...' : 'Regenerate'}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -7250,7 +7440,7 @@ const AdminDashboard: React.FC<{
                             checked={commentSettings.autoApproveClean}
                             onChange={(e) => setCommentSettings(prev => ({ ...prev, autoApproveClean: e.target.checked }))}
                           />
-                          <span>Auto-approve clean comments</span>
+                          <span>Auto-approve clean visitor comments</span>
                         </label>
                         <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                           <input
@@ -7296,17 +7486,8 @@ const AdminDashboard: React.FC<{
                         <button
                           type="button"
                           onClick={async () => {
-                            const res = await fetchAdminApi('/api/admin/comments/settings', {
-                              method: 'PUT',
-                              body: JSON.stringify(commentSettings)
-                            });
-                            if (res.ok) {
-                              setCommentActionNotice('Comment moderation rules saved cleanly.');
-                              setShowCommentSettings(false);
-                            } else {
-                              const errData = await res.json().catch(() => ({}));
-                              alert(errData?.error || 'Failed to save comment moderation rules.');
-                            }
+                            await handleSaveDiscussionRules();
+                            setShowCommentSettings(false);
                           }}
                           className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
                         >
@@ -7316,73 +7497,6 @@ const AdminDashboard: React.FC<{
                     </div>
                   )}
 
-                  {/* AI Comment Assistant Testing Sandbox (Strictly Labelled isSample=true) */}
-                  <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2 font-bold text-indigo-300">
-                        <Bot className="w-4 h-4" />
-                        <span>AI Comment Assistant (Admin Testing Sandbox Only)</span>
-                      </div>
-                      <p className="text-[11px] text-slate-400">
-                        Generate clearly labelled <code className="text-indigo-300">[Test Sample]</code> comments for layout/moderation testing. Never shown or published as genuine reader comments.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <select
-                        value={sampleGenPostId || (posts[0]?.id || '')}
-                        onChange={(e) => setSampleGenPostId(e.target.value)}
-                        className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-white max-w-[200px]"
-                      >
-                        {posts.slice(0, 40).map(p => (
-                          <option key={p.id} value={p.id}>{p.title.slice(0, 35)}</option>
-                        ))}
-                      </select>
-                      <input
-                        type="number"
-                        min={1}
-                        max={5}
-                        value={sampleGenCount}
-                        onChange={(e) => setSampleGenCount(Math.max(1, Math.min(5, Number(e.target.value) || 1)))}
-                        className="w-14 px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-white font-mono text-center"
-                      />
-                      <button
-                        type="button"
-                        disabled={isGeneratingSamples || posts.length === 0}
-                        onClick={async () => {
-                          const targetPost = posts.find(p => p.id === (sampleGenPostId || posts[0]?.id)) || posts[0];
-                          if (!targetPost) return;
-                          setIsGeneratingSamples(true);
-                          try {
-                            const res = await fetchAdminApi('/api/admin/comments/ai-assist', {
-                              method: 'POST',
-                              body: JSON.stringify({
-                                mode: 'generate_test_samples',
-                                postId: targetPost.id,
-                                postSlug: targetPost.slug,
-                                postTitle: targetPost.title,
-                                category: targetPost.category,
-                                count: sampleGenCount
-                              })
-                            });
-                            const data = await res.json();
-                            if (res.ok && data?.success) {
-                              setCommentStatusFilter('sample');
-                              setCommentActionNotice(`Generated ${data.samples?.length || sampleGenCount} labelled [Test Sample] comment(s) (hidden from live public pages).`);
-                              await reloadAllAdminData();
-                            } else if (!res.ok) {
-                              alert(data?.error || 'Failed to generate test sample comments.');
-                            }
-                          } finally {
-                            setIsGeneratingSamples(false);
-                          }
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 font-bold cursor-pointer disabled:opacity-50"
-                      >
-                        {isGeneratingSamples ? 'Generating...' : 'Generate Test Samples'}
-                      </button>
-                    </div>
-                  </div>
-
                   {/* Filter & Search Bar */}
                   <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl space-y-3">
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -7390,7 +7504,7 @@ const AdminDashboard: React.FC<{
                         <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                         <input
                           type="text"
-                          placeholder="Search author, email, comment content or post..."
+                          placeholder="Search visitor name, email, editorial starter, or article..."
                           value={commentSearchQuery}
                           onChange={(e) => setCommentSearchQuery(e.target.value)}
                           className="w-full bg-slate-900 border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-rose-500 transition-colors"
@@ -7403,30 +7517,34 @@ const AdminDashboard: React.FC<{
                           onChange={(e) => setCommentStatusFilter(e.target.value as any)}
                           className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-rose-500"
                         >
-                          <option value="all">All ({comments.length})</option>
-                          <option value="unread">🔔 Unread / New ({unreadCount})</option>
-                          <option value="approved">✅ Approved ({approvedCount})</option>
-                          <option value="pending">⏳ Pending Review ({pendingCount})</option>
+                          <option value="all">All Discussion Entries ({comments.length})</option>
+                          <option value="visitor">👤 Real Visitor Comments ({visitorComments.length})</option>
+                          <option value="editorial">✨ Editorial Team Starters ({editorialStarters.length})</option>
+                          <option value="unread">🔔 Unread Visitor Comments ({unreadVisitorCount})</option>
+                          <option value="approved">✅ Published Publicly ({totalPublicDiscussionCount})</option>
+                          <option value="pending">⏳ Pending Visitor Review ({pendingVisitorCount})</option>
                           <option value="spam">🛡️ Flagged Spam ({spamCount})</option>
                           <option value="hidden">🚫 Hidden / Rejected ({hiddenCount})</option>
-                          <option value="sample">🧪 AI Test Samples ({sampleCount})</option>
+                          {sampleCount > 0 && <option value="sample">🧪 Archived Internal Samples ({sampleCount})</option>}
                         </select>
                       </div>
                     </div>
 
                     <div className="flex items-center space-x-2 pt-1 border-t border-slate-850">
-                      <span className="text-[11px] font-bold text-slate-400 whitespace-nowrap">Filter by Post:</span>
+                      <span className="text-[11px] font-bold text-slate-400 whitespace-nowrap">Filter by Article:</span>
                       <select
                         value={commentPostFilter}
                         onChange={(e) => setCommentPostFilter(e.target.value)}
                         className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-rose-500"
                       >
-                        <option value="all">-- All Blog Posts ({posts.length} articles) --</option>
+                        <option value="all">-- All Blog Articles ({posts.length}) --</option>
                         {posts.map(p => {
-                          const pComments = comments.filter(c => c.postId === p.id || c.postId === p.slug || c.postSlug === p.slug || c.postSlug === p.id);
+                          const pComments = comments.filter(c => !c.isSample && !c.isDemo && (c.postId === p.id || c.postId === p.slug || c.postSlug === p.slug || c.postSlug === p.id));
+                          const pVisitor = pComments.filter(c => isRealVisitorComment(c)).length;
+                          const pEditorial = pComments.filter(c => isEditorialComment(c)).length;
                           return (
                             <option key={p.id} value={p.id}>
-                              {p.title.length > 55 ? `${p.title.substring(0, 55)}...` : p.title} ({pComments.length})
+                              {p.title.length > 52 ? `${p.title.substring(0, 52)}...` : p.title} ({pVisitor} visitor • {pEditorial} editorial)
                             </option>
                           );
                         })}
@@ -7438,7 +7556,7 @@ const AdminDashboard: React.FC<{
                   {selectedCommentIds.size > 0 && (
                     <div className="p-3 rounded-xl bg-indigo-950/60 border border-indigo-500/40 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-bold text-indigo-200">
-                        {selectedCommentIds.size} comment(s) selected
+                        {selectedCommentIds.size} entry(ies) selected
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button type="button" onClick={() => runBulkCommentAction('approve')} className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer">Approve</button>
@@ -7456,15 +7574,18 @@ const AdminDashboard: React.FC<{
                     {filteredComments.length > 0 ? (
                       filteredComments.map(c => {
                         const matchedPost = posts.find(p => p.id === c.postId || p.slug === c.postId || p.slug === c.postSlug || p.id === c.postSlug);
-                        const isApprovedComment = !c.isSample && !c.isSpam && c.isApproved && c.status !== 'hidden' && c.status !== 'rejected' && c.status !== 'spam';
+                        const isEditorial = isEditorialComment(c);
+                        const isApprovedComment = !c.isSample && !c.isDemo && !c.isSpam && c.isApproved !== false && c.status !== 'hidden' && c.status !== 'rejected' && c.status !== 'spam' && c.status !== 'pending';
                         const isSelected = selectedCommentIds.has(c.id);
 
                         return (
                           <div 
                             key={c.id} 
                             className={`p-4 rounded-xl border flex flex-col md:flex-row md:items-start md:justify-between gap-4 transition-all ${
-                              c.isSample
-                                ? 'bg-indigo-950/20 border-indigo-500/30'
+                              c.isSample || c.isDemo
+                                ? 'bg-slate-900/50 border-slate-700'
+                                : isEditorial
+                                ? 'bg-purple-950/20 border-purple-500/30'
                                 : !isApprovedComment 
                                 ? 'bg-rose-950/20 border-rose-500/30' 
                                 : 'bg-slate-950 border-slate-800'
@@ -7487,17 +7608,33 @@ const AdminDashboard: React.FC<{
                               <div className="space-y-2 text-left flex-1 min-w-0">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <span className="text-xs font-bold text-white">{c.authorName}</span>
-                                  {c.authorEmail && (
+                                  {c.authorEmail && !isEditorial && (
                                     <span className="text-[10px] font-mono text-slate-500">({c.authorEmail})</span>
                                   )}
 
-                                  {c.isSample && (
-                                    <span className="px-1.5 py-0.5 bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 rounded font-mono text-[9px] font-bold">
-                                      AI TEST SAMPLE (NOT PUBLIC)
+                                  {isEditorial ? (
+                                    <span className="px-1.5 py-0.5 bg-purple-500/15 border border-purple-500/35 text-purple-300 rounded font-mono text-[9px] font-bold">
+                                      EDITORIAL STARTER
+                                    </span>
+                                  ) : !c.isSample && !c.isDemo ? (
+                                    <span className="px-1.5 py-0.5 bg-sky-500/15 border border-sky-500/30 text-sky-300 rounded font-mono text-[9px] font-bold">
+                                      REAL VISITOR
+                                    </span>
+                                  ) : null}
+
+                                  {c.isVerifiedUser && !isEditorial && (
+                                    <span className="px-1.5 py-0.5 bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 rounded font-mono text-[9px] font-bold">
+                                      VERIFIED ACCOUNT
                                     </span>
                                   )}
 
-                                  {(c.isSpam || (c.spamScore || 0) >= 35) && (
+                                  {(c.isSample || c.isDemo) && (
+                                    <span className="px-1.5 py-0.5 bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 rounded font-mono text-[9px] font-bold">
+                                      INTERNAL SAMPLE (NOT PUBLIC)
+                                    </span>
+                                  )}
+
+                                  {!isEditorial && (c.isSpam || (c.spamScore || 0) >= 35) && (
                                     <span className="px-1.5 py-0.5 bg-rose-500/15 border border-rose-500/30 text-rose-300 rounded font-mono text-[9px] font-bold">
                                       SPAM SCORE: {c.spamScore ?? 0}%
                                     </span>
@@ -7505,9 +7642,9 @@ const AdminDashboard: React.FC<{
 
                                   {isApprovedComment ? (
                                     <span className="px-1.5 py-0.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded font-mono text-[9px] font-bold">
-                                      APPROVED
+                                      PUBLISHED
                                     </span>
-                                  ) : !c.isSample ? (
+                                  ) : !c.isSample && !c.isDemo ? (
                                     <span className="px-1.5 py-0.5 bg-amber-500/10 border border-amber-500/30 text-amber-300 rounded font-mono text-[9px] font-bold uppercase">
                                       {c.status || 'HIDDEN'}
                                     </span>
@@ -7519,7 +7656,7 @@ const AdminDashboard: React.FC<{
                                 </div>
 
                                 <div className="text-[10px] font-mono text-slate-400 bg-slate-900/80 px-2.5 py-1 rounded-md border border-slate-800/80 flex items-center gap-1.5 truncate">
-                                  <span className="text-slate-500 uppercase">Post:</span>
+                                  <span className="text-slate-500 uppercase">Article:</span>
                                   <span className="text-slate-200 font-semibold truncate">
                                     {matchedPost ? matchedPost.title : (c.postSlug || c.postId || 'General Article')}
                                   </span>
@@ -7529,18 +7666,21 @@ const AdminDashboard: React.FC<{
                                   {c.content}
                                 </p>
 
-                                {Array.isArray(c.spamReasons) && c.spamReasons.length > 0 && (
+                                {Array.isArray(c.spamReasons) && c.spamReasons.length > 0 && !isEditorial && (
                                   <p className="text-[10px] font-mono text-rose-400">
                                     Flags: {c.spamReasons.join(' • ')}
                                   </p>
                                 )}
 
                                 {Array.isArray(c.replies) && c.replies.length > 0 && (
-                                  <div className="pl-3 border-l-2 border-rose-500/40 space-y-1.5 pt-1">
+                                  <div className="pl-3 border-l-2 border-purple-500/40 space-y-1.5 pt-1">
                                     {c.replies.map((rep) => (
                                       <div key={rep.id} className="p-2 rounded-lg bg-slate-900/80 border border-slate-800 text-[11px]">
                                         <span className="font-bold text-rose-400">{rep.authorName}: </span>
                                         <span className="text-slate-300">{rep.content}</span>
+                                        {rep.createdAt && (
+                                          <span className="block text-[9px] font-mono text-slate-500 mt-0.5">{safeFormatDateTime(rep.createdAt)}</span>
+                                        )}
                                       </div>
                                     ))}
                                   </div>
@@ -7549,7 +7689,7 @@ const AdminDashboard: React.FC<{
                                 {replyingCommentId === c.id && (
                                   <div className="p-3 rounded-xl bg-slate-900 border border-indigo-500/40 space-y-2 mt-2">
                                     <div className="flex flex-wrap items-center justify-between gap-2">
-                                      <span className="text-[11px] font-bold text-indigo-300">Official Admin Reply</span>
+                                      <span className="text-[11px] font-bold text-indigo-300">Official Admin / Editorial Reply</span>
                                       <div className="flex items-center gap-1.5">
                                         <select
                                           value={aiReplyTone}
@@ -7584,7 +7724,7 @@ const AdminDashboard: React.FC<{
                                           }}
                                           className="px-2.5 py-1 rounded-lg bg-indigo-600/20 border border-indigo-500/40 text-indigo-300 font-bold text-[10px] cursor-pointer"
                                         >
-                                          {isSuggestingReply ? 'Drafting...' : '✨ AI Suggest Reply'}
+                                          {isSuggestingReply ? 'Drafting...' : '✨ Suggest Reply'}
                                         </button>
                                       </div>
                                     </div>
@@ -7619,7 +7759,7 @@ const AdminDashboard: React.FC<{
                                           if (res.ok) {
                                             setReplyingCommentId(null);
                                             setReplyDraftText('');
-                                            setCommentActionNotice('Admin reply posted cleanly.');
+                                            setCommentActionNotice('Admin reply posted and synchronized.');
                                             await reloadAllAdminData();
                                           } else {
                                             const errData = await res.json().catch(() => ({}));
@@ -7649,14 +7789,14 @@ const AdminDashboard: React.FC<{
                                 <span>REPLY</span>
                               </button>
 
-                              {!isApprovedComment && !c.isSample ? (
+                              {!isApprovedComment && !c.isSample && !c.isDemo ? (
                                 <button 
                                   onClick={() => handleApproveComment(c.id)}
                                   className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded-lg font-mono text-[10px] cursor-pointer transition-colors shadow-sm"
                                 >
                                   APPROVE
                                 </button>
-                              ) : !c.isSample ? (
+                              ) : !c.isSample && !c.isDemo ? (
                                 <button 
                                   onClick={() => handleHideComment(c.id)}
                                   className="bg-slate-900 border border-slate-750 text-slate-400 hover:text-amber-400 hover:border-amber-500/40 px-2.5 py-1 rounded-lg font-mono text-[10px] cursor-pointer transition-colors"
@@ -7678,7 +7818,7 @@ const AdminDashboard: React.FC<{
                     ) : (
                       <div className="text-center py-12 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
                         <MessageSquare className="w-8 h-8 text-slate-600 mx-auto" />
-                        <p className="text-slate-400 text-xs font-semibold">No comments match the selected criteria.</p>
+                        <p className="text-slate-400 text-xs font-semibold">No discussion entries match the selected filters.</p>
                       </div>
                     )}
                   </div>

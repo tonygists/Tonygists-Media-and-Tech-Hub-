@@ -89,9 +89,13 @@ export interface CommentReply {
   id: string;
   commentId: string;
   postId: string;
+  userId?: string;
   authorName: string;
   authorEmail?: string;
+  authorPhotoUrl?: string;
   isAdminReply: boolean;
+  isEditorialReply?: boolean;
+  isVerifiedUser?: boolean;
   isAiDrafted?: boolean;
   content: string;
   createdAt: string;
@@ -106,6 +110,10 @@ export interface Comment {
   authorName: string;
   authorEmail: string;
   authorPhotoUrl?: string;
+  authorType?: 'visitor' | 'editorial' | 'admin';
+  isEditorialStarter?: boolean;
+  isVerifiedUser?: boolean;
+  starterTopic?: string;
   content: string;
   publishedAt: any;
   updatedAt?: any;
@@ -1904,6 +1912,8 @@ export interface CommentModerationSettings {
   blockLinksThreshold: number;
   blockedKeywords: string[];
   requireAuth: boolean;
+  autoGenerateStarters?: boolean;
+  startersPerPost?: number;
   updatedAt?: string;
 }
 

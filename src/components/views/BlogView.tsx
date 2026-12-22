@@ -4,13 +4,13 @@ import {
   Share2, Send, LogIn, Sparkles, Facebook, Bookmark,
   Link, Check, Instagram, Twitter, SlidersHorizontal, RotateCcw, ChevronDown,
   Rss, FolderTree, Volume2, ArrowRight, Clock, BookOpen, ChevronRight,
-  AlertCircle, ExternalLink, CheckCircle, Award, Linkedin
+  AlertCircle, ExternalLink, CheckCircle, Award, Linkedin, Reply, ShieldCheck
 } from 'lucide-react';
 import { BlogPost, Comment, AdPlacement, SiteSettings, SidebarSettings } from '../../types';
 import { 
-  fetchBlogPosts, fetchSingleBlogPost, fetchComments, createComment, incrementPostViews,
+  fetchBlogPosts, fetchSingleBlogPost, fetchComments, createComment, addCommentReply, incrementPostViews,
   subscribeToBlogPosts, subscribeToComments, subscribeToAds, getPostComments, getPostCommentsCount, parseToMs,
-  formatCommentCount, formatExactCommentCount, isPostDeleted,
+  formatCommentCount, formatExactCommentCount, isPostDeleted, isEditorialComment, ensurePostEditorialStarters,
   fetchSidebarSettings, DEFAULT_SIDEBAR_SETTINGS
 } from '../../lib/db';
 import { User as FirebaseUser } from 'firebase/auth';
@@ -137,11 +137,45 @@ export const BlogView: React.FC<BlogViewProps> = ({
   const [selectedAvatar, setSelectedAvatar] = useState('');
   const [commentHoneypot, setCommentHoneypot] = useState('');
   const [visibleCommentsLimit, setVisibleCommentsLimit] = useState(10);
+  const [commentsPage, setCommentsPage] = useState(1);
+  const COMMENTS_PER_PAGE = 10;
+  const [commentsDisplayMode, setCommentsDisplayMode] = useState<'load_more' | 'pages'>('load_more');
+  const [commentsLoading, setCommentsLoading] = useState(true);
+  const [replyingToId, setReplyingToId] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [isSubmittingReply, setIsSubmittingReply] = useState(false);
+  const [replyNotice, setReplyNotice] = useState<string | null>(null);
   const [isSubmittingComment, setIsSubmittingComment] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isFallback, setIsFallback] = useState(false);
   const [ads, setAds] = useState<AdPlacement[]>([]);
   const adsApproved = siteSettings?.adsEnabled === true;
+
+  // Reset discussion pagination/reply draft when switching articles
+  useEffect(() => {
+    setVisibleCommentsLimit(10);
+    setCommentsPage(1);
+    setReplyingToId(null);
+    setReplyText('');
+    setReplyNotice(null);
+  }, [currentPost?.id, currentPost?.slug]);
+
+  const formatCommentDateTime = (ts: any): string => {
+    const ms = parseToMs(ts);
+    if (!ms || ms <= 0) return formatDate(ts);
+    try {
+      return new Intl.DateTimeFormat('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true
+      }).format(new Date(ms));
+    } catch {
+      return formatDate(ts);
+    }
+  };
 
   // Listen to category & search dispatch events from Header, Footer, Sidebar, and HomeView
   useEffect(() => {
@@ -312,6 +346,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
     const unsubComments = subscribeToComments((commentsData) => {
       if (active) {
         setAllComments(commentsData);
+        setCommentsLoading(false);
       }
     });
 
@@ -456,11 +491,37 @@ export const BlogView: React.FC<BlogViewProps> = ({
     return posts.filter(p => p.parentPostId === currentPost.id || (currentPost.childPostIds && currentPost.childPostIds.includes(p.id)));
   }, [currentPost, posts]);
 
+  // Track posts for which we have already attempted idempotent editorial starter activation
+  const ensuredStarterPostIdsRef = useRef<Set<string>>(new Set());
+
+  // Automatically activate content-aware editorial discussion starters for opened published posts
+  useEffect(() => {
+    if (!currentPost || commentsLoading || currentPost.isComplianceDocument) return;
+    if (currentPost.status && currentPost.status !== 'published') return;
+    const key = currentPost.id || currentPost.slug;
+    if (!key || ensuredStarterPostIdsRef.current.has(key)) return;
+    ensuredStarterPostIdsRef.current.add(key);
+
+    const hasStarter = postComments.some(c => isEditorialComment(c));
+    if (!hasStarter) {
+      ensurePostEditorialStarters(currentPost).then((created) => {
+        if (Array.isArray(created) && created.length > 0) {
+          setAllComments(prev => {
+            const ids = new Set(prev.map(x => x.id));
+            const merged = [...created.filter(c => !ids.has(c.id)), ...prev];
+            return merged.sort((a, b) => parseToMs(b.publishedAt) - parseToMs(a.publishedAt));
+          });
+        }
+      }).catch(() => {});
+    }
+  }, [currentPost?.id, currentPost?.slug, commentsLoading, postComments.length]);
+
   // Synchronize live comments whenever posts array updates
   useEffect(() => {
     if (posts.length > 0) {
       const unsub = subscribeToComments((commentsData) => {
         setAllComments(commentsData);
+        setCommentsLoading(false);
       }, posts);
       return () => unsub();
     }
@@ -529,6 +590,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
     const photo = user.photoURL || '';
 
     try {
+      const isVerified = Boolean(user.emailVerified);
       const newCommentId = await createComment(
         currentPost!.id,
         postKey,
@@ -537,10 +599,11 @@ export const BlogView: React.FC<BlogViewProps> = ({
         commentContent.trim(),
         photo,
         false,
-        user.uid
+        user.uid,
+        isVerified
       );
 
-      // Optimistic instant state update
+      // Optimistic instant state update (latest first)
       const newCommentObj: Comment = {
         id: newCommentId || `real_${Date.now()}`,
         postId: currentPost!.id,
@@ -549,12 +612,16 @@ export const BlogView: React.FC<BlogViewProps> = ({
         authorName: author,
         authorEmail: email,
         authorPhotoUrl: photo,
+        authorType: 'visitor',
+        isEditorialStarter: false,
+        isVerifiedUser: isVerified,
         content: commentContent.trim(),
         publishedAt: new Date().toISOString(),
         isApproved: true,
         status: 'published',
         isDemo: false,
-        isSample: false
+        isSample: false,
+        replies: []
       };
 
       setAllComments(prev => [newCommentObj, ...prev]);
@@ -567,6 +634,52 @@ export const BlogView: React.FC<BlogViewProps> = ({
       setAuthRequiredNotice("Failed to submit comment. Please check your internet connection.");
     } finally {
       setIsSubmittingComment(false);
+    }
+  };
+
+  const handleSubmitReply = async (comment: Comment) => {
+    if (!user) {
+      setReplyNotice("Please sign in with Google to post a reply.");
+      handleTriggerLoginFromComment();
+      return;
+    }
+    const clean = replyText.trim();
+    if (clean.length < 2) {
+      setReplyNotice("Please enter a short reply before posting.");
+      return;
+    }
+    if (isSubmittingReply) return;
+    setIsSubmittingReply(true);
+    setReplyNotice(null);
+    try {
+      const author = user.displayName || user.email?.split('@')[0] || 'Reader';
+      const reply = await addCommentReply({
+        commentId: comment.id,
+        postId: comment.postId || currentPost?.id || '',
+        content: clean,
+        authorName: author,
+        authorEmail: user.email || '',
+        authorPhotoUrl: user.photoURL || '',
+        userId: user.uid,
+        isVerifiedUser: Boolean(user.emailVerified),
+        isAdminReply: false
+      });
+      if (reply) {
+        setAllComments(prev =>
+          prev.map(item =>
+            item.id === comment.id
+              ? { ...item, replies: [...(Array.isArray(item.replies) ? item.replies : []), reply] }
+              : item
+          )
+        );
+      }
+      setReplyText('');
+      setReplyingToId(null);
+    } catch (err: any) {
+      console.error('Reply submission error:', err);
+      setReplyNotice("Could not submit reply. Please try again.");
+    } finally {
+      setIsSubmittingReply(false);
     }
   };
 
@@ -817,9 +930,9 @@ export const BlogView: React.FC<BlogViewProps> = ({
                   <Clock className="w-3.5 h-3.5 text-rose-400" />
                   <span>{readTimeMinutes} min read</span>
                 </span>
-                <span className="inline-flex items-center space-x-1.5 bg-slate-950/80 backdrop-blur-sm text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10" title={`${formatExactCommentCount(Math.max(postComments.length, getPostCommentsCount(currentPost, allComments)))} comments`}>
+                <span className="inline-flex items-center space-x-1.5 bg-slate-950/80 backdrop-blur-sm text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10" title={`${formatExactCommentCount(postComments.length)} published ${postComments.length === 1 ? 'comment' : 'comments'}`}>
                   <MessageSquare className="w-3.5 h-3.5 text-rose-400" />
-                  <span>{formatCommentCount(Math.max(postComments.length, getPostCommentsCount(currentPost, allComments)))} comments</span>
+                  <span>{formatExactCommentCount(postComments.length)} {postComments.length === 1 ? 'comment' : 'comments'}</span>
                 </span>
               </div>
               <h1 className="text-2xl sm:text-3.5xl md:text-4xl font-display font-medium text-white tracking-tight leading-tight max-w-4xl">
@@ -1459,77 +1572,235 @@ export const BlogView: React.FC<BlogViewProps> = ({
               ))}
 
               {/* Comments Discussion Section */}
-              <div className="space-y-6 pt-10 border-t border-slate-200 dark:border-slate-800/40">
-                <div className="flex items-center justify-between">
+              <div id="discussion" className="space-y-6 pt-10 border-t border-slate-200 dark:border-slate-800/40">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <h3 className="font-display font-semibold text-lg flex items-center space-x-2 text-slate-900 dark:text-white">
                     <MessageSquare className="w-5 h-5 text-rose-500" />
-                    <span>Discussion ({postComments.length} {postComments.length === 1 ? 'Comment' : 'Comments'})</span>
+                    <span>Discussion ({formatExactCommentCount(postComments.length)} {postComments.length === 1 ? 'Comment' : 'Comments'})</span>
                   </h3>
                   {postComments.length > 0 && (
-                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                      Showing {Math.min(visibleCommentsLimit, postComments.length)} of {postComments.length}
-                    </span>
+                    <div className="flex items-center gap-3 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      <span>
+                        {commentsDisplayMode === 'pages'
+                          ? `Page ${commentsPage} of ${Math.max(1, Math.ceil(postComments.length / COMMENTS_PER_PAGE))}`
+                          : `Showing ${Math.min(visibleCommentsLimit, postComments.length)} of ${formatExactCommentCount(postComments.length)}`}
+                      </span>
+                      {postComments.length > COMMENTS_PER_PAGE && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCommentsDisplayMode(m => (m === 'load_more' ? 'pages' : 'load_more'));
+                            setCommentsPage(1);
+                          }}
+                          className="text-rose-500 hover:underline font-semibold cursor-pointer"
+                        >
+                          {commentsDisplayMode === 'load_more' ? 'Use Pages' : 'Show Load More'}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
 
-                {/* Listing comments */}
+                {/* Listing comments (latest first) */}
                 <div className="space-y-3">
-                  {postComments.length > 0 ? (
-                    postComments.slice(0, visibleCommentsLimit).map(c => {
-                      const initials = (c.authorName || 'User').split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase() || 'TG';
-                      return (
-                        <div key={c.id} className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800/70 text-left flex items-start space-x-3.5 shadow-sm transition-all hover:border-slate-300 dark:hover:border-slate-700">
-                          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-slate-200 to-slate-300 dark:from-slate-800 dark:to-slate-900 border border-slate-300 dark:border-slate-700 font-mono text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center flex-shrink-0 overflow-hidden shadow-inner">
-                            {c.authorPhotoUrl ? (
-                              <img referrerPolicy="no-referrer" src={c.authorPhotoUrl || undefined} alt={c.authorName} className="w-full h-full object-cover" />
-                            ) : (
-                              <span>{initials}</span>
-                            )}
-                          </div>
-                          <div className="space-y-1.5 w-full">
-                            <div className="flex flex-wrap items-center gap-2 justify-between">
-                              <span className="text-xs font-bold text-slate-900 dark:text-slate-100">{c.authorName}</span>
-                              <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">{formatDate(c.publishedAt)}</span>
+                  {commentsLoading ? (
+                    <div className="py-8 flex items-center justify-center space-x-2.5 text-xs text-slate-500 dark:text-slate-400">
+                      <div className="animate-spin rounded-full h-4 w-4 border-2 border-slate-300 dark:border-slate-700 border-t-rose-500" />
+                      <span>Loading discussion entries...</span>
+                    </div>
+                  ) : postComments.length > 0 ? (
+                    (() => {
+                      const displayed = commentsDisplayMode === 'pages'
+                        ? postComments.slice((commentsPage - 1) * COMMENTS_PER_PAGE, commentsPage * COMMENTS_PER_PAGE)
+                        : postComments.slice(0, visibleCommentsLimit);
+                      return displayed.map(c => {
+                        const isEditorial = isEditorialComment(c);
+                        const initials = isEditorial
+                          ? 'TG'
+                          : (c.authorName || 'Reader').split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase() || 'TG';
+                        return (
+                          <div
+                            key={c.id}
+                            className={`p-4 rounded-xl border text-left flex items-start space-x-3.5 shadow-sm transition-all ${
+                              isEditorial
+                                ? 'bg-purple-50/70 dark:bg-[#190c2c]/60 border-purple-200 dark:border-amber-400/25'
+                                : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-800/70 hover:border-slate-300 dark:hover:border-slate-700'
+                            }`}
+                          >
+                            <div
+                              className={`w-10 h-10 rounded-xl font-mono text-xs font-bold flex items-center justify-center flex-shrink-0 overflow-hidden border ${
+                                isEditorial
+                                  ? 'bg-purple-950 text-amber-300 border-amber-400/40'
+                                  : 'bg-gradient-to-br from-slate-200 to-slate-300 dark:from-slate-800 dark:to-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-inner'
+                              }`}
+                            >
+                              {!isEditorial && c.authorPhotoUrl ? (
+                                <img referrerPolicy="no-referrer" src={c.authorPhotoUrl} alt={c.authorName} className="w-full h-full object-cover" />
+                              ) : (
+                                <span>{initials}</span>
+                              )}
                             </div>
-                            <p className="text-xs md:text-sm text-slate-700 dark:text-slate-300 leading-relaxed font-normal">{c.content}</p>
-                            {Array.isArray(c.replies) && c.replies.length > 0 && (
-                              <div className="mt-2.5 pl-3 border-l-2 border-rose-500/40 space-y-2">
-                                {c.replies.map((rep) => (
-                                  <div key={rep.id} className="p-2.5 rounded-lg bg-white/80 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-1">
-                                    <div className="flex items-center justify-between gap-2">
-                                      <div className="flex items-center gap-1.5">
-                                        <span className="text-[11px] font-bold text-slate-900 dark:text-white">{rep.authorName}</span>
-                                        {rep.isAdminReply && (
-                                          <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-500 font-mono text-[9px] font-bold uppercase">
-                                            Admin Reply
-                                          </span>
-                                        )}
-                                      </div>
-                                      <span className="text-[10px] font-mono text-slate-400">{formatDate(rep.createdAt)}</span>
-                                    </div>
-                                    <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">{rep.content}</p>
-                                  </div>
-                                ))}
+                            <div className="space-y-1.5 w-full min-w-0">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                  <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                                    {isEditorial ? 'Tonygists Editorial Team' : c.authorName}
+                                  </span>
+                                  {isEditorial ? (
+                                    <span className="text-[10px] font-mono font-semibold text-purple-900 dark:text-amber-300 bg-purple-100 dark:bg-amber-400/10 border border-purple-200 dark:border-amber-400/30 px-1.5 py-0.5 rounded">
+                                      Editorial Discussion Starter
+                                    </span>
+                                  ) : c.isVerifiedUser ? (
+                                    <span className="inline-flex items-center space-x-0.5 text-[10px] font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                                      <ShieldCheck className="w-3 h-3" />
+                                      <span>Verified</span>
+                                    </span>
+                                  ) : null}
+                                  {isEditorial && c.starterTopic && (
+                                    <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                                      · {c.starterTopic}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono shrink-0">
+                                  {formatCommentDateTime(c.publishedAt)}
+                                </span>
                               </div>
-                            )}
+                              <p className="text-xs md:text-sm text-slate-700 dark:text-slate-200 leading-relaxed font-normal break-words">
+                                {c.content}
+                              </p>
+
+                              {/* Reply trigger */}
+                              <div className="pt-1 flex items-center gap-3">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (replyingToId === c.id) {
+                                      setReplyingToId(null);
+                                      setReplyText('');
+                                      setReplyNotice(null);
+                                    } else {
+                                      setReplyingToId(c.id);
+                                      setReplyText('');
+                                      setReplyNotice(null);
+                                    }
+                                  }}
+                                  className="inline-flex items-center space-x-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400 hover:text-rose-500 transition-colors cursor-pointer"
+                                >
+                                  <Reply className="w-3 h-3" />
+                                  <span>{replyingToId === c.id ? 'Cancel Reply' : 'Reply'}</span>
+                                </button>
+                                {Array.isArray(c.replies) && c.replies.length > 0 && (
+                                  <span className="text-[10px] font-mono text-slate-400">
+                                    {c.replies.length} {c.replies.length === 1 ? 'reply' : 'replies'}
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Nested replies */}
+                              {Array.isArray(c.replies) && c.replies.length > 0 && (
+                                <div className="mt-2.5 pl-3 border-l border-rose-500/35 space-y-2">
+                                  {c.replies.map((rep) => (
+                                    <div key={rep.id} className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-950/75 border border-slate-200 dark:border-slate-800 space-y-1">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                          <span className="text-[11px] font-bold text-slate-900 dark:text-white truncate">{rep.authorName}</span>
+                                          {rep.isAdminReply && (
+                                            <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400 font-mono text-[9px] font-bold uppercase">
+                                              Admin Reply
+                                            </span>
+                                          )}
+                                          {!rep.isAdminReply && rep.isVerifiedUser && (
+                                            <ShieldCheck className="w-3 h-3 text-emerald-500 shrink-0" />
+                                          )}
+                                        </div>
+                                        <span className="text-[10px] font-mono text-slate-400 shrink-0">{formatCommentDateTime(rep.createdAt)}</span>
+                                      </div>
+                                      <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed break-words">{rep.content}</p>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {/* Inline reply composer */}
+                              {replyingToId === c.id && (
+                                <div className="mt-2.5 p-3 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                                  <textarea
+                                    rows={2}
+                                    value={replyText}
+                                    onChange={(e) => setReplyText(e.target.value)}
+                                    placeholder={user ? `Reply as ${user.displayName || user.email || 'Reader'}...` : 'Sign in with Google to reply...'}
+                                    className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-2.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+                                  />
+                                  {replyNotice && (
+                                    <p className="text-[11px] text-amber-600 dark:text-amber-400">{replyNotice}</p>
+                                  )}
+                                  <div className="flex items-center justify-end gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => { setReplyingToId(null); setReplyText(''); setReplyNotice(null); }}
+                                      className="px-3 py-1 rounded-lg text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSubmittingReply}
+                                      onClick={() => handleSubmitReply(c)}
+                                      className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-[11px] font-bold inline-flex items-center space-x-1 cursor-pointer"
+                                    >
+                                      <Send className="w-3 h-3" />
+                                      <span>{isSubmittingReply ? 'Posting...' : (user ? 'Post Reply' : 'Sign in & Reply')}</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })
+                        );
+                      });
+                    })()
                   ) : (
                     <p className="text-xs text-slate-500 italic py-4">No comments published on this story yet. Be the first to join the conversation!</p>
                   )}
 
-                  {/* Load more comments toggle */}
-                  {postComments.length > visibleCommentsLimit && (
-                    <div className="text-center pt-2">
-                      <button
-                        onClick={() => setVisibleCommentsLimit(prev => prev + 10)}
-                        className="px-4 py-2 text-xs font-bold text-rose-500 hover:text-rose-600 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 rounded-xl transition-all cursor-pointer"
-                      >
-                        Show More Comments ({postComments.length - visibleCommentsLimit} remaining)
-                      </button>
-                    </div>
+                  {/* Load More / Pagination Controls */}
+                  {!commentsLoading && postComments.length > COMMENTS_PER_PAGE && (
+                    commentsDisplayMode === 'load_more' ? (
+                      postComments.length > visibleCommentsLimit && (
+                        <div className="text-center pt-2">
+                          <button
+                            type="button"
+                            onClick={() => setVisibleCommentsLimit(prev => prev + COMMENTS_PER_PAGE)}
+                            className="px-4 py-2 text-xs font-bold text-rose-600 dark:text-rose-400 hover:text-rose-700 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 rounded-xl transition-all cursor-pointer"
+                          >
+                            Load More Comments ({formatExactCommentCount(postComments.length - visibleCommentsLimit)} remaining)
+                          </button>
+                        </div>
+                      )
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-center gap-2 pt-3 font-mono text-xs">
+                        <button
+                          type="button"
+                          disabled={commentsPage === 1}
+                          onClick={() => setCommentsPage(p => Math.max(1, p - 1))}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 disabled:opacity-40 hover:bg-rose-600 hover:text-white cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          Prev
+                        </button>
+                        <span className="px-2 text-slate-600 dark:text-slate-300">
+                          Page {commentsPage} / {Math.ceil(postComments.length / COMMENTS_PER_PAGE)}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={commentsPage >= Math.ceil(postComments.length / COMMENTS_PER_PAGE)}
+                          onClick={() => setCommentsPage(p => Math.min(Math.ceil(postComments.length / COMMENTS_PER_PAGE), p + 1))}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 disabled:opacity-40 hover:bg-rose-600 hover:text-white cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    )
                   )}
                 </div>
 
