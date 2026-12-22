@@ -1207,17 +1207,40 @@ const AdminDashboard: React.FC<{
   const [activeBroadcast, setActiveBroadcast] = useState<BroadcastJob | null>(null);
   const [broadcastHistory, setBroadcastHistory] = useState<any[]>([]);
   const selectedBroadcastIdRef = React.useRef<string | null>(null);
+  const broadcastRecipientQueryRef = React.useRef<{ page: number; status: string; search: string }>({
+    page: 1,
+    status: 'all',
+    search: '',
+  });
   const [isBroadcastActionLoading, setIsBroadcastActionLoading] = useState(false);
 
-  const fetchActiveBroadcast = async (overrideBroadcastId?: string) => {
+  const fetchActiveBroadcast = async (
+    overrideBroadcastId?: string,
+    overrideQuery?: { page: number; status: string; search: string }
+  ) => {
     try {
       const targetId = overrideBroadcastId !== undefined ? overrideBroadcastId : selectedBroadcastIdRef.current;
+      const rq = overrideQuery ?? broadcastRecipientQueryRef.current;
+      const summaryQuery = {
+        summary: true,
+        page: rq.page || 1,
+        limit: 25,
+        status: rq.status || 'all',
+        search: rq.search || '',
+      };
       const headers = await getAdminAuthHeaders(false);
       if (targetId) {
-        const selected = await fetchBroadcastById(targetId);
+        const selected = await fetchBroadcastById(targetId, summaryQuery);
         if (selected) setActiveBroadcast(selected);
       } else {
-        const res = await fetchApiWithWorkerFallback('/api/newsletter/broadcast/active', { headers });
+        const params = new URLSearchParams({
+          summary: '1',
+          page: String(summaryQuery.page),
+          limit: String(summaryQuery.limit),
+        });
+        if (summaryQuery.status && summaryQuery.status !== 'all') params.set('status', summaryQuery.status);
+        if (summaryQuery.search.trim()) params.set('search', summaryQuery.search.trim());
+        const res = await fetchApiWithWorkerFallback(`/api/newsletter/broadcast/active?${params.toString()}`, { headers });
         if (res.ok) {
           const data = await res.json();
           if (data.success && data.broadcast) {
@@ -1236,7 +1259,30 @@ const AdminDashboard: React.FC<{
 
   const handleSelectBroadcast = async (broadcastId: string) => {
     selectedBroadcastIdRef.current = broadcastId || null;
-    await fetchActiveBroadcast(broadcastId);
+    broadcastRecipientQueryRef.current = { page: 1, status: 'all', search: '' };
+    await fetchActiveBroadcast(broadcastId, broadcastRecipientQueryRef.current);
+  };
+
+  const handleBroadcastRecipientsQueryChange = (query: { page: number; status: string; search: string }) => {
+    broadcastRecipientQueryRef.current = query;
+    fetchActiveBroadcast(undefined, query);
+  };
+
+  const handleExportBroadcastCsv = async (broadcastId: string) => {
+    try {
+      const headers = await getAdminAuthHeaders(false);
+      const res = await fetchApiWithWorkerFallback(`/api/newsletter/broadcast/${encodeURIComponent(broadcastId)}/export`, { headers });
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `broadcast-report-${broadcastId}-${Date.now()}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Failed to export broadcast CSV:', err);
+    }
   };
 
   const handlePauseBroadcast = async (broadcastId: string) => {
@@ -1333,7 +1379,7 @@ const AdminDashboard: React.FC<{
       if (!isBroadcasting) {
         return; // Don't run repeating interval if nothing is actively broadcasting
       }
-      const pollInterval = 2500;
+      const pollInterval = 2000;
       const timer = setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         fetchActiveBroadcast();
@@ -7827,6 +7873,7 @@ const AdminDashboard: React.FC<{
                 <div id="broadcast-progress-panel-anchor">
                   {activeBroadcast && (
                     <BroadcastProgressPanel
+                      key={activeBroadcast.id}
                       broadcast={activeBroadcast}
                       broadcastHistory={broadcastHistory}
                       onSelectBroadcast={handleSelectBroadcast}
@@ -7835,6 +7882,8 @@ const AdminDashboard: React.FC<{
                       onResume={handleResumeBroadcast}
                       onCancel={handleCancelBroadcast}
                       onRetryFailed={handleRetryFailedBroadcast}
+                      onExportCsv={handleExportBroadcastCsv}
+                      onRecipientsQueryChange={handleBroadcastRecipientsQueryChange}
                       isActionLoading={isBroadcastActionLoading}
                     />
                   )}

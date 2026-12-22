@@ -278,6 +278,8 @@ export interface RecomputedBroadcastCounters {
   completionPct: number;
   openedCount: number;
   clickedCount: number;
+  sendingRatePerMin: number;
+  estimatedRemainingSeconds: number | null;
 }
 
 /**
@@ -316,6 +318,23 @@ export function recomputeBroadcastCounters(job: any): RecomputedBroadcastCounter
   const rawPct = recs.length > 0 ? Math.round((processedCount / recs.length) * 100) : 0;
   const completionPct = pendingCount > 0 ? Math.min(99, rawPct) : recs.length > 0 ? 100 : 0;
 
+  const startMs = job?.startTime ? Date.parse(String(job.startTime)) : NaN;
+  const endRefMs = job?.completionTime
+    ? Date.parse(String(job.completionTime))
+    : (job?.lastUpdatedAt ? Date.parse(String(job.lastUpdatedAt)) : Date.now());
+  const elapsedMinutes = Number.isFinite(startMs) && Number.isFinite(endRefMs) && endRefMs > startMs
+    ? Math.max(0.05, (endRefMs - startMs) / 60000)
+    : 0;
+  const deliveredOrAttempted = acceptedCount + failedCount + bouncedCount;
+  const rawRate = elapsedMinutes > 0 && deliveredOrAttempted > 0
+    ? Math.round(deliveredOrAttempted / elapsedMinutes)
+    : Number(job?.sendingRatePerMin || 0);
+  const sendingRatePerMin = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 0;
+  const estimatedRemainingSeconds =
+    pendingCount > 0 && sendingRatePerMin > 0
+      ? Math.max(1, Math.ceil((pendingCount / sendingRatePerMin) * 60))
+      : (pendingCount === 0 ? 0 : null);
+
   if (job && typeof job === 'object') {
     job.totalRecipients = recs.length;
     job.totalCandidatesCount = totalCandidatesCount;
@@ -336,6 +355,8 @@ export function recomputeBroadcastCounters(job: any): RecomputedBroadcastCounter
     job.completionPct = completionPct;
     job.openedCount = Math.max(Number(job.openedCount || 0), openedCount);
     job.clickedCount = Math.max(Number(job.clickedCount || 0), clickedCount);
+    job.sendingRatePerMin = sendingRatePerMin;
+    job.estimatedRemainingSeconds = estimatedRemainingSeconds;
   }
 
   return {
@@ -358,6 +379,241 @@ export function recomputeBroadcastCounters(job: any): RecomputedBroadcastCounter
     completionPct,
     openedCount: Math.max(Number(job?.openedCount || 0), openedCount),
     clickedCount: Math.max(Number(job?.clickedCount || 0), clickedCount),
+    sendingRatePerMin,
+    estimatedRemainingSeconds,
+  };
+}
+
+/**
+ * Classifies whether a Resend error is permanently non-retryable (invalid address, auth, domain).
+ */
+export function isPermanentResendError(statusCode?: number, message?: string): boolean {
+  if (statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 404 || statusCode === 422) {
+    return true;
+  }
+  const msg = String(message || '').toLowerCase();
+  if (
+    msg.includes('invalid email') ||
+    msg.includes('invalid `to`') ||
+    msg.includes('not a valid email') ||
+    msg.includes('invalid recipient') ||
+    msg.includes('domain is not verified') ||
+    msg.includes('api key is invalid')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface ResendBatchItemInput {
+  from: string;
+  to: string[];
+  subject: string;
+  html: string;
+  text: string;
+  reply_to?: string;
+}
+
+export interface ResendBatchResult {
+  ok: boolean;
+  statusCode: number;
+  ids: string[];
+  error?: string;
+  code?: string;
+  retryable: boolean;
+  rateLimited: boolean;
+  retryAfterMs?: number;
+  shouldFallbackIndividual: boolean;
+}
+
+/**
+ * Dispatches up to 100 emails in a single HTTP request using Resend's official /emails/batch API.
+ * Includes automatic Retry-After parsing, rate-limit signaling, and exponential backoff.
+ */
+export async function sendResendBatchRequest(
+  apiKey: string,
+  items: ResendBatchItemInput[],
+  options?: { idempotencyKey?: string; maxAttempts?: number; timeoutMs?: number }
+): Promise<ResendBatchResult> {
+  if (!apiKey) {
+    return {
+      ok: false,
+      statusCode: 0,
+      ids: [],
+      code: 'RESEND_KEY_MISSING',
+      error: 'RESEND_API_KEY is not configured.',
+      retryable: false,
+      rateLimited: false,
+      shouldFallbackIndividual: false,
+    };
+  }
+  if (!items.length) {
+    return { ok: true, statusCode: 200, ids: [], retryable: false, rateLimited: false, shouldFallbackIndividual: false };
+  }
+
+  const maxAttempts = Math.max(1, Math.min(5, Number(options?.maxAttempts ?? 4)));
+  const timeoutMs = Math.max(5000, Math.min(25000, Number(options?.timeoutMs ?? 15000)));
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${apiKey}`,
+    'Content-Type': 'application/json',
+  };
+  if (options?.idempotencyKey) {
+    headers['Idempotency-Key'] = options.idempotencyKey;
+  }
+
+  let lastStatus = 0;
+  let lastError = 'Unknown batch dispatch error';
+  let sawRateLimit = false;
+  let lastRetryAfterMs: number | undefined;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const fetchInit: RequestInit = {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(items),
+      };
+      if (typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function') {
+        fetchInit.signal = (AbortSignal as any).timeout(timeoutMs);
+      }
+
+      const res = await fetch('https://api.resend.com/emails/batch', fetchInit);
+      lastStatus = res.status;
+      const data: any = await res.json().catch(() => ({}));
+
+      if (res.ok && Array.isArray(data?.data) && data.data.length === items.length) {
+        const ids = data.data.map((d: any) => String(d?.id || '')).filter(Boolean);
+        if (ids.length === items.length) {
+          return {
+            ok: true,
+            statusCode: res.status,
+            ids,
+            retryable: false,
+            rateLimited: sawRateLimit,
+            retryAfterMs: lastRetryAfterMs,
+            shouldFallbackIndividual: false,
+          };
+        }
+      }
+
+      const errDetail = data?.message || data?.error || data?.name || `Resend batch returned HTTP ${res.status}`;
+      lastError = `${errDetail} (HTTP ${res.status})`;
+
+      if (res.status === 429) {
+        sawRateLimit = true;
+        const retryAfterSec = parseFloat(res.headers.get('retry-after') || '');
+        const jitter = Math.floor(Math.random() * 250);
+        const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(8000, Math.max(600, retryAfterSec * 1000))
+          : Math.min(6000, 800 * Math.pow(2, attempt - 1) + jitter);
+        lastRetryAfterMs = waitMs;
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        return {
+          ok: false,
+          statusCode: res.status,
+          ids: [],
+          error: lastError,
+          retryable: true,
+          rateLimited: true,
+          retryAfterMs: waitMs,
+          shouldFallbackIndividual: false,
+        };
+      }
+
+      if (res.status >= 500 && attempt < maxAttempts) {
+        const jitter = Math.floor(Math.random() * 250);
+        await new Promise((r) => setTimeout(r, Math.min(5000, 700 * Math.pow(2, attempt - 1) + jitter)));
+        continue;
+      }
+
+      const isAuthFailure = res.status === 401 || res.status === 403;
+      const shouldFallbackIndividual = res.status === 400 || res.status === 422;
+      return {
+        ok: false,
+        statusCode: res.status,
+        ids: [],
+        code: isAuthFailure ? 'RESEND_AUTH_OR_DOMAIN_ERROR' : undefined,
+        error: lastError,
+        retryable: res.status >= 500,
+        rateLimited: sawRateLimit,
+        shouldFallbackIndividual,
+      };
+    } catch (err: any) {
+      lastError = err?.message || String(err);
+      if (attempt < maxAttempts) {
+        const jitter = Math.floor(Math.random() * 250);
+        await new Promise((r) => setTimeout(r, Math.min(4000, 600 * Math.pow(2, attempt - 1) + jitter)));
+        continue;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    statusCode: lastStatus,
+    ids: [],
+    error: lastError,
+    retryable: true,
+    rateLimited: sawRateLimit,
+    retryAfterMs: lastRetryAfterMs,
+    shouldFallbackIndividual: false,
+  };
+}
+
+/**
+ * Slices a broadcast job into a lightweight API payload for large campaigns so polling never loads
+ * thousands of recipient rows into browser memory on every tick.
+ */
+export function buildBroadcastApiPayload(
+  job: any,
+  query?: { summary?: boolean; page?: number; limit?: number; status?: string; search?: string }
+): any {
+  if (!job || typeof job !== 'object') return job;
+  const wantSummary = Boolean(query?.summary);
+  if (!wantSummary) return job;
+
+  const allRecs: any[] = Array.isArray(job.recipients) ? job.recipients : [];
+  const q = String(query?.search || '').trim().toLowerCase();
+  const statusFilter = String(query?.status || 'all').toLowerCase();
+
+  let filtered = allRecs;
+  if (q) {
+    filtered = filtered.filter(
+      (r) =>
+        String(r?.email || '').toLowerCase().includes(q) ||
+        String(r?.resendMessageId || '').toLowerCase().includes(q)
+    );
+  }
+  if (statusFilter === 'accepted') {
+    filtered = filtered.filter((r) => r?.status === 'Accepted by Resend' || r?.status === 'Delivered');
+  } else if (statusFilter === 'delivered') {
+    filtered = filtered.filter((r) => r?.status === 'Delivered');
+  } else if (statusFilter === 'failed') {
+    filtered = filtered.filter((r) => r?.status === 'Failed' || r?.status === 'Bounced' || r?.status === 'Complained');
+  } else if (statusFilter === 'pending') {
+    filtered = filtered.filter((r) => r?.status === 'Queued' || r?.status === 'Processing' || r?.status === 'Sending');
+  } else if (statusFilter === 'suppressed') {
+    filtered = filtered.filter((r) => r?.status === 'Suppressed');
+  }
+
+  const pageSize = Math.max(1, Math.min(100, Number(query?.limit || 25)));
+  const totalFiltered = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+  const page = Math.max(1, Math.min(totalPages, Number(query?.page || 1)));
+  const start = (page - 1) * pageSize;
+
+  return {
+    ...job,
+    recipients: filtered.slice(start, start + pageSize),
+    recipientsPaginated: true,
+    recipientsTotalCount: allRecs.length,
+    recipientsFilteredCount: totalFiltered,
+    recipientsPage: page,
+    recipientsPageSize: pageSize,
+    recipientsTotalPages: totalPages,
   };
 }
 

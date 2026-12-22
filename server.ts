@@ -31,6 +31,10 @@ import {
   normalizeNewsletterEmail,
   evaluateNewsletterRecipientEligibility,
   buildCombinedSuppressionSet,
+  sendResendBatchRequest,
+  isPermanentResendError,
+  buildBroadcastApiPayload,
+  buildNewsletterReportCsv,
   type RecipientEligibilityResult
 } from './src/lib/newsletterHelpers';
 import {
@@ -4045,6 +4049,7 @@ const BROADCASTS_BACKUP_FILE = path.join(process.cwd(), 'data', 'backup', 'newsl
 
 export type BroadcastRecipientStatus =
   | 'Queued'
+  | 'Processing'
   | 'Sending'
   | 'Accepted by Resend'
   | 'Delivered'
@@ -4111,6 +4116,14 @@ export interface BroadcastJob {
   openedCount?: number;
   clickedCount?: number;
   complainedCount?: number;
+  processingCount?: number;
+  sendingRatePerMin?: number;
+  estimatedRemainingSeconds?: number | null;
+  deliveryMode?: string;
+  batchSizeUsed?: number;
+  currentWave?: number;
+  rateLimitHits?: number;
+  lastBatchAt?: string;
 }
 
 function readBroadcastsFromFile(): BroadcastJob[] {
@@ -4265,19 +4278,141 @@ async function runDurableBroadcastRunner(
         }
       }
 
-      console.log(`[Broadcast Worker START] Broadcast: ${broadcastId} | Subject: "${job.subject}" | Total: ${totalRecipientsCount}`);
+      const fromAddress = resolveSenderAddress();
+      const replyTo = (process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
+      const apiKey = (getResendApiKey() || '').trim();
+      const plainTextBody = stripHtmlToPlainText(job.body) || job.subject;
+      const canUseBatchApi = emailAttachments.length === 0;
+      const BATCH_WAVE_SIZE = canUseBatchApi ? 50 : 5;
+      let adaptiveConcurrency = 5;
 
-      for (let i = 0; i < totalRecipientsCount; i++) {
-        const rec = recipients[i];
-        const email = normalizeNewsletterEmail(rec.email);
-        const serial = i + 1;
+      job.deliveryMode = canUseBatchApi ? 'resend_batch' : 'parallel_individual';
+      job.batchSizeUsed = BATCH_WAVE_SIZE;
 
+      const buildRecipientHtml = (email: string, recId?: string) => {
+        const unsubscribeUrl = `${appBaseUrl}/unsubscribe?email=${encodeURIComponent(email)}&token=${encodeURIComponent(recId || email)}`;
+        return generateNewsletterHtml({
+          subject: job.subject,
+          heading: job.heading,
+          body: job.body,
+          bannerUrl: resolvedBannerUrl,
+          buttonLabel: job.buttonLabel,
+          buttonUrl: job.buttonUrl,
+          unsubscribeUrl,
+          embeddedImages: embeddedImagesForHtml,
+          imagePosition,
+          useCidForEmail: true
+        });
+      };
+
+      const isGlobalAuthBlocker = (statusCode?: number, code?: string) =>
+        code === 'RESEND_KEY_MISSING' ||
+        statusCode === 401 ||
+        (statusCode === 403 && (job.acceptedCount || 0) === 0);
+
+      const writeLogEntry = (rec: any, email: string, status: string, resendMessageId?: string, errorMessage?: string) => {
+        const logEntry: any = {
+          id: `log_${job.id}_${(rec.id || email).replace(/[^a-zA-Z0-9]/g, '_')}`,
+          newsletterId: job.id,
+          subscriberId: rec.id || email,
+          recipientEmail: email,
+          sendToMode: job.sendToMode,
+          category: job.category,
+          subject: job.subject,
+          heading: job.heading || job.subject,
+          body: job.body,
+          bannerUrl: resolvedBannerUrl || null,
+          bannerHostname: bannerHostname || null,
+          status,
+          resendMessageId: resendMessageId || null,
+          provider: 'resend',
+          sentAt: new Date().toISOString(),
+          errorMessage: errorMessage || null,
+          contentType: 'newsletter'
+        };
+        saveCloudflareD1Doc('newsletterLogs', logEntry.id, logEntry).catch(() => {});
+      };
+
+      const dispatchWaveIndividual = async (
+        wave: Array<{ rec: any; index: number; email: string; serial: number }>
+      ): Promise<{ authAbort: boolean; authError: string }> => {
+        let authAbort = false;
+        let authError = '';
+        for (let w = 0; w < wave.length; w += adaptiveConcurrency) {
+          if (authAbort) break;
+          if (activeBroadcastCancelControllers.get(broadcastId) === true || activeBroadcastAbortControllers.get(broadcastId) === true) {
+            break;
+          }
+          const subWave = wave.slice(w, w + adaptiveConcurrency);
+          const results = await Promise.all(
+            subWave.map(async (item) => {
+              try {
+                const sendRes = await sendEmailViaProvider({
+                  to: item.email,
+                  subject: job.subject,
+                  html: buildRecipientHtml(item.email, item.rec.id),
+                  text: plainTextBody,
+                  attachments: emailAttachments,
+                  idempotencyKey: `bcast-${job.id}-${item.email}`
+                });
+                return { item, sendRes };
+              } catch (err: any) {
+                return {
+                  item,
+                  sendRes: {
+                    success: false,
+                    statusCode: 0,
+                    error: err?.message || 'Network exception dispatching via Resend.'
+                  } as any
+                };
+              }
+            })
+          );
+          const nowIso = new Date().toISOString();
+          let saw429 = false;
+          for (const { item, sendRes } of results) {
+            const { rec, email } = item;
+            rec.attempts = (rec.attempts || 0) + 1;
+            rec.updatedAt = nowIso;
+            if (sendRes.statusCode === 429) saw429 = true;
+            if (sendRes.success) {
+              rec.status = 'Accepted by Resend';
+              rec.resendMessageId = sendRes.messageId || `resend_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+              rec.sentAt = nowIso;
+              delete rec.lastError;
+              writeLogEntry(rec, email, 'accepted by resend', rec.resendMessageId);
+            } else if (sendRes.statusCode === 429 && Number(rec.attempts || 0) < 4) {
+              rec.status = 'Queued';
+              rec.lastError = sendRes.error || 'Temporary rate limit — retrying automatically.';
+            } else {
+              rec.status = 'Failed';
+              rec.lastError = sendRes.error || 'Failed to dispatch email via Resend.';
+              writeLogEntry(rec, email, 'failed', undefined, rec.lastError);
+              if (isGlobalAuthBlocker(sendRes.statusCode, sendRes.code)) {
+                authAbort = true;
+                authError = sendRes.error || 'Resend API authentication or domain verification failed.';
+              }
+            }
+          }
+          if (saw429) {
+            job.rateLimitHits = Number(job.rateLimitHits || 0) + 1;
+            adaptiveConcurrency = Math.max(1, Math.floor(adaptiveConcurrency / 2));
+            await new Promise(r => setTimeout(r, 900));
+          }
+        }
+        return { authAbort, authError };
+      };
+
+      console.log(`[Broadcast Worker START] Broadcast: ${broadcastId} | Subject: "${job.subject}" | Total: ${totalRecipientsCount} | Mode: ${job.deliveryMode}`);
+
+      let cursor = 0;
+      let retryPassCount = 0;
+      while (cursor < totalRecipientsCount) {
         // 1. Check Cancel Signal
         if (activeBroadcastCancelControllers.get(broadcastId) === true) {
-          console.log(`[Broadcast Worker CANCELLED] Broadcast ${broadcastId} cancelled by admin at #${serial}`);
-          // Mark remaining queued/sending recipients as suppressed / cancelled
-          recipients.forEach((r, idx) => {
-            if (idx >= i && (r.status === 'Queued' || r.status === 'Sending')) {
+          console.log(`[Broadcast Worker CANCELLED] Broadcast ${broadcastId} cancelled by admin at #${cursor + 1}`);
+          recipients.forEach((r) => {
+            if (r.status === 'Queued' || r.status === 'Sending' || r.status === 'Processing') {
               r.status = 'Suppressed';
               r.lastError = 'Broadcast cancelled by administrator.';
               r.updatedAt = new Date().toISOString();
@@ -4294,8 +4429,10 @@ async function runDurableBroadcastRunner(
 
         // 2. Check Pause Signal
         if (activeBroadcastAbortControllers.get(broadcastId) === true) {
-          console.log(`[Broadcast Worker PAUSED] Broadcast ${broadcastId} paused by admin before #${serial} (${email})`);
-          if (rec.status === 'Sending') rec.status = 'Queued';
+          console.log(`[Broadcast Worker PAUSED] Broadcast ${broadcastId} paused by admin before #${cursor + 1}`);
+          recipients.forEach((r) => {
+            if (r.status === 'Sending' || r.status === 'Processing') r.status = 'Queued';
+          });
           job.status = 'Paused';
           job.lastUpdatedAt = new Date().toISOString();
           recomputeBroadcastCounters(job);
@@ -4303,155 +4440,152 @@ async function runDurableBroadcastRunner(
           return;
         }
 
-        // 3. Skip conditions & duplicate dispatch guard
-        if (options?.retryOnlyFailed) {
-          if (rec.status !== 'Failed' && rec.status !== 'Bounced') {
+        // 3. Collect wave of eligible recipients
+        const wave: Array<{ rec: any; index: number; email: string; serial: number }> = [];
+        while (cursor < totalRecipientsCount && wave.length < BATCH_WAVE_SIZE) {
+          const i = cursor++;
+          const rec = recipients[i];
+          const email = normalizeNewsletterEmail(rec.email);
+          const serial = i + 1;
+
+          if (options?.retryOnlyFailed) {
+            if (rec.status !== 'Failed' && rec.status !== 'Bounced' && rec.status !== 'Queued') {
+              continue;
+            }
+          } else {
+            if (
+              rec.status === 'Accepted by Resend' ||
+              rec.status === 'Delivered' ||
+              rec.status === 'Delivery delayed' ||
+              rec.status === 'Suppressed' ||
+              Boolean(rec.resendMessageId)
+            ) {
+              continue;
+            }
+          }
+
+          const liveElig = await isEligibleNewsletterRecipient(email);
+          if (!liveElig.eligible) {
+            rec.status = 'Suppressed';
+            rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
+            rec.updatedAt = new Date().toISOString();
             continue;
           }
-        } else {
-          if (
-            rec.status === 'Accepted by Resend' ||
-            rec.status === 'Delivered' ||
-            rec.status === 'Delivery delayed' ||
-            rec.status === 'Suppressed' ||
-            Boolean(rec.resendMessageId)
-          ) {
-            continue;
-          }
+
+          rec.status = 'Processing' as any;
+          rec.updatedAt = new Date().toISOString();
+          wave.push({ rec, index: i, email, serial });
         }
 
-        // 4. Live Global Unsubscribe & Suppression check right before Resend dispatch
-        const liveElig = await isEligibleNewsletterRecipient(email);
-        if (!liveElig.eligible) {
-          rec.status = 'Suppressed';
-          rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
-          rec.updatedAt = new Date().toISOString();
+        if (wave.length === 0) {
           recomputeBroadcastCounters(job);
           job.lastUpdatedAt = new Date().toISOString();
           await saveBroadcastDurable(job);
           continue;
         }
 
-        // 5. Update recipient to Processing
-        rec.status = 'Processing' as any;
-        rec.updatedAt = new Date().toISOString();
-        job.currentEmail = email;
-        job.currentPosition = serial;
+        job.currentEmail = wave[0].email;
+        job.currentPosition = wave[wave.length - 1].serial;
+        job.currentWave = Number(job.currentWave || 0) + 1;
         job.lastUpdatedAt = new Date().toISOString();
-        await saveBroadcastDurable(job);
 
-        // 6. Generate HTML
-        const unsubscribeUrl = `${appBaseUrl}/unsubscribe?email=${encodeURIComponent(email)}&token=${encodeURIComponent(rec.id || email)}`;
-        const htmlContent = generateNewsletterHtml({
-          subject: job.subject,
-          heading: job.heading,
-          body: job.body,
-          bannerUrl: resolvedBannerUrl,
-          buttonLabel: job.buttonLabel,
-          buttonUrl: job.buttonUrl,
-          unsubscribeUrl,
-          embeddedImages: embeddedImagesForHtml,
-          imagePosition,
-          useCidForEmail: true
-        });
+        let authAbort = false;
+        let authError = '';
+        let shouldRequeueWave = false;
 
-        // 7. Dispatch via Resend
-        try {
-          const sendRes = await sendEmailViaProvider({
-            to: email,
+        if (canUseBatchApi && wave.length > 1) {
+          const batchItems = wave.map((w) => ({
+            from: fromAddress,
+            to: [w.email],
             subject: job.subject,
-            html: htmlContent,
-            text: stripHtmlToPlainText(job.body) || job.subject,
-            attachments: emailAttachments,
-            idempotencyKey: `bcast-${job.id}-${email}`
+            html: buildRecipientHtml(w.email, w.rec.id),
+            text: plainTextBody,
+            reply_to: replyTo
+          }));
+          const batchRes = await sendResendBatchRequest(apiKey, batchItems, {
+            idempotencyKey: `bcast-${job.id}-w${wave[0].index}-${wave[wave.length - 1].index}`,
+            maxAttempts: 4,
+            timeoutMs: 15000
           });
-
-          rec.attempts = (rec.attempts || 0) + 1;
-          rec.updatedAt = new Date().toISOString();
-
-          if (sendRes.success) {
-            rec.status = 'Accepted by Resend';
-            rec.resendMessageId = sendRes.messageId || `resend_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-            rec.sentAt = new Date().toISOString();
-            delete rec.lastError;
-
-            // Audit log in newsletterLogs
-            const logEntry: any = {
-              id: `log_${job.id}_${(rec.id || email).replace(/[^a-zA-Z0-9]/g, '_')}`,
-              newsletterId: job.id,
-              subscriberId: rec.id || email,
-              recipientEmail: email,
-              sendToMode: job.sendToMode,
-              category: job.category,
-              subject: job.subject,
-              heading: job.heading || job.subject,
-              body: job.body,
-              bannerUrl: resolvedBannerUrl || null,
-              bannerHostname: bannerHostname || null,
-              status: 'accepted by resend',
-              resendMessageId: rec.resendMessageId,
-              provider: 'resend',
-              sentAt: new Date().toISOString(),
-              contentType: 'newsletter'
-            };
-            saveCloudflareD1Doc('newsletterLogs', logEntry.id, logEntry).catch(() => {});
+          if (batchRes.rateLimited) {
+            job.rateLimitHits = Number(job.rateLimitHits || 0) + 1;
+          }
+          if (batchRes.ok && batchRes.ids.length === wave.length) {
+            const nowIso = new Date().toISOString();
+            job.lastBatchAt = nowIso;
+            for (let j = 0; j < wave.length; j++) {
+              const { rec, email } = wave[j];
+              rec.attempts = (rec.attempts || 0) + 1;
+              rec.status = 'Accepted by Resend';
+              rec.resendMessageId = batchRes.ids[j];
+              rec.sentAt = nowIso;
+              rec.updatedAt = nowIso;
+              delete rec.lastError;
+              writeLogEntry(rec, email, 'accepted by resend', rec.resendMessageId);
+            }
+          } else if (!batchRes.ok && isGlobalAuthBlocker(batchRes.statusCode, batchRes.code)) {
+            authAbort = true;
+            authError = batchRes.error || 'Resend API authentication or domain verification failed.';
+            for (const w of wave) {
+              w.rec.status = 'Queued';
+              w.rec.lastError = authError;
+              w.rec.updatedAt = new Date().toISOString();
+            }
+          } else if (batchRes.shouldFallbackIndividual) {
+            const fb = await dispatchWaveIndividual(wave);
+            authAbort = fb.authAbort;
+            authError = fb.authError;
+          } else if (batchRes.retryable) {
+            const shouldFail = wave.every((w) => Number(w.rec.attempts || 0) + 1 >= 4);
+            const nowIso = new Date().toISOString();
+            for (const w of wave) {
+              w.rec.attempts = (w.rec.attempts || 0) + 1;
+              w.rec.status = shouldFail ? 'Failed' : 'Queued';
+              w.rec.lastError = batchRes.error || 'Temporary provider error — retrying automatically.';
+              w.rec.updatedAt = nowIso;
+              if (shouldFail) writeLogEntry(w.rec, w.email, 'failed', undefined, w.rec.lastError);
+            }
+            if (!shouldFail && retryPassCount < 3) {
+              shouldRequeueWave = true;
+              retryPassCount++;
+              cursor = wave[0].index;
+              await new Promise(r => setTimeout(r, Math.max(1000, batchRes.retryAfterMs || 1500)));
+            }
           } else {
-            rec.status = 'Failed';
-            rec.lastError = sendRes.error || 'Failed to dispatch email via Resend.';
-
-            const logEntry: any = {
-              id: `log_${job.id}_${(rec.id || email).replace(/[^a-zA-Z0-9]/g, '_')}`,
-              newsletterId: job.id,
-              subscriberId: rec.id || email,
-              recipientEmail: email,
-              sendToMode: job.sendToMode,
-              category: job.category,
-              subject: job.subject,
-              heading: job.heading || job.subject,
-              body: job.body,
-              status: 'failed',
-              provider: 'resend',
-              sentAt: new Date().toISOString(),
-              errorMessage: rec.lastError,
-              contentType: 'newsletter'
-            };
-            saveCloudflareD1Doc('newsletterLogs', logEntry.id, logEntry).catch(() => {});
-
-            const isGlobalDispatchBlocker =
-              sendRes.code === 'RESEND_KEY_MISSING' ||
-              sendRes.statusCode === 401 ||
-              (sendRes.statusCode === 403 && (job.acceptedCount || 0) === 0);
-            if (isGlobalDispatchBlocker) {
-              recomputeBroadcastCounters(job);
-              job.status = 'Failed';
-              job.errorMessage = sendRes.error || 'Resend API authentication or domain verification failed.';
-              job.currentEmail = undefined;
-              job.lastUpdatedAt = new Date().toISOString();
-              await saveBroadcastDurable(job);
-              if (job.scheduledNewsletterId) {
-                syncScheduledCampaignWithBroadcast(job.scheduledNewsletterId, job).catch(() => {});
-              }
-              console.error(`[Broadcast Worker ABORT] Global Resend error on ${broadcastId}: ${job.errorMessage}`);
-              return;
+            const nowIso = new Date().toISOString();
+            const permanent = isPermanentResendError(batchRes.statusCode, batchRes.error);
+            for (const w of wave) {
+              w.rec.attempts = (w.rec.attempts || 0) + 1;
+              w.rec.status = permanent ? 'Failed' : 'Queued';
+              w.rec.lastError = batchRes.error || 'Provider rejected batch.';
+              w.rec.updatedAt = nowIso;
+              if (permanent) writeLogEntry(w.rec, w.email, 'failed', undefined, w.rec.lastError);
             }
           }
-        } catch (err: any) {
-          rec.attempts = (rec.attempts || 0) + 1;
-          rec.status = 'Failed';
-          rec.lastError = err?.message || 'Network exception dispatching via Resend.';
-          rec.updatedAt = new Date().toISOString();
+        } else {
+          const fb = await dispatchWaveIndividual(wave);
+          authAbort = fb.authAbort;
+          authError = fb.authError;
         }
 
-        // 8. Recompute progress counters accurately via shared helper
         recomputeBroadcastCounters(job);
         job.lastUpdatedAt = new Date().toISOString();
 
-        // 9. ATOMIC PERSISTENCE AFTER EVERY SINGLE RECIPIENT
-        await saveBroadcastDurable(job);
+        if (authAbort) {
+          job.status = 'Failed';
+          job.errorMessage = authError || 'Resend API authentication or domain verification failed.';
+          job.currentEmail = undefined;
+          await saveBroadcastDurable(job);
+          if (job.scheduledNewsletterId) {
+            syncScheduledCampaignWithBroadcast(job.scheduledNewsletterId, job).catch(() => {});
+          }
+          console.error(`[Broadcast Worker ABORT] Global Resend error on ${broadcastId}: ${job.errorMessage}`);
+          return;
+        }
 
-        // 10. Resend Rate Limit Pacing (650ms between API calls = ~1.5 req/s), skip trailing wait after last recipient
-        if (i < totalRecipientsCount - 1) {
-          await new Promise(r => setTimeout(r, 650));
+        await saveBroadcastDurable(job);
+        if (shouldRequeueWave) {
+          continue;
         }
       }
 
@@ -4848,13 +4982,53 @@ app.get('/api/newsletter/broadcast/active', async (req, res) => {
       runDurableBroadcastRunner(job.id, { appBaseUrl: getPublicAppOrigin(req) });
     }
 
+    const isSummary = String(req.query.summary || '') === '1' || String(req.query.summary || '') === 'true';
+    const payload = isSummary
+      ? buildBroadcastApiPayload(job, {
+          summary: true,
+          page: req.query.page ? Number(req.query.page) : 1,
+          limit: req.query.limit ? Number(req.query.limit) : 25,
+          status: String(req.query.status || 'all'),
+          search: String(req.query.search || ''),
+        })
+      : job;
+
     return res.json({
       success: true,
-      broadcast: job
+      broadcast: payload
     });
   } catch (err: any) {
     console.error("[Broadcast Active Get Error]:", err);
     return res.status(500).json({ success: false, error: err?.message || "Failed to fetch active broadcast." });
+  }
+});
+
+// Export broadcast delivery report as RFC 4180 CSV
+app.get('/api/newsletter/broadcast/:id/export', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: "Unauthorized." });
+    }
+    let job = getBroadcastById(req.params.id);
+    if (!job) {
+      try {
+        const d1Job = await getCloudflareD1Doc('newsletterBroadcasts', req.params.id);
+        if (d1Job && d1Job.id) job = d1Job;
+      } catch {}
+    }
+    if (!job) {
+      return res.status(404).json({ success: false, error: "Broadcast job not found." });
+    }
+    recomputeBroadcastCounters(job);
+    const csv = buildNewsletterReportCsv(job.recipients || [], {
+      campaignId: job.campaignId || job.id,
+      subject: job.subject || 'Newsletter Broadcast',
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="broadcast-report-${String(job.id).replace(/[^a-zA-Z0-9_-]/g, '_')}.csv"`);
+    return res.status(200).send(csv);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || "Failed to export broadcast CSV." });
   }
 });
 
@@ -4888,7 +5062,18 @@ app.get('/api/newsletter/broadcast/:id', async (req, res) => {
       runDurableBroadcastRunner(job.id, { appBaseUrl: getPublicAppOrigin(req) });
     }
 
-    return res.json({ success: true, broadcast: job });
+    const isSummary = String(req.query.summary || '') === '1' || String(req.query.summary || '') === 'true';
+    const payload = isSummary
+      ? buildBroadcastApiPayload(job, {
+          summary: true,
+          page: req.query.page ? Number(req.query.page) : 1,
+          limit: req.query.limit ? Number(req.query.limit) : 25,
+          status: String(req.query.status || 'all'),
+          search: String(req.query.search || ''),
+        })
+      : job;
+
+    return res.json({ success: true, broadcast: payload });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || "Failed to get broadcast." });
   }
@@ -4960,7 +5145,7 @@ app.post('/api/newsletter/broadcast/:id/cancel', async (req, res) => {
 
     // Cancel remaining pending
     job.recipients.forEach(r => {
-      if (r.status === 'Queued' || r.status === 'Sending') {
+      if (r.status === 'Queued' || r.status === 'Sending' || r.status === 'Processing') {
         r.status = 'Suppressed';
         r.lastError = 'Broadcast cancelled by administrator.';
         r.updatedAt = new Date().toISOString();

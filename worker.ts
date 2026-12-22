@@ -30,6 +30,10 @@ import {
   computeMultiBatchDashboardMetrics,
   mapResendWebhookEvent,
   verifyResendWebhookSignatureWeb,
+  sendResendBatchRequest,
+  isPermanentResendError,
+  buildBroadcastApiPayload,
+  buildNewsletterReportCsv,
   type RecipientEligibilityResult
 } from './src/lib/newsletterHelpers';
 import {
@@ -146,9 +150,11 @@ const PUBLIC_CACHEABLE_COLLECTIONS = new Set([
 ]);
 
 const WORKER_PUBLIC_ORIGIN = 'https://tonygists-media-tech-hub.tonygiststv.workers.dev';
-const WORKER_CHUNK_MAX_EMAILS = 12;
-const WORKER_CHUNK_MAX_MS = 12000;
-const WORKER_STALE_LEASE_MS = 15000;
+const WORKER_CHUNK_MAX_EMAILS = 500;
+const WORKER_CHUNK_MAX_MS = 22000;
+const WORKER_STALE_LEASE_MS = 45000;
+const WORKER_RESEND_BATCH_SIZE = 50;
+const WORKER_PARALLEL_CONCURRENCY = 5;
 let d1TablesEnsured = false;
 
 // Helper: Ensure D1 tables exist (cached once per warm isolate)
@@ -504,6 +510,38 @@ async function saveD1Doc(db: any, collection: string, id: string, data: any): Pr
     console.error(`[saveD1Doc error on ${collection}/${id}]:`, err);
     return false;
   }
+}
+
+async function batchSaveD1Docs(db: any, collection: string, items: Array<{ id: string; data: any }>): Promise<void> {
+  if (!db || !db.prepare || !items.length) return;
+  const nowIso = new Date().toISOString();
+  const stmtSql = `
+    INSERT INTO documents (collection, id, data, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+  `;
+  try {
+    if (typeof db.batch === 'function') {
+      const sliceSize = 40;
+      for (let i = 0; i < items.length; i += sliceSize) {
+        const slice = items.slice(i, i + sliceSize);
+        const stmts = slice.map((item) =>
+          db.prepare(stmtSql).bind(
+            collection,
+            item.id,
+            typeof item.data === 'string' ? item.data : JSON.stringify(item.data),
+            nowIso
+          )
+        );
+        await db.batch(stmts);
+      }
+      return;
+    }
+  } catch (batchErr) {
+    console.warn(`[batchSaveD1Docs fallback on ${collection}]:`, batchErr);
+  }
+  // Fallback sequential if db.batch unavailable or failed
+  await Promise.allSettled(items.map((item) => saveD1Doc(db, collection, item.id, item.data)));
 }
 
 async function getD1Doc(db: any, collection: string, id: string): Promise<any | null> {
@@ -2293,133 +2331,315 @@ async function runWorkerBroadcastTask(
     await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
     const recs: any[] = job.recipients;
+    const fromAddress = resolveSenderAddressWorker(env);
+    const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
+    const apiKey = (env.RESEND_API_KEY || '').trim();
+    const plainTextBody = stripHtmlToPlainText(job.body) || job.subject;
+    const canUseBatchApi = emailAttachments.length === 0;
+    const batchWaveSize = canUseBatchApi ? WORKER_RESEND_BATCH_SIZE : WORKER_PARALLEL_CONCURRENCY;
+    let adaptiveConcurrency = WORKER_PARALLEL_CONCURRENCY;
     let chunkProcessedCount = 0;
 
-    for (let i = 0; i < recs.length; i++) {
-      if (chunkProcessedCount >= WORKER_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= WORKER_CHUNK_MAX_MS) {
-        break;
-      }
+    job.deliveryMode = canUseBatchApi ? 'resend_batch' : 'parallel_individual';
+    job.batchSizeUsed = batchWaveSize;
 
-      const rec = recs[i];
-      if (options?.retryOnlyFailed) {
-        if (rec.status !== 'Queued' && rec.status !== 'Failed' && rec.status !== 'Bounced' && rec.status !== 'Processing' && rec.status !== 'Sending') continue;
-      } else {
-        if (rec.status === 'Accepted by Resend' || rec.status === 'Delivered' || rec.status === 'Delivery delayed' || rec.status === 'Suppressed') {
-          continue;
-        }
-        if (rec.resendMessageId) {
-          rec.status = 'Accepted by Resend';
+    const checkPausedOrSuperseded = async (): Promise<boolean> => {
+      const latest = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+      if (latest && (latest.status === 'Paused' || latest.status === 'Completed' || latest.status === 'Completed with Errors' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
+        if (latest.status === 'Paused') {
+          job.status = 'Paused';
+          job.chunkState = 'paused';
           recomputeBroadcastCountersWorker(job);
-          continue;
+          job.lastUpdatedAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
         }
-        if (rec.status !== 'Queued' && rec.status !== 'Sending' && rec.status !== 'Processing') continue;
+        return true;
       }
+      return false;
+    };
 
-      if (chunkProcessedCount > 0 && chunkProcessedCount % 3 === 0) {
-        const latest = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
-        if (latest && (latest.status === 'Paused' || latest.status === 'Completed' || latest.status === 'Completed with Errors' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
-          if (latest.status === 'Paused') {
-            job.status = 'Paused';
-            job.chunkState = 'paused';
-            recomputeBroadcastCountersWorker(job);
-            job.lastUpdatedAt = new Date().toISOString();
-            await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-          }
-          return;
-        }
-      }
-
-      const recipientEmail = normalizeNewsletterEmail(rec.email);
-      const liveElig = await isEligibleNewsletterRecipientWorker(env.DB, recipientEmail, {
-        suppressionMap,
-        subsByEmail,
-        liveCheck: true,
-        skipFullScan: skipBulkSubScan,
-      });
-      if (!liveElig.eligible) {
-        const nowIso = new Date().toISOString();
-        rec.status = 'Suppressed';
-        rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
-        rec.updatedAt = nowIso;
-        recomputeBroadcastCountersWorker(job);
-        job.chunkHeartbeatAt = nowIso;
-        job.lastUpdatedAt = nowIso;
-        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-        continue;
-      }
-
-      rec.status = 'Processing';
-      rec.attempts = (rec.attempts || 0) + 1;
-      job.currentEmail = recipientEmail;
-      job.currentPosition = i + 1;
-      job.chunkHeartbeatAt = new Date().toISOString();
-      job.lastUpdatedAt = job.chunkHeartbeatAt;
-
-      const htmlContent = generateNewsletterHtmlWorker({
+    const buildRecipientHtml = (email: string) =>
+      generateNewsletterHtmlWorker({
         subject: job.subject,
         heading: job.heading || job.subject,
         body: job.body,
         bannerUrl: normalizedBanner,
         buttonLabel: job.buttonLabel || '',
         buttonUrl: job.buttonUrl || '',
-        unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipientEmail)}`,
+        unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(email)}`,
         embeddedImages: hydratedImages,
         imagePosition: imgPosition,
         imageDeliveryMethod: deliveryMethod,
         useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
       });
 
-      const sendResult = await sendEmailViaResendWorker(env, {
-        to: recipientEmail,
-        subject: job.subject,
-        html: htmlContent,
-        text: stripHtmlToPlainText(job.body) || job.subject,
-        attachments: emailAttachments,
-        idempotencyKey: `bcast-${broadcastId}-${recipientEmail}`
-      });
+    const isGlobalAuthFailure = (statusCode?: number, code?: string) =>
+      code === 'RESEND_KEY_MISSING' ||
+      statusCode === 401 ||
+      (statusCode === 403 && (job.acceptedCount || 0) === 0);
 
-      chunkProcessedCount++;
-      const nowIso = new Date().toISOString();
-      if (sendResult.success && sendResult.messageId) {
-        rec.status = 'Accepted by Resend';
-        rec.resendMessageId = sendResult.messageId;
-        rec.sentAt = nowIso;
-        delete rec.lastError;
-      } else {
-        rec.status = 'Failed';
-        rec.lastError = sendResult.error || 'Provider rejected message';
+    const dispatchIndividualParallel = async (wave: Array<{ rec: any; index: number; email: string }>, logDocs: Array<{ id: string; data: any }>): Promise<{ authAbort: boolean; authError?: string; rateLimited: boolean }> => {
+      let authAbort = false;
+      let authError = '';
+      let rateLimited = false;
+      for (let w = 0; w < wave.length; w += adaptiveConcurrency) {
+        if (authAbort) break;
+        const subWave = wave.slice(w, w + adaptiveConcurrency);
+        const results = await Promise.all(
+          subWave.map(async (item) => {
+            const sendResult = await sendEmailViaResendWorker(env, {
+              to: item.email,
+              subject: job.subject,
+              html: buildRecipientHtml(item.email),
+              text: plainTextBody,
+              attachments: emailAttachments,
+              idempotencyKey: `bcast-${broadcastId}-${item.email}`
+            });
+            return { item, sendResult };
+          })
+        );
+        const nowIso = new Date().toISOString();
+        for (const { item, sendResult } of results) {
+          chunkProcessedCount++;
+          const { rec, email } = item;
+          rec.attempts = Math.max(Number(rec.attempts || 0), 1) + Math.max(0, Number(sendResult.attemptsMade || 1) - 1);
+          if (sendResult.statusCode === 429) {
+            rateLimited = true;
+            job.rateLimitHits = Number(job.rateLimitHits || 0) + 1;
+          }
+          if (sendResult.success && sendResult.messageId) {
+            rec.status = 'Accepted by Resend';
+            rec.resendMessageId = sendResult.messageId;
+            rec.sentAt = nowIso;
+            delete rec.lastError;
+          } else if (sendResult.statusCode === 429 && Number(rec.attempts || 0) < 4) {
+            // Re-queue transient rate-limit failures for automatic retry in next wave
+            rec.status = 'Queued';
+            rec.lastError = sendResult.error || 'Temporary rate limit — queued for auto-retry.';
+          } else {
+            rec.status = 'Failed';
+            rec.lastError = sendResult.error || 'Provider rejected message';
+          }
+          rec.updatedAt = nowIso;
+          const logId = `log_${broadcastId}_${email.replace(/[^a-zA-Z0-9]/g, '_')}`;
+          logDocs.push({
+            id: logId,
+            data: {
+              id: logId,
+              newsletterId: broadcastId,
+              recipientEmail: email,
+              subscriberId: rec.id || email,
+              subject: job.subject,
+              heading: job.heading,
+              body: job.body,
+              status: sendResult.success ? 'accepted by resend' : (rec.status === 'Queued' ? 'retrying' : 'failed'),
+              resendMessageId: sendResult.messageId || null,
+              error: sendResult.error || null,
+              sentAt: nowIso
+            }
+          });
+          if (!sendResult.success && isGlobalAuthFailure(sendResult.statusCode, sendResult.code)) {
+            authAbort = true;
+            authError = sendResult.error || 'Resend API key or sender domain rejected.';
+          }
+        }
+        if (rateLimited) {
+          adaptiveConcurrency = Math.max(1, Math.floor(adaptiveConcurrency / 2));
+          await new Promise(r => setTimeout(r, 900));
+        }
       }
-      rec.updatedAt = nowIso;
+      return { authAbort, authError, rateLimited };
+    };
 
-      const logId = `log_${broadcastId}_${recipientEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
-      await saveD1Doc(env.DB, 'newsletterLogs', logId, {
-        id: logId,
-        newsletterId: broadcastId,
-        recipientEmail,
-        subscriberId: rec.id || recipientEmail,
-        subject: job.subject,
-        heading: job.heading,
-        body: job.body,
-        status: sendResult.success ? 'accepted by resend' : 'failed',
-        resendMessageId: sendResult.messageId || null,
-        error: sendResult.error || null,
-        sentAt: nowIso
-      });
+    let cursor = 0;
+    while (cursor < recs.length) {
+      if (chunkProcessedCount >= WORKER_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= WORKER_CHUNK_MAX_MS) {
+        break;
+      }
+
+      if (chunkProcessedCount > 0 && await checkPausedOrSuperseded()) {
+        return;
+      }
+
+      // Collect next wave of eligible recipients
+      const wave: Array<{ rec: any; index: number; email: string }> = [];
+      let skippedInScan = 0;
+      const maxWaveNow = Math.min(batchWaveSize, WORKER_CHUNK_MAX_EMAILS - chunkProcessedCount);
+      while (cursor < recs.length && wave.length < maxWaveNow) {
+        const i = cursor++;
+        const rec = recs[i];
+        if (options?.retryOnlyFailed) {
+          if (rec.status !== 'Queued' && rec.status !== 'Failed' && rec.status !== 'Bounced' && rec.status !== 'Processing' && rec.status !== 'Sending') continue;
+        } else {
+          if (rec.status === 'Accepted by Resend' || rec.status === 'Delivered' || rec.status === 'Delivery delayed' || rec.status === 'Suppressed') {
+            continue;
+          }
+          if (rec.resendMessageId) {
+            rec.status = 'Accepted by Resend';
+            skippedInScan++;
+            continue;
+          }
+          if (rec.status !== 'Queued' && rec.status !== 'Sending' && rec.status !== 'Processing') continue;
+        }
+
+        const recipientEmail = normalizeNewsletterEmail(rec.email);
+        const liveElig = await isEligibleNewsletterRecipientWorker(env.DB, recipientEmail, {
+          suppressionMap,
+          subsByEmail,
+          liveCheck: skipBulkSubScan,
+          skipFullScan: skipBulkSubScan,
+        });
+        if (!liveElig.eligible) {
+          const nowIso = new Date().toISOString();
+          rec.status = 'Suppressed';
+          rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
+          rec.updatedAt = nowIso;
+          skippedInScan++;
+          continue;
+        }
+        if (!isValidEmailStrict(recipientEmail)) {
+          const nowIso = new Date().toISOString();
+          rec.status = 'Failed';
+          rec.lastError = `Invalid recipient email address: "${recipientEmail}"`;
+          rec.updatedAt = nowIso;
+          skippedInScan++;
+          continue;
+        }
+        rec.status = 'Processing';
+        rec.attempts = Number(rec.attempts || 0) + 1;
+        rec.updatedAt = new Date().toISOString();
+        wave.push({ rec, index: i, email: recipientEmail });
+      }
+
+      if (wave.length === 0) {
+        if (skippedInScan > 0) {
+          recomputeBroadcastCountersWorker(job);
+          job.chunkHeartbeatAt = new Date().toISOString();
+          job.lastUpdatedAt = job.chunkHeartbeatAt;
+          await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+        }
+        continue;
+      }
+
+      const waveStartIso = new Date().toISOString();
+      job.currentEmail = wave[0].email;
+      job.currentPosition = wave[wave.length - 1].index + 1;
+      job.currentWave = Number(job.currentWave || 0) + 1;
+      job.chunkHeartbeatAt = waveStartIso;
+      job.lastUpdatedAt = waveStartIso;
+
+      const logDocs: Array<{ id: string; data: any }> = [];
+      let authAbort = false;
+      let authError = '';
+
+      if (canUseBatchApi && wave.length > 1) {
+        const batchItems = wave.map((w) => ({
+          from: fromAddress,
+          to: [w.email],
+          subject: job.subject,
+          html: buildRecipientHtml(w.email),
+          text: plainTextBody,
+          reply_to: replyTo,
+        }));
+        const idempKey = `bcast-${broadcastId}-w${wave[0].index}-${wave[wave.length - 1].index}`;
+        const batchRes = await sendResendBatchRequest(apiKey, batchItems, {
+          idempotencyKey: idempKey,
+          maxAttempts: 4,
+          timeoutMs: 14000,
+        });
+        if (batchRes.rateLimited) {
+          job.rateLimitHits = Number(job.rateLimitHits || 0) + 1;
+        }
+
+        if (batchRes.ok && batchRes.ids.length === wave.length) {
+          const nowIso = new Date().toISOString();
+          for (let j = 0; j < wave.length; j++) {
+            const { rec, email } = wave[j];
+            const msgId = batchRes.ids[j];
+            rec.status = 'Accepted by Resend';
+            rec.resendMessageId = msgId;
+            rec.sentAt = nowIso;
+            delete rec.lastError;
+            rec.updatedAt = nowIso;
+            chunkProcessedCount++;
+            const logId = `log_${broadcastId}_${email.replace(/[^a-zA-Z0-9]/g, '_')}`;
+            logDocs.push({
+              id: logId,
+              data: {
+                id: logId,
+                newsletterId: broadcastId,
+                recipientEmail: email,
+                subscriberId: rec.id || email,
+                subject: job.subject,
+                heading: job.heading,
+                body: job.body,
+                status: 'accepted by resend',
+                resendMessageId: msgId,
+                error: null,
+                sentAt: nowIso
+              }
+            });
+          }
+        } else if (!batchRes.ok && isGlobalAuthFailure(batchRes.statusCode, batchRes.code)) {
+          authAbort = true;
+          authError = batchRes.error || 'Resend API key or sender domain rejected.';
+          for (const w of wave) {
+            w.rec.status = 'Queued';
+            w.rec.lastError = authError;
+            w.rec.updatedAt = new Date().toISOString();
+          }
+        } else if (batchRes.shouldFallbackIndividual) {
+          // One bad address or field rejected by batch endpoint -> fall back to parallel individual sends
+          const fb = await dispatchIndividualParallel(wave, logDocs);
+          authAbort = fb.authAbort;
+          authError = fb.authError || '';
+        } else if (batchRes.retryable) {
+          // Transient provider error / rate limit exhausted -> leave wave Queued for automatic next-chunk retry
+          const nowIso = new Date().toISOString();
+          const shouldPauseRetry = wave.every((w) => Number(w.rec.attempts || 0) >= 4);
+          for (const w of wave) {
+            w.rec.status = shouldPauseRetry ? 'Failed' : 'Queued';
+            w.rec.lastError = batchRes.error || 'Temporary provider error — retrying automatically.';
+            w.rec.updatedAt = nowIso;
+            if (shouldPauseRetry) chunkProcessedCount++;
+          }
+          if (!shouldPauseRetry) {
+            recomputeBroadcastCountersWorker(job);
+            job.lastUpdatedAt = nowIso;
+            job.chunkHeartbeatAt = nowIso;
+            await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+            // Break out so next continuation picks up with fresh backoff window
+            break;
+          }
+        } else {
+          const nowIso = new Date().toISOString();
+          for (const w of wave) {
+            w.rec.status = isPermanentResendError(batchRes.statusCode, batchRes.error) ? 'Failed' : 'Queued';
+            w.rec.lastError = batchRes.error || 'Provider rejected batch';
+            w.rec.updatedAt = nowIso;
+            chunkProcessedCount++;
+          }
+        }
+      } else {
+        const fb = await dispatchIndividualParallel(wave, logDocs);
+        authAbort = fb.authAbort;
+        authError = fb.authError || '';
+      }
+
+      if (logDocs.length > 0) {
+        await batchSaveD1Docs(env.DB, 'newsletterLogs', logDocs);
+      }
 
       recomputeBroadcastCountersWorker(job);
+      const nowIso = new Date().toISOString();
       job.chunkHeartbeatAt = nowIso;
       job.lastUpdatedAt = nowIso;
+      job.lastBatchAt = nowIso;
 
-      const isGlobalAuthOrSenderFailure =
-        !sendResult.success &&
-        (sendResult.code === 'RESEND_KEY_MISSING' ||
-          sendResult.statusCode === 401 ||
-          (sendResult.statusCode === 403 && (job.acceptedCount || 0) === 0));
-
-      if (isGlobalAuthOrSenderFailure) {
+      if (authAbort) {
         job.status = 'Failed';
         job.chunkState = 'failed';
-        job.errorMessage = sendResult.error || 'Resend API key or sender domain rejected.';
+        job.errorMessage = authError || 'Resend API key or sender domain rejected.';
         job.currentEmail = undefined;
         await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
         if (job.scheduledNewsletterId) {
@@ -2429,10 +2649,6 @@ async function runWorkerBroadcastTask(
       }
 
       await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-
-      if (chunkProcessedCount < WORKER_CHUNK_MAX_EMAILS && i < recs.length - 1) {
-        await new Promise(r => setTimeout(r, 500));
-      }
     }
 
     const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
@@ -2995,23 +3211,127 @@ async function runWorkerBatchTask(
     await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
 
     const recs: any[] = batchRecord.recipients;
+    const fromAddress = resolveSenderAddressWorker(env);
+    const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
+    const apiKey = (env.RESEND_API_KEY || '').trim();
+    const plainTextBody = stripHtmlToPlainText(batchRecord.body) || batchRecord.subject;
+    const canUseBatchApi = emailAttachments.length === 0;
+    const batchWaveSize = canUseBatchApi ? WORKER_RESEND_BATCH_SIZE : WORKER_PARALLEL_CONCURRENCY;
+    let adaptiveConcurrency = WORKER_PARALLEL_CONCURRENCY;
     let chunkProcessedCount = 0;
 
-    for (let i = 0; i < recs.length; i++) {
+    const buildBatchHtml = (email: string) =>
+      generateNewsletterHtmlWorker({
+        subject: batchRecord.subject,
+        heading: batchRecord.heading || batchRecord.subject,
+        body: batchRecord.body,
+        bannerUrl: normalizedBanner,
+        buttonLabel: batchRecord.buttonLabel || '',
+        buttonUrl: batchRecord.buttonUrl || '',
+        unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(email)}`,
+        embeddedImages: hydratedImages,
+        imagePosition: imgPosition,
+        imageDeliveryMethod: deliveryMethod,
+        useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+      });
+
+    const isGlobalAuthFailureBatch = (statusCode?: number, code?: string, successSoFar?: number) =>
+      code === 'RESEND_KEY_MISSING' ||
+      statusCode === 401 ||
+      (statusCode === 403 && Number(successSoFar || 0) === 0);
+
+    const dispatchBatchWaveIndividual = async (wave: Array<{ rec: any; index: number; email: string; serial: number }>, logDocs: Array<{ id: string; data: any }>): Promise<{ authAbort: boolean; authError: string }> => {
+      let authAbort = false;
+      let authError = '';
+      for (let w = 0; w < wave.length; w += adaptiveConcurrency) {
+        if (authAbort) break;
+        const subWave = wave.slice(w, w + adaptiveConcurrency);
+        const results = await Promise.all(
+          subWave.map(async (item) => {
+            const sendResult = await sendEmailViaResendWorker(env, {
+              to: item.email,
+              subject: batchRecord.subject,
+              html: buildBatchHtml(item.email),
+              text: plainTextBody,
+              attachments: emailAttachments,
+              maxRetries: batchRecord.maxRetries !== undefined ? Number(batchRecord.maxRetries) : undefined
+            });
+            return { item, sendResult };
+          })
+        );
+        const nowIso = new Date().toISOString();
+        let saw429 = false;
+        for (const { item, sendResult } of results) {
+          chunkProcessedCount++;
+          const { rec, email, serial } = item;
+          rec.attempts = Math.max(Number(rec.attempts || 0), 1) + Math.max(0, Number(sendResult.attemptsMade || 1) - 1);
+          if (sendResult.statusCode === 429) saw429 = true;
+          const logId = `log_${jobId}_${email.replace(/[^a-zA-Z0-9]/g, '_')}`;
+          logDocs.push({
+            id: logId,
+            data: {
+              id: logId,
+              batchId: jobId,
+              batchCampaignId: batchRecord.batchCampaignId || null,
+              campaignId,
+              serialNumber: serial,
+              newsletterId: jobId,
+              recipientEmail: email,
+              subscriberId: rec.id || email,
+              subject: batchRecord.subject,
+              heading: batchRecord.heading,
+              body: batchRecord.body,
+              status: sendResult.success ? 'accepted by resend' : (sendResult.statusCode === 429 && Number(rec.attempts || 0) < 4 ? 'retrying' : 'failed'),
+              resendMessageId: sendResult.messageId || null,
+              attempts: rec.attempts,
+              error: sendResult.error || null,
+              sentAt: nowIso
+            }
+          });
+          if (sendResult.success && sendResult.messageId) {
+            rec.status = 'sent';
+            rec.sentAt = nowIso;
+            rec.messageId = sendResult.messageId;
+            delete rec.error;
+            sentEmailSet.add(email);
+          } else if (sendResult.statusCode === 429 && Number(rec.attempts || 0) < 4) {
+            rec.status = 'pending';
+            rec.error = sendResult.error || 'Temporary rate limit — retrying automatically.';
+          } else {
+            rec.status = 'failed';
+            rec.error = sendResult.error || 'Provider rejected email';
+          }
+          await recordCampaignRecipientLedgerWorker(env.DB, {
+            campaignId: batchRecord.batchCampaignId || campaignId,
+            batchId: jobId,
+            email,
+            serialNumber: serial,
+            status: rec.status,
+            messageId: rec.messageId || null,
+            attempts: rec.attempts,
+            error: rec.error || null,
+            sentAt: rec.sentAt || null,
+          });
+          if (!sendResult.success && isGlobalAuthFailureBatch(sendResult.statusCode, sendResult.code, batchRecord.successfulCount)) {
+            authAbort = true;
+            authError = sendResult.error || 'Resend API key or sender domain rejected.';
+          }
+        }
+        if (saw429) {
+          adaptiveConcurrency = Math.max(1, Math.floor(adaptiveConcurrency / 2));
+          await new Promise(r => setTimeout(r, 900));
+        }
+      }
+      return { authAbort, authError };
+    };
+
+    let cursor = 0;
+    while (cursor < recs.length) {
       if (chunkProcessedCount >= WORKER_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= WORKER_CHUNK_MAX_MS) {
         break;
       }
 
-      const rec = recs[i];
-      if (options?.onlyFailed) {
-        if (rec.status !== 'failed' && rec.status !== 'retrying' && rec.status !== 'bounced') continue;
-      } else {
-        if (rec.status === 'sent' || rec.status === 'delivered' || rec.status === 'skipped' || rec.status === 'bounced' || rec.status === 'complained' || rec.status === 'cancelled') {
-          continue;
-        }
-      }
-
-      if (chunkProcessedCount > 0 && chunkProcessedCount % 3 === 0) {
+      if (chunkProcessedCount > 0) {
         const latest = await getD1Doc(env.DB, 'newsletterBatches', jobId);
         if (latest && (latest.status === 'paused' || latest.status === 'cancelled' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
           if (latest.status === 'paused' || latest.status === 'cancelled') {
@@ -3025,128 +3345,165 @@ async function runWorkerBatchTask(
         }
       }
 
-      const recipientEmail = normalizeNewsletterEmail(rec.email);
-      const currentSerial = Number(rec.serialNumber || (batchRecord.startPosition + i));
-
-      batchRecord.currentEmail = recipientEmail;
-      batchRecord.currentSerial = currentSerial;
-
-      const liveElig = await isEligibleNewsletterRecipientWorker(env.DB, recipientEmail, {
-        suppressionMap,
-        subsByEmail,
-        liveCheck: true,
-      });
-      if (!liveElig.eligible) {
-        const nowIso = new Date().toISOString();
-        rec.status = 'skipped';
-        rec.error = 'Excluded: Unsubscribed from newsletter';
-        recomputeBatchCountersWorker(batchRecord);
-        batchRecord.chunkHeartbeatAt = nowIso;
-        batchRecord.updatedAt = nowIso;
-        await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
-        await recordCampaignRecipientLedgerWorker(env.DB, {
-          campaignId: batchRecord.batchCampaignId || campaignId,
-          batchId: jobId,
-          email: recipientEmail,
-          serialNumber: currentSerial,
-          status: 'skipped',
-          error: rec.error,
+      const wave: Array<{ rec: any; index: number; email: string; serial: number }> = [];
+      let skippedInScan = 0;
+      const maxWaveNow = Math.min(batchWaveSize, WORKER_CHUNK_MAX_EMAILS - chunkProcessedCount);
+      while (cursor < recs.length && wave.length < maxWaveNow) {
+        const i = cursor++;
+        const rec = recs[i];
+        if (options?.onlyFailed) {
+          if (rec.status !== 'failed' && rec.status !== 'retrying' && rec.status !== 'bounced') continue;
+        } else {
+          if (rec.status === 'sent' || rec.status === 'delivered' || rec.status === 'skipped' || rec.status === 'bounced' || rec.status === 'complained' || rec.status === 'cancelled') {
+            continue;
+          }
+        }
+        const recipientEmail = normalizeNewsletterEmail(rec.email);
+        const currentSerial = Number(rec.serialNumber || (batchRecord.startPosition + i));
+        const liveElig = await isEligibleNewsletterRecipientWorker(env.DB, recipientEmail, {
+          suppressionMap,
+          subsByEmail,
+          liveCheck: false,
         });
+        if (!liveElig.eligible) {
+          rec.status = 'skipped';
+          rec.error = 'Excluded: Unsubscribed from newsletter';
+          skippedInScan++;
+          continue;
+        }
+        if (!options?.onlyFailed && (sentEmailSet.has(recipientEmail) || (rec.messageId && rec.messageId !== 'Not available'))) {
+          rec.status = 'sent';
+          rec.sentAt = rec.sentAt || new Date().toISOString();
+          skippedInScan++;
+          continue;
+        }
+        if (!isValidEmailStrict(recipientEmail)) {
+          rec.status = 'failed';
+          rec.error = `Invalid recipient email address: "${recipientEmail}"`;
+          skippedInScan++;
+          continue;
+        }
+        rec.status = 'processing';
+        rec.attempts = Number(rec.attempts || 0) + 1;
+        wave.push({ rec, index: i, email: recipientEmail, serial: currentSerial });
+      }
+
+      if (wave.length === 0) {
+        if (skippedInScan > 0) {
+          recomputeBatchCountersWorker(batchRecord);
+          batchRecord.chunkHeartbeatAt = new Date().toISOString();
+          batchRecord.updatedAt = batchRecord.chunkHeartbeatAt;
+          await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+        }
         continue;
       }
 
-      if (!options?.onlyFailed && (sentEmailSet.has(recipientEmail) || (rec.messageId && rec.messageId !== 'Not available'))) {
-        rec.status = 'sent';
-        rec.sentAt = rec.sentAt || new Date().toISOString();
-        recomputeBatchCountersWorker(batchRecord);
-        continue;
-      }
-
-      rec.status = 'processing';
+      batchRecord.currentEmail = wave[0].email;
+      batchRecord.currentSerial = wave[wave.length - 1].serial;
       batchRecord.chunkHeartbeatAt = new Date().toISOString();
-      const htmlContent = generateNewsletterHtmlWorker({
-        subject: batchRecord.subject,
-        heading: batchRecord.heading || batchRecord.subject,
-        body: batchRecord.body,
-        bannerUrl: normalizedBanner,
-        buttonLabel: batchRecord.buttonLabel || '',
-        buttonUrl: batchRecord.buttonUrl || '',
-        unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(recipientEmail)}`,
-        embeddedImages: hydratedImages,
-        imagePosition: imgPosition,
-        imageDeliveryMethod: deliveryMethod,
-        useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
-      });
+      const logDocs: Array<{ id: string; data: any }> = [];
+      let authAbort = false;
+      let authError = '';
 
-      const sendResult = await sendEmailViaResendWorker(env, {
-        to: recipientEmail,
-        subject: batchRecord.subject,
-        html: htmlContent,
-        text: stripHtmlToPlainText(batchRecord.body) || batchRecord.subject,
-        attachments: emailAttachments,
-        maxRetries: batchRecord.maxRetries !== undefined ? Number(batchRecord.maxRetries) : undefined
-      });
-
-      chunkProcessedCount++;
-      const nowIso = new Date().toISOString();
-      rec.attempts = Number(sendResult.attemptsMade || ((rec.attempts || 0) + 1));
-      const logId = `log_${jobId}_${recipientEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
-      await saveD1Doc(env.DB, 'newsletterLogs', logId, {
-        id: logId,
-        batchId: jobId,
-        batchCampaignId: batchRecord.batchCampaignId || null,
-        campaignId,
-        serialNumber: currentSerial,
-        newsletterId: jobId,
-        recipientEmail,
-        subscriberId: rec.id || recipientEmail,
-        subject: batchRecord.subject,
-        heading: batchRecord.heading,
-        body: batchRecord.body,
-        status: sendResult.success ? 'accepted by resend' : 'failed',
-        resendMessageId: sendResult.messageId || null,
-        attempts: rec.attempts,
-        error: sendResult.error || null,
-        sentAt: nowIso
-      });
-
-      if (sendResult.success && sendResult.messageId) {
-        rec.status = 'sent';
-        rec.sentAt = nowIso;
-        rec.messageId = sendResult.messageId;
-        delete rec.error;
-        sentEmailSet.add(recipientEmail);
+      if (canUseBatchApi && wave.length > 1) {
+        const batchItems = wave.map((w) => ({
+          from: fromAddress,
+          to: [w.email],
+          subject: batchRecord.subject,
+          html: buildBatchHtml(w.email),
+          text: plainTextBody,
+          reply_to: replyTo,
+        }));
+        const batchRes = await sendResendBatchRequest(apiKey, batchItems, {
+          idempotencyKey: `batch-${jobId}-w${wave[0].index}-${wave[wave.length - 1].index}`,
+          maxAttempts: 4,
+          timeoutMs: 14000,
+        });
+        if (batchRes.ok && batchRes.ids.length === wave.length) {
+          const nowIso = new Date().toISOString();
+          for (let j = 0; j < wave.length; j++) {
+            const { rec, email, serial } = wave[j];
+            const msgId = batchRes.ids[j];
+            rec.status = 'sent';
+            rec.sentAt = nowIso;
+            rec.messageId = msgId;
+            delete rec.error;
+            sentEmailSet.add(email);
+            chunkProcessedCount++;
+            const logId = `log_${jobId}_${email.replace(/[^a-zA-Z0-9]/g, '_')}`;
+            logDocs.push({
+              id: logId,
+              data: {
+                id: logId,
+                batchId: jobId,
+                batchCampaignId: batchRecord.batchCampaignId || null,
+                campaignId,
+                serialNumber: serial,
+                newsletterId: jobId,
+                recipientEmail: email,
+                subscriberId: rec.id || email,
+                subject: batchRecord.subject,
+                heading: batchRecord.heading,
+                body: batchRecord.body,
+                status: 'accepted by resend',
+                resendMessageId: msgId,
+                attempts: rec.attempts,
+                error: null,
+                sentAt: nowIso
+              }
+            });
+          }
+        } else if (!batchRes.ok && isGlobalAuthFailureBatch(batchRes.statusCode, batchRes.code, batchRecord.successfulCount)) {
+          authAbort = true;
+          authError = batchRes.error || 'Resend API key or sender domain rejected.';
+          for (const w of wave) {
+            w.rec.status = 'pending';
+            w.rec.error = authError;
+          }
+        } else if (batchRes.shouldFallbackIndividual) {
+          const fb = await dispatchBatchWaveIndividual(wave, logDocs);
+          authAbort = fb.authAbort;
+          authError = fb.authError;
+        } else if (batchRes.retryable) {
+          const shouldFail = wave.every((w) => Number(w.rec.attempts || 0) >= 4);
+          for (const w of wave) {
+            w.rec.status = shouldFail ? 'failed' : 'pending';
+            w.rec.error = batchRes.error || 'Temporary provider error — retrying automatically.';
+            if (shouldFail) chunkProcessedCount++;
+          }
+          if (!shouldFail) {
+            recomputeBatchCountersWorker(batchRecord);
+            batchRecord.chunkHeartbeatAt = new Date().toISOString();
+            batchRecord.updatedAt = batchRecord.chunkHeartbeatAt;
+            await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+            break;
+          }
+        } else {
+          for (const w of wave) {
+            w.rec.status = isPermanentResendError(batchRes.statusCode, batchRes.error) ? 'failed' : 'pending';
+            w.rec.error = batchRes.error || 'Provider rejected batch';
+            chunkProcessedCount++;
+          }
+        }
       } else {
-        rec.status = 'failed';
-        rec.error = sendResult.error || 'Provider rejected email';
+        const fb = await dispatchBatchWaveIndividual(wave, logDocs);
+        authAbort = fb.authAbort;
+        authError = fb.authError;
       }
 
-      await recordCampaignRecipientLedgerWorker(env.DB, {
-        campaignId: batchRecord.batchCampaignId || campaignId,
-        batchId: jobId,
-        email: recipientEmail,
-        serialNumber: currentSerial,
-        status: rec.status,
-        messageId: rec.messageId || null,
-        attempts: rec.attempts,
-        error: rec.error || null,
-        sentAt: rec.sentAt || null,
-      });
+      if (logDocs.length > 0) {
+        await batchSaveD1Docs(env.DB, 'newsletterLogs', logDocs);
+      }
 
-      const liveBatchCounts = recomputeBatchCountersWorker(batchRecord);
+      recomputeBatchCountersWorker(batchRecord);
+      const nowIso = new Date().toISOString();
       batchRecord.chunkHeartbeatAt = nowIso;
       batchRecord.updatedAt = nowIso;
 
-      const isGlobalAuthOrSenderFailure =
-        !sendResult.success &&
-        (sendResult.code === 'RESEND_KEY_MISSING' ||
-          sendResult.statusCode === 401 ||
-          (sendResult.statusCode === 403 && liveBatchCounts.successfulCount === 0));
-
-      if (isGlobalAuthOrSenderFailure) {
+      if (authAbort) {
         batchRecord.status = 'failed';
         batchRecord.chunkState = 'failed';
-        batchRecord.errorMessage = sendResult.error || 'Resend API key or sender domain rejected.';
+        batchRecord.errorMessage = authError || 'Resend API key or sender domain rejected.';
         batchRecord.currentEmail = undefined;
         await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
         if (batchRecord.batchCampaignId) {
@@ -3157,10 +3514,6 @@ async function runWorkerBatchTask(
       }
 
       await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
-
-      if (chunkProcessedCount < WORKER_CHUNK_MAX_EMAILS && i < recs.length - 1) {
-        await new Promise(r => setTimeout(r, 500));
-      }
     }
 
     // Monotonically advance campaign cursor strictly along contiguous processed serials (never skip unprocessed gaps)
@@ -6817,7 +7170,18 @@ export default {
           }
         }
 
-        return new Response(JSON.stringify({ success: true, broadcast: active }), {
+        const wantSummary = url.searchParams.get('summary') === '1' || url.searchParams.get('view') === 'summary';
+        const payloadJob = active && wantSummary
+          ? buildBroadcastApiPayload(active, {
+              summary: true,
+              page: Number(url.searchParams.get('page') || 1),
+              limit: Number(url.searchParams.get('limit') || 25),
+              status: url.searchParams.get('status') || 'all',
+              search: url.searchParams.get('search') || '',
+            })
+          : active;
+
+        return new Response(JSON.stringify({ success: true, broadcast: payloadJob }), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       } catch (err: any) {
@@ -7357,6 +7721,36 @@ export default {
       }
     }
 
+    if (path.endsWith('/export') && path.includes('/api/newsletter/broadcast/') && method === 'GET') {
+      try {
+        const broadcastId = decodeURIComponent(path.replace('/api/newsletter/broadcast/', '').replace('/export', '').trim());
+        const job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+        if (!job) {
+          return new Response(JSON.stringify({ success: false, error: 'Broadcast job not found.' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const csv = buildNewsletterReportCsv(Array.isArray(job.recipients) ? job.recipients : [], {
+          campaignId: job.campaignId || job.id,
+          subject: job.subject,
+        });
+        return new Response(csv, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="broadcast-report-${broadcastId}.csv"`,
+            ...corsHeaders
+          }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
     if (path.startsWith('/api/newsletter/broadcast/') && method === 'GET') {
       try {
         const broadcastId = decodeURIComponent(path.replace('/api/newsletter/broadcast/', '').trim());
@@ -7388,7 +7782,17 @@ export default {
             }
           }
         }
-        return new Response(JSON.stringify({ success: true, broadcast: job }), {
+        const wantSummary = url.searchParams.get('summary') === '1' || url.searchParams.get('view') === 'summary';
+        const payloadJob = wantSummary
+          ? buildBroadcastApiPayload(job, {
+              summary: true,
+              page: Number(url.searchParams.get('page') || 1),
+              limit: Number(url.searchParams.get('limit') || 25),
+              status: url.searchParams.get('status') || 'all',
+              search: url.searchParams.get('search') || '',
+            })
+          : job;
+        return new Response(JSON.stringify({ success: true, broadcast: payloadJob }), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       } catch (err: any) {

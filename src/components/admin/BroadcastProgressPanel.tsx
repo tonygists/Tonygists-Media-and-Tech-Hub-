@@ -17,7 +17,9 @@ import {
   ShieldCheck,
   AlertCircle,
   Download,
-  History
+  History,
+  Zap,
+  Timer
 } from 'lucide-react';
 import { buildNewsletterReportCsv } from '../../lib/newsletterHelpers';
 import { CenteredViewportModal } from '../common/CenteredViewportModal';
@@ -88,6 +90,19 @@ export interface BroadcastJob {
   completionTime?: string;
   lastUpdatedAt: string;
   errorMessage?: string;
+  processingCount?: number;
+  sendingRatePerMin?: number;
+  estimatedRemainingSeconds?: number | null;
+  deliveryMode?: string;
+  batchSizeUsed?: number;
+  rateLimitHits?: number;
+  currentWave?: number;
+  recipientsPaginated?: boolean;
+  recipientsTotalCount?: number;
+  recipientsFilteredCount?: number;
+  recipientsPage?: number;
+  recipientsPageSize?: number;
+  recipientsTotalPages?: number;
   recipients?: BroadcastRecipient[];
 }
 
@@ -105,6 +120,12 @@ export interface BroadcastHistorySummary {
   sendToMode?: string;
 }
 
+export interface BroadcastRecipientQuery {
+  page: number;
+  status: 'all' | 'accepted' | 'delivered' | 'failed' | 'pending' | 'suppressed';
+  search: string;
+}
+
 interface BroadcastProgressPanelProps {
   broadcast: BroadcastJob | null;
   broadcastHistory?: BroadcastHistorySummary[];
@@ -114,6 +135,8 @@ interface BroadcastProgressPanelProps {
   onResume: (broadcastId: string) => Promise<void>;
   onCancel: (broadcastId: string) => Promise<void>;
   onRetryFailed: (broadcastId: string) => Promise<void>;
+  onExportCsv?: (broadcastId: string) => Promise<void> | void;
+  onRecipientsQueryChange?: (query: BroadcastRecipientQuery) => void;
   isActionLoading?: boolean;
 }
 
@@ -126,14 +149,31 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
   onResume,
   onCancel,
   onRetryFailed,
+  onExportCsv,
+  onRecipientsQueryChange,
   isActionLoading = false
 }) => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [recipientSearch, setRecipientSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'accepted' | 'delivered' | 'failed' | 'pending' | 'suppressed'>('all');
   const [page, setPage] = useState(1);
+  const [isExporting, setIsExporting] = useState(false);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const pageSize = 25;
+
+  const updateRecipientQuery = (next: Partial<BroadcastRecipientQuery>) => {
+    const merged: BroadcastRecipientQuery = {
+      page: next.page ?? page,
+      status: next.status ?? statusFilter,
+      search: next.search ?? recipientSearch,
+    };
+    if (next.page !== undefined) setPage(next.page);
+    if (next.status !== undefined) setStatusFilter(next.status);
+    if (next.search !== undefined) setRecipientSearch(next.search);
+    if (onRecipientsQueryChange) {
+      onRecipientsQueryChange(merged);
+    }
+  };
 
   const recipients = useMemo(() => {
     return broadcast?.recipients || [];
@@ -149,10 +189,13 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
     if ((broadcast.pendingCount || 0) <= 0) return false;
     if (!broadcast.lastUpdatedAt) return true;
     const ageMs = Date.now() - new Date(broadcast.lastUpdatedAt).getTime();
-    return Number.isNaN(ageMs) || ageMs > 15000;
+    return Number.isNaN(ageMs) || ageMs > 45000;
   }, [broadcast]);
 
+  const isServerPaginated = Boolean(broadcast?.recipientsPaginated);
+
   const filteredRecipients = useMemo(() => {
+    if (isServerPaginated) return recipients;
     let list = recipients;
     if (recipientSearch.trim()) {
       const q = recipientSearch.trim().toLowerCase();
@@ -170,12 +213,13 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
       list = list.filter(r => r.status === 'Suppressed');
     }
     return list;
-  }, [recipients, recipientSearch, statusFilter]);
+  }, [recipients, recipientSearch, statusFilter, isServerPaginated]);
 
   const paginatedRecipients = useMemo(() => {
+    if (isServerPaginated) return recipients;
     const start = (page - 1) * pageSize;
     return filteredRecipients.slice(start, start + pageSize);
-  }, [filteredRecipients, page, pageSize]);
+  }, [filteredRecipients, recipients, page, pageSize, isServerPaginated]);
 
   if (!broadcast) return null;
 
@@ -192,9 +236,47 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
   const eligibleSubscribersCount =
     broadcast.eligibleCount ??
     Math.max(0, total - (broadcast.suppressedCount || 0));
+  const processingNowCount = broadcast.processingCount ?? (broadcast.status === 'Sending' && broadcast.pendingCount > 0 ? 1 : 0);
+  const sendingRatePerMin = Math.max(0, Number(broadcast.sendingRatePerMin || 0));
+  const estimatedRemainingSeconds = broadcast.estimatedRemainingSeconds;
 
-  const handleExportCsv = () => {
+  const formatEta = (seconds?: number | null) => {
+    if ((broadcast.pendingCount || 0) === 0 || broadcast.status === 'Completed') return 'Done';
+    if (broadcast.status === 'Paused') return 'Paused';
+    if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return 'Calculating...';
+    if (seconds < 60) return `~${Math.ceil(seconds)}s`;
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    if (mins < 60) return `~${mins}m ${secs}s`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `~${hrs}h ${remMins}m`;
+  };
+
+  const totalRecipientsInRegistry = isServerPaginated
+    ? Number(broadcast.recipientsTotalCount ?? total)
+    : recipients.length;
+  const filteredTotalCount = isServerPaginated
+    ? Number(broadcast.recipientsFilteredCount ?? filteredRecipients.length)
+    : filteredRecipients.length;
+  const activePageSize = isServerPaginated
+    ? Number(broadcast.recipientsPageSize || pageSize)
+    : pageSize;
+  const totalPages = isServerPaginated
+    ? Math.max(1, Number(broadcast.recipientsTotalPages || Math.ceil(filteredTotalCount / activePageSize) || 1))
+    : Math.max(1, Math.ceil(filteredRecipients.length / pageSize) || 1);
+
+  const handleExportCsv = async () => {
     try {
+      setIsExporting(true);
+      if (isServerPaginated && onExportCsv) {
+        await onExportCsv(broadcast.id);
+        return;
+      }
+      if (!broadcast.recipients?.length && onExportCsv) {
+        await onExportCsv(broadcast.id);
+        return;
+      }
       const csv = buildNewsletterReportCsv(broadcast.recipients || [], {
         campaignId: broadcast.campaignId || broadcast.id,
         subject: broadcast.subject,
@@ -208,6 +290,8 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
       URL.revokeObjectURL(url);
     } catch (err) {
       console.error('Failed to export CSV report:', err);
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -220,8 +304,6 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
       console.error('Failed to copy message ID:', err);
     }
   };
-
-  const totalPages = Math.ceil(filteredRecipients.length / pageSize) || 1;
 
   // Format timestamps cleanly
   const formatTime = (iso?: string) => {
@@ -366,36 +448,45 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
   };
 
   return (
-    <div className="p-6 bg-slate-950 border-2 border-rose-500/40 rounded-2xl space-y-6 shadow-2xl relative overflow-hidden text-left">
+    <div className="p-3.5 sm:p-6 bg-slate-950 border-2 border-rose-500/40 rounded-2xl space-y-5 sm:space-y-6 shadow-2xl relative overflow-hidden text-left min-w-0">
       {/* Background ambient gradient glow */}
       <div className="absolute top-0 right-0 w-96 h-96 bg-rose-500/5 rounded-full blur-3xl pointer-events-none" />
 
       {/* Top Header Strip */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4 relative z-10">
-        <div>
-          <div className="flex flex-wrap items-center gap-2 mb-1">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 border-b border-slate-800 pb-4 relative z-10 min-w-0">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mb-1.5">
             <span className="px-2.5 py-0.5 bg-rose-500/10 border border-rose-500/30 text-rose-300 rounded font-mono text-[10px] font-bold uppercase tracking-wider">
-              Resend Durable Dispatch Engine
+              {broadcast.deliveryMode === 'resend_batch'
+                ? `Resend Batch API (${broadcast.batchSizeUsed || 50}/wave)`
+                : broadcast.deliveryMode === 'parallel_individual'
+                ? 'Parallel Dispatch Engine'
+                : 'Resend Durable Dispatch Engine'}
             </span>
-            <span className="px-2 py-0.5 bg-slate-900 border border-slate-800 text-slate-400 rounded font-mono text-[10px]">
+            <span className="px-2 py-0.5 bg-slate-900 border border-slate-800 text-slate-400 rounded font-mono text-[10px] break-all">
               ID: {broadcast.id}
             </span>
             <span className="px-2 py-0.5 bg-slate-900 border border-slate-800 text-slate-300 rounded font-mono text-[10px]">
               Category: {broadcast.category}
             </span>
+            {Number(broadcast.rateLimitHits || 0) > 0 && (
+              <span className="px-2 py-0.5 bg-amber-500/10 border border-amber-500/30 text-amber-300 rounded font-mono text-[10px]">
+                Rate-limit auto-throttled ({broadcast.rateLimitHits})
+              </span>
+            )}
           </div>
-          <h3 className="text-white text-lg font-bold font-display flex items-center space-x-2">
-            <Mail className="w-5 h-5 text-rose-500" />
-            <span>Broadcast: {broadcast.subject || 'Untitled Broadcast'}</span>
+          <h3 className="text-white text-base sm:text-lg font-bold font-display flex items-start gap-2 min-w-0">
+            <Mail className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
+            <span className="break-words min-w-0">Broadcast: {broadcast.subject || 'Untitled Broadcast'}</span>
           </h3>
           {broadcast.heading && (
-            <p className="text-xs text-slate-400 mt-0.5">Heading: {broadcast.heading}</p>
+            <p className="text-xs text-slate-400 mt-0.5 break-words">Heading: {broadcast.heading}</p>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto w-full md:w-auto">
           {broadcastHistory.length > 0 && onSelectBroadcast && (
-            <div className="flex items-center space-x-1.5 bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-1.5">
+            <div className="flex items-center space-x-1.5 bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-1.5 max-w-full">
               <History className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <select
                 value={broadcast.id}
@@ -417,14 +508,37 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
             </div>
           )}
           {renderStatusBadge(broadcast.status)}
+          {(broadcast.status === 'Paused' || isQueueStalled || (broadcast.status === 'Failed' && broadcast.pendingCount > 0)) && (
+            <button
+              type="button"
+              onClick={() => onResume(broadcast.id)}
+              disabled={isActionLoading}
+              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer inline-flex items-center space-x-1.5 shadow-sm disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Resume</span>
+            </button>
+          )}
+          {broadcast.status === 'Sending' && (
+            <button
+              type="button"
+              onClick={() => onPause(broadcast.id)}
+              disabled={isActionLoading}
+              className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 rounded-xl text-xs font-bold transition-colors cursor-pointer inline-flex items-center space-x-1.5 disabled:opacity-50"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              <span>Pause</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleExportCsv}
-            className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs font-bold text-slate-200 hover:text-white transition-colors cursor-pointer inline-flex items-center space-x-1.5"
+            disabled={isExporting}
+            className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-xl text-xs font-bold text-slate-200 hover:text-white transition-colors cursor-pointer inline-flex items-center space-x-1.5 disabled:opacity-50"
             title="Export recipient delivery report as CSV"
           >
-            <Download className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Export CSV</span>
+            <Download className={`w-3.5 h-3.5 text-emerald-400 ${isExporting ? 'animate-pulse' : ''}`} />
+            <span>{isExporting ? 'Exporting...' : 'Export CSV'}</span>
           </button>
           <button
             type="button"
@@ -468,7 +582,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
             <div className="space-y-0.5">
               <p className="text-xs font-bold text-amber-200 uppercase tracking-wider">Queue Waiting for Worker Continuation</p>
               <p className="text-xs text-amber-100/80">
-                Dispatch progress has not synced for over 20s ({broadcast.pendingCount.toLocaleString()} recipients remaining). Click Resume Dispatch Now to advance immediately without duplicates.
+                Dispatch progress has not synced for over 45s ({broadcast.pendingCount.toLocaleString()} recipients remaining). Click Resume Dispatch Now to continue from the last processed recipient without duplicates.
               </p>
             </div>
           </div>
@@ -485,15 +599,15 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
       )}
 
       {/* Primary Live Progress Counter & Bar */}
-      <div className="bg-slate-900/90 border border-slate-800 p-5 rounded-2xl space-y-4 relative z-10 shadow-inner">
+      <div className="bg-slate-900/90 border border-slate-800 p-3.5 sm:p-5 rounded-2xl space-y-4 relative z-10 shadow-inner">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <div className="flex items-center space-x-2">
-              <span className="text-xs font-mono uppercase text-slate-400 font-bold tracking-wide">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="text-[11px] font-mono uppercase text-slate-400 font-bold tracking-wide">
                 Emails Processed:
               </span>
-              <span className="text-xl sm:text-2xl font-mono font-extrabold text-white">
-                <span className="text-rose-400">{processed}</span> of <span className="text-slate-300">{total}</span>
+              <span className="text-xl sm:text-2xl font-mono font-extrabold text-white whitespace-nowrap">
+                <span className="text-rose-400">{processed.toLocaleString()}</span> of <span className="text-slate-300">{total.toLocaleString()}</span>
               </span>
             </div>
             {broadcast.status === 'Sending' && broadcast.currentEmail && (
@@ -505,7 +619,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
             )}
           </div>
 
-          <div className="text-right sm:self-center">
+          <div className="flex sm:block items-baseline justify-between sm:text-right sm:self-center">
             <span className="text-2xl sm:text-3xl font-mono font-black text-rose-400">
               {progressPercent}%
             </span>
@@ -527,6 +641,39 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
             }`}
             style={{ width: `${Math.max(1, progressPercent)}%` }}
           />
+        </div>
+
+        {/* Live Speed, ETA & Active Processing Strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+          <div className="px-3 py-2 bg-slate-950/80 border border-slate-800/90 rounded-xl flex items-center justify-between gap-2">
+            <span className="text-[10px] font-mono uppercase text-slate-400 font-bold flex items-center gap-1.5">
+              <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>Sending Speed</span>
+            </span>
+            <span className="text-xs sm:text-sm font-mono font-bold text-amber-300 whitespace-nowrap">
+              {sendingRatePerMin > 0 ? `${sendingRatePerMin.toLocaleString()} emails/min` : '—'}
+            </span>
+          </div>
+
+          <div className="px-3 py-2 bg-slate-950/80 border border-slate-800/90 rounded-xl flex items-center justify-between gap-2">
+            <span className="text-[10px] font-mono uppercase text-slate-400 font-bold flex items-center gap-1.5">
+              <Timer className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span>Est. Remaining</span>
+            </span>
+            <span className="text-xs sm:text-sm font-mono font-bold text-cyan-300 whitespace-nowrap">
+              {formatEta(estimatedRemainingSeconds)}
+            </span>
+          </div>
+
+          <div className="px-3 py-2 bg-slate-950/80 border border-slate-800/90 rounded-xl flex items-center justify-between gap-2">
+            <span className="text-[10px] font-mono uppercase text-slate-400 font-bold flex items-center gap-1.5">
+              <RefreshCw className={`w-3.5 h-3.5 text-rose-400 shrink-0 ${processingNowCount > 0 && broadcast.status === 'Sending' ? 'animate-spin' : ''}`} />
+              <span>Processing Now</span>
+            </span>
+            <span className="text-xs sm:text-sm font-mono font-bold text-rose-300 whitespace-nowrap">
+              {processingNowCount.toLocaleString()}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -697,7 +844,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
           <div className="flex items-center space-x-2">
             <ShieldCheck className="w-4 h-4 text-rose-500" />
             <h4 className="text-white text-xs font-bold uppercase tracking-wider font-mono">
-              Recipient-Level Audit Table ({filteredRecipients.length})
+              Recipient-Level Audit Table ({filteredTotalCount.toLocaleString()})
             </h4>
           </div>
 
@@ -709,10 +856,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
                 type="text"
                 placeholder="Search recipient email..."
                 value={recipientSearch}
-                onChange={e => {
-                  setRecipientSearch(e.target.value);
-                  setPage(1);
-                }}
+                onChange={e => updateRecipientQuery({ search: e.target.value, page: 1 })}
                 className="bg-slate-900 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500 font-mono w-full sm:w-60"
               />
             </div>
@@ -720,75 +864,57 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
             <div className="flex flex-wrap items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-1 text-[10px] font-mono w-full sm:w-auto">
               <button
                 type="button"
-                onClick={() => {
-                  setStatusFilter('all');
-                  setPage(1);
-                }}
+                onClick={() => updateRecipientQuery({ status: 'all', page: 1 })}
                 className={`px-2 py-1 rounded cursor-pointer ${
                   statusFilter === 'all' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                All ({recipients.length})
+                All ({totalRecipientsInRegistry.toLocaleString()})
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setStatusFilter('accepted');
-                  setPage(1);
-                }}
+                onClick={() => updateRecipientQuery({ status: 'accepted', page: 1 })}
                 className={`px-2 py-1 rounded cursor-pointer ${
                   statusFilter === 'accepted' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Accepted ({broadcast.acceptedCount})
+                Accepted ({broadcast.acceptedCount.toLocaleString()})
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setStatusFilter('delivered');
-                  setPage(1);
-                }}
+                onClick={() => updateRecipientQuery({ status: 'delivered', page: 1 })}
                 className={`px-2 py-1 rounded cursor-pointer ${
                   statusFilter === 'delivered' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Delivered ({broadcast.deliveredCount})
+                Delivered ({broadcast.deliveredCount.toLocaleString()})
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setStatusFilter('failed');
-                  setPage(1);
-                }}
+                onClick={() => updateRecipientQuery({ status: 'failed', page: 1 })}
                 className={`px-2 py-1 rounded cursor-pointer ${
                   statusFilter === 'failed' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Failed ({broadcast.failedCount + broadcast.bouncedCount})
+                Failed ({(broadcast.failedCount + broadcast.bouncedCount).toLocaleString()})
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setStatusFilter('pending');
-                  setPage(1);
-                }}
+                onClick={() => updateRecipientQuery({ status: 'pending', page: 1 })}
                 className={`px-2 py-1 rounded cursor-pointer ${
                   statusFilter === 'pending' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Pending ({broadcast.pendingCount})
+                Pending ({broadcast.pendingCount.toLocaleString()})
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setStatusFilter('suppressed');
-                  setPage(1);
-                }}
+                onClick={() => updateRecipientQuery({ status: 'suppressed', page: 1 })}
                 className={`px-2 py-1 rounded cursor-pointer ${
                   statusFilter === 'suppressed' ? 'bg-rose-600 text-white font-bold' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Excluded ({broadcast.suppressedCount || 0})
+                Excluded ({(broadcast.suppressedCount || 0).toLocaleString()})
               </button>
             </div>
           </div>
@@ -873,16 +999,16 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
 
         {/* Pagination bar */}
         {totalPages > 1 && (
-          <div className="flex items-center justify-between pt-2 text-xs font-mono text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs font-mono text-slate-400">
             <span>
-              Showing {Math.min(filteredRecipients.length, (page - 1) * pageSize + 1)}–
-              {Math.min(filteredRecipients.length, page * pageSize)} of {filteredRecipients.length} recipients
+              Showing {Math.min(filteredTotalCount, (page - 1) * activePageSize + 1)}–
+              {Math.min(filteredTotalCount, page * activePageSize)} of {filteredTotalCount.toLocaleString()} recipients
             </span>
             <div className="flex items-center space-x-2">
               <button
                 type="button"
-                onClick={() => setPage(p => Math.max(1, p - 1))}
-                disabled={page === 1}
+                onClick={() => updateRecipientQuery({ page: Math.max(1, page - 1) })}
+                disabled={page <= 1}
                 className="px-3 py-1 bg-slate-900 border border-slate-800 rounded-lg disabled:opacity-40 hover:text-white transition-colors cursor-pointer"
               >
                 Previous
@@ -892,8 +1018,8 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
               </span>
               <button
                 type="button"
-                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
-                disabled={page === totalPages}
+                onClick={() => updateRecipientQuery({ page: Math.min(totalPages, page + 1) })}
+                disabled={page >= totalPages}
                 className="px-3 py-1 bg-slate-900 border border-slate-800 rounded-lg disabled:opacity-40 hover:text-white transition-colors cursor-pointer"
               >
                 Next

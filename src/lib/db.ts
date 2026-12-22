@@ -9199,11 +9199,24 @@ export async function importNewsletterSubscribers(payload: {
   };
 }
 
-export async function fetchNewsletterBroadcastDetail(broadcastId: string): Promise<any | null> {
+export async function fetchNewsletterBroadcastDetail(
+  broadcastId: string,
+  query?: { summary?: boolean; page?: number; limit?: number; status?: string; search?: string }
+): Promise<any | null> {
   if (!broadcastId) return null;
   try {
     const headers = await getAdminAuthHeaders(false);
-    const res = await fetchApiWithWorkerFallback(`/api/newsletter/broadcast/${encodeURIComponent(broadcastId)}`, { headers });
+    const params = new URLSearchParams();
+    if (query?.summary) params.set('summary', '1');
+    if (query?.page) params.set('page', String(query.page));
+    if (query?.limit) params.set('limit', String(query.limit));
+    if (query?.status && query.status !== 'all') params.set('status', query.status);
+    if (query?.search && query.search.trim()) params.set('search', query.search.trim());
+    const qs = params.toString();
+    const res = await fetchApiWithWorkerFallback(
+      `/api/newsletter/broadcast/${encodeURIComponent(broadcastId)}${qs ? `?${qs}` : ''}`,
+      { headers }
+    );
     if (res.ok) {
       const data = await res.json();
       if (data?.success && data.broadcast) {
