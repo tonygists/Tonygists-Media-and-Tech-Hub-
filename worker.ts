@@ -857,12 +857,17 @@ async function executeD1Batch(db: any, statements: any[], chunkSize: number = 80
   }
 }
 
+let _workerBackupHydratedOnce = false;
+
 async function hydrateBackupSubscribersInD1(
   db: any,
   d1Subs: any[],
   suppressionMap: Map<string, any>
 ): Promise<{ subs: any[]; suppressionMap: Map<string, any>; hydratedCount: number }> {
   if (!db || !db.prepare || !Array.isArray(BACKUP_SUBSCRIBERS_SNAPSHOT) || BACKUP_SUBSCRIBERS_SNAPSHOT.length === 0) {
+    return { subs: d1Subs, suppressionMap, hydratedCount: 0 };
+  }
+  if (_workerBackupHydratedOnce && d1Subs.length >= BACKUP_SUBSCRIBERS_SNAPSHOT.length) {
     return { subs: d1Subs, suppressionMap, hydratedCount: 0 };
   }
 
@@ -937,11 +942,14 @@ async function hydrateBackupSubscribersInD1(
   if (insertStatements.length > 0) {
     try {
       await executeD1Batch(db, insertStatements, 80);
+      _workerBackupHydratedOnce = true;
       const refreshedSubs = await getAllD1SubscribersUnified(db);
       return { subs: refreshedSubs, suppressionMap: nextSuppMap, hydratedCount };
     } catch (err) {
       console.warn('[Worker batched backup hydration warning]', err);
     }
+  } else {
+    _workerBackupHydratedOnce = true;
   }
 
   return { subs: d1Subs, suppressionMap: nextSuppMap, hydratedCount: 0 };
@@ -4479,9 +4487,19 @@ export default {
         }
 
         try {
-          await ensureD1Tables(env.DB);
-          const initialSubs = await getAllD1SubscribersUnified(env.DB);
-          const initialSuppMap = await getD1SuppressionMap(env.DB);
+          let initialSubs: any[] = [];
+          let initialSuppMap = new Map<string, any>();
+          try {
+            if (!_workerBackupHydratedOnce) {
+              await ensureD1Tables(env.DB);
+            }
+            initialSubs = await getAllD1SubscribersUnified(env.DB);
+            initialSuppMap = await getD1SuppressionMap(env.DB);
+          } catch {
+            await ensureD1Tables(env.DB);
+            initialSubs = await getAllD1SubscribersUnified(env.DB);
+            initialSuppMap = await getD1SuppressionMap(env.DB);
+          }
           const hydrated = await hydrateBackupSubscribersInD1(env.DB, initialSubs, initialSuppMap);
           const allReconciled = reconcileSubscribers(hydrated.subs, hydrated.suppressionMap);
 

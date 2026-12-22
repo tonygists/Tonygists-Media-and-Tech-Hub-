@@ -1315,6 +1315,16 @@ const AdminDashboard: React.FC<{
     }
   };
 
+  const isBroadcastActiveRef = React.useRef(false);
+  useEffect(() => {
+    const statusLower = String(activeBroadcast?.status || '').toLowerCase();
+    isBroadcastActiveRef.current =
+      isSendingNewsletter ||
+      statusLower === 'sending' ||
+      statusLower === 'preparing' ||
+      statusLower === 'queued';
+  }, [isSendingNewsletter, activeBroadcast?.status]);
+
   useEffect(() => {
     if (activeAdminSection === 'subscribers' || activeAdminSection === 'newsletter_batch') {
       fetchActiveBroadcast();
@@ -1323,7 +1333,7 @@ const AdminDashboard: React.FC<{
       if (!isBroadcasting) {
         return; // Don't run repeating interval if nothing is actively broadcasting
       }
-      const pollInterval = 1500;
+      const pollInterval = 2500;
       const timer = setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         fetchActiveBroadcast();
@@ -2531,12 +2541,17 @@ const AdminDashboard: React.FC<{
       },
       (err) => {
         if (active) {
-          setSubscribersError(err?.message || 'Unable to load real subscriber records from the database.');
+          setSubscribers((current) => {
+            if (current.length === 0) {
+              setSubscribersError(err?.message || 'Unable to load real subscriber records from the database.');
+            }
+            return current;
+          });
           setIsLoadingSubscribers(false);
         }
       },
       user?.email || undefined,
-      { skipInitialFetch: true }
+      { skipInitialFetch: true, shouldPause: () => isBroadcastActiveRef.current }
     );
     const unsubHtmlSnippets = subscribeToHtmlSnippets((data) => {
       if (active && Array.isArray(data)) setHtmlSnippets(data);
@@ -2584,7 +2599,7 @@ const AdminDashboard: React.FC<{
   }, [activeAdminSection]);
 
   useEffect(() => {
-    if (user?.email && (subscribers.length === 0 || subscribersError) && !isLoadingSubscribers && !isRefreshingSubs) {
+    if (user?.email && (subscribers.length === 0 || subscribersError) && !isLoadingSubscribers && !isRefreshingSubs && !isBroadcastActiveRef.current) {
       handleRefreshSubscribers();
     }
   }, [user?.email]);

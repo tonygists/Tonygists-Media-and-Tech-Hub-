@@ -979,12 +979,17 @@ async function executeD1BatchPages(db: any, statements: any[], chunkSize: number
   }
 }
 
+let _pagesBackupHydratedOnce = false;
+
 async function hydrateBackupSubscribersInD1Pages(
   db: any,
   d1Subs: any[],
   suppressionMap: Map<string, any>
 ): Promise<{ subs: any[]; suppressionMap: Map<string, any>; hydratedCount: number }> {
   if (!db || !db.prepare || !Array.isArray(BACKUP_SUBSCRIBERS_SNAPSHOT) || BACKUP_SUBSCRIBERS_SNAPSHOT.length === 0) {
+    return { subs: d1Subs, suppressionMap, hydratedCount: 0 };
+  }
+  if (_pagesBackupHydratedOnce && d1Subs.length >= BACKUP_SUBSCRIBERS_SNAPSHOT.length) {
     return { subs: d1Subs, suppressionMap, hydratedCount: 0 };
   }
 
@@ -1059,11 +1064,14 @@ async function hydrateBackupSubscribersInD1Pages(
   if (insertStatements.length > 0) {
     try {
       await executeD1BatchPages(db, insertStatements, 80);
+      _pagesBackupHydratedOnce = true;
       const refreshedSubs = await getAllD1SubscribersUnified(db);
       return { subs: refreshedSubs, suppressionMap: nextSuppMap, hydratedCount };
     } catch (err) {
       console.warn('[Pages batched backup hydration warning]', err);
     }
+  } else {
+    _pagesBackupHydratedOnce = true;
   }
 
   return { subs: d1Subs, suppressionMap: nextSuppMap, hydratedCount: 0 };
@@ -4464,9 +4472,19 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       }
 
       try {
-        await ensureD1Tables(env.DB);
-        let d1Subs = await getAllD1SubscribersUnified(env.DB);
-        let suppressionMap = await getD1SuppressionMap(env.DB);
+        let d1Subs: any[] = [];
+        let suppressionMap = new Map<string, any>();
+        try {
+          if (!_pagesBackupHydratedOnce) {
+            await ensureD1Tables(env.DB);
+          }
+          d1Subs = await getAllD1SubscribersUnified(env.DB);
+          suppressionMap = await getD1SuppressionMap(env.DB);
+        } catch {
+          await ensureD1Tables(env.DB);
+          d1Subs = await getAllD1SubscribersUnified(env.DB);
+          suppressionMap = await getD1SuppressionMap(env.DB);
+        }
 
         // Idempotently fill missing records from the verified backup snapshot using batched writes.
         // Existing D1 records are never overwritten.

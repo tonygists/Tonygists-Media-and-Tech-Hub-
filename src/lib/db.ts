@@ -2829,41 +2829,57 @@ export async function deleteSubscriber(idOrEmail: string): Promise<void> {
 export async function fetchSubscribers(fallbackAdminEmail?: string): Promise<Subscriber[]> {
   const headers = await getAdminAuthHeaders(false, fallbackAdminEmail);
   let lastErrorMsg = '';
-  const cacheBust = Date.now();
 
-  try {
-    const res = await fetchApiWithWorkerFallback(`/api/newsletter/subscribers?_t=${cacheBust}`, { headers, cache: 'no-store' }, 25000);
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      if (data.success && Array.isArray(data.subscribers)) {
-        return applyClientSuppressionOverlay(data.subscribers);
+  const isTransientStatus = (status: number) => status === 502 || status === 503 || status === 504 || status === 429;
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const attemptEndpoint = async (baseUrl: string, isPrimary: boolean): Promise<Subscriber[] | null> => {
+    const backoffDelays = [0, 750, 1600];
+    for (let attempt = 0; attempt < backoffDelays.length; attempt++) {
+      if (backoffDelays[attempt] > 0) {
+        await delay(backoffDelays[attempt]);
       }
-      lastErrorMsg = data?.error || 'Unexpected response format from /api/newsletter/subscribers.';
-    } else {
-      const errData = await res.json().catch(() => ({}));
-      lastErrorMsg = errData?.error || `Failed to load subscribers (HTTP ${res.status}).`;
+      const cacheBust = Date.now();
+      try {
+        const res = await fetchApiWithWorkerFallback(`${baseUrl}?_t=${cacheBust}`, { headers, cache: 'no-store' }, 25000);
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (isPrimary && data && data.success && Array.isArray(data.subscribers)) {
+            return applyClientSuppressionOverlay(data.subscribers);
+          }
+          if (!isPrimary && Array.isArray(data)) {
+            return applyClientSuppressionOverlay(data);
+          }
+          lastErrorMsg = data?.error || `Unexpected response format from ${baseUrl}.`;
+          return null;
+        }
+        const errData = await res.json().catch(() => ({}));
+        lastErrorMsg = errData?.error || (
+          isTransientStatus(res.status)
+            ? `Subscriber database is temporarily busy (HTTP ${res.status}). Please retry in a moment.`
+            : `Failed to load subscribers (HTTP ${res.status}).`
+        );
+        if (!isTransientStatus(res.status)) {
+          return null;
+        }
+      } catch (err: any) {
+        lastErrorMsg = err?.message || 'Network error while fetching subscribers.';
+        if (attempt === backoffDelays.length - 1) {
+          return null;
+        }
+      }
     }
-  } catch (err: any) {
-    lastErrorMsg = err?.message || 'Network error while fetching subscribers.';
+    return null;
+  };
+
+  const primaryList = await attemptEndpoint('/api/newsletter/subscribers', true);
+  if (primaryList !== null) {
+    return primaryList;
   }
 
-  try {
-    const res = await fetchApiWithWorkerFallback(`/api/data/subscribers?_t=${cacheBust}`, { headers, cache: 'no-store' }, 25000);
-    if (res.ok) {
-      const list = await res.json().catch(() => null);
-      if (Array.isArray(list)) {
-        return applyClientSuppressionOverlay(list);
-      }
-    } else {
-      const errData = await res.json().catch(() => ({}));
-      if (!lastErrorMsg) {
-        lastErrorMsg = errData?.error || `Failed to load subscribers (HTTP ${res.status}).`;
-      }
-    }
-  } catch (error: any) {
-    if (!lastErrorMsg) {
-      lastErrorMsg = error?.message || 'Unable to connect to subscriber database.';
-    }
+  const fallbackList = await attemptEndpoint('/api/data/subscribers', false);
+  if (fallbackList !== null) {
+    return fallbackList;
   }
 
   throw new Error(lastErrorMsg || 'Unable to load real subscriber records from the database.');
@@ -2873,23 +2889,24 @@ export function subscribeToSubscribers(
   callback: (subs: Subscriber[]) => void,
   onError?: (err: Error) => void,
   fallbackAdminEmail?: string,
-  options?: { skipInitialFetch?: boolean }
+  options?: { skipInitialFetch?: boolean; shouldPause?: () => boolean }
 ) {
-  if (!options?.skipInitialFetch) {
+  const runFetch = () => {
+    if (options?.shouldPause?.()) return;
     fetchSubscribers(fallbackAdminEmail)
       .then(subs => callback(subs))
       .catch(err => {
         if (onError) onError(err instanceof Error ? err : new Error(String(err)));
       });
+  };
+
+  if (!options?.skipInitialFetch) {
+    runFetch();
   }
 
   const onFocus = () => {
     if (!document.hidden) {
-      fetchSubscribers(fallbackAdminEmail)
-        .then(callback)
-        .catch(err => {
-          if (onError) onError(err instanceof Error ? err : new Error(String(err)));
-        });
+      runFetch();
     }
   };
   window.addEventListener('focus', onFocus);
@@ -2897,11 +2914,7 @@ export function subscribeToSubscribers(
 
   const intervalId = setInterval(() => {
     if (typeof document !== 'undefined' && document.hidden) return;
-    fetchSubscribers(fallbackAdminEmail)
-      .then(callback)
-      .catch(err => {
-        if (onError) onError(err instanceof Error ? err : new Error(String(err)));
-      });
+    runFetch();
   }, 60000);
 
   return () => {
