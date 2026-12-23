@@ -500,6 +500,8 @@ export const ECOSYSTEM_SERVICES: EcosystemService[] = [
       'Collect and organize structured responses',
       'Responsive experience across desktop & mobile',
     ],
+    featured: true,
+    featuredSize: 'medium',
   },
 ];
 

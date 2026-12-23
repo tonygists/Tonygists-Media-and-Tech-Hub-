@@ -37,6 +37,7 @@ test('1. TonyGists Forms exists cleanly in Ecosystem without duplicates and supp
     'Create, manage, distribute and collect online forms, registrations, surveys and responses with ease.'
   );
   assert.equal(forms.primaryCtaLabel, 'Visit Platform');
+  assert.equal(forms.featured, true);
 
   // Category filter checks
   const digitalTools = filterEcosystemServices(ECOSYSTEM_SERVICES, 'Digital Tools', '');

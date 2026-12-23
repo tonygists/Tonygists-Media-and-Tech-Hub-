@@ -13,6 +13,9 @@ import {
   CalendarCheck,
   Building2,
   Shield,
+  ClipboardList,
+  CheckCircle2,
+  BarChart3,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 
@@ -35,7 +38,7 @@ export const FeaturedServices: React.FC = () => {
           </h2>
         </div>
         <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md leading-relaxed">
-          Launch directly into TonyGists communication, workforce administration, knowledge capture, and official application storefronts.
+          Launch directly into TonyGists communication, workforce administration, knowledge capture, online forms, and official application storefronts.
         </p>
       </div>
 
@@ -359,6 +362,78 @@ export const FeaturedServices: React.FC = () => {
             </a>
             <span className="text-xs font-mono text-slate-400 hidden sm:inline">
               appstore.tonygists.name.ng
+            </span>
+          </div>
+        </motion.article>
+
+        {/* 5. TonyGists Forms — Featured Platform Card */}
+        <motion.article
+          initial={prefersReducedMotion ? false : { opacity: 0, y: 14 }}
+          whileInView={{ opacity: 1, y: 0 }}
+          viewport={{ once: true, amount: 0.2 }}
+          transition={{ duration: 0.35, delay: 0.05 }}
+          className="lg:col-span-12 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-7 sm:p-8 shadow-sm hover:shadow-xl transition-shadow flex flex-col justify-between gap-6"
+        >
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+            <div className="lg:col-span-7 space-y-3 text-left">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#6C35D9]/10 dark:bg-[#6C35D9]/15 flex items-center justify-center text-[#6C35D9] dark:text-[#B494FF]">
+                  <ClipboardList className="w-5 h-5" />
+                </div>
+                <div>
+                  <p className="text-[11px] font-mono uppercase tracking-wider text-[#6C35D9] dark:text-[#B494FF] font-semibold">
+                    Digital Tools &amp; Productivity
+                  </p>
+                  <h3 className="font-display font-extrabold text-xl sm:text-2xl text-slate-950 dark:text-white">
+                    TonyGists Forms
+                  </h3>
+                </div>
+              </div>
+              <p className="font-display font-bold text-sm sm:text-base text-slate-800 dark:text-slate-200">
+                Online Forms, Surveys &amp; Registrations
+              </p>
+              <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed max-w-2xl">
+                Create, manage, distribute and collect online forms, registrations, surveys and responses with ease.
+              </p>
+            </div>
+
+            {/* Custom Forms Builder UI Illustration */}
+            <div
+              aria-hidden="true"
+              className="lg:col-span-5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 p-4 space-y-2.5 text-left"
+            >
+              <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                  <ClipboardList className="w-3.5 h-3.5 text-[#6C35D9] dark:text-[#B494FF]" />
+                  Event Registration Form
+                </span>
+                <span className="text-[#6C35D9] dark:text-[#B494FF]">Live</span>
+              </div>
+              <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-xs">
+                <span className="font-semibold text-slate-800 dark:text-slate-200">Custom Fields &amp; Surveys</span>
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+              </div>
+              <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-xs">
+                <span className="font-semibold text-slate-700 dark:text-slate-300">Structured Responses</span>
+                <span className="text-[11px] font-mono text-[#6C35D9] dark:text-[#B494FF] flex items-center gap-1">
+                  <BarChart3 className="w-3 h-3" /> Exportable
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+            <a
+              href="https://forms.tonygists.name.ng"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#6C35D9] hover:bg-[#5927BC] text-white font-display font-bold text-xs sm:text-sm transition-colors shadow-md shadow-[#6C35D9]/20"
+            >
+              <span>Visit Platform</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+            <span className="text-xs font-mono text-slate-400 hidden sm:inline">
+              forms.tonygists.name.ng
             </span>
           </div>
         </motion.article>
