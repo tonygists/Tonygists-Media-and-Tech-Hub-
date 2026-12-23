@@ -122,9 +122,19 @@ import {
 import {
   generateEditorialDiscussionStarters,
   isEditorialComment,
+  isLegacyEditorialStarter,
   isRealVisitorComment,
   DEFAULT_STARTERS_PER_POST
 } from './editorialDiscussions';
+import {
+  AVATAR_DESIGN_VARIANTS,
+  AVATAR_COLOR_PALETTES,
+  DEFAULT_EDITORIAL_PERSONAS,
+  buildPersonaAvatarRef,
+  normalizePersonaRecord,
+  sanitizePersonaPool,
+  resolvePersonaForComment,
+} from './editorialPersonas';
 import {
   extractEmailsFromText,
   normalizeEmail,
@@ -157,7 +167,15 @@ export {
   getPostDiscussionBreakdown,
   generateEditorialDiscussionStarters,
   isEditorialComment,
+  isLegacyEditorialStarter,
   isRealVisitorComment,
+  AVATAR_DESIGN_VARIANTS,
+  AVATAR_COLOR_PALETTES,
+  DEFAULT_EDITORIAL_PERSONAS,
+  buildPersonaAvatarRef,
+  normalizePersonaRecord,
+  sanitizePersonaPool,
+  resolvePersonaForComment,
   incrementPostCommentCount,
   setPostCommentCount,
   resetPostCommentCount,
@@ -1899,6 +1917,7 @@ export async function createComment(
       authorEmail: sanitizedEmail,
       authorPhotoUrl: authorPhotoUrl || '',
       authorType: 'visitor' as const,
+      entryType: 'visitor_comment' as const,
       isEditorialStarter: false,
       isVerifiedUser: Boolean(userId && isVerifiedUser),
       userId: userId || '',
@@ -1994,9 +2013,10 @@ export async function addCommentReply(params: {
 }
 
 /**
- * Ensures a published post has content-aware editorial discussion starters
- * attributed to "Tonygists Editorial Team". Strictly idempotent — never
- * deletes or duplicates real visitor comments.
+ * Ensures a published post has content-aware community discussion starters
+ * attributed to diverse, clearly identified fictional community personas.
+ * Strictly idempotent — upgrades legacy starters while preserving all real
+ * visitor comments and replies.
  */
 export async function ensurePostEditorialStarters(
   post: Partial<BlogPost>,
@@ -2087,6 +2107,36 @@ export async function ensureAllPostsEditorialStarters(
     console.warn('[ensureAllPostsEditorialStarters] Notice:', err);
   }
   return { createdTotal, postsProcessed };
+}
+
+export async function fetchEditorialPersonas(admin = false): Promise<import('../types').EditorialPersona[]> {
+  try {
+    const endpoint = admin ? '/api/admin/comments/personas' : '/api/comments/personas';
+    const res = admin
+      ? await fetchAdminApi(endpoint, { method: 'GET' })
+      : await fetchApiWithWorkerFallback(endpoint, { method: 'GET' });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data?.personas)) {
+        return sanitizePersonaPool(data.personas);
+      }
+    }
+  } catch {}
+  return DEFAULT_EDITORIAL_PERSONAS.map(p => ({ ...p }));
+}
+
+export async function saveEditorialPersonas(personas: import('../types').EditorialPersona[]): Promise<import('../types').EditorialPersona[]> {
+  const sanitized = sanitizePersonaPool(personas);
+  const res = await fetchAdminApi('/api/admin/comments/personas', {
+    method: 'PUT',
+    body: JSON.stringify({ personas: sanitized }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err?.error || 'Failed to save community discussion personas.');
+  }
+  const data = await res.json().catch(() => null);
+  return Array.isArray(data?.personas) ? sanitizePersonaPool(data.personas) : sanitized;
 }
 
 export async function approveComment(commentId: string, postId?: string): Promise<void> {

@@ -21,7 +21,7 @@ import {
   GallerySection, GalleryImage, GalleryUploadSettings,
   GenerationJob, GenerationJobItem, GenerationJobLog,
   NewsletterDraft, SentNewsletter,
-  BlogCategory, CommentModerationSettings
+  BlogCategory, CommentModerationSettings, EditorialPersona, AvatarDesignVariant
 } from '../../types';
 import {
   fetchCommunityGuidelines, saveCommunityGuidelineSection, deleteCommunityGuidelineSection, resetCommunityGuidelinesToDefault, DEFAULT_COMMUNITY_GUIDELINES,
@@ -58,7 +58,9 @@ import {
   fetchNewsletterBatchState, startNewsletterBatchJob, deriveCampaignKey, parseRangeInput,
   unsubscribeSubscriber, fetchApiWithWorkerFallback,
   getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBroadcastHistory as fetchBroadcastHistory, fetchNewsletterBroadcastDetail as fetchBroadcastById,
-  isEditorialComment, isRealVisitorComment
+  isEditorialComment, isRealVisitorComment,
+  AVATAR_DESIGN_VARIANTS, AVATAR_COLOR_PALETTES, DEFAULT_EDITORIAL_PERSONAS,
+  resolvePersonaForComment, sanitizePersonaPool, fetchEditorialPersonas, saveEditorialPersonas
 } from '../../lib/db';
 import {
   BLOCKED_UNSUBSCRIBED_WARNING,
@@ -113,6 +115,7 @@ import { FALLBACK_SERVICES, FALLBACK_PRODUCTS, FALLBACK_PORTFOLIO, FALLBACK_POST
 import { SafeHtmlEmbedRenderer } from '../common/SafeHtmlEmbedRenderer';
 import { AdminLoginPortal } from '../admin/AdminLoginPortal';
 import { DashboardGreetingCard } from '../dashboard/DashboardGreetingCard';
+import { PersonaAvatar } from '../common/PersonaAvatar';
 
 function htmlToNormalText(html: string): string {
   if (!html) return '';
@@ -613,6 +616,12 @@ const AdminDashboard: React.FC<{
   const [isEnsuringAllStarters, setIsEnsuringAllStarters] = useState(false);
   const [isSavingDiscussionRules, setIsSavingDiscussionRules] = useState(false);
   const [commentActionNotice, setCommentActionNotice] = useState<string | null>(null);
+  const [editorialPersonas, setEditorialPersonas] = useState<EditorialPersona[]>(DEFAULT_EDITORIAL_PERSONAS);
+  const [showPersonasManager, setShowPersonasManager] = useState(false);
+  const [newPersonaName, setNewPersonaName] = useState('');
+  const [newPersonaDesign, setNewPersonaDesign] = useState<AvatarDesignVariant>('monogram-prism');
+  const [newPersonaPaletteId, setNewPersonaPaletteId] = useState<string>(AVATAR_COLOR_PALETTES[0].id);
+  const [isSavingPersonas, setIsSavingPersonas] = useState(false);
   const [services, setServices] = useState<TechService[]>([]);
   const [products, setProducts] = useState<TechProduct[]>([]);
   const [portfolio, setPortfolio] = useState<PortfolioItem[]>([]);
@@ -2169,10 +2178,22 @@ const AdminDashboard: React.FC<{
 
   const loadCommentModerationSettings = async () => {
     try {
-      const res = await fetchAdminApi('/api/admin/comments/settings');
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.success && data.settings) setCommentSettings(data.settings);
+      const [settingsRes, personasList] = await Promise.all([
+        fetchAdminApi('/api/admin/comments/settings'),
+        fetchEditorialPersonas(true),
+      ]);
+      if (settingsRes.ok) {
+        const data = await settingsRes.json();
+        if (data?.success && data.settings) {
+          setCommentSettings(data.settings);
+          if (Array.isArray(data.settings.personas) && data.settings.personas.length > 0) {
+            setEditorialPersonas(sanitizePersonaPool(data.settings.personas));
+            return;
+          }
+        }
+      }
+      if (Array.isArray(personasList) && personasList.length > 0) {
+        setEditorialPersonas(personasList);
       }
     } catch {}
   };
@@ -7199,7 +7220,7 @@ const AdminDashboard: React.FC<{
                         )}
                       </h3>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        Manage real visitor comments separately from Tonygists Editorial Team discussion starters, configure automatic discussion activation, and keep live post counters synchronized.
+                        Manage real visitor comments separately from clearly identified community discussion personas, customize persona avatars and colors, configure automatic discussion activation, and keep live post counters synchronized.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -7260,9 +7281,9 @@ const AdminDashboard: React.FC<{
                       <span className="text-[10px] font-mono text-emerald-400/80">{approvedVisitorCount} live • {pendingVisitorCount} pending</span>
                     </div>
                     <div className="bg-slate-950 border border-purple-500/30 p-3 rounded-xl">
-                      <span className="text-[10px] font-mono uppercase text-purple-300 block">Editorial Starters</span>
+                      <span className="text-[10px] font-mono uppercase text-purple-300 block">Persona Starters</span>
                       <span className="text-lg font-bold font-mono text-purple-200 mt-0.5 block">{editorialStarters.length}</span>
-                      <span className="text-[10px] font-mono text-purple-300/75">{publishedEditorialCount} published by Editorial Team</span>
+                      <span className="text-[10px] font-mono text-purple-300/75">{publishedEditorialCount} live • {editorialPersonas.filter(p => p.enabled !== false).length} personas</span>
                     </div>
                     <div className="bg-slate-950 border border-sky-500/25 p-3 rounded-xl">
                       <span className="text-[10px] font-mono uppercase text-sky-400 block">Total Public Count</span>
@@ -7286,46 +7307,58 @@ const AdminDashboard: React.FC<{
                     </div>
                   </div>
 
-                  {/* Editorial Discussion Starters Control Panel */}
+                  {/* Community Discussion Starters & Personas Control Panel */}
                   <div className="bg-slate-950 border border-purple-500/30 rounded-2xl p-4 space-y-4 text-xs">
                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
                       <div className="space-y-0.5">
                         <div className="flex items-center gap-2 font-bold text-purple-300">
                           <Sparkles className="w-4 h-4 text-amber-400" />
-                          <span>Automatic Editorial Discussion Starters (Tonygists Editorial Team)</span>
+                          <span>Automatic Discussion Starters &amp; Community Personas</span>
                         </div>
                         <p className="text-[11px] text-slate-400">
-                          Automatically activates content-relevant discussion starters when articles are published. Attributed strictly to Tonygists Editorial Team with zero fictional visitors or fake verified badges.
+                          Generates content-relevant discussion starters across published articles using diverse fictional community personas with distinct SVG avatars. Genuine visitors always retain their real profiles and verified status.
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        disabled={isEnsuringAllStarters}
-                        onClick={async () => {
-                          setIsEnsuringAllStarters(true);
-                          try {
-                            const res = await fetchAdminApi('/api/admin/comments/editorial-starters/ensure-all', {
-                              method: 'POST',
-                              body: JSON.stringify({
-                                count: Math.max(1, Math.min(6, Number(commentSettings.startersPerPost) || 3))
-                              })
-                            });
-                            const data = await res.json();
-                            if (res.ok && data?.success) {
-                              setCommentActionNotice(`Activated ${data.totalCreated || 0} editorial discussion starter(s) across ${data.postsActivated || 0} article(s).`);
-                              await reloadAllAdminData();
-                            } else {
-                              alert(data?.error || 'Failed to activate editorial discussion starters.');
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setShowPersonasManager(prev => !prev)}
+                          className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-purple-500/40 text-purple-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Users className="w-3.5 h-3.5 text-amber-400" />
+                          <span>{showPersonasManager ? 'Hide Personas' : `Manage Personas (${editorialPersonas.filter(p => p.enabled !== false).length})`}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isEnsuringAllStarters}
+                          onClick={async () => {
+                            setIsEnsuringAllStarters(true);
+                            try {
+                              const res = await fetchAdminApi('/api/admin/comments/editorial-starters/ensure-all', {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  count: Math.max(1, Math.min(6, Number(commentSettings.startersPerPost) || 3))
+                                })
+                              });
+                              const data = await res.json();
+                              if (res.ok && data?.success) {
+                                setCommentActionNotice(
+                                  `Activated ${data.createdTotal ?? data.totalCreated ?? 0} new starter(s) and upgraded ${data.upgradedTotal ?? 0} legacy entry(ies) across ${data.postsProcessed ?? data.postsActivated ?? 0} article(s).`
+                                );
+                                await reloadAllAdminData();
+                              } else {
+                                alert(data?.error || 'Failed to activate editorial discussion starters.');
+                              }
+                            } finally {
+                              setIsEnsuringAllStarters(false);
                             }
-                          } finally {
-                            setIsEnsuringAllStarters(false);
-                          }
-                        }}
-                        className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${isEnsuringAllStarters ? 'animate-spin' : ''}`} />
-                        <span>{isEnsuringAllStarters ? 'Activating...' : 'Activate Missing Starters (All Posts)'}</span>
-                      </button>
+                          }}
+                          className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${isEnsuringAllStarters ? 'animate-spin' : ''}`} />
+                          <span>{isEnsuringAllStarters ? 'Processing...' : 'Activate / Upgrade All Articles'}</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
@@ -7409,10 +7442,10 @@ const AdminDashboard: React.FC<{
                               if (res.ok && data?.success) {
                                 setCommentStatusFilter('editorial');
                                 setCommentPostFilter(targetPost.id);
-                                setCommentActionNotice(`Regenerated ${data.created || 0} editorial discussion starter(s) for "${targetPost.title}". All real visitor comments were preserved.`);
+                                setCommentActionNotice(`Regenerated ${data.created || data.count || 0} community discussion starter(s) for "${targetPost.title}". All real visitor comments were preserved.`);
                                 await reloadAllAdminData();
                               } else {
-                                alert(data?.error || 'Failed to regenerate editorial starters.');
+                                alert(data?.error || 'Failed to regenerate discussion starters.');
                               }
                             } finally {
                               setIsRegeneratingStarters(false);
@@ -7424,6 +7457,266 @@ const AdminDashboard: React.FC<{
                         </button>
                       </div>
                     </div>
+
+                    {showPersonasManager && (
+                      <div className="pt-4 border-t border-slate-800 space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <h4 className="text-white font-bold text-xs flex items-center gap-1.5">
+                              <span>Fictional Community Discussion Personas</span>
+                              <span className="px-1.5 py-0.5 rounded bg-purple-500/15 border border-purple-500/30 text-purple-300 font-mono text-[10px]">
+                                {editorialPersonas.filter(p => p.enabled !== false).length} Enabled / {editorialPersonas.length} Total
+                              </span>
+                            </h4>
+                            <p className="text-[10px] text-slate-400">
+                              Each persona retains a consistent non-photographic SVG avatar across articles. Adjust designs/colors, pause or remove personas, or add custom ones below.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isSavingPersonas}
+                              onClick={async () => {
+                                if (!confirm('Reset the community persona pool to the 15 default Tonygists fictional personas?')) return;
+                                setIsSavingPersonas(true);
+                                try {
+                                  const res = await fetchAdminApi('/api/admin/comments/personas/reset', { method: 'POST' });
+                                  const data = await res.json();
+                                  if (res.ok && Array.isArray(data?.personas)) {
+                                    setEditorialPersonas(data.personas);
+                                    setCommentActionNotice('Reset community persona pool to defaults. Use Regenerate or Activate/Upgrade to refresh existing starters.');
+                                  }
+                                } finally {
+                                  setIsSavingPersonas(false);
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:border-slate-500 text-slate-300 font-bold text-[11px] cursor-pointer"
+                            >
+                              Reset Defaults
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSavingPersonas}
+                              onClick={async () => {
+                                setIsSavingPersonas(true);
+                                try {
+                                  const saved = await saveEditorialPersonas(editorialPersonas);
+                                  setEditorialPersonas(saved);
+                                  setCommentActionNotice(`Saved ${saved.filter(p => p.enabled !== false).length} active community discussion persona(s).`);
+                                } catch (err: any) {
+                                  alert(err?.message || 'Failed to save personas.');
+                                } finally {
+                                  setIsSavingPersonas(false);
+                                }
+                              }}
+                              className="px-3.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                            >
+                              {isSavingPersonas ? 'Saving...' : 'Save Persona Changes'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Add Persona Row */}
+                        <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
+                          <div className="lg:col-span-2">
+                            <label className="text-[10px] font-mono uppercase text-slate-400 block mb-1">New Persona Display Name</label>
+                            <input
+                              type="text"
+                              value={newPersonaName}
+                              onChange={(e) => setNewPersonaName(e.target.value)}
+                              placeholder="e.g., Rachel Adeyemi"
+                              className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-mono uppercase text-slate-400 block mb-1">Avatar Design</label>
+                            <select
+                              value={newPersonaDesign}
+                              onChange={(e) => setNewPersonaDesign(e.target.value as AvatarDesignVariant)}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white text-xs"
+                            >
+                              {AVATAR_DESIGN_VARIANTS.map(v => (
+                                <option key={v.id} value={v.id}>{v.label}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-mono uppercase text-slate-400 block mb-1">Color Palette</label>
+                            <select
+                              value={newPersonaPaletteId}
+                              onChange={(e) => setNewPersonaPaletteId(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white text-xs"
+                            >
+                              {AVATAR_COLOR_PALETTES.map(pal => (
+                                <option key={pal.id} value={pal.id}>{pal.label}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {(() => {
+                              const pal = AVATAR_COLOR_PALETTES.find(p => p.id === newPersonaPaletteId) || AVATAR_COLOR_PALETTES[0];
+                              return (
+                                <PersonaAvatar
+                                  displayName={newPersonaName.trim() || 'New Persona'}
+                                  personaId="preview_new_persona"
+                                  avatarDesign={newPersonaDesign}
+                                  primaryColor={pal.primaryColor}
+                                  secondaryColor={pal.secondaryColor}
+                                  size="sm"
+                                />
+                              );
+                            })()}
+                            <button
+                              type="button"
+                              disabled={isSavingPersonas || !newPersonaName.trim()}
+                              onClick={async () => {
+                                const pal = AVATAR_COLOR_PALETTES.find(p => p.id === newPersonaPaletteId) || AVATAR_COLOR_PALETTES[0];
+                                setIsSavingPersonas(true);
+                                try {
+                                  const res = await fetchAdminApi('/api/admin/comments/personas', {
+                                    method: 'POST',
+                                    body: JSON.stringify({
+                                      displayName: newPersonaName.trim(),
+                                      avatarDesign: newPersonaDesign,
+                                      primaryColor: pal.primaryColor,
+                                      secondaryColor: pal.secondaryColor,
+                                      enabled: true
+                                    })
+                                  });
+                                  const data = await res.json();
+                                  if (res.ok && Array.isArray(data?.personas)) {
+                                    setEditorialPersonas(data.personas);
+                                    setNewPersonaName('');
+                                    setCommentActionNotice(`Added fictional discussion persona "${data.persona?.displayName}".`);
+                                  } else {
+                                    alert(data?.error || 'Failed to add persona.');
+                                  }
+                                } finally {
+                                  setIsSavingPersonas(false);
+                                }
+                              }}
+                              className="flex-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs cursor-pointer"
+                            >
+                              + Add Persona
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Persona Grid */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 max-h-[340px] overflow-y-auto pr-1">
+                          {editorialPersonas.map(persona => {
+                            const matchedPalette = AVATAR_COLOR_PALETTES.find(
+                              p => p.primaryColor.toLowerCase() === persona.primaryColor.toLowerCase() &&
+                                   p.secondaryColor.toLowerCase() === persona.secondaryColor.toLowerCase()
+                            );
+                            return (
+                              <div
+                                key={persona.id}
+                                className={`p-3 rounded-xl border space-y-2.5 ${
+                                  persona.enabled !== false
+                                    ? 'bg-slate-900/90 border-slate-800'
+                                    : 'bg-slate-950/60 border-slate-800/50 opacity-65'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <PersonaAvatar
+                                      displayName={persona.displayName}
+                                      personaId={persona.id}
+                                      avatarDesign={persona.avatarDesign}
+                                      primaryColor={persona.primaryColor}
+                                      secondaryColor={persona.secondaryColor}
+                                      size="sm"
+                                    />
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold text-white truncate">{persona.displayName}</p>
+                                      <p className="text-[9px] font-mono text-slate-500 truncate">{persona.id}</p>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const activeCount = editorialPersonas.filter(p => p.enabled !== false).length;
+                                        if (persona.enabled !== false && activeCount <= 1) {
+                                          alert('At least one persona must stay enabled.');
+                                          return;
+                                        }
+                                        setEditorialPersonas(prev =>
+                                          prev.map(p => (p.id === persona.id ? { ...p, enabled: p.enabled === false } : p))
+                                        );
+                                      }}
+                                      className={`px-2 py-0.5 rounded font-mono text-[9px] font-bold cursor-pointer border ${
+                                        persona.enabled !== false
+                                          ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                                          : 'bg-slate-800 border-slate-700 text-slate-400'
+                                      }`}
+                                    >
+                                      {persona.enabled !== false ? 'ACTIVE' : 'PAUSED'}
+                                    </button>
+                                    {editorialPersonas.length > 1 && (
+                                      <button
+                                        type="button"
+                                        title="Remove persona"
+                                        onClick={async () => {
+                                          if (!confirm(`Remove fictional persona "${persona.displayName}"?`)) return;
+                                          const res = await fetchAdminApi(`/api/admin/comments/personas/${encodeURIComponent(persona.id)}`, { method: 'DELETE' });
+                                          const data = await res.json();
+                                          if (res.ok && Array.isArray(data?.personas)) {
+                                            setEditorialPersonas(data.personas);
+                                            setCommentActionNotice(`Removed persona "${persona.displayName}".`);
+                                          }
+                                        }}
+                                        className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-2">
+                                  <select
+                                    value={persona.avatarDesign}
+                                    onChange={(e) => {
+                                      const design = e.target.value as AvatarDesignVariant;
+                                      setEditorialPersonas(prev =>
+                                        prev.map(p => (p.id === persona.id ? { ...p, avatarDesign: design } : p))
+                                      );
+                                    }}
+                                    className="px-2 py-1 rounded bg-slate-950 border border-slate-800 text-[10px] text-slate-200"
+                                  >
+                                    {AVATAR_DESIGN_VARIANTS.map(v => (
+                                      <option key={v.id} value={v.id}>{v.label}</option>
+                                    ))}
+                                  </select>
+                                  <select
+                                    value={matchedPalette?.id || ''}
+                                    onChange={(e) => {
+                                      const pal = AVATAR_COLOR_PALETTES.find(pl => pl.id === e.target.value);
+                                      if (!pal) return;
+                                      setEditorialPersonas(prev =>
+                                        prev.map(p =>
+                                          p.id === persona.id
+                                            ? { ...p, primaryColor: pal.primaryColor, secondaryColor: pal.secondaryColor }
+                                            : p
+                                        )
+                                      );
+                                    }}
+                                    className="px-2 py-1 rounded bg-slate-950 border border-slate-800 text-[10px] text-slate-200"
+                                  >
+                                    {!matchedPalette && <option value="">Custom Palette</option>}
+                                    {AVATAR_COLOR_PALETTES.map(pal => (
+                                      <option key={pal.id} value={pal.id}>{pal.label}</option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Auto-Moderation Settings Panel */}
@@ -7519,7 +7812,7 @@ const AdminDashboard: React.FC<{
                         >
                           <option value="all">All Discussion Entries ({comments.length})</option>
                           <option value="visitor">👤 Real Visitor Comments ({visitorComments.length})</option>
-                          <option value="editorial">✨ Editorial Team Starters ({editorialStarters.length})</option>
+                          <option value="editorial">✨ Discussion Persona Starters ({editorialStarters.length})</option>
                           <option value="unread">🔔 Unread Visitor Comments ({unreadVisitorCount})</option>
                           <option value="approved">✅ Published Publicly ({totalPublicDiscussionCount})</option>
                           <option value="pending">⏳ Pending Visitor Review ({pendingVisitorCount})</option>
@@ -7544,7 +7837,7 @@ const AdminDashboard: React.FC<{
                           const pEditorial = pComments.filter(c => isEditorialComment(c)).length;
                           return (
                             <option key={p.id} value={p.id}>
-                              {p.title.length > 52 ? `${p.title.substring(0, 52)}...` : p.title} ({pVisitor} visitor • {pEditorial} editorial)
+                              {p.title.length > 52 ? `${p.title.substring(0, 52)}...` : p.title} ({pVisitor} visitor • {pEditorial} starters)
                             </option>
                           );
                         })}
@@ -7575,6 +7868,12 @@ const AdminDashboard: React.FC<{
                       filteredComments.map(c => {
                         const matchedPost = posts.find(p => p.id === c.postId || p.slug === c.postId || p.slug === c.postSlug || p.id === c.postSlug);
                         const isEditorial = isEditorialComment(c);
+                        const persona = isEditorial ? resolvePersonaForComment(c, editorialPersonas) : null;
+                        const displayAuthorName = isEditorial
+                          ? (c.authorName && c.authorName !== 'Tonygists Editorial Team'
+                              ? c.authorName
+                              : (persona?.displayName || 'Community Reader'))
+                          : (c.authorName || 'Reader');
                         const isApprovedComment = !c.isSample && !c.isDemo && !c.isSpam && c.isApproved !== false && c.status !== 'hidden' && c.status !== 'rejected' && c.status !== 'spam' && c.status !== 'pending';
                         const isSelected = selectedCommentIds.has(c.id);
 
@@ -7605,16 +7904,34 @@ const AdminDashboard: React.FC<{
                                 }}
                                 className="mt-1 rounded text-rose-600 cursor-pointer shrink-0"
                               />
+                              {isEditorial && persona ? (
+                                <PersonaAvatar
+                                  displayName={displayAuthorName}
+                                  personaId={c.personaId || persona.id}
+                                  avatarDesign={c.avatarDesign || persona.avatarDesign}
+                                  primaryColor={c.avatarColors?.[0] || persona.primaryColor}
+                                  secondaryColor={c.avatarColors?.[1] || persona.secondaryColor}
+                                  size="sm"
+                                  className="mt-0.5 border border-purple-500/40"
+                                />
+                              ) : c.authorPhotoUrl ? (
+                                <img
+                                  referrerPolicy="no-referrer"
+                                  src={c.authorPhotoUrl}
+                                  alt={displayAuthorName}
+                                  className="w-8 h-8 rounded-lg object-cover shrink-0 mt-0.5 border border-slate-700"
+                                />
+                              ) : null}
                               <div className="space-y-2 text-left flex-1 min-w-0">
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-xs font-bold text-white">{c.authorName}</span>
+                                  <span className="text-xs font-bold text-white">{displayAuthorName}</span>
                                   {c.authorEmail && !isEditorial && (
                                     <span className="text-[10px] font-mono text-slate-500">({c.authorEmail})</span>
                                   )}
 
                                   {isEditorial ? (
                                     <span className="px-1.5 py-0.5 bg-purple-500/15 border border-purple-500/35 text-purple-300 rounded font-mono text-[9px] font-bold">
-                                      EDITORIAL STARTER
+                                      DISCUSSION PERSONA
                                     </span>
                                   ) : !c.isSample && !c.isDemo ? (
                                     <span className="px-1.5 py-0.5 bg-sky-500/15 border border-sky-500/30 text-sky-300 rounded font-mono text-[9px] font-bold">

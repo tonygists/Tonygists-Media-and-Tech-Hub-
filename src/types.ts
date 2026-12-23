@@ -102,6 +102,29 @@ export interface CommentReply {
   updatedAt?: string;
 }
 
+export type AvatarDesignVariant =
+  | 'monogram-prism'
+  | 'geometric-rings'
+  | 'duo-split'
+  | 'orbital-grid'
+  | 'horizon-wave'
+  | 'layered-hex';
+
+export interface EditorialPersona {
+  id: string;
+  displayName: string;
+  avatarId: string;
+  avatarDesign: AvatarDesignVariant;
+  primaryColor: string;
+  secondaryColor: string;
+  textColor?: string;
+  toneStyle?: 'analytical' | 'practical' | 'founder' | 'curious' | 'community';
+  enabled: boolean;
+  isCustom?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface Comment {
   id: string;
   postId: string;
@@ -111,6 +134,11 @@ export interface Comment {
   authorEmail: string;
   authorPhotoUrl?: string;
   authorType?: 'visitor' | 'editorial' | 'admin';
+  entryType?: 'editorial_discussion_starter' | 'visitor_comment';
+  personaId?: string;
+  avatarRef?: string;
+  avatarDesign?: AvatarDesignVariant;
+  avatarColors?: [string, string];
   isEditorialStarter?: boolean;
   isVerifiedUser?: boolean;
   starterTopic?: string;
@@ -1914,6 +1942,7 @@ export interface CommentModerationSettings {
   requireAuth: boolean;
   autoGenerateStarters?: boolean;
   startersPerPost?: number;
+  personas?: EditorialPersona[];
   updatedAt?: string;
 }
 

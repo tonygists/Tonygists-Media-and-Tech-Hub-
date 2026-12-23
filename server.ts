@@ -66,10 +66,16 @@ import {
 import {
   generateEditorialDiscussionStarters,
   isEditorialComment,
+  isLegacyEditorialStarter,
   DEFAULT_STARTERS_PER_POST,
   MIN_STARTERS_PER_POST,
   MAX_STARTERS_PER_POST,
 } from './src/lib/editorialDiscussions';
+import {
+  DEFAULT_EDITORIAL_PERSONAS,
+  normalizePersonaRecord,
+  sanitizePersonaPool,
+} from './src/lib/editorialPersonas';
 import { authorizeAdminRequestWeb, AdminAuthorizationResult } from './src/lib/firebaseTokenVerifier';
 import {
   buildPublicGalleryShowcasePayload,
@@ -269,6 +275,7 @@ const COLLECTION_FILE_MAP: Record<string, string> = {
   view_audit_logs: 'view_audit_logs.json',
   comment_moderation_rules: 'comment_moderation_rules.json',
   comment_replies: 'comment_replies.json',
+  editorial_personas: 'editorial_personas.json',
   newsletterBatchCampaigns: 'newsletter_batch_campaigns.json',
   scheduledNewsletters: 'scheduledNewsletters.json',
   countdown_events: 'countdown_events.json',
@@ -13686,6 +13693,9 @@ app.post('/api/admin/blog/posts/:id/publish', async (req, res) => {
     try { fs.writeFileSync(BLOGGER_CACHE_FILE, JSON.stringify(cachedBloggerPosts, null, 2), 'utf-8'); } catch {}
     await d1Database.saveDocument('posts', updated.id, updated).catch(() => {});
     await saveFirestorePostREST(updated.id, updated).catch(() => {});
+    if (!updated.isComplianceDocument) {
+      ensureEditorialStartersLocal(updated, undefined, false);
+    }
     lastBloggerFetchTime = 0;
     return res.json({ success: true, post: updated });
   } catch (err: any) {
@@ -13949,6 +13959,95 @@ app.get('/api/admin/analytics/views', (_req, res) => {
   });
 });
 
+function getLocalEditorialPersonas() {
+  const saved = readLocalCollection('editorial_personas');
+  if (Array.isArray(saved) && saved.length > 0) {
+    return sanitizePersonaPool(saved);
+  }
+  const rulesList = readLocalCollection('comment_moderation_rules');
+  const rawRules = rulesList.find((s: any) => s.id === 'default');
+  if (Array.isArray(rawRules?.personas) && rawRules.personas.length > 0) {
+    return sanitizePersonaPool(rawRules.personas);
+  }
+  const defaults = sanitizePersonaPool(DEFAULT_EDITORIAL_PERSONAS);
+  writeLocalCollection('editorial_personas', defaults);
+  return defaults;
+}
+
+function saveLocalEditorialPersonas(personas: any[]) {
+  const sanitized = sanitizePersonaPool(personas);
+  writeLocalCollection('editorial_personas', sanitized);
+  const list = readLocalCollection('comment_moderation_rules');
+  const raw = list.find((s: any) => s.id === 'default') || {};
+  writeLocalCollection('comment_moderation_rules', [{
+    ...DEFAULT_COMMENT_MODERATION_SETTINGS,
+    ...raw,
+    id: 'default',
+    personas: sanitized,
+    updatedAt: new Date().toISOString()
+  }]);
+  return sanitized;
+}
+
+app.get('/api/comments/personas', (_req, res) => {
+  return res.json({ success: true, personas: getLocalEditorialPersonas() });
+});
+
+app.get('/api/admin/comments/personas', (_req, res) => {
+  return res.json({ success: true, personas: getLocalEditorialPersonas() });
+});
+
+app.put('/api/admin/comments/personas', (req, res) => {
+  const incoming = Array.isArray(req.body?.personas) ? req.body.personas : [];
+  if (incoming.length === 0) {
+    return res.status(400).json({ success: false, error: 'At least one persona is required.' });
+  }
+  const saved = saveLocalEditorialPersonas(incoming);
+  if (!saved.some(p => p.enabled !== false)) {
+    return res.status(400).json({ success: false, error: 'Keep at least one persona enabled.' });
+  }
+  return res.json({ success: true, personas: saved });
+});
+
+app.post('/api/admin/comments/personas', (req, res) => {
+  const body = req.body || {};
+  const displayName = String(body.displayName || '').trim();
+  if (!displayName) {
+    return res.status(400).json({ success: false, error: 'Persona display name is required.' });
+  }
+  const current = getLocalEditorialPersonas();
+  const nextPersona = normalizePersonaRecord({
+    ...body,
+    id: body.id || `persona_custom_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+    displayName,
+    isCustom: true,
+    enabled: body.enabled !== false,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  }, current.length);
+  const saved = saveLocalEditorialPersonas([...current, nextPersona]);
+  return res.json({ success: true, persona: nextPersona, personas: saved });
+});
+
+app.post('/api/admin/comments/personas/reset', (_req, res) => {
+  const saved = saveLocalEditorialPersonas(DEFAULT_EDITORIAL_PERSONAS);
+  return res.json({ success: true, personas: saved });
+});
+
+app.delete('/api/admin/comments/personas/:id', (req, res) => {
+  const targetId = decodeURIComponent(req.params.id);
+  const current = getLocalEditorialPersonas();
+  const filtered = current.filter(p => p.id !== targetId);
+  if (filtered.length === 0) {
+    return res.status(400).json({ success: false, error: 'At least one discussion persona must remain active.' });
+  }
+  if (!filtered.some(p => p.enabled !== false)) {
+    filtered[0] = { ...filtered[0], enabled: true };
+  }
+  const saved = saveLocalEditorialPersonas(filtered);
+  return res.json({ success: true, personas: saved });
+});
+
 // Comment Moderation Rules, Bulk Moderation, Admin Replies & AI Comment Assistant
 app.get('/api/admin/comments/settings', (_req, res) => {
   const list = readLocalCollection('comment_moderation_rules');
@@ -13956,6 +14055,7 @@ app.get('/api/admin/comments/settings', (_req, res) => {
   const settings = {
     ...DEFAULT_COMMENT_MODERATION_SETTINGS,
     ...raw,
+    personas: getLocalEditorialPersonas(),
     autoGenerateStarters: raw.autoGenerateStarters === undefined ? true : Boolean(raw.autoGenerateStarters),
     startersPerPost: Math.max(
       MIN_STARTERS_PER_POST,
@@ -13970,11 +14070,15 @@ app.put('/api/admin/comments/settings', (req, res) => {
   const keywords = Array.isArray(body.blockedKeywords)
     ? body.blockedKeywords
     : String(body.blockedKeywords || '').split(',').map((s: string) => s.trim()).filter(Boolean);
+  const personas = Array.isArray(body.personas) && body.personas.length > 0
+    ? saveLocalEditorialPersonas(body.personas)
+    : getLocalEditorialPersonas();
   const next = {
     ...DEFAULT_COMMENT_MODERATION_SETTINGS,
     ...body,
     id: 'default',
     blockedKeywords: keywords,
+    personas,
     autoGenerateStarters: body.autoGenerateStarters === false ? false : true,
     startersPerPost: Math.max(
       MIN_STARTERS_PER_POST,
@@ -13992,6 +14096,7 @@ function getLocalCommentRules() {
   return {
     ...DEFAULT_COMMENT_MODERATION_SETTINGS,
     ...raw,
+    personas: getLocalEditorialPersonas(),
     autoGenerateStarters: raw.autoGenerateStarters === undefined ? true : Boolean(raw.autoGenerateStarters),
     startersPerPost: Math.max(
       MIN_STARTERS_PER_POST,
@@ -14001,10 +14106,10 @@ function getLocalCommentRules() {
 }
 
 function ensureEditorialStartersLocal(post: any, overrideCount?: number, regenerate = false) {
-  if (!post || (!post.id && !post.slug)) return { created: 0, regenerated: false, starters: [] as any[] };
+  if (!post || (!post.id && !post.slug)) return { created: 0, upgraded: 0, regenerated: false, starters: [] as any[] };
   const rules = getLocalCommentRules();
   if (!regenerate && !rules.autoGenerateStarters) {
-    return { created: 0, regenerated: false, disabled: true, starters: [] as any[] };
+    return { created: 0, upgraded: 0, regenerated: false, disabled: true, starters: [] as any[] };
   }
   const targetCount = Math.max(
     MIN_STARTERS_PER_POST,
@@ -14021,35 +14126,90 @@ function ensureEditorialStartersLocal(post: any, overrideCount?: number, regener
   } else {
     const existingStarters = comments.filter((c: any) => isEditorialComment(c) && matchesPost(c));
     if (existingStarters.length > 0) {
-      return { created: 0, regenerated: false, starters: existingStarters };
+      // Automatically upgrade any legacy entries ("Tonygists Editorial Team" or missing personaId/avatarRef)
+      // while preserving any attached replies and leaving genuine visitor comments completely untouched.
+      const hasLegacy = existingStarters.some((c: any) => isLegacyEditorialStarter(c));
+      if (!hasLegacy) {
+        return { created: 0, upgraded: 0, regenerated: false, starters: existingStarters };
+      }
+      const replacementPool = generateEditorialDiscussionStarters(
+        post,
+        Math.max(targetCount, existingStarters.length),
+        { personas: rules.personas }
+      );
+      let upgradeCursor = 0;
+      let upgradedCount = 0;
+      const nowIso = new Date().toISOString();
+      const updatedComments = comments.map((c: any) => {
+        if (!(isEditorialComment(c) && matchesPost(c) && isLegacyEditorialStarter(c))) return c;
+        const mapped = replacementPool[upgradeCursor % replacementPool.length];
+        upgradeCursor++;
+        upgradedCount++;
+        return {
+          ...c,
+          authorName: mapped.authorName,
+          authorEmail: '',
+          authorPhotoUrl: '',
+          authorType: 'editorial',
+          entryType: 'editorial_discussion_starter',
+          personaId: mapped.personaId,
+          avatarRef: mapped.avatarRef,
+          avatarDesign: mapped.avatarDesign,
+          avatarColors: mapped.avatarColors,
+          isEditorialStarter: true,
+          isVerifiedUser: false,
+          starterTopic: c.starterTopic || mapped.starterTopic,
+          updatedAt: nowIso,
+        };
+      });
+      if (upgradedCount > 0) {
+        writeLocalCollection('comments', updatedComments);
+      }
+      return {
+        created: 0,
+        upgraded: upgradedCount,
+        regenerated: false,
+        starters: updatedComments.filter((c: any) => isEditorialComment(c) && matchesPost(c)),
+      };
     }
   }
 
   const starters = generateEditorialDiscussionStarters(
     post,
     targetCount,
-    regenerate ? { forceTimestamp: new Date().toISOString() } : undefined
+    {
+      personas: rules.personas,
+      ...(regenerate ? { forceTimestamp: new Date().toISOString() } : {}),
+    }
   );
   const existingIds = new Set(comments.map((c: any) => c.id));
   const fresh = starters.filter(s => !existingIds.has(s.id));
   if (fresh.length > 0 || regenerate) {
     writeLocalCollection('comments', [...fresh, ...comments]);
   }
-  return { created: fresh.length, regenerated: regenerate, starters };
+  return { created: fresh.length, upgraded: 0, regenerated: regenerate, createdCount: fresh.length, starters };
 }
 
-// Idempotent non-destructive bootstrap for all built-in editorial articles (preserves all existing comments)
+// Idempotent non-destructive bootstrap for all built-in + cached articles (upgrades legacy starters while preserving replies & real visitor comments)
 try {
   const rules = getLocalCommentRules();
   if (rules.autoGenerateStarters) {
     let addedStartup = 0;
-    for (const p of EXPANDED_BLOG_POSTS) {
-      if (p.isComplianceDocument) continue;
+    let upgradedStartup = 0;
+    const processedKeys = new Set<string>();
+    const diskPosts = loadDiskBloggerCache() || [];
+    const startupPosts = [...EXPANDED_BLOG_POSTS, ...diskPosts];
+    for (const p of startupPosts) {
+      if (!p || p.isComplianceDocument || p.status === 'draft') continue;
+      const key = String(p.id || p.slug || '');
+      if (!key || processedKeys.has(key)) continue;
+      processedKeys.add(key);
       const res = ensureEditorialStartersLocal(p, rules.startersPerPost, false);
       addedStartup += res.created;
+      upgradedStartup += res.upgraded || 0;
     }
-    if (addedStartup > 0) {
-      console.log(`[Discussions] Activated ${addedStartup} content-aware Tonygists Editorial Team discussion starter(s) across published articles.`);
+    if (addedStartup > 0 || upgradedStartup > 0) {
+      console.log(`[Discussions] Activated ${addedStartup} starter(s) and upgraded ${upgradedStartup} legacy entry(ies) with diverse community personas.`);
     }
   }
 } catch (err) {
@@ -14071,21 +14231,35 @@ app.post('/api/admin/comments/editorial-starters/regenerate', (req, res) => {
     return res.status(400).json({ success: false, error: 'Post data is required' });
   }
   const result = ensureEditorialStartersLocal(post, count, true);
-  return res.json({ success: true, ...result });
+  return res.json({ success: true, ...result, created: result.starters.length });
 });
 
 app.post('/api/admin/comments/editorial-starters/ensure-all', (req, res) => {
   const { posts, count } = req.body || {};
-  const list = Array.isArray(posts) && posts.length > 0 ? posts : EXPANDED_BLOG_POSTS.filter(p => !p.isComplianceDocument);
+  const diskPosts = (!Array.isArray(posts) || posts.length === 0) ? (loadDiskBloggerCache() || []) : [];
+  const rawList = Array.isArray(posts) && posts.length > 0 ? posts : [...EXPANDED_BLOG_POSTS, ...diskPosts];
+  const seen = new Set<string>();
   let createdTotal = 0;
+  let upgradedTotal = 0;
   let postsProcessed = 0;
-  for (const p of list) {
-    if (!p || (!p.id && !p.slug)) continue;
+  for (const p of rawList) {
+    if (!p || (!p.id && !p.slug) || p.isComplianceDocument || p.status === 'draft') continue;
+    const key = String(p.id || p.slug);
+    if (seen.has(key)) continue;
+    seen.add(key);
     postsProcessed++;
     const out = ensureEditorialStartersLocal(p, count, false);
     createdTotal += out.created;
+    upgradedTotal += out.upgraded || 0;
   }
-  return res.json({ success: true, postsProcessed, createdTotal });
+  return res.json({
+    success: true,
+    postsProcessed,
+    createdTotal,
+    upgradedTotal,
+    postsActivated: postsProcessed,
+    totalCreated: createdTotal,
+  });
 });
 
 // Public visitor/community threaded reply route

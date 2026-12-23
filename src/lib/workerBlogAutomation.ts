@@ -23,10 +23,16 @@ import {
 import {
   generateEditorialDiscussionStarters,
   isEditorialComment,
+  isLegacyEditorialStarter,
   DEFAULT_STARTERS_PER_POST,
   MIN_STARTERS_PER_POST,
   MAX_STARTERS_PER_POST,
 } from './editorialDiscussions';
+import {
+  DEFAULT_EDITORIAL_PERSONAS,
+  normalizePersonaRecord,
+  sanitizePersonaPool,
+} from './editorialPersonas';
 import {
   getContentFingerprint,
   getNaturalTitleVariant,
@@ -35,7 +41,7 @@ import {
   makeArticleUniquelyDistinct,
 } from './blogDeduplicationCore';
 import { generateSeoSlug } from './postTitleGenerator';
-import { BlogCategory, Comment, CommentModerationSettings, GenerationJob, GenerationJobSettings } from '../types';
+import { BlogCategory, Comment, CommentModerationSettings, EditorialPersona, GenerationJob, GenerationJobSettings } from '../types';
 import {
   AdminAuthorizationResult,
   authorizeAdminRequestWeb,
@@ -1436,12 +1442,105 @@ export async function handleWorkerBlogAutomationRoutes(
   }
 
   // ===========================================================================
-  // 4. AUTOMATIC COMMENT MODERATION, SPAM DETECTION, REPLIES & AI ASSISTANT
+  // 4. AUTOMATIC COMMENT MODERATION, PERSONA MANAGEMENT & DISCUSSION STARTERS
   // ===========================================================================
+  async function getWorkerEditorialPersonas(): Promise<EditorialPersona[]> {
+    const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?')
+      .bind('editorial_personas', 'pool')
+      .first()
+      .catch(() => null);
+    if (row?.data) {
+      const parsed = safeJsonParse<EditorialPersona[] | null>(row.data, null);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return sanitizePersonaPool(parsed);
+      }
+    }
+    return sanitizePersonaPool(DEFAULT_EDITORIAL_PERSONAS);
+  }
+
+  async function saveWorkerEditorialPersonas(personas: EditorialPersona[]): Promise<EditorialPersona[]> {
+    const sanitized = sanitizePersonaPool(personas);
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(`
+      INSERT INTO documents (collection, id, data, updated_at)
+      VALUES ('editorial_personas', 'pool', ?, ?)
+      ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+    `).bind(JSON.stringify(sanitized), nowIso).run();
+    return sanitized;
+  }
+
+  if (path === '/api/comments/personas' && method === 'GET') {
+    await ensureAutomationTables(env.DB);
+    const personas = await getWorkerEditorialPersonas();
+    return jsonResp({ success: true, personas }, corsHeaders);
+  }
+
+  if (path === '/api/admin/comments/personas') {
+    await ensureAutomationTables(env.DB);
+    if (method === 'GET') {
+      const personas = await getWorkerEditorialPersonas();
+      return jsonResp({ success: true, personas }, corsHeaders);
+    }
+    if (method === 'PUT') {
+      const body: any = await request.json().catch(() => ({}));
+      const incoming = Array.isArray(body?.personas) ? body.personas : [];
+      if (incoming.length === 0) {
+        return jsonResp({ success: false, error: 'At least one persona is required.' }, corsHeaders, 400);
+      }
+      const saved = await saveWorkerEditorialPersonas(incoming);
+      if (!saved.some(p => p.enabled !== false)) {
+        return jsonResp({ success: false, error: 'Keep at least one persona enabled.' }, corsHeaders, 400);
+      }
+      return jsonResp({ success: true, personas: saved }, corsHeaders);
+    }
+    if (method === 'POST') {
+      const body: any = await request.json().catch(() => ({}));
+      const displayName = String(body.displayName || '').trim();
+      if (!displayName) {
+        return jsonResp({ success: false, error: 'Persona display name is required.' }, corsHeaders, 400);
+      }
+      const current = await getWorkerEditorialPersonas();
+      const nextPersona = normalizePersonaRecord({
+        ...body,
+        id: body.id || `persona_custom_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        displayName,
+        isCustom: true,
+        enabled: body.enabled !== false,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }, current.length);
+      const saved = await saveWorkerEditorialPersonas([...current, nextPersona]);
+      return jsonResp({ success: true, persona: nextPersona, personas: saved }, corsHeaders);
+    }
+  }
+
+  if (path === '/api/admin/comments/personas/reset' && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const saved = await saveWorkerEditorialPersonas(DEFAULT_EDITORIAL_PERSONAS);
+    return jsonResp({ success: true, personas: saved }, corsHeaders);
+  }
+
+  if (path.match(/^\/api\/admin\/comments\/personas\/[^/]+$/) && method === 'DELETE') {
+    await ensureAutomationTables(env.DB);
+    const parts = path.split('/').filter(Boolean);
+    const targetId = decodeURIComponent(parts[4] || '');
+    const current = await getWorkerEditorialPersonas();
+    const filtered = current.filter(p => p.id !== targetId);
+    if (filtered.length === 0) {
+      return jsonResp({ success: false, error: 'At least one persona must remain active.' }, corsHeaders, 400);
+    }
+    if (!filtered.some(p => p.enabled !== false)) {
+      filtered[0] = { ...filtered[0], enabled: true };
+    }
+    const saved = await saveWorkerEditorialPersonas(filtered);
+    return jsonResp({ success: true, personas: saved }, corsHeaders);
+  }
+
   if (path === '/api/admin/comments/settings') {
     await ensureAutomationTables(env.DB);
     await env.DB.prepare('ALTER TABLE comment_moderation_rules ADD COLUMN auto_generate_starters INTEGER NOT NULL DEFAULT 1').run().catch(() => {});
     await env.DB.prepare('ALTER TABLE comment_moderation_rules ADD COLUMN starters_per_post INTEGER NOT NULL DEFAULT 3').run().catch(() => {});
+    const personas = await getWorkerEditorialPersonas();
     if (method === 'GET') {
       const row = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
       const settings: CommentModerationSettings = row
@@ -1455,9 +1554,10 @@ export async function handleWorkerBlogAutomationRoutes(
             requireAuth: Boolean(row.require_auth),
             autoGenerateStarters: row.auto_generate_starters === undefined ? true : Boolean(row.auto_generate_starters),
             startersPerPost: Math.max(MIN_STARTERS_PER_POST, Math.min(MAX_STARTERS_PER_POST, Number(row.starters_per_post || DEFAULT_STARTERS_PER_POST))),
+            personas,
             updatedAt: row.updated_at,
           }
-        : DEFAULT_COMMENT_MODERATION_SETTINGS;
+        : { ...DEFAULT_COMMENT_MODERATION_SETTINGS, personas };
       return jsonResp({ success: true, settings }, corsHeaders);
     }
 
@@ -1467,6 +1567,9 @@ export async function handleWorkerBlogAutomationRoutes(
       const keywords = Array.isArray(body.blockedKeywords)
         ? body.blockedKeywords
         : String(body.blockedKeywords || '').split(',').map((s: string) => s.trim()).filter(Boolean);
+      const nextPersonas = Array.isArray(body.personas) && body.personas.length > 0
+        ? await saveWorkerEditorialPersonas(body.personas)
+        : personas;
       const autoGen = body.autoGenerateStarters === false ? 0 : 1;
       const startersPerPost = Math.max(
         MIN_STARTERS_PER_POST,
@@ -1496,11 +1599,23 @@ export async function handleWorkerBlogAutomationRoutes(
         startersPerPost,
         nowIso
       ).run();
-      return jsonResp({ success: true }, corsHeaders);
+      return jsonResp({
+        success: true,
+        settings: {
+          ...DEFAULT_COMMENT_MODERATION_SETTINGS,
+          ...body,
+          id: 'default',
+          blockedKeywords: keywords,
+          autoGenerateStarters: Boolean(autoGen),
+          startersPerPost,
+          personas: nextPersonas,
+          updatedAt: nowIso,
+        }
+      }, corsHeaders);
     }
   }
 
-  // Public idempotent endpoint to ensure a published article has editorial discussion starters
+  // Public idempotent endpoint to ensure a published article has community discussion starters
   if (path === '/api/comments/editorial-starters/ensure' && method === 'POST') {
     await ensureAutomationTables(env.DB);
     await env.DB.prepare('ALTER TABLE comment_moderation_rules ADD COLUMN auto_generate_starters INTEGER NOT NULL DEFAULT 1').run().catch(() => {});
@@ -1517,8 +1632,9 @@ export async function handleWorkerBlogAutomationRoutes(
       Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
     );
     if (!autoEnabled) {
-      return jsonResp({ success: true, disabled: true, created: 0, starters: [] }, corsHeaders);
+      return jsonResp({ success: true, disabled: true, created: 0, upgraded: 0, starters: [] }, corsHeaders);
     }
+    const personas = await getWorkerEditorialPersonas();
 
     const postId = String(post.id || post.slug);
     const postSlug = String(post.slug || postId);
@@ -1529,10 +1645,47 @@ export async function handleWorkerBlogAutomationRoutes(
     const existingStarters = existingForPost.filter(c => isEditorialComment(c));
 
     if (existingStarters.length > 0) {
-      return jsonResp({ success: true, created: 0, starters: existingStarters }, corsHeaders);
+      const hasLegacy = existingStarters.some(c => isLegacyEditorialStarter(c));
+      if (!hasLegacy) {
+        return jsonResp({ success: true, created: 0, upgraded: 0, starters: existingStarters }, corsHeaders);
+      }
+      const replacementPool = generateEditorialDiscussionStarters(post, Math.max(configuredCount, existingStarters.length), { personas });
+      let cursor = 0;
+      let upgraded = 0;
+      const nowIso = new Date().toISOString();
+      const updatedStarters: Comment[] = [];
+      for (const c of existingStarters) {
+        if (!isLegacyEditorialStarter(c)) {
+          updatedStarters.push(c);
+          continue;
+        }
+        const mapped = replacementPool[cursor % replacementPool.length];
+        cursor++;
+        upgraded++;
+        const nextRow: Comment = {
+          ...c,
+          authorName: mapped.authorName,
+          authorEmail: '',
+          authorPhotoUrl: '',
+          authorType: 'editorial',
+          entryType: 'editorial_discussion_starter',
+          personaId: mapped.personaId,
+          avatarRef: mapped.avatarRef,
+          avatarDesign: mapped.avatarDesign,
+          avatarColors: mapped.avatarColors,
+          isEditorialStarter: true,
+          isVerifiedUser: false,
+          starterTopic: c.starterTopic || mapped.starterTopic,
+          updatedAt: nowIso,
+        };
+        await env.DB.prepare('UPDATE documents SET data = ?, updated_at = ? WHERE collection = ? AND id = ?')
+          .bind(JSON.stringify(nextRow), nowIso, 'comments', c.id).run();
+        updatedStarters.push(nextRow);
+      }
+      return jsonResp({ success: true, created: 0, upgraded, starters: updatedStarters }, corsHeaders);
     }
 
-    const starters = generateEditorialDiscussionStarters(post, configuredCount);
+    const starters = generateEditorialDiscussionStarters(post, configuredCount, { personas });
     const nowIso = new Date().toISOString();
     for (const s of starters) {
       await env.DB.prepare(`
@@ -1541,7 +1694,7 @@ export async function handleWorkerBlogAutomationRoutes(
         ON CONFLICT(collection, id) DO NOTHING
       `).bind(s.id, JSON.stringify(s), nowIso).run();
     }
-    return jsonResp({ success: true, created: starters.length, starters }, corsHeaders);
+    return jsonResp({ success: true, created: starters.length, upgraded: 0, starters }, corsHeaders);
   }
 
   // Admin endpoint to regenerate editorial starters for a single post (never touches real visitor comments)
@@ -1557,6 +1710,7 @@ export async function handleWorkerBlogAutomationRoutes(
       MIN_STARTERS_PER_POST,
       Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
     );
+    const personas = await getWorkerEditorialPersonas();
     const postId = String(post.id || post.slug);
     const postSlug = String(post.slug || postId);
 
@@ -1568,7 +1722,7 @@ export async function handleWorkerBlogAutomationRoutes(
       }
     }
 
-    const starters = generateEditorialDiscussionStarters(post, configuredCount, { forceTimestamp: new Date().toISOString() });
+    const starters = generateEditorialDiscussionStarters(post, configuredCount, { forceTimestamp: new Date().toISOString(), personas });
     const nowIso = new Date().toISOString();
     for (const s of starters) {
       await env.DB.prepare(`
@@ -1577,10 +1731,10 @@ export async function handleWorkerBlogAutomationRoutes(
         ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
       `).bind(s.id, JSON.stringify(s), nowIso).run();
     }
-    return jsonResp({ success: true, regenerated: true, count: starters.length, starters }, corsHeaders);
+    return jsonResp({ success: true, regenerated: true, count: starters.length, created: starters.length, starters }, corsHeaders);
   }
 
-  // Admin endpoint to activate editorial starters across all supplied published posts missing them
+  // Admin endpoint to activate/upgrade editorial starters across all supplied published posts
   if (path === '/api/admin/comments/editorial-starters/ensure-all' && method === 'POST') {
     await ensureAutomationTables(env.DB);
     const body: any = await request.json().catch(() => ({}));
@@ -1590,26 +1744,59 @@ export async function handleWorkerBlogAutomationRoutes(
       MIN_STARTERS_PER_POST,
       Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
     );
+    const personas = await getWorkerEditorialPersonas();
     const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
     const existingComments = (cRes?.results || [])
       .map((r: any) => safeJsonParse<Comment | null>(r.data, null))
       .filter((c: Comment | null): c is Comment => Boolean(c));
 
     let createdTotal = 0;
+    let upgradedTotal = 0;
     let postsProcessed = 0;
     const nowIso = new Date().toISOString();
 
     for (const p of postsList) {
-      if (!p || (!p.id && !p.slug)) continue;
+      if (!p || (!p.id && !p.slug) || p.isComplianceDocument || p.status === 'draft') continue;
       postsProcessed++;
       const pid = String(p.id || p.slug);
       const pslug = String(p.slug || pid);
-      const hasStarter = existingComments.some(
+      const existingStarters = existingComments.filter(
         c => isEditorialComment(c) && (c.postId === pid || c.postId === pslug || c.postSlug === pslug || c.postSlug === pid)
       );
-      if (hasStarter) continue;
 
-      const starters = generateEditorialDiscussionStarters(p, configuredCount);
+      if (existingStarters.length > 0) {
+        if (existingStarters.some(c => isLegacyEditorialStarter(c))) {
+          const replacementPool = generateEditorialDiscussionStarters(p, Math.max(configuredCount, existingStarters.length), { personas });
+          let cursor = 0;
+          for (const c of existingStarters) {
+            if (!isLegacyEditorialStarter(c)) continue;
+            const mapped = replacementPool[cursor % replacementPool.length];
+            cursor++;
+            upgradedTotal++;
+            const nextRow: Comment = {
+              ...c,
+              authorName: mapped.authorName,
+              authorEmail: '',
+              authorPhotoUrl: '',
+              authorType: 'editorial',
+              entryType: 'editorial_discussion_starter',
+              personaId: mapped.personaId,
+              avatarRef: mapped.avatarRef,
+              avatarDesign: mapped.avatarDesign,
+              avatarColors: mapped.avatarColors,
+              isEditorialStarter: true,
+              isVerifiedUser: false,
+              starterTopic: c.starterTopic || mapped.starterTopic,
+              updatedAt: nowIso,
+            };
+            await env.DB.prepare('UPDATE documents SET data = ?, updated_at = ? WHERE collection = ? AND id = ?')
+              .bind(JSON.stringify(nextRow), nowIso, 'comments', c.id).run();
+          }
+        }
+        continue;
+      }
+
+      const starters = generateEditorialDiscussionStarters(p, configuredCount, { personas });
       for (const s of starters) {
         await env.DB.prepare(`
           INSERT INTO documents (collection, id, data, updated_at)
@@ -1619,7 +1806,14 @@ export async function handleWorkerBlogAutomationRoutes(
         createdTotal++;
       }
     }
-    return jsonResp({ success: true, postsProcessed, createdTotal }, corsHeaders);
+    return jsonResp({
+      success: true,
+      postsProcessed,
+      createdTotal,
+      upgradedTotal,
+      postsActivated: postsProcessed,
+      totalCreated: createdTotal,
+    }, corsHeaders);
   }
 
   // Public visitor/editorial threaded reply route

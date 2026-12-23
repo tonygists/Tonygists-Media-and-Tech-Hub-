@@ -13,6 +13,7 @@ import {
 } from '../types';
 import { getSmartCategoryFeaturedImage } from './blogDeduplicationCore';
 import { deriveMeaningfulTitleFromContent, generateSeoSlug } from './postTitleGenerator';
+import { DEFAULT_EDITORIAL_PERSONAS } from './editorialPersonas';
 
 export interface CategoryDefinition {
   id: string;
@@ -141,6 +142,7 @@ export const DEFAULT_COMMENT_MODERATION_SETTINGS: CommentModerationSettings = {
   requireAuth: true,
   autoGenerateStarters: true,
   startersPerPost: 3,
+  personas: DEFAULT_EDITORIAL_PERSONAS,
 };
 
 export function getCategorySlug(name: string): string {

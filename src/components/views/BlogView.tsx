@@ -6,12 +6,12 @@ import {
   Rss, FolderTree, Volume2, ArrowRight, Clock, BookOpen, ChevronRight,
   AlertCircle, ExternalLink, CheckCircle, Award, Linkedin, Reply, ShieldCheck
 } from 'lucide-react';
-import { BlogPost, Comment, AdPlacement, SiteSettings, SidebarSettings } from '../../types';
+import { BlogPost, Comment, AdPlacement, SiteSettings, SidebarSettings, EditorialPersona } from '../../types';
 import { 
   fetchBlogPosts, fetchSingleBlogPost, fetchComments, createComment, addCommentReply, incrementPostViews,
   subscribeToBlogPosts, subscribeToComments, subscribeToAds, getPostComments, getPostCommentsCount, parseToMs,
   formatCommentCount, formatExactCommentCount, isPostDeleted, isEditorialComment, ensurePostEditorialStarters,
-  fetchSidebarSettings, DEFAULT_SIDEBAR_SETTINGS
+  fetchSidebarSettings, DEFAULT_SIDEBAR_SETTINGS, DEFAULT_EDITORIAL_PERSONAS, fetchEditorialPersonas, resolvePersonaForComment
 } from '../../lib/db';
 import { User as FirebaseUser } from 'firebase/auth';
 import { FALLBACK_POSTS } from '../../data/mockData';
@@ -22,6 +22,7 @@ import { getUniquePostImage } from '../../lib/blogDeduplication';
 import { PRIORITY_EDITORIAL_CATEGORIES } from '../../lib/blogAutomation';
 import { GlobalSidebar } from '../sidebar/GlobalSidebar';
 import { SafeHtmlEmbedRenderer } from '../common/SafeHtmlEmbedRenderer';
+import { PersonaAvatar } from '../common/PersonaAvatar';
 import { 
   saveAuthReturnState, 
   saveCommentDraft, 
@@ -149,7 +150,18 @@ export const BlogView: React.FC<BlogViewProps> = ({
   const [isLoading, setIsLoading] = useState(true);
   const [isFallback, setIsFallback] = useState(false);
   const [ads, setAds] = useState<AdPlacement[]>([]);
+  const [editorialPersonas, setEditorialPersonas] = useState<EditorialPersona[]>(DEFAULT_EDITORIAL_PERSONAS);
   const adsApproved = siteSettings?.adsEnabled === true;
+
+  useEffect(() => {
+    let mounted = true;
+    fetchEditorialPersonas(false).then(list => {
+      if (mounted && Array.isArray(list) && list.length > 0) {
+        setEditorialPersonas(list);
+      }
+    }).catch(() => {});
+    return () => { mounted = false; };
+  }, []);
 
   // Reset discussion pagination/reply draft when switching articles
   useEffect(() => {
@@ -1615,9 +1627,18 @@ export const BlogView: React.FC<BlogViewProps> = ({
                         : postComments.slice(0, visibleCommentsLimit);
                       return displayed.map(c => {
                         const isEditorial = isEditorialComment(c);
-                        const initials = isEditorial
-                          ? 'TG'
-                          : (c.authorName || 'Reader').split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase() || 'TG';
+                        const persona = isEditorial ? resolvePersonaForComment(c, editorialPersonas) : null;
+                        const displayAuthorName = isEditorial
+                          ? (c.authorName && c.authorName !== 'Tonygists Editorial Team'
+                              ? c.authorName
+                              : (persona?.displayName || 'Community Reader'))
+                          : (c.authorName || 'Reader');
+                        const visitorInitials = (c.authorName || 'Reader')
+                          .split(' ')
+                          .map(n => n[0])
+                          .join('')
+                          .substring(0, 2)
+                          .toUpperCase() || 'Reader'.slice(0, 2).toUpperCase();
                         return (
                           <div
                             key={c.id}
@@ -1627,28 +1648,34 @@ export const BlogView: React.FC<BlogViewProps> = ({
                                 : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-800/70 hover:border-slate-300 dark:hover:border-slate-700'
                             }`}
                           >
-                            <div
-                              className={`w-10 h-10 rounded-xl font-mono text-xs font-bold flex items-center justify-center flex-shrink-0 overflow-hidden border ${
-                                isEditorial
-                                  ? 'bg-purple-950 text-amber-300 border-amber-400/40'
-                                  : 'bg-gradient-to-br from-slate-200 to-slate-300 dark:from-slate-800 dark:to-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-inner'
-                              }`}
-                            >
-                              {!isEditorial && c.authorPhotoUrl ? (
-                                <img referrerPolicy="no-referrer" src={c.authorPhotoUrl} alt={c.authorName} className="w-full h-full object-cover" />
-                              ) : (
-                                <span>{initials}</span>
-                              )}
-                            </div>
+                            {isEditorial && persona ? (
+                              <PersonaAvatar
+                                displayName={displayAuthorName}
+                                personaId={c.personaId || persona.id}
+                                avatarDesign={c.avatarDesign || persona.avatarDesign}
+                                primaryColor={c.avatarColors?.[0] || persona.primaryColor}
+                                secondaryColor={c.avatarColors?.[1] || persona.secondaryColor}
+                                size="md"
+                                className="border border-purple-200/80 dark:border-amber-400/30 shadow-sm"
+                              />
+                            ) : (
+                              <div className="w-10 h-10 rounded-xl font-mono text-xs font-bold flex items-center justify-center flex-shrink-0 overflow-hidden border bg-gradient-to-br from-slate-200 to-slate-300 dark:from-slate-800 dark:to-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-inner">
+                                {c.authorPhotoUrl ? (
+                                  <img referrerPolicy="no-referrer" src={c.authorPhotoUrl} alt={displayAuthorName} className="w-full h-full object-cover" />
+                                ) : (
+                                  <span>{visitorInitials}</span>
+                                )}
+                              </div>
+                            )}
                             <div className="space-y-1.5 w-full min-w-0">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex flex-wrap items-center gap-2 min-w-0">
                                   <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                                    {isEditorial ? 'Tonygists Editorial Team' : c.authorName}
+                                    {displayAuthorName}
                                   </span>
                                   {isEditorial ? (
                                     <span className="text-[10px] font-mono font-semibold text-purple-900 dark:text-amber-300 bg-purple-100 dark:bg-amber-400/10 border border-purple-200 dark:border-amber-400/30 px-1.5 py-0.5 rounded">
-                                      Editorial Discussion Starter
+                                      Community Discussion Persona
                                     </span>
                                   ) : c.isVerifiedUser ? (
                                     <span className="inline-flex items-center space-x-0.5 text-[10px] font-mono font-semibold text-emerald-700 dark:text-emerald-400">
