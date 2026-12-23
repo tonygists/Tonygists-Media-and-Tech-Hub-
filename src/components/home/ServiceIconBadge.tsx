@@ -10,6 +10,7 @@ import {
   BookOpen,
   Briefcase,
   PhoneCall,
+  ClipboardList,
 } from 'lucide-react';
 import { ACCENT_TOKENS, EcosystemAccent } from './ecosystemData';
 
@@ -58,6 +59,8 @@ export const ServiceIconBadge: React.FC<ServiceIconBadgeProps> = ({
         return <Briefcase className={iconClasses} />;
       case 'video-call':
         return <PhoneCall className={iconClasses} />;
+      case 'forms':
+        return <ClipboardList className={iconClasses} />;
       default:
         return <Smartphone className={iconClasses} />;
     }

@@ -5,8 +5,14 @@ import {
   Mail, Phone, HelpCircle, Shield, RefreshCw, Landmark, Wallet,
   QrCode
 } from 'lucide-react';
-import { SiteSettings, PaymentOption } from '../../types';
-import { fetchPaymentOptions, subscribeToPaymentOptions } from '../../lib/db';
+import { SiteSettings, PaymentOption, BankAccount } from '../../types';
+import {
+  fetchPaymentOptions,
+  subscribeToPaymentOptions,
+  getPublicBankAccounts,
+  subscribeToPublicBankAccounts
+} from '../../lib/db';
+import { filterPublicBankAccounts } from '../../lib/bankAccountsPublic';
 import { FALLBACK_PAYMENT_OPTIONS } from '../../data/mockData';
 
 interface DonationsPaymentViewProps {
@@ -21,7 +27,9 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
   setTab
 }) => {
   const [paymentOptions, setPaymentOptions] = useState<PaymentOption[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
+  const [isLoadingOptions, setIsLoadingOptions] = useState(true);
+  const [isLoadingBanks, setIsLoadingBanks] = useState(true);
   const [copiedItem, setCopiedItem] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState('');
 
@@ -41,32 +49,52 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
   const thankYouMessage = siteSettings?.donationThankYouMessage || 
     'Thank you for your generosity and continuous partnership with TonyGists Media & Tech Hub!';
 
-  // Load and subscribe to dynamic payment options from the database
+  // Load and subscribe to dynamic payment options and verified bank transfer accounts
   useEffect(() => {
     let isMounted = true;
     
     fetchPaymentOptions(false).then((options) => {
       if (isMounted) {
         setPaymentOptions(options && options.length > 0 ? options : FALLBACK_PAYMENT_OPTIONS);
-        setIsLoading(false);
+        setIsLoadingOptions(false);
       }
     }).catch(() => {
       if (isMounted) {
         setPaymentOptions(FALLBACK_PAYMENT_OPTIONS);
-        setIsLoading(false);
+        setIsLoadingOptions(false);
       }
     });
 
-    const unsubscribe = subscribeToPaymentOptions((options) => {
+    const unsubscribeOptions = subscribeToPaymentOptions((options) => {
       if (isMounted) {
         setPaymentOptions(options && options.length > 0 ? options : FALLBACK_PAYMENT_OPTIONS);
-        setIsLoading(false);
+        setIsLoadingOptions(false);
       }
     }, false);
 
+    getPublicBankAccounts().then((accounts) => {
+      if (isMounted) {
+        setBankAccounts(filterPublicBankAccounts(accounts));
+        setIsLoadingBanks(false);
+      }
+    }).catch(() => {
+      if (isMounted) {
+        setBankAccounts([]);
+        setIsLoadingBanks(false);
+      }
+    });
+
+    const unsubscribeBanks = subscribeToPublicBankAccounts((accounts) => {
+      if (isMounted) {
+        setBankAccounts(filterPublicBankAccounts(accounts));
+        setIsLoadingBanks(false);
+      }
+    });
+
     return () => {
       isMounted = false;
-      unsubscribe();
+      unsubscribeOptions();
+      unsubscribeBanks();
     };
   }, []);
 
@@ -74,6 +102,9 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
   const activeOptions = paymentOptions.filter(
     (opt) => opt.isActive && (opt.showOnDonationsPage !== false)
   );
+  const activeBankAccounts = filterPublicBankAccounts(bankAccounts);
+  const isLoading = isLoadingOptions && isLoadingBanks;
+  const hasAnyPaymentMethod = activeOptions.length > 0 || activeBankAccounts.length > 0;
 
   const handleCopyText = async (text: string, identifier: string, label: string) => {
     try {
@@ -187,13 +218,13 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
           </p>
         </div>
 
-        {/* Dynamic Payment Options Grid */}
+        {/* Dynamic Payment Options & Verified Bank Transfer Accounts */}
         {isLoading ? (
           <div className="py-16 text-center space-y-3">
             <RefreshCw className="w-8 h-8 text-[#315BFF] animate-spin mx-auto" />
             <p className="text-xs font-mono text-slate-400">Loading secure payment options...</p>
           </div>
-        ) : activeOptions.length === 0 ? (
+        ) : !hasAnyPaymentMethod ? (
           <div className="text-center py-12 p-8 bg-slate-900/40 border border-slate-800 rounded-3xl max-w-lg mx-auto">
             <CreditCard className="w-10 h-10 text-slate-600 mx-auto mb-3" />
             <p className="text-white font-bold text-sm">No payment methods currently active.</p>
@@ -206,7 +237,9 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
             </button>
           </div>
         ) : (
-          <div className={`grid grid-cols-1 ${activeOptions.length === 1 ? 'max-w-xl mx-auto' : 'md:grid-cols-2 lg:grid-cols-2'} gap-8 items-stretch`}>
+          <div className="space-y-10">
+            {activeOptions.length > 0 && (
+              <div className={`grid grid-cols-1 ${activeOptions.length === 1 ? 'max-w-xl mx-auto' : 'md:grid-cols-2 lg:grid-cols-2'} gap-8 items-stretch`}>
             {activeOptions.map((opt) => {
               const targetUrl = (
                 opt.url || 
@@ -480,6 +513,155 @@ export const DonationsPaymentView: React.FC<DonationsPaymentViewProps> = ({
                 </div>
               );
             })}
+              </div>
+            )}
+
+            {/* Verified Direct Bank Transfer Accounts synced from Admin CMS */}
+            {activeBankAccounts.length > 0 && (
+              <div className="space-y-6" data-testid="verified-bank-accounts-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3 text-left">
+                  <div className="space-y-1">
+                    <div className="inline-flex items-center space-x-2 text-xs font-mono font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                      <Landmark className="w-4 h-4" />
+                      <span>Direct Bank Transfer</span>
+                    </div>
+                    <h3 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">
+                      Verified Bank Transfer Accounts
+                    </h3>
+                  </div>
+                  <span className="inline-flex items-center self-start sm:self-center px-3 py-1 rounded-full text-xs font-mono font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                    {activeBankAccounts.length} Active {activeBankAccounts.length === 1 ? 'Account' : 'Accounts'}
+                  </span>
+                </div>
+
+                <div className={`grid grid-cols-1 ${activeBankAccounts.length === 1 ? 'max-w-xl mx-auto' : 'md:grid-cols-2'} gap-6 items-stretch`}>
+                  {activeBankAccounts.map((acc) => {
+                    const copyId = `bank-${acc.id}`;
+                    const isCopied = copiedItem === copyId;
+                    const transferCodes = [
+                      acc.sortCode ? { label: 'Sort Code', value: acc.sortCode } : null,
+                      acc.bankCode ? { label: 'Bank Code', value: acc.bankCode } : null,
+                      acc.swiftCode ? { label: 'SWIFT / BIC', value: acc.swiftCode } : null,
+                    ].filter(Boolean) as Array<{ label: string; value: string }>;
+
+                    return (
+                      <div
+                        key={acc.id}
+                        className="flex flex-col justify-between rounded-3xl p-6 sm:p-8 border transition-all duration-300 shadow-sm hover:shadow-xl bg-white dark:bg-slate-900/90 border-slate-200 dark:border-slate-800 hover:border-emerald-500/40 relative overflow-hidden"
+                      >
+                        <div className="absolute top-0 right-0 w-32 h-32 bg-emerald-500/10 rounded-full blur-2xl -z-0" />
+
+                        <div className="space-y-5 relative z-10 text-left">
+                          <div className="flex items-start justify-between gap-4">
+                            <div className="space-y-1.5">
+                              <div className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-mono font-bold uppercase bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                                <span>Verified Direct Transfer</span>
+                              </div>
+                              <h4 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white pt-1">
+                                {acc.bankName}
+                              </h4>
+                            </div>
+
+                            <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0">
+                              <Landmark className="w-6 h-6 text-emerald-500" />
+                            </div>
+                          </div>
+
+                          <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                            <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                              <span>Account Holder Name</span>
+                              <span className="text-emerald-600 dark:text-emerald-400 font-bold">VERIFIED</span>
+                            </div>
+                            <div className="text-sm font-bold text-slate-900 dark:text-white break-words">
+                              {acc.accountName}
+                            </div>
+
+                            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 uppercase">
+                                Account Number
+                              </div>
+                              <div className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800">
+                                <span className="font-mono text-base sm:text-lg font-bold tracking-wider text-slate-900 dark:text-white select-all">
+                                  {acc.accountNumber}
+                                </span>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyText(acc.accountNumber, copyId, `${acc.bankName} account number`)}
+                                  className={`p-2 px-3 rounded-lg font-mono text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer shrink-0 ${
+                                    isCopied
+                                      ? 'bg-emerald-600 text-white'
+                                      : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+                                  }`}
+                                  title="Copy account number"
+                                  aria-label={`Copy ${acc.bankName} account number`}
+                                >
+                                  {isCopied ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5 text-white" />
+                                      <span>Copied!</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3.5 h-3.5" />
+                                      <span>Copy</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+
+                            {transferCodes.length > 0 && (
+                              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                                {transferCodes.map((codeItem) => (
+                                  <div key={codeItem.label} className="flex items-center justify-between sm:block">
+                                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 block">
+                                      {codeItem.label}
+                                    </span>
+                                    <span className="font-mono font-bold text-slate-900 dark:text-white select-all">
+                                      {codeItem.value}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {acc.instructions && (
+                            <div className="p-3.5 rounded-2xl bg-emerald-500/5 border border-emerald-500/20 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                              <span className="font-bold text-emerald-700 dark:text-emerald-400 font-mono uppercase text-[10px] block mb-1">
+                                Transfer Instructions
+                              </span>
+                              {acc.instructions}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="pt-6 relative z-10 text-left space-y-3">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyText(acc.accountNumber, copyId, `${acc.bankName} account number`)}
+                            className={`w-full py-3.5 px-6 rounded-2xl font-display font-bold text-sm flex items-center justify-center space-x-2 transition-all active:scale-[0.98] cursor-pointer ${
+                              isCopied
+                                ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-600/25'
+                                : 'bg-slate-900 hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 text-white shadow-lg shadow-slate-900/10 dark:shadow-emerald-600/25'
+                            }`}
+                          >
+                            {isCopied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                            <span>{isCopied ? 'Account Number Copied!' : 'Copy Account Number'}</span>
+                          </button>
+
+                          <p className="text-[11px] text-slate-400 dark:text-slate-500 text-center font-mono flex items-center justify-center space-x-1">
+                            <ShieldCheck className="w-3 h-3 text-emerald-500" />
+                            <span>Verified TonyGists Direct Transfer Account</span>
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>

@@ -8,7 +8,7 @@ import {
   Facebook, Instagram, Twitter, Linkedin, Youtube, Share2, Search, Smartphone,
   RotateCcw, Terminal, ChevronDown, ChevronUp, Loader2, StopCircle, Clock,
   HeartHandshake, Heart, CheckCircle2, CheckSquare, Square, MinusSquare, FileEdit, UserCheck, Layout, Monitor,
-  Database, FolderKanban, Bot, Reply, ShieldAlert, Wand2, CalendarClock, Sun, Moon
+  Database, FolderKanban, Bot, Reply, ShieldAlert, Wand2, CalendarClock, Sun, Moon, GraduationCap
 } from 'lucide-react';
 import { User as FirebaseUser } from 'firebase/auth';
 import { CommunityGuidelineSection } from '../../types';
@@ -58,6 +58,7 @@ import {
   fetchNewsletterBatchState, startNewsletterBatchJob, deriveCampaignKey, parseRangeInput,
   unsubscribeSubscriber, fetchApiWithWorkerFallback,
   getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBroadcastHistory as fetchBroadcastHistory, fetchNewsletterBroadcastDetail as fetchBroadcastById,
+  fetchEducationNewsletterSubscribers,
   isEditorialComment, isRealVisitorComment,
   AVATAR_DESIGN_VARIANTS, AVATAR_COLOR_PALETTES, DEFAULT_EDITORIAL_PERSONAS,
   resolvePersonaForComment, sanitizePersonaPool, fetchEditorialPersonas, saveEditorialPersonas
@@ -67,6 +68,10 @@ import {
   buildCombinedSuppressionSet,
   parseSpecificEmailList,
 } from '../../lib/newsletterHelpers';
+import {
+  filterEducationSubscribers,
+  type EducationSubscriberCandidate,
+} from '../../lib/newsletterEducation';
 import { renderNewsletterEmailHtml, stripHtmlToPlainText } from '../../lib/newsletterScheduling';
 import {
   NewsletterEmailImageItem,
@@ -1167,10 +1172,19 @@ const AdminDashboard: React.FC<{
   const [subSearchTerm, setSubSearchTerm] = useState('');
   const [subStatusFilter, setSubStatusFilter] = useState<'all' | 'active' | 'unsubscribed'>('all');
   const [subCategoryFilter, setSubCategoryFilter] = useState<string>('all');
-  const [sendToMode, setSendToMode] = useState<'entireAudience' | 'specificEmail' | 'batch'>('entireAudience');
+  const [sendToMode, setSendToMode] = useState<'entireAudience' | 'specificEmail' | 'batch' | 'education'>('entireAudience');
   const [specificRecipientEmail, setSpecificRecipientEmail] = useState('');
   const [emailSearchQuery, setEmailSearchQuery] = useState('');
   const [showEmailSearchResults, setShowEmailSearchResults] = useState(false);
+  const [educationServerRecipients, setEducationServerRecipients] = useState<EducationSubscriberCandidate[] | null>(null);
+  const [educationExcludedMeta, setEducationExcludedMeta] = useState<{
+    totalMatchedCandidates: number;
+    unsubscribedExcludedCount: number;
+  } | null>(null);
+  const [isLoadingEducationSubs, setIsLoadingEducationSubs] = useState(false);
+  const [educationSubsError, setEducationSubsError] = useState<string | null>(null);
+  const [educationPreviewSearch, setEducationPreviewSearch] = useState('');
+  const [excludedEducationEmails, setExcludedEducationEmails] = useState<string[]>([]);
   const [newsletterCategory, setNewsletterCategory] = useState<keyof SubscriberCategoryPreferences>('allUpdates');
   const [newsletterSubject, setNewsletterSubject] = useState('');
   const [newsletterHeading, setNewsletterHeading] = useState('');
@@ -1820,6 +1834,7 @@ const AdminDashboard: React.FC<{
         category: newsletterCategory,
         sendToMode,
         specificRecipientEmail,
+        excludedEducationEmails,
         emailImages: serializeEmailImagesForPayload(emailImages),
         imageDeliveryMethod,
         imagePosition
@@ -1849,6 +1864,8 @@ const AdminDashboard: React.FC<{
     if (draft.category) setNewsletterCategory(draft.category);
     if (draft.sendToMode) setSendToMode(draft.sendToMode);
     if (draft.specificRecipientEmail) setSpecificRecipientEmail(draft.specificRecipientEmail);
+    setExcludedEducationEmails(Array.isArray(draft.excludedEducationEmails) ? draft.excludedEducationEmails : []);
+    setEducationPreviewSearch('');
     if (draft.imageDeliveryMethod) setImageDeliveryMethod(draft.imageDeliveryMethod);
     if (draft.imagePosition) setImagePosition(draft.imagePosition);
     setBrokenImageIds({});
@@ -1892,6 +1909,8 @@ const AdminDashboard: React.FC<{
     setBrokenImageIds({});
     setImageDeliveryMethod('embed');
     setImagePosition('top');
+    setExcludedEducationEmails([]);
+    setEducationPreviewSearch('');
     setNewsletterSuccessMsg('');
     setNewsletterErrorMsg('');
   };
@@ -1907,6 +1926,8 @@ const AdminDashboard: React.FC<{
     if (newsletter.category) setNewsletterCategory(newsletter.category);
     if (newsletter.sendToMode) setSendToMode(newsletter.sendToMode);
     if (newsletter.specificRecipientEmail) setSpecificRecipientEmail(newsletter.specificRecipientEmail);
+    setExcludedEducationEmails([]);
+    setEducationPreviewSearch('');
     if (newsletter.imageDeliveryMethod) setImageDeliveryMethod(newsletter.imageDeliveryMethod);
     if (newsletter.imagePosition) setImagePosition(newsletter.imagePosition);
     setBrokenImageIds({});
@@ -4002,6 +4023,69 @@ const AdminDashboard: React.FC<{
     return safeSubscribers.filter(s => s?.email && s.email.toLowerCase().includes(lastToken)).slice(0, 10);
   }, [subscribers, emailSearchQuery]);
 
+  const loadEducationSubscribers = React.useCallback(async () => {
+    setIsLoadingEducationSubs(true);
+    setEducationSubsError(null);
+    try {
+      const data = await fetchEducationNewsletterSubscribers('allUpdates');
+      setEducationServerRecipients(data.recipients);
+      setEducationExcludedMeta({
+        totalMatchedCandidates: data.totalMatchedCandidates,
+        unsubscribedExcludedCount: data.unsubscribedExcludedCount,
+      });
+    } catch (err: any) {
+      setEducationSubsError(err?.message || 'Could not load live education subscribers from server.');
+    } finally {
+      setIsLoadingEducationSubs(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (sendToMode === 'education') {
+      loadEducationSubscribers();
+    }
+  }, [sendToMode, loadEducationSubscribers]);
+
+  const educationAnalysis = React.useMemo(() => {
+    const safeSubscribers = Array.isArray(subscribers) ? subscribers : [];
+    const localFiltered = filterEducationSubscribers(safeSubscribers, {
+      category: 'allUpdates',
+    });
+
+    const baseCandidates: EducationSubscriberCandidate[] =
+      educationServerRecipients !== null && (educationServerRecipients.length > 0 || safeSubscribers.length === 0)
+        ? educationServerRecipients
+        : localFiltered.recipients;
+
+    const removedSet = new Set(excludedEducationEmails.map((em) => em.trim().toLowerCase()).filter(Boolean));
+    const activeRecipients = baseCandidates.filter(
+      (r) => !removedSet.has(r.email.toLowerCase()) && !combinedSuppressedSet.has(r.email.toLowerCase())
+    );
+    const q = educationPreviewSearch.trim().toLowerCase();
+    const visibleRecipients = q
+      ? activeRecipients.filter(
+          (r) =>
+            r.email.toLowerCase().includes(q) ||
+            (r.name && r.name.toLowerCase().includes(q)) ||
+            r.matchedIndicators.some((ind) => ind.toLowerCase().includes(q))
+        )
+      : activeRecipients;
+
+    const totalMatchedCandidates = educationExcludedMeta?.totalMatchedCandidates ?? localFiltered.totalMatchedCandidates;
+    const unsubscribedExcludedCount = educationExcludedMeta?.unsubscribedExcludedCount ?? localFiltered.unsubscribedExcludedCount;
+
+    return {
+      baseCount: baseCandidates.length,
+      recipients: activeRecipients,
+      visibleRecipients,
+      emails: activeRecipients.map((r) => r.email),
+      eligibleCount: activeRecipients.length,
+      totalMatchedCandidates,
+      unsubscribedExcludedCount,
+      removedCount: baseCandidates.length - activeRecipients.length,
+    };
+  }, [subscribers, educationServerRecipients, educationExcludedMeta, excludedEducationEmails, combinedSuppressedSet, educationPreviewSearch]);
+
   // Newsletter Broadcast Action
   const handleSendNewsletter = (e: React.FormEvent) => {
     e.preventDefault();
@@ -4027,6 +4111,13 @@ const AdminDashboard: React.FC<{
         } else {
           setNewsletterErrorMsg("Please enter at least one valid, non-suppressed recipient email address.");
         }
+        return;
+      }
+    }
+
+    if (sendToMode === 'education') {
+      if (educationAnalysis.eligibleCount === 0) {
+        setNewsletterErrorMsg("No eligible Education subscribers are currently selected for sending.");
         return;
       }
     }
@@ -4106,12 +4197,12 @@ const AdminDashboard: React.FC<{
         return;
       }
 
-      if (sendToMode === 'entireAudience' || sendToMode === 'specificEmail') {
+      if (sendToMode === 'entireAudience' || sendToMode === 'specificEmail' || sendToMode === 'education') {
         const adminHeaders = await getAdminAuthHeaders(true);
         const bcastPayload: Record<string, any> = {
           subject: newsletterSubject,
           heading: newsletterHeading,
-          category: newsletterCategory,
+          category: sendToMode === 'education' ? 'allUpdates' : newsletterCategory,
           body: newsletterBody,
           bannerUrl: newsletterBannerUrl,
           buttonLabel: newsletterButtonLabel,
@@ -4124,6 +4215,9 @@ const AdminDashboard: React.FC<{
         if (sendToMode === 'specificEmail') {
           bcastPayload.specificRecipientEmails = specificEmailAnalysis.validEmails;
           bcastPayload.specificRecipientEmail = bcastPayload.specificRecipientEmails[0] || '';
+        } else if (sendToMode === 'education') {
+          bcastPayload.excludedEducationEmails = excludedEducationEmails;
+          bcastPayload.selectedEducationEmails = educationAnalysis.emails;
         }
 
         const bcastRes = await fetchApiWithWorkerFallback('/api/newsletter/broadcast/start', {
@@ -4136,9 +4230,15 @@ const AdminDashboard: React.FC<{
         if (bcastRes.ok && bcastData.success) {
           selectedBroadcastIdRef.current = bcastData.broadcast?.id || null;
           setActiveBroadcast(bcastData.broadcast);
-          const excludedCount = Number(bcastData.unsubscribedExcludedCount || bcastData.broadcast?.unsubscribedExcludedCount || 0) + specificEmailAnalysis.suppressedEmails.length;
+          const excludedCount =
+            Number(bcastData.unsubscribedExcludedCount || bcastData.broadcast?.unsubscribedExcludedCount || 0) +
+            (sendToMode === 'specificEmail' ? specificEmailAnalysis.suppressedEmails.length : 0);
           const excludedSuffix = excludedCount > 0 ? ` (${excludedCount} unsubscribed/suppressed excluded.)` : '';
-          setNewsletterSuccessMsg(`Broadcast initiated for ${bcastData.broadcast?.totalRecipients || specificEmailAnalysis.validEmails.length} eligible recipient(s). Real-time progress is active below.${excludedSuffix}`);
+          const fallbackTargetCount =
+            sendToMode === 'education'
+              ? educationAnalysis.eligibleCount
+              : specificEmailAnalysis.validEmails.length;
+          setNewsletterSuccessMsg(`Broadcast initiated for ${bcastData.broadcast?.totalRecipients || fallbackTargetCount} eligible recipient(s). Real-time progress is active below.${excludedSuffix}`);
           setNewsletterSubject('');
           setNewsletterHeading('');
           setNewsletterBody('');
@@ -4149,6 +4249,7 @@ const AdminDashboard: React.FC<{
           setBrokenImageIds({});
           setImageDeliveryMethod('embed');
           setImagePosition('top');
+          setExcludedEducationEmails([]);
           fetchNewsletterLogs();
           fetchActiveBroadcast(bcastData.broadcast?.id);
           reloadAllAdminData();
@@ -8391,6 +8492,8 @@ const AdminDashboard: React.FC<{
                           <>Target Audience: {formatSubscriberCount(getNewsletterSubscriberCount(subscribers, newsletterCategory))}</>
                         ) : sendToMode === 'batch' ? (
                           <>Sequential Batch Mode ({newsletterCategory})</>
+                        ) : sendToMode === 'education' ? (
+                          <>Education Eligible: {educationAnalysis.eligibleCount} recipient{educationAnalysis.eligibleCount === 1 ? '' : 's'}</>
                         ) : (
                           <>Specific Eligible: {specificEmailAnalysis.validEmails.length} address{specificEmailAnalysis.validEmails.length === 1 ? '' : 'es'}</>
                         )}
@@ -8426,7 +8529,7 @@ const AdminDashboard: React.FC<{
                         <label className="block text-slate-400 font-mono text-[10px] uppercase mb-2 font-bold">
                           RECIPIENT DELIVERY OPTIONS *
                         </label>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                           <button
                             type="button"
                             onClick={() => { setSendToMode('entireAudience'); setNewsletterErrorMsg(''); }}
@@ -8438,7 +8541,7 @@ const AdminDashboard: React.FC<{
                           >
                             <div className="font-bold text-xs flex items-center gap-1.5 mb-0.5">
                               <Users className="w-3.5 h-3.5 text-rose-400" />
-                              <span>1. Send to All</span>
+                              <span>1. All Subscribers</span>
                             </div>
                             <p className="text-[10px] text-slate-400">All eligible subscribers</p>
                           </button>
@@ -8454,7 +8557,7 @@ const AdminDashboard: React.FC<{
                           >
                             <div className="font-bold text-xs flex items-center gap-1.5 mb-0.5">
                               <Layers className="w-3.5 h-3.5 text-sky-400" />
-                              <span>2. Batch Sending</span>
+                              <span>2. Batch</span>
                             </div>
                             <p className="text-[10px] text-slate-400">Sequential &amp; timed batches</p>
                           </button>
@@ -8470,9 +8573,25 @@ const AdminDashboard: React.FC<{
                           >
                             <div className="font-bold text-xs flex items-center gap-1.5 mb-0.5">
                               <Send className="w-3.5 h-3.5 text-amber-400" />
-                              <span>3. Specific Email</span>
+                              <span>3. Custom</span>
                             </div>
-                            <p className="text-[10px] text-slate-400">Individual or custom addresses</p>
+                            <p className="text-[10px] text-slate-400">Specific / manual addresses</p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => { setSendToMode('education'); setNewsletterErrorMsg(''); }}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                              sendToMode === 'education'
+                                ? 'bg-indigo-600/25 border-indigo-400 text-white shadow-sm'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="font-bold text-xs flex items-center gap-1.5 mb-0.5">
+                              <GraduationCap className="w-3.5 h-3.5 text-indigo-400" />
+                              <span>4. Education</span>
+                            </div>
+                            <p className="text-[10px] text-slate-400">Schools, universities &amp; .edu / .ac</p>
                           </button>
                         </div>
                       </div>
@@ -8676,6 +8795,130 @@ const AdminDashboard: React.FC<{
                             )}
                           </div>
                         )}
+                      </div>
+                    )}
+
+                    {/* EDUCATION SUBSCRIBERS TARGETING PREVIEW & INDIVIDUAL REMOVAL */}
+                    {sendToMode === 'education' && (
+                      <div className="p-4 bg-slate-900/90 border border-indigo-500/35 rounded-xl space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-2 text-indigo-300 font-mono text-[11px] uppercase font-bold">
+                              <GraduationCap className="w-4 h-4 text-indigo-400" />
+                              <span>Education Audience Targeting (Live Subscribers)</span>
+                            </div>
+                            <p className="text-[10px] text-slate-400">
+                              Automatically filters subscribed addresses matching school, college, university, academy, institute, education, .edu, or .ac domains.
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {excludedEducationEmails.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setExcludedEducationEmails([])}
+                                className="px-2.5 py-1.5 bg-indigo-950/60 hover:bg-indigo-900/60 text-indigo-300 border border-indigo-500/30 rounded-lg text-[10px] font-mono font-bold cursor-pointer"
+                              >
+                                Restore Removed ({excludedEducationEmails.length})
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={loadEducationSubscribers}
+                              disabled={isLoadingEducationSubs}
+                              className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-[10px] font-mono font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${isLoadingEducationSubs ? 'animate-spin' : ''}`} />
+                              <span>{isLoadingEducationSubs ? 'Refreshing...' : 'Refresh List'}</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono font-bold uppercase">
+                          <span className="px-2 py-0.5 bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 rounded">
+                            Eligible: {educationAnalysis.eligibleCount}
+                          </span>
+                          <span className="px-2 py-0.5 bg-slate-950 text-slate-300 border border-slate-700 rounded">
+                            Matched Active + Excluded: {educationAnalysis.totalMatchedCandidates}
+                          </span>
+                          {educationAnalysis.unsubscribedExcludedCount > 0 && (
+                            <span className="px-2 py-0.5 bg-amber-500/15 text-amber-300 border border-amber-500/30 rounded">
+                              Unsubscribed / Suppressed Excluded: {educationAnalysis.unsubscribedExcludedCount}
+                            </span>
+                          )}
+                          {educationAnalysis.removedCount > 0 && (
+                            <span className="px-2 py-0.5 bg-rose-500/15 text-rose-300 border border-rose-500/30 rounded">
+                              Manually Removed: {educationAnalysis.removedCount}
+                            </span>
+                          )}
+                        </div>
+
+                        {educationSubsError && (
+                          <div className="p-2.5 bg-amber-950/40 border border-amber-500/30 rounded-lg text-[11px] text-amber-200">
+                            Using local subscriber database view ({educationSubsError}).
+                          </div>
+                        )}
+
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="search"
+                            value={educationPreviewSearch}
+                            onChange={(e) => setEducationPreviewSearch(e.target.value)}
+                            placeholder="Search matched Education subscribers by email, name, or keyword..."
+                            className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+
+                        <div className="max-h-56 overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl divide-y divide-slate-900">
+                          {isLoadingEducationSubs && educationAnalysis.eligibleCount === 0 ? (
+                            <div className="p-4 text-center text-slate-400 text-xs font-mono">
+                              Scanning live subscriber database for educational recipients...
+                            </div>
+                          ) : educationAnalysis.visibleRecipients.length === 0 ? (
+                            <div className="p-4 text-center text-slate-400 text-xs font-mono">
+                              {educationAnalysis.eligibleCount === 0
+                                ? 'No eligible Education subscribers match right now.'
+                                : 'No Education subscribers match your search filter.'}
+                            </div>
+                          ) : (
+                            educationAnalysis.visibleRecipients.map((recipient) => (
+                              <div
+                                key={recipient.email}
+                                className="px-3 py-2 flex items-center justify-between gap-3 hover:bg-slate-900/70 transition-colors"
+                              >
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="text-xs font-mono font-semibold text-white truncate">
+                                    {recipient.email}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                                    {recipient.name && <span className="text-slate-300 font-sans">{recipient.name}</span>}
+                                    {recipient.matchedIndicators.map((ind) => (
+                                      <span
+                                        key={ind}
+                                        className="px-1.5 py-0.2 bg-indigo-500/15 text-indigo-300 border border-indigo-500/25 rounded font-mono"
+                                      >
+                                        {ind}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExcludedEducationEmails((prev) =>
+                                      prev.includes(recipient.email) ? prev : [...prev, recipient.email]
+                                    )
+                                  }
+                                  className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-rose-950/70 text-slate-400 hover:text-rose-300 border border-slate-800 hover:border-rose-500/40 text-[10px] font-mono font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                                  title={`Remove ${recipient.email} from this send`}
+                                >
+                                  <X className="w-3 h-3" />
+                                  <span>Remove</span>
+                                </button>
+                              </div>
+                            ))
+                          )}
+                        </div>
                       </div>
                     )}
 
@@ -9179,6 +9422,10 @@ const AdminDashboard: React.FC<{
                           <span className="text-amber-400 font-bold">
                             Sequential Batch Sending — {newsletterCategory}
                           </span>
+                        ) : sendToMode === 'education' ? (
+                          <span className="text-indigo-300 font-bold">
+                            Education Subscribers — {educationAnalysis.eligibleCount} eligible recipient{educationAnalysis.eligibleCount === 1 ? '' : 's'}
+                          </span>
                         ) : (
                           <span className="text-rose-400 font-bold underline">
                             Specific Recipients — {specificEmailAnalysis.validEmails.length} eligible email{specificEmailAnalysis.validEmails.length === 1 ? '' : 's'}
@@ -9258,6 +9505,16 @@ const AdminDashboard: React.FC<{
                           <p className="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-400 font-mono text-[11px] max-h-24 overflow-y-auto break-all">
                             {specificEmailAnalysis.validEmails.slice(0, 6).join(', ')}
                             {specificEmailAnalysis.validEmails.length > 6 ? ` ... (+${specificEmailAnalysis.validEmails.length - 6} more)` : ''}
+                          </p>
+                        </>
+                      ) : sendToMode === 'education' ? (
+                        <>
+                          <p className="text-sm text-white font-semibold">
+                            Send this newsletter to <span className="text-indigo-400 font-mono font-bold underline">{educationAnalysis.eligibleCount}</span> eligible <span className="text-indigo-300 font-bold">Education</span> subscriber{educationAnalysis.eligibleCount === 1 ? '' : 's'}?
+                          </p>
+                          <p className="p-2.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-400 font-mono text-[11px] max-h-24 overflow-y-auto break-all">
+                            {educationAnalysis.emails.slice(0, 6).join(', ')}
+                            {educationAnalysis.emails.length > 6 ? ` ... (+${educationAnalysis.emails.length - 6} more)` : ''}
                           </p>
                         </>
                       ) : sendToMode === 'batch' ? (

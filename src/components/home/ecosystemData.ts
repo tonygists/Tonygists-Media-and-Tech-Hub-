@@ -96,7 +96,7 @@ export const ECOSYSTEM_CATEGORY_HUBS: EcosystemCategoryHub[] = [
     headline: 'Organize Your Digital Life.',
     summary:
       'Capture thoughts, structure checklists, organize folders, and launch practical daily workflow apps.',
-    platforms: ['TonyGists Keep', 'Tonygists Forms', 'TonyGists App Store'],
+    platforms: ['TonyGists Keep', 'TonyGists Forms', 'TonyGists App Store'],
     accent: 'blue',
   },
   {
@@ -228,9 +228,9 @@ export const ECOSYSTEM_PAGES: EcosystemSearchPageItem[] = [
   },
   {
     id: 'page-forms',
-    name: 'Tonygists Forms',
-    categoryTag: 'Productivity',
-    description: 'Online form builder and survey tool for structured submissions, registrations, and feedback.',
+    name: 'TonyGists Forms',
+    categoryTag: 'Digital Tools',
+    description: 'Create, manage, distribute and collect online forms, registrations, surveys and responses with ease.',
     tabId: 'forms',
     path: '/forms',
   },
@@ -480,6 +480,27 @@ export const ECOSYSTEM_SERVICES: EcosystemService[] = [
       'Fast launch for quick check-ins',
     ],
   },
+  {
+    id: 'forms',
+    name: 'TonyGists Forms',
+    shortLabel: 'Forms',
+    subtitle: 'Digital Tools & Productivity',
+    tagline: 'Online Forms, Surveys & Registrations',
+    description:
+      'Create, manage, distribute and collect online forms, registrations, surveys and responses with ease.',
+    primaryCategory: 'Digital Tools',
+    categories: ['Digital Tools', 'Productivity'],
+    accent: 'purple',
+    externalUrl: 'https://forms.tonygists.name.ng',
+    internalTab: 'forms',
+    primaryCtaLabel: 'Visit Platform',
+    features: [
+      'Build custom registration forms & surveys',
+      'Distribute shareable submission links fast',
+      'Collect and organize structured responses',
+      'Responsive experience across desktop & mobile',
+    ],
+  },
 ];
 
 export interface AccentToken {
@@ -602,7 +623,21 @@ export function filterEcosystemServices(
   query: string
 ): EcosystemService[] {
   const q = query.trim().toLowerCase();
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  const seenUrls = new Set<string>();
+
   return services.filter((service) => {
+    const normId = service.id.trim().toLowerCase();
+    const normName = service.name.trim().toLowerCase();
+    const normUrl = service.externalUrl.trim().toLowerCase().replace(/\/+$/, '');
+    if (seenIds.has(normId) || seenNames.has(normName) || (normUrl && seenUrls.has(normUrl))) {
+      return false;
+    }
+    seenIds.add(normId);
+    seenNames.add(normName);
+    if (normUrl) seenUrls.add(normUrl);
+
     const matchesCategory =
       category === 'All Services' ||
       service.primaryCategory === category ||
@@ -618,6 +653,7 @@ export function filterEcosystemServices(
       service.tagline,
       service.description,
       service.primaryCategory,
+      service.externalUrl,
       ...service.categories,
       ...service.features,
     ]

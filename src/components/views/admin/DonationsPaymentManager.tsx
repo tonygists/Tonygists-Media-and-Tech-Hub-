@@ -48,6 +48,7 @@ export const DonationsPaymentManager: React.FC<DonationsPaymentManagerProps> = (
   const [isBankModalOpen, setIsBankModalOpen] = useState(false);
   const [editingBankAccount, setEditingBankAccount] = useState<Partial<BankAccount>>({});
   const [isSavingBank, setIsSavingBank] = useState(false);
+  const [togglingBankId, setTogglingBankId] = useState<string | null>(null);
   const [deleteBankModal, setDeleteBankModal] = useState<{ open: boolean; bank: BankAccount | null }>({ open: false, bank: null });
   const [copiedBankId, setCopiedBankId] = useState<string | null>(null);
 
@@ -55,10 +56,10 @@ export const DonationsPaymentManager: React.FC<DonationsPaymentManagerProps> = (
     setIsLoadingBanks(true);
     try {
       const data = await getBankAccounts();
-      setBankAccounts(data);
-    } catch (err) {
+      setBankAccounts(Array.isArray(data) ? data : []);
+    } catch (err: any) {
       console.warn('Error loading bank accounts:', err);
-      setBankAccounts(DEFAULT_BANK_ACCOUNTS);
+      setBankAccounts([]);
     } finally {
       setIsLoadingBanks(false);
     }
@@ -77,6 +78,7 @@ export const DonationsPaymentManager: React.FC<DonationsPaymentManagerProps> = (
     setIsSavingBank(true);
     try {
       const bankId = editingBankAccount.id || ('bank_' + Date.now());
+      const nowIso = new Date().toISOString();
       const accountToSave: BankAccount = {
         id: bankId,
         bankName: editingBankAccount.bankName.trim(),
@@ -88,7 +90,8 @@ export const DonationsPaymentManager: React.FC<DonationsPaymentManagerProps> = (
         instructions: editingBankAccount.instructions?.trim() || '',
         isActive: editingBankAccount.isActive !== false,
         displayOrder: editingBankAccount.displayOrder || (bankAccounts.length + 1),
-        createdAt: editingBankAccount.createdAt || new Date().toISOString()
+        createdAt: editingBankAccount.createdAt || nowIso,
+        updatedAt: nowIso
       };
       await saveBankAccount(accountToSave);
       await loadBankAccounts();
@@ -1062,17 +1065,26 @@ export const DonationsPaymentManager: React.FC<DonationsPaymentManagerProps> = (
                     <div className="flex items-center justify-between pt-3 border-t border-slate-850 text-xs">
                       <button
                         type="button"
+                        disabled={togglingBankId === acc.id}
                         onClick={async () => {
-                          await saveBankAccount({ ...acc, isActive: !acc.isActive });
-                          await loadBankAccounts();
+                          setTogglingBankId(acc.id);
+                          try {
+                            await saveBankAccount({ ...acc, isActive: acc.isActive === false });
+                            await loadBankAccounts();
+                            if (onSettingsSaved) onSettingsSaved();
+                          } catch (err: any) {
+                            alert('Error updating bank account status: ' + (err?.message || err));
+                          } finally {
+                            setTogglingBankId(null);
+                          }
                         }}
-                        className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer ${
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border transition-all cursor-pointer disabled:opacity-60 ${
                           acc.isActive !== false
                             ? 'bg-amber-500/10 text-amber-400 border-amber-500/30 hover:bg-amber-500/20'
                             : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/20'
                         }`}
                       >
-                        {acc.isActive !== false ? 'Disable' : 'Enable'}
+                        {togglingBankId === acc.id ? 'Updating...' : (acc.isActive !== false ? 'Disable' : 'Enable')}
                       </button>
 
                       <div className="flex items-center gap-2">

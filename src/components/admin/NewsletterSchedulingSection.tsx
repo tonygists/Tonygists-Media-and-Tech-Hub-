@@ -18,6 +18,7 @@ import {
   FilePlus2,
   FileText,
   Globe,
+  GraduationCap,
   Heading2,
   Heading3,
   History,
@@ -88,6 +89,7 @@ import {
   evaluateNewsletterRecipientEligibility,
   parseSpecificEmailList,
 } from '../../lib/newsletterHelpers';
+import { filterEducationSubscribers } from '../../lib/newsletterEducation';
 import {
   DEFAULT_NEWSLETTER_TIMEZONE,
   NEWSLETTER_TIMEZONES,
@@ -228,8 +230,10 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   const [buttonLabel, setButtonLabel] = useState('');
   const [buttonUrl, setButtonUrl] = useState('');
   const [category, setCategory] = useState('allUpdates');
-  const [sendToMode, setSendToMode] = useState<'entireAudience' | 'batch' | 'specificEmail'>('entireAudience');
+  const [sendToMode, setSendToMode] = useState<'entireAudience' | 'batch' | 'specificEmail' | 'education'>('entireAudience');
   const [specificRecipientEmail, setSpecificRecipientEmail] = useState('');
+  const [excludedEducationEmails, setExcludedEducationEmails] = useState<string[]>([]);
+  const [educationPreviewSearch, setEducationPreviewSearch] = useState('');
   const [emailImages, setEmailImages] = useState<NewsletterEmailImageItem[]>([]);
   const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
   const [imageRefreshNonce, setImageRefreshNonce] = useState<Record<string, number>>({});
@@ -422,17 +426,35 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     return getNewsletterSubscriberCount(subscribers, category);
   }, [subscribers, category]);
 
+  const educationAnalysis = useMemo(() => {
+    return filterEducationSubscribers(subscribers, {
+      category: 'allUpdates',
+      excludedEmails: excludedEducationEmails,
+    });
+  }, [subscribers, excludedEducationEmails]);
+
+  const visibleEducationRecipients = useMemo(() => {
+    const q = educationPreviewSearch.trim().toLowerCase();
+    if (!q) return educationAnalysis.recipients;
+    return educationAnalysis.recipients.filter(
+      (r) => r.email.includes(q) || r.matchedIndicators.some((tag) => tag.toLowerCase().includes(q))
+    );
+  }, [educationAnalysis.recipients, educationPreviewSearch]);
+
   // Live recipient & batch plan calculation
   const estimatedRecipients = useMemo(() => {
     if (sendToMode === 'specificEmail') {
       return specificEmailAnalysis.eligible.length;
+    }
+    if (sendToMode === 'education') {
+      return educationAnalysis.eligibleCount;
     }
     if (detectedRange.isRange && detectedRange.start) {
       const end = detectedRange.end ? Math.min(totalAudienceCount, detectedRange.end) : totalAudienceCount;
       return Math.max(0, end - detectedRange.start + 1);
     }
     return totalAudienceCount;
-  }, [sendToMode, specificEmailAnalysis.eligible.length, detectedRange, totalAudienceCount]);
+  }, [sendToMode, specificEmailAnalysis.eligible.length, educationAnalysis.eligibleCount, detectedRange, totalAudienceCount]);
 
   const resolvedBatchSize = useMemo(() => {
     if (batchSizeMode === 'all') return 0;
@@ -876,7 +898,15 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     setButtonLabel(c.buttonLabel || '');
     setButtonUrl(c.buttonUrl || '');
     setCategory(c.category || 'allUpdates');
-    setSendToMode(c.sendToMode === 'specificEmail' ? 'specificEmail' : c.sendToMode === 'batch' ? 'batch' : 'entireAudience');
+    setSendToMode(
+      c.sendToMode === 'specificEmail'
+        ? 'specificEmail'
+        : c.sendToMode === 'batch'
+          ? 'batch'
+          : c.sendToMode === 'education'
+            ? 'education'
+            : 'entireAudience'
+    );
     setSpecificRecipientEmail(c.specificRecipientEmail || '');
     setBrokenImageIds({});
     setEmailImages(normalizePersistedEmailImages(c.emailImages));
@@ -994,6 +1024,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         category,
         sendToMode,
         specificRecipientEmail,
+        excludedEducationEmails: sendToMode === 'education' ? excludedEducationEmails : undefined,
+        selectedEducationEmails: sendToMode === 'education' ? educationAnalysis.emails : undefined,
         bannerUrl: bannerUrl.trim() || null,
         buttonLabel: buttonLabel.trim() || null,
         buttonUrl: buttonUrl.trim() || null,
@@ -1974,6 +2006,25 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                       <p className="text-[10px] text-slate-400 mt-0.5">Send directly to individual or comma-separated email addresses.</p>
                     </div>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSendToMode('education')}
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between ${
+                      sendToMode === 'education'
+                        ? 'bg-indigo-600/25 border-indigo-400 text-white shadow-sm'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold text-xs flex items-center gap-1.5">
+                        <GraduationCap className="w-3.5 h-3.5 text-indigo-400" />
+                        <span>4. Education Subscribers</span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 mt-0.5">Schools, universities, colleges, academies &amp; .edu / .ac domains.</p>
+                    </div>
+                    <span className="font-mono text-xs font-bold text-indigo-300">{educationAnalysis.eligibleCount}</span>
+                  </button>
                 </div>
               </div>
 
@@ -2025,6 +2076,57 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                 </div>
               )}
 
+              {sendToMode === 'education' && (
+                <div className="space-y-2.5 p-3 rounded-xl bg-slate-900/70 border border-indigo-500/30">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono uppercase font-bold text-indigo-300">
+                      Education Preview ({educationAnalysis.eligibleCount} eligible)
+                    </span>
+                    {excludedEducationEmails.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setExcludedEducationEmails([])}
+                        className="text-[10px] font-mono text-indigo-400 hover:text-indigo-300 underline cursor-pointer"
+                      >
+                        Restore ({excludedEducationEmails.length})
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="search"
+                    value={educationPreviewSearch}
+                    onChange={(e) => setEducationPreviewSearch(e.target.value)}
+                    placeholder="Filter education addresses..."
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[11px] text-white font-mono focus:outline-none focus:border-indigo-500"
+                  />
+                  <div className="max-h-40 overflow-y-auto bg-slate-950 border border-slate-800 rounded-lg divide-y divide-slate-900">
+                    {visibleEducationRecipients.length === 0 ? (
+                      <p className="p-3 text-center text-[11px] font-mono text-slate-400">
+                        No eligible education subscribers found.
+                      </p>
+                    ) : (
+                      visibleEducationRecipients.map((item) => (
+                        <div key={item.email} className="px-2.5 py-1.5 flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-mono text-slate-200 truncate">{item.email}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExcludedEducationEmails((prev) =>
+                                prev.includes(item.email) ? prev : [...prev, item.email]
+                              )
+                            }
+                            className="text-slate-400 hover:text-rose-400 p-0.5 cursor-pointer shrink-0"
+                            title={`Remove ${item.email}`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
               <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">Eligible Subscribers before send</span>
@@ -2035,7 +2137,9 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                   <span className="text-amber-300 font-bold">
                     {sendToMode === 'specificEmail'
                       ? specificEmailAnalysis.suppressed.length
-                      : unsubscribedAudienceCount}
+                      : sendToMode === 'education'
+                        ? educationAnalysis.unsubscribedExcludedCount
+                        : unsubscribedAudienceCount}
                   </span>
                 </div>
               </div>

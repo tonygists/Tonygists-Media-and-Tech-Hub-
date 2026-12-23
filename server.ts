@@ -37,6 +37,8 @@ import {
   buildNewsletterReportCsv,
   type RecipientEligibilityResult
 } from './src/lib/newsletterHelpers';
+import { filterEducationSubscribers } from './src/lib/newsletterEducation';
+import { filterPublicBankAccounts, mergeBankAccountLists } from './src/lib/bankAccountsPublic';
 import {
   DEFAULT_NEWSLETTER_TIMEZONE,
   normalizeTimezone,
@@ -389,6 +391,28 @@ async function isCollectionAuthorized(req: express.Request, collection: string, 
   return false;
 }
 
+async function getReconciledBankAccountsExpress(): Promise<any[]> {
+  const localDocs = readLocalCollection('bank_accounts');
+  const d1Docs = await d1Database.queryDocuments('bank_accounts').catch(() => []);
+  return mergeBankAccountLists(localDocs, Array.isArray(d1Docs) ? d1Docs : []);
+}
+
+// Public Verified Active Bank Accounts Endpoint (no admin-only fields, active only)
+app.get('/api/bank-accounts/public', async (_req, res) => {
+  try {
+    setNoCacheHeaders(res);
+    const all = await getReconciledBankAccountsExpress();
+    const accounts = filterPublicBankAccounts(all);
+    return res.json({ success: true, accounts });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      accounts: [],
+      error: err?.message || 'Failed to load verified bank accounts.'
+    });
+  }
+});
+
 // REST CRUD routes
 app.get('/api/data/:collection', async (req, res) => {
   const { collection } = req.params;
@@ -406,6 +430,8 @@ app.get('/api/data/:collection', async (req, res) => {
   let list: any[];
   if (collection === 'subscribers') {
     list = await getAllSubscribersReconciled();
+  } else if (collection === 'bank_accounts') {
+    list = await getReconciledBankAccountsExpress();
   } else {
     list = readLocalCollection(collection);
   }
@@ -415,6 +441,10 @@ app.get('/api/data/:collection', async (req, res) => {
 
   if (collection === 'orders' && !isAdmin && reqUserId) {
     list = list.filter((item: any) => item.userId === reqUserId);
+  }
+
+  if (!isAdmin && collection === 'bank_accounts') {
+    list = filterPublicBankAccounts(list);
   }
 
   if (!isAdmin && collection === 'gallery_sections') {
@@ -443,6 +473,8 @@ app.get('/api/data/:collection/:id', async (req, res) => {
   let list: any[];
   if (collection === 'subscribers') {
     list = await getAllSubscribersReconciled();
+  } else if (collection === 'bank_accounts') {
+    list = await getReconciledBankAccountsExpress();
   } else {
     list = readLocalCollection(collection);
   }
@@ -451,6 +483,13 @@ app.get('/api/data/:collection/:id', async (req, res) => {
     return res.status(404).json({ error: 'Document not found.' });
   }
   const { isAdmin } = await getExpressAdminCheck(req);
+  if (!isAdmin && collection === 'bank_accounts') {
+    const pubDoc = filterPublicBankAccounts([item])[0];
+    if (!pubDoc) {
+      return res.status(404).json({ error: 'Document not found.' });
+    }
+    return res.json(pubDoc);
+  }
   if (!isAdmin && collection === 'gallery_sections' && !isGallerySectionPublic(item)) {
     return res.status(404).json({ error: 'Document not found.' });
   }
@@ -3403,7 +3442,10 @@ app.post('/api/newsletter/send', async (req, res) => {
     let unsubscribedExcludedCount = 0;
     let blockedUnsubscribedEmails: string[] = [];
 
-    if (sendToMode === 'specificEmail' || (typeof rawSpecificInput === 'string' ? rawSpecificInput.trim().length > 0 : Array.isArray(rawSpecificInput) && rawSpecificInput.length > 0)) {
+    const isEducationMode = sendToMode === 'education';
+    const isSpecificMode = !isEducationMode && (sendToMode === 'specificEmail' || (typeof rawSpecificInput === 'string' ? rawSpecificInput.trim().length > 0 : Array.isArray(rawSpecificInput) && rawSpecificInput.length > 0));
+
+    if (isSpecificMode) {
       isSingleRecipient = true;
       parsedSpecific = parseSpecificEmailList(rawSpecificInput, suppressionSet);
       totalCandidatesCount = parsedSpecific.valid.length;
@@ -3431,6 +3473,35 @@ app.post('/api/newsletter/send', async (req, res) => {
         email: cleanEmail,
         status: 'active'
       }));
+    } else if (isEducationMode) {
+      const eduResult = filterEducationSubscribers(allReconciledForSend, {
+        suppressionMap: unsubscribedMap,
+        category,
+        excludedEmails: Array.isArray(req.body.excludedEducationEmails) ? req.body.excludedEducationEmails : undefined,
+        selectedEmails: Array.isArray(req.body.selectedEducationEmails) ? req.body.selectedEducationEmails : undefined,
+      });
+      totalCandidatesCount = eduResult.totalMatchedCandidates;
+      unsubscribedExcludedCount = eduResult.unsubscribedExcludedCount;
+      blockedUnsubscribedEmails = [...eduResult.excludedUnsubscribedEmails];
+      eligibleSubscribers = eduResult.recipients.map((r) => ({
+        id: r.id,
+        email: r.email,
+        name: r.name,
+        status: r.status,
+      }));
+      if (eligibleSubscribers.length === 0) {
+        return res.status(400).json({
+          success: false,
+          blockedUnsubscribed: unsubscribedExcludedCount > 0,
+          blockedUnsubscribedEmails,
+          totalCandidatesCount,
+          eligibleCount: 0,
+          unsubscribedExcludedCount,
+          error: unsubscribedExcludedCount > 0
+            ? `${BLOCKED_UNSUBSCRIBED_WARNING} No eligible education subscribers remain.`
+            : "No eligible active education subscribers found."
+        });
+      }
     } else {
       const seen = new Set<string>();
       const excludedSeen = new Set<string>();
@@ -4734,7 +4805,13 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
 
     // Duplicate campaign guard (2 minutes unless allowDuplicate=true)
     const allowDuplicate = Boolean(req.body.allowDuplicate);
-    const normalizedSendToMode = sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience';
+    const isEducationTarget = sendToMode === 'education';
+    const rawSpecificInput = req.body.specificRecipientEmails ?? specificRecipientEmail ?? '';
+    const hasSpecificInput = typeof rawSpecificInput === 'string'
+      ? rawSpecificInput.trim().length > 0
+      : Array.isArray(rawSpecificInput) && rawSpecificInput.length > 0;
+    const isSpecificTarget = !isEducationTarget && (sendToMode === 'specificEmail' || hasSpecificInput);
+    const normalizedSendToMode = isEducationTarget ? 'education' : isSpecificTarget ? 'specificEmail' : 'entireAudience';
     if (!allowDuplicate) {
       const recentDup = readBroadcastsFromFile().find((b: any) => {
         if (!b || b.subject !== subject || String(b.body || '') !== String(body) || b.sendToMode !== normalizedSendToMode) return false;
@@ -4754,11 +4831,6 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
     // Collect eligible subscribers
     let eligibleSubscribers: any[] = [];
     const unsubscribedMap = readUnsubscribedEmails();
-    const rawSpecificInput = req.body.specificRecipientEmails ?? specificRecipientEmail ?? '';
-    const hasSpecificInput = typeof rawSpecificInput === 'string'
-      ? rawSpecificInput.trim().length > 0
-      : Array.isArray(rawSpecificInput) && rawSpecificInput.length > 0;
-    const isSpecificTarget = sendToMode === 'specificEmail' || hasSpecificInput;
     let parsedSpecific: ReturnType<typeof parseSpecificEmailList> | null = null;
     let totalCandidatesCount = 0;
     let preExcludedCount = 0;
@@ -4804,6 +4876,28 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
         id: 'single_' + cleanRecipient.replace(/[^a-z0-9]/g, '_'),
         email: cleanRecipient,
         status: 'active'
+      }));
+    } else if (isEducationTarget) {
+      let allReconciledSubs: any[] = [];
+      try {
+        allReconciledSubs = await getAllSubscribersReconciled();
+      } catch (err) {
+        return res.status(500).json({ success: false, error: "Failed to fetch subscribers from database." });
+      }
+      const eduResult = filterEducationSubscribers(allReconciledSubs, {
+        suppressionMap: unsubscribedMap,
+        category,
+        excludedEmails: Array.isArray(req.body.excludedEducationEmails) ? req.body.excludedEducationEmails : undefined,
+        selectedEmails: Array.isArray(req.body.selectedEducationEmails) ? req.body.selectedEducationEmails : undefined,
+      });
+      totalCandidatesCount = eduResult.totalMatchedCandidates;
+      preExcludedCount = eduResult.unsubscribedExcludedCount;
+      blockedUnsubscribedEmails = [...eduResult.excludedUnsubscribedEmails];
+      eligibleSubscribers = eduResult.recipients.map((r) => ({
+        id: r.id,
+        email: r.email,
+        name: r.name,
+        status: r.status,
       }));
     } else {
       let allReconciledSubs: any[] = [];
@@ -4875,7 +4969,7 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
       buttonLabel,
       buttonUrl,
       category,
-      sendToMode: isSpecificTarget ? 'specificEmail' : 'entireAudience',
+      sendToMode: normalizedSendToMode,
       status: 'Sending',
       totalRecipients: initialRecipients.length,
       totalCandidatesCount: Math.max(totalCandidatesCount, initialRecipients.length + preExcludedCount),
@@ -4951,6 +5045,38 @@ app.post('/api/newsletter/broadcast/start', async (req, res) => {
   } catch (err: any) {
     console.error("[Broadcast Start Error]:", err);
     return res.status(500).json({ success: false, error: err?.message || "Failed to start newsletter broadcast." });
+  }
+});
+
+// Fetch live Education subscribers matching academic / institutional indicators
+app.get('/api/newsletter/education-subscribers', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    setNoCacheHeaders(res);
+    const category = String(req.query?.category || 'allUpdates').trim() || 'allUpdates';
+    const [allReconciledSubs, unsubscribedMap] = await Promise.all([
+      getAllSubscribersReconciled(),
+      Promise.resolve(readUnsubscribedEmails()),
+    ]);
+    const result = filterEducationSubscribers(allReconciledSubs, {
+      suppressionMap: unsubscribedMap,
+      category,
+    });
+    return res.json({
+      success: true,
+      category,
+      totalSubscribers: allReconciledSubs.length,
+      totalMatchedCandidates: result.totalMatchedCandidates,
+      eligibleCount: result.eligibleCount,
+      unsubscribedExcludedCount: result.unsubscribedExcludedCount,
+      excludedUnsubscribedEmails: result.excludedUnsubscribedEmails,
+      recipients: result.recipients,
+    });
+  } catch (err: any) {
+    console.error('[Education Subscribers Error]:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load education subscribers.' });
   }
 });
 
@@ -6374,6 +6500,8 @@ async function resolveEligibleAudienceForCampaign(params: {
   category?: string;
   sendToMode?: string;
   specificRecipientEmail?: string;
+  excludedEducationEmails?: string[];
+  selectedEducationEmails?: string[];
 }): Promise<{
   subscribers: any[];
   totalCandidatesCount: number;
@@ -6384,10 +6512,39 @@ async function resolveEligibleAudienceForCampaign(params: {
   error?: string;
 }> {
   const category = params.category || 'allUpdates';
-  const sendToMode = params.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience';
+  const sendToMode =
+    params.sendToMode === 'specificEmail'
+      ? 'specificEmail'
+      : params.sendToMode === 'education'
+        ? 'education'
+        : 'entireAudience';
   const unsubscribedMap = readUnsubscribedEmails();
   const targetSubscribers = await getAllSubscribersReconciled();
   const suppressionSet = buildCombinedSuppressionSet(unsubscribedMap, targetSubscribers);
+
+  if (sendToMode === 'education') {
+    const edu = filterEducationSubscribers(targetSubscribers, {
+      suppressionMap: unsubscribedMap,
+      category,
+      excludedEmails: params.excludedEducationEmails,
+      selectedEmails: params.selectedEducationEmails,
+    });
+    return {
+      subscribers: edu.recipients.map((r) => ({
+        id: r.id,
+        email: r.email,
+        name: r.name,
+        status: r.status,
+      })),
+      totalCandidatesCount: edu.totalMatchedCandidates,
+      eligibleCount: edu.eligibleCount,
+      unsubscribedExcludedCount: edu.unsubscribedExcludedCount,
+      blockedUnsubscribedEmails: [...edu.excludedUnsubscribedEmails],
+      error: edu.eligibleCount === 0
+        ? (edu.unsubscribedExcludedCount > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : 'No eligible active education subscribers found.')
+        : undefined,
+    };
+  }
 
   if (sendToMode === 'specificEmail') {
     const parsed = parseSpecificEmailList(params.specificRecipientEmail || '', suppressionSet);
@@ -6938,6 +7095,8 @@ app.post('/api/newsletter/scheduled', async (req, res) => {
       category = 'allUpdates',
       sendToMode = 'entireAudience',
       specificRecipientEmail = '',
+      excludedEducationEmails = [],
+      selectedEducationEmails = [],
       bannerUrl = null,
       buttonLabel = null,
       buttonUrl = null,
@@ -6996,10 +7155,19 @@ app.post('/api/newsletter/scheduled', async (req, res) => {
       nextRunAtUtc = nowIso;
     }
 
+    const normalizedSendToMode =
+      sendToMode === 'specificEmail'
+        ? 'specificEmail'
+        : sendToMode === 'education'
+          ? 'education'
+          : 'entireAudience';
+
     const audience = await resolveEligibleAudienceForCampaign({
       category,
-      sendToMode,
+      sendToMode: normalizedSendToMode,
       specificRecipientEmail,
+      excludedEducationEmails: Array.isArray(excludedEducationEmails) ? excludedEducationEmails : undefined,
+      selectedEducationEmails: Array.isArray(selectedEducationEmails) ? selectedEducationEmails : undefined,
     });
 
     if (!saveAsDraft && audience.error) {
@@ -7049,8 +7217,10 @@ app.post('/api/newsletter/scheduled', async (req, res) => {
       fromEmail: parseSenderString(resolveSenderAddress()).email || DEFAULT_NEWSLETTER_SENDER_EMAIL,
       replyTo: process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng',
       category: String(category || 'allUpdates'),
-      sendToMode: sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
+      sendToMode: normalizedSendToMode,
       specificRecipientEmail: String(specificRecipientEmail || ''),
+      excludedEducationEmails: Array.isArray(excludedEducationEmails) ? excludedEducationEmails : [],
+      selectedEducationEmails: Array.isArray(selectedEducationEmails) ? selectedEducationEmails : [],
       bannerUrl: bannerUrl || null,
       buttonLabel: buttonLabel || null,
       buttonUrl: buttonUrl || null,
@@ -7172,16 +7342,30 @@ app.put('/api/newsletter/scheduled/:id', async (req, res) => {
     const cleanSubject = bodyData.subject !== undefined ? String(bodyData.subject).trim() : existing.subject;
     const cleanBody = bodyData.body !== undefined ? sanitizeNewsletterRichHtml(String(bodyData.body).trim()) : existing.body;
     const nextCategory = bodyData.category ?? existing.category ?? 'allUpdates';
-    const nextSendToMode = (bodyData.sendToMode ?? existing.sendToMode) === 'specificEmail' ? 'specificEmail' : 'entireAudience';
+    const rawNextSendToMode = bodyData.sendToMode ?? existing.sendToMode;
+    const nextSendToMode =
+      rawNextSendToMode === 'specificEmail'
+        ? 'specificEmail'
+        : rawNextSendToMode === 'education'
+          ? 'education'
+          : 'entireAudience';
     const nextSpecific = bodyData.specificRecipientEmail ?? existing.specificRecipientEmail ?? '';
+    const nextExcludedEdu = Array.isArray(bodyData.excludedEducationEmails)
+      ? bodyData.excludedEducationEmails
+      : (Array.isArray(existing.excludedEducationEmails) ? existing.excludedEducationEmails : undefined);
+    const nextSelectedEdu = Array.isArray(bodyData.selectedEducationEmails)
+      ? bodyData.selectedEducationEmails
+      : (Array.isArray(existing.selectedEducationEmails) ? existing.selectedEducationEmails : undefined);
 
     const audience = await resolveEligibleAudienceForCampaign({
       category: nextCategory,
       sendToMode: nextSendToMode,
       specificRecipientEmail: nextSpecific,
+      excludedEducationEmails: nextExcludedEdu,
+      selectedEducationEmails: nextSelectedEdu,
     });
 
-    if (!bodyData.saveAsDraft && nextSendToMode === 'specificEmail' && audience.error) {
+    if (!bodyData.saveAsDraft && (nextSendToMode === 'specificEmail' || nextSendToMode === 'education') && audience.error) {
       return res.status(400).json({
         success: false,
         blockedUnsubscribed: audience.blockedUnsubscribedEmails.length > 0,
@@ -7220,6 +7404,8 @@ app.put('/api/newsletter/scheduled/:id', async (req, res) => {
       category: nextCategory,
       sendToMode: nextSendToMode,
       specificRecipientEmail: nextSpecific,
+      excludedEducationEmails: nextExcludedEdu || [],
+      selectedEducationEmails: nextSelectedEdu || [],
       bannerUrl: bodyData.bannerUrl !== undefined ? bodyData.bannerUrl : existing.bannerUrl,
       buttonLabel: bodyData.buttonLabel !== undefined ? bodyData.buttonLabel : existing.buttonLabel,
       buttonUrl: bodyData.buttonUrl !== undefined ? bodyData.buttonUrl : existing.buttonUrl,

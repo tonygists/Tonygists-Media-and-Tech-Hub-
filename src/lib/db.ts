@@ -89,6 +89,7 @@ import {
 import { getSampleCommentsForPost, generateSampleCommentsForPosts } from './sampleDiscussions';
 import { analyzeCommentSpam } from './blogAutomation';
 import { generateSeoSlug, isInternalIdentifier, sanitizeSlug } from './slugUtils';
+import { filterPublicBankAccounts, mergeBankAccountLists } from './bankAccountsPublic';
 import { deriveMeaningfulTitleFromContent, isPlaceholderTitle } from './postTitleGenerator';
 import { IMPORTED_POSTS } from '../data/importedPosts';
 import { EXPANDED_BLOG_POSTS } from '../data/blogArticles';
@@ -6330,65 +6331,238 @@ export const DEFAULT_BANK_ACCOUNTS: BankAccount[] = [
 ];
 
 const COLL_BANK_ACCOUNTS = 'bank_accounts';
+const LOCAL_BANK_ACCOUNTS_KEY = 'tonygists_bank_accounts';
+const BANK_ACCOUNTS_UPDATED_EVENT = 'tonygists:bank-accounts-updated';
+
+function readCachedBankAccounts(): BankAccount[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const localRaw = localStorage.getItem(LOCAL_BANK_ACCOUNTS_KEY);
+    if (!localRaw) return [];
+    const parsed = JSON.parse(localRaw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedBankAccounts(list: BankAccount[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(LOCAL_BANK_ACCOUNTS_KEY, JSON.stringify(list));
+  } catch {}
+}
+
+function emitBankAccountsUpdated(list?: BankAccount[]): void {
+  try {
+    notifyCollectionListeners(COLL_BANK_ACCOUNTS);
+  } catch {}
+  try {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(BANK_ACCOUNTS_UPDATED_EVENT, { detail: list }));
+    }
+  } catch {}
+}
 
 export async function getBankAccounts(): Promise<BankAccount[]> {
   try {
-    const localRaw = localStorage.getItem('tonygists_bank_accounts');
-    if (localRaw) {
-      const parsed = JSON.parse(localRaw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
+    const headers = await getAdminAuthHeaders(false).catch(() => ({} as Record<string, string>));
+    const res = await fetchApiWithWorkerFallback(`/api/data/${COLL_BANK_ACCOUNTS}?_t=${Date.now()}`, {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data)) {
+        const sorted = mergeBankAccountLists(data);
+        writeCachedBankAccounts(sorted);
+        return sorted;
       }
     }
-  } catch (e) {}
+  } catch (e) {
+    console.warn('Notice loading bank accounts from backend API:', e);
+  }
 
   try {
-    const snap = await getDocs(collection(db, COLL_BANK_ACCOUNTS));
-    if (!snap.empty) {
-      const list: BankAccount[] = snap.docs.map(d => ({ id: d.id, ...d.data() } as BankAccount));
-      localStorage.setItem('tonygists_bank_accounts', JSON.stringify(list));
+    const snap = await safeGetDocs(collection(db, COLL_BANK_ACCOUNTS), 5000);
+    if (snap && !snap.empty) {
+      const list: BankAccount[] = mergeBankAccountLists(
+        snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as BankAccount))
+      );
+      writeCachedBankAccounts(list);
       return list;
     }
   } catch (e) {
-    console.warn("Notice loading bank accounts from cloud (using default):", e);
+    console.warn('Notice loading bank accounts from local snapshot:', e);
   }
 
-  localStorage.setItem('tonygists_bank_accounts', JSON.stringify(DEFAULT_BANK_ACCOUNTS));
-  return DEFAULT_BANK_ACCOUNTS;
+  const cached = readCachedBankAccounts();
+  return mergeBankAccountLists(cached);
+}
+
+export async function getPublicBankAccounts(): Promise<BankAccount[]> {
+  try {
+    const res = await fetchApiWithWorkerFallback(`/api/bank-accounts/public?_t=${Date.now()}`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      const rawList = Array.isArray(data)
+        ? data
+        : (Array.isArray(data?.accounts) ? data.accounts : null);
+      if (rawList !== null) {
+        return filterPublicBankAccounts(rawList);
+      }
+    }
+  } catch (e) {
+    console.warn('Notice loading public bank accounts endpoint:', e);
+  }
+
+  try {
+    const res = await fetchApiWithWorkerFallback(`/api/data/${COLL_BANK_ACCOUNTS}?_t=${Date.now()}`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data)) {
+        return filterPublicBankAccounts(data);
+      }
+    }
+  } catch (e) {
+    console.warn('Notice loading public bank accounts fallback collection:', e);
+  }
+
+  return filterPublicBankAccounts(readCachedBankAccounts());
+}
+
+export function subscribeToPublicBankAccounts(
+  callback: (accounts: BankAccount[]) => void
+): () => void {
+  let active = true;
+
+  const refresh = async () => {
+    const accounts = await getPublicBankAccounts().catch(() => filterPublicBankAccounts(readCachedBankAccounts()));
+    if (active) callback(accounts);
+  };
+
+  refresh();
+
+  let unsubSnap: (() => void) | null = null;
+  try {
+    unsubSnap = onSnapshot(
+      collection(db, COLL_BANK_ACCOUNTS),
+      (snapshot: any) => {
+        if (!active) return;
+        const docs: any[] = [];
+        snapshot.forEach((d: any) => docs.push({ id: d.id, ...d.data() }));
+        if (docs.length > 0) {
+          callback(filterPublicBankAccounts(docs));
+        } else {
+          refresh();
+        }
+      },
+      () => {
+        refresh();
+      }
+    );
+  } catch {}
+
+  const handleUpdated = () => {
+    refresh();
+  };
+  const handleStorage = (e: StorageEvent) => {
+    if (e.key === LOCAL_BANK_ACCOUNTS_KEY) {
+      refresh();
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener(BANK_ACCOUNTS_UPDATED_EVENT, handleUpdated);
+    window.addEventListener('storage', handleStorage);
+  }
+
+  return () => {
+    active = false;
+    if (unsubSnap) {
+      try { unsubSnap(); } catch {}
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(BANK_ACCOUNTS_UPDATED_EVENT, handleUpdated);
+      window.removeEventListener('storage', handleStorage);
+    }
+  };
 }
 
 export async function saveBankAccount(account: BankAccount): Promise<BankAccount> {
-  try {
-    const list = await getBankAccounts();
-    const idx = list.findIndex(a => a.id === account.id);
-    if (idx >= 0) {
-      list[idx] = account;
-    } else {
-      list.unshift(account);
+  const nowIso = new Date().toISOString();
+  const accountToSave: BankAccount = {
+    ...account,
+    bankName: String(account.bankName || '').trim(),
+    accountName: String(account.accountName || '').trim(),
+    accountNumber: String(account.accountNumber || '').trim(),
+    sortCode: account.sortCode ? String(account.sortCode).trim() : '',
+    swiftCode: account.swiftCode ? String(account.swiftCode).trim() : '',
+    bankCode: account.bankCode ? String(account.bankCode).trim() : '',
+    instructions: account.instructions ? String(account.instructions).trim() : '',
+    isActive: account.isActive !== false,
+    createdAt: account.createdAt || nowIso,
+    updatedAt: nowIso,
+  };
+
+  const headers = await getAdminAuthHeaders(true);
+  const res = await fetchApiWithWorkerFallback(
+    `/api/data/${COLL_BANK_ACCOUNTS}/${encodeURIComponent(accountToSave.id)}`,
+    {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(accountToSave),
     }
-    localStorage.setItem('tonygists_bank_accounts', JSON.stringify(list));
-  } catch (e) {}
+  );
+
+  if (!res.ok) {
+    const errPayload = await res.json().catch(() => ({}));
+    throw new Error(errPayload?.error || `Failed to save bank account (HTTP ${res.status}).`);
+  }
 
   try {
-    await setDoc(doc(db, COLL_BANK_ACCOUNTS, account.id), account);
-  } catch (e) {
-    console.warn("Notice saving bank account to cloud (saved locally):", e);
-  }
-  return account;
+    await setDoc(doc(db, COLL_BANK_ACCOUNTS, accountToSave.id), accountToSave);
+  } catch {}
+
+  const cached = readCachedBankAccounts();
+  const idx = cached.findIndex((a) => a.id === accountToSave.id);
+  const nextList = [...cached];
+  if (idx >= 0) nextList[idx] = accountToSave;
+  else nextList.unshift(accountToSave);
+  writeCachedBankAccounts(mergeBankAccountLists(nextList));
+  emitBankAccountsUpdated(nextList);
+  return accountToSave;
 }
 
 export async function deleteBankAccount(id: string): Promise<void> {
-  try {
-    const list = await getBankAccounts();
-    const filtered = list.filter(a => a.id !== id);
-    localStorage.setItem('tonygists_bank_accounts', JSON.stringify(filtered));
-  } catch (e) {}
+  const headers = await getAdminAuthHeaders(false);
+  const res = await fetchApiWithWorkerFallback(
+    `/api/data/${COLL_BANK_ACCOUNTS}/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+      headers,
+    }
+  );
+
+  if (!res.ok && res.status !== 404) {
+    const errPayload = await res.json().catch(() => ({}));
+    throw new Error(errPayload?.error || `Failed to delete bank account (HTTP ${res.status}).`);
+  }
 
   try {
     await deleteDoc(doc(db, COLL_BANK_ACCOUNTS, id));
-  } catch (e) {
-    console.warn("Notice deleting bank account from cloud (deleted locally):", e);
-  }
+  } catch {}
+
+  const filtered = readCachedBankAccounts().filter((a) => a.id !== id);
+  writeCachedBankAccounts(filtered);
+  emitBankAccountsUpdated(filtered);
 }
 
 // ==========================================
@@ -9231,8 +9405,10 @@ export interface ScheduledNewsletterInput {
   heading?: string;
   body: string;
   category?: string;
-  sendToMode?: 'entireAudience' | 'specificEmail' | 'batch';
+  sendToMode?: 'entireAudience' | 'specificEmail' | 'batch' | 'education';
   specificRecipientEmail?: string;
+  excludedEducationEmails?: string[];
+  selectedEducationEmails?: string[];
   bannerUrl?: string | null;
   buttonLabel?: string | null;
   buttonUrl?: string | null;
@@ -9272,6 +9448,39 @@ export async function fetchScheduledNewsletters(): Promise<{
     drafts: Array.isArray(data.drafts) ? data.drafts : [],
     analytics: data.analytics || null,
     timezoneDefault: data.timezoneDefault || 'Africa/Lagos',
+  };
+}
+
+export async function fetchEducationNewsletterSubscribers(category: string = 'allUpdates'): Promise<{
+  success: boolean;
+  totalSubscribers: number;
+  totalMatchedCandidates: number;
+  eligibleCount: number;
+  unsubscribedExcludedCount: number;
+  excludedUnsubscribedEmails: string[];
+  recipients: Array<{
+    id: string;
+    email: string;
+    name?: string;
+    status: string;
+    subscribedAt?: string;
+    matchedIndicators: string[];
+  }>;
+}> {
+  const qs = new URLSearchParams({ category }).toString();
+  const res = await fetchAdminApi(`/api/newsletter/education-subscribers?${qs}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to load education subscribers (HTTP ${res.status})`);
+  }
+  return {
+    success: true,
+    totalSubscribers: Number(data.totalSubscribers || 0),
+    totalMatchedCandidates: Number(data.totalMatchedCandidates || 0),
+    eligibleCount: Number(data.eligibleCount || 0),
+    unsubscribedExcludedCount: Number(data.unsubscribedExcludedCount || 0),
+    excludedUnsubscribedEmails: Array.isArray(data.excludedUnsubscribedEmails) ? data.excludedUnsubscribedEmails : [],
+    recipients: Array.isArray(data.recipients) ? data.recipients : [],
   };
 }
 

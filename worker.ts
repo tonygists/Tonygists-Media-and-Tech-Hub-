@@ -36,6 +36,8 @@ import {
   buildNewsletterReportCsv,
   type RecipientEligibilityResult
 } from './src/lib/newsletterHelpers';
+import { filterEducationSubscribers } from './src/lib/newsletterEducation';
+import { filterPublicBankAccounts } from './src/lib/bankAccountsPublic';
 import {
   authorizeAdminRequestWeb,
   deriveContinuationSecret,
@@ -2887,6 +2889,23 @@ async function launchScheduledCampaignWorker(
       status: 'active',
       subscribed: true,
     }));
+  } else if (campaign.sendToMode === 'education') {
+    const edu = filterEducationSubscribers(audience.allReconciled, {
+      suppressionMap: audience.suppressionMap,
+      category: campaign.category || 'allUpdates',
+      excludedEmails: Array.isArray(campaign.excludedEducationEmails) ? campaign.excludedEducationEmails : undefined,
+      selectedEmails: Array.isArray(campaign.selectedEducationEmails) ? campaign.selectedEducationEmails : undefined,
+    });
+    totalCandidatesCount = edu.totalMatchedCandidates;
+    preExcludedCount = edu.unsubscribedExcludedCount;
+    blockedUnsubscribedEmails = [...edu.excludedUnsubscribedEmails];
+    subscribers = edu.recipients.map((r) => ({
+      id: r.id,
+      email: r.email,
+      name: r.name,
+      status: r.status,
+      subscribed: true,
+    }));
   } else {
     subscribers = audience.eligible;
   }
@@ -4281,7 +4300,7 @@ export default {
     const protectedWriteDataCollections = new Set([
       'html_snippets', 'sidebar_widgets', 'sidebarWidgets', 'site_settings', 'site_pages', 'sitePages',
       'posts', 'services', 'products', 'portfolio', 'ads', 'advertisements', 'certifications',
-      'downloads', 'info_pages', 'payment_methods', 'apps', 'about_members', 'testimonials',
+      'downloads', 'info_pages', 'payment_methods', 'bank_accounts', 'apps', 'about_members', 'testimonials',
       'contact_hubs', 'copyright_records', 'pageAuditLogs', 'payment_audit_logs',
       'community_guidelines', 'ai_training_faq', 'blog_categories', 'comment_moderation_rules',
       'gallery_sections', 'gallery_images', 'gallery_upload_settings',
@@ -6031,6 +6050,17 @@ export default {
             });
           }
           recipients = parsedSpecific.eligible;
+        } else if (sendToMode === 'education') {
+          const eduResult = filterEducationSubscribers(audience.allReconciled, {
+            suppressionMap,
+            category,
+            excludedEmails: Array.isArray((body as any)?.excludedEducationEmails) ? (body as any).excludedEducationEmails : undefined,
+            selectedEmails: Array.isArray((body as any)?.selectedEducationEmails) ? (body as any).selectedEducationEmails : undefined,
+          });
+          totalCandidatesCount = eduResult.totalMatchedCandidates;
+          unsubscribedExcludedCount = eduResult.unsubscribedExcludedCount;
+          blockedUnsubscribedEmails = [...eduResult.excludedUnsubscribedEmails];
+          recipients = eduResult.emails;
         } else {
           recipients = audience.eligible
             .map((s: any) => normalizeNewsletterEmail(s.email))
@@ -6372,7 +6402,12 @@ export default {
         }
 
         const category = String(bodyData.category || 'allUpdates');
-        const sendToMode = bodyData.sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience';
+        const sendToMode =
+          bodyData.sendToMode === 'specificEmail'
+            ? 'specificEmail'
+            : bodyData.sendToMode === 'education'
+              ? 'education'
+              : 'entireAudience';
         const specificRecipientEmail = String(bodyData.specificRecipientEmail || '');
         const audience = await getEligibleSubscribersWorker(env.DB, category);
         const combinedSuppressionSet = buildCombinedSuppressionSet(audience.suppressionMap, audience.allReconciled);
@@ -6395,6 +6430,30 @@ export default {
               error: hasBlocked && parsed.invalid.length === 0
                 ? BLOCKED_UNSUBSCRIBED_WARNING
                 : (hasBlocked ? `${BLOCKED_UNSUBSCRIBED_WARNING} (${parsed.suppressed.join(', ')})` : 'Please enter at least one valid, non-suppressed recipient email address.')
+            }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+        } else if (sendToMode === 'education') {
+          const edu = filterEducationSubscribers(audience.allReconciled, {
+            suppressionMap: audience.suppressionMap,
+            category,
+            excludedEmails: Array.isArray(bodyData.excludedEducationEmails) ? bodyData.excludedEducationEmails : undefined,
+            selectedEmails: Array.isArray(bodyData.selectedEducationEmails) ? bodyData.selectedEducationEmails : undefined,
+          });
+          recipientEstimate = edu.eligibleCount;
+          blockedUnsubscribedEmails = [...edu.excludedUnsubscribedEmails];
+          unsubscribedExcludedCount = edu.unsubscribedExcludedCount;
+          if (!saveAsDraft && recipientEstimate === 0) {
+            return new Response(JSON.stringify({
+              success: false,
+              blockedUnsubscribed: unsubscribedExcludedCount > 0,
+              blockedUnsubscribedEmails,
+              unsubscribedExcludedCount,
+              error: unsubscribedExcludedCount > 0
+                ? BLOCKED_UNSUBSCRIBED_WARNING
+                : 'No eligible active education subscribers found.'
             }), {
               status: 400,
               headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -6583,7 +6642,13 @@ export default {
         const nextInterval = bodyData.batchIntervalMinutes !== undefined ? Math.max(0, Number(bodyData.batchIntervalMinutes)) : Number(existing.batchIntervalMinutes || 0);
         const nextMaxRetries = bodyData.maxRetries !== undefined ? Math.max(0, Math.min(5, Number(bodyData.maxRetries))) : Number(existing.maxRetries ?? 3);
 
-        const nextSendToMode = (bodyData.sendToMode ?? existing.sendToMode) === 'specificEmail' ? 'specificEmail' : 'entireAudience';
+        const rawNextSendToMode = bodyData.sendToMode ?? existing.sendToMode;
+        const nextSendToMode =
+          rawNextSendToMode === 'specificEmail'
+            ? 'specificEmail'
+            : rawNextSendToMode === 'education'
+              ? 'education'
+              : 'entireAudience';
         const nextSpecificEmail = bodyData.specificRecipientEmail ?? existing.specificRecipientEmail ?? '';
         if (!bodyData.saveAsDraft && nextSendToMode === 'specificEmail') {
           const audience = await getEligibleSubscribersWorker(env.DB, bodyData.category ?? existing.category ?? 'allUpdates');
@@ -7191,6 +7256,34 @@ export default {
       }
     }
 
+    if (path === '/api/newsletter/education-subscribers' && method === 'GET') {
+      try {
+        const category = String(url.searchParams.get('category') || 'allUpdates').trim() || 'allUpdates';
+        const audience = await getEligibleSubscribersWorker(env.DB, 'allUpdates');
+        const edu = filterEducationSubscribers(audience.allReconciled, {
+          suppressionMap: audience.suppressionMap,
+          category,
+        });
+        return new Response(JSON.stringify({
+          success: true,
+          category,
+          totalSubscribers: audience.allReconciled.length,
+          totalMatchedCandidates: edu.totalMatchedCandidates,
+          eligibleCount: edu.eligibleCount,
+          unsubscribedExcludedCount: edu.unsubscribedExcludedCount,
+          excludedUnsubscribedEmails: edu.excludedUnsubscribedEmails,
+          recipients: edu.recipients,
+        }), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || 'Failed to load education subscribers.' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+    }
+
     if (path === '/api/newsletter/broadcast/start' && method === 'POST') {
       try {
         const body = await request.json().catch(() => ({}));
@@ -7255,10 +7348,16 @@ export default {
           });
         }
 
+        const normalizedBroadcastSendToMode =
+          sendToMode === 'education'
+            ? 'education'
+            : sendToMode === 'specificEmail'
+              ? 'specificEmail'
+              : 'entireAudience';
+
         if (!allowDuplicate) {
-          const normalizedSendToMode = sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience';
           const recentDup = existingBroadcasts.find((b: any) => {
-            if (!b || b.subject !== subject || String(b.body || '') !== emailBody || b.sendToMode !== normalizedSendToMode) return false;
+            if (!b || b.subject !== subject || String(b.body || '') !== emailBody || b.sendToMode !== normalizedBroadcastSendToMode) return false;
             const ageMs = Date.now() - new Date(b.startTime || b.createdAt || 0).getTime();
             return ageMs >= 0 && ageMs < 120000;
           });
@@ -7281,7 +7380,7 @@ export default {
         let preExcludedCount = 0;
         let blockedUnsubscribedEmails: string[] = [];
 
-        if (sendToMode === 'specificEmail') {
+        if (normalizedBroadcastSendToMode === 'specificEmail') {
           const rawParsed = parseSpecificEmailList(rawSpecificInput, new Set());
           const suppressionMap = await getD1SuppressionMap(env.DB);
           const suppressedList: string[] = [];
@@ -7330,6 +7429,24 @@ export default {
             email,
             status: 'active',
             subscribed: true
+          }));
+        } else if (normalizedBroadcastSendToMode === 'education') {
+          const audience = await getEligibleSubscribersWorker(env.DB, 'allUpdates');
+          const edu = filterEducationSubscribers(audience.allReconciled, {
+            suppressionMap: audience.suppressionMap,
+            category,
+            excludedEmails: Array.isArray(body.excludedEducationEmails) ? body.excludedEducationEmails : undefined,
+            selectedEmails: Array.isArray(body.selectedEducationEmails) ? body.selectedEducationEmails : undefined,
+          });
+          totalCandidatesCount = edu.totalMatchedCandidates;
+          preExcludedCount = edu.unsubscribedExcludedCount;
+          blockedUnsubscribedEmails = [...edu.excludedUnsubscribedEmails];
+          eligibleSubscribers = edu.recipients.map((r) => ({
+            id: r.id,
+            email: r.email,
+            name: r.name,
+            status: r.status,
+            subscribed: true,
           }));
         } else {
           const audience = await getEligibleSubscribersWorker(env.DB, category);
@@ -7382,7 +7499,7 @@ export default {
           buttonLabel,
           buttonUrl,
           category,
-          sendToMode: sendToMode === 'specificEmail' ? 'specificEmail' : 'entireAudience',
+          sendToMode: normalizedBroadcastSendToMode,
           status: 'Sending',
           chunkState: 'running',
           chunkLeaseId: initialLeaseId,
@@ -9812,6 +9929,36 @@ export default {
     }
 
     // ------------------------------------------------------------------------
+    // 3.9 PUBLIC VERIFIED BANK ACCOUNTS ENDPOINT (/api/bank-accounts/public)
+    // ------------------------------------------------------------------------
+    if (path === '/api/bank-accounts/public' && method === 'GET') {
+      try {
+        let items: any[] = [];
+        if (env.DB && env.DB.prepare) {
+          await ensureD1Tables(env.DB);
+          items = await getAllD1CollectionDocs(env.DB, 'bank_accounts');
+        }
+        const accounts = filterPublicBankAccounts(items);
+        return new Response(JSON.stringify({ success: true, accounts }), {
+          headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
+            ...corsHeaders,
+          },
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, accounts: [], error: err?.message || 'Failed to load public bank accounts.' }), {
+          status: 500,
+          headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+            ...corsHeaders,
+          },
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
     // 4. DATA ENDPOINTS (/api/data/*)
     // ------------------------------------------------------------------------
     if (path.startsWith('/api/data/')) {
@@ -9830,6 +9977,19 @@ export default {
             try {
               const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind(collectionName, docId).first();
               if (row && row.data) {
+                if (collectionName === 'bank_accounts') {
+                  const { isAdmin } = await getAuthorizedWorkerAdmin(request, env);
+                  const parsed = JSON.parse(row.data);
+                  if (!isAdmin) {
+                    const pubDoc = filterPublicBankAccounts([parsed])[0];
+                    if (!pubDoc) {
+                      return new Response(JSON.stringify({ error: 'Document not found' }), { status: 404, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders } });
+                    }
+                    return new Response(JSON.stringify(pubDoc), {
+                      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+                    });
+                  }
+                }
                 if (collectionName === 'gallery_sections' || collectionName === 'gallery_images') {
                   const { isAdmin } = await getAuthorizedWorkerAdmin(request, env);
                   const parsed = JSON.parse(row.data);
@@ -9897,6 +10057,14 @@ export default {
             items = collectionName === 'subscribers'
               ? await getAllD1SubscribersUnified(env.DB)
               : await getAllD1CollectionDocs(env.DB, collectionName);
+          }
+
+          if (collectionName === 'bank_accounts') {
+            const { isAdmin } = await getAuthorizedWorkerAdmin(request, env);
+            const bankList = isAdmin ? items : filterPublicBankAccounts(items);
+            return new Response(JSON.stringify(bankList), {
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store, no-cache, must-revalidate', ...corsHeaders }
+            });
           }
 
           if (collectionName === 'gallery_sections' || collectionName === 'gallery_images') {

@@ -68,7 +68,7 @@ export interface BroadcastJob {
   buttonLabel?: string;
   buttonUrl?: string;
   category: string;
-  sendToMode: 'entireAudience' | 'specificEmail' | 'batch';
+  sendToMode: 'entireAudience' | 'specificEmail' | 'batch' | 'education';
   status: BroadcastJobStatus;
   totalRecipients: number;
   totalCandidatesCount?: number;

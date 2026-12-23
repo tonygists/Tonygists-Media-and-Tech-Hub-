@@ -724,6 +724,7 @@ export interface BankAccount {
   isActive: boolean;
   displayOrder?: number;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface InfoPage {
@@ -1530,7 +1531,7 @@ export interface SentNewsletter {
   failedCount?: number;
   status: 'Sent' | 'Partially Sent' | 'Failed' | 'Completed' | 'Delivered';
   category?: string;
-  sendToMode?: 'entireAudience' | 'specificEmail';
+  sendToMode?: 'entireAudience' | 'specificEmail' | 'batch' | 'education';
   specificRecipientEmail?: string;
   recipients?: string[];
   bannerUrl?: string | null;
@@ -1555,7 +1556,7 @@ export interface NewsletterDraft {
   sender?: string;
   fromEmail?: string;
   category?: string;
-  sendToMode?: 'entireAudience' | 'specificEmail' | 'batch';
+  sendToMode?: 'entireAudience' | 'specificEmail' | 'batch' | 'education';
   specificRecipientEmail?: string;
   bannerUrl?: string | null;
   buttonLabel?: string | null;
@@ -1793,7 +1794,7 @@ export interface ScheduledNewsletter {
   fromEmail?: string;
   replyTo?: string;
   category: string;
-  sendToMode: 'entireAudience' | 'specificEmail' | 'batch';
+  sendToMode: 'entireAudience' | 'specificEmail' | 'batch' | 'education';
   specificRecipientEmail?: string;
   bannerUrl?: string | null;
   buttonLabel?: string | null;
