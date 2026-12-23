@@ -1,8 +1,0 @@
-{
-  "name": "TonyGists Media and Tech Hub",
-  "description": "TonyGists Media and Tech Hub is a professional blog, news portal, and technology services showcase specializing in web development, school portals, CBT software, and more.",
-  "requestFramePermissions": [
-    "camera"
-  ],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
