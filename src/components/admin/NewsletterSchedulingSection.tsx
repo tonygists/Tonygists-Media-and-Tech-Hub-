@@ -1452,7 +1452,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
                 setActiveTab('campaigns');
                 setOpenCreateCampaignNonce((n) => n + 1);
               }}
-              className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-extrabold uppercase tracking-wide flex items-center gap-2 transition-colors cursor-pointer shadow-sm shadow-rose-600/25"
+              className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-extrabold uppercase tracking-wide flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer shadow-sm shadow-rose-600/25"
             >
               <Plus className="w-4 h-4" />
               <span>Create New Newsletter Campaign</span>

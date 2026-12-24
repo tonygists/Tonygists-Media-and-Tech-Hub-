@@ -35,6 +35,32 @@ import {
   buildNewsletterReportCsv,
   type RecipientEligibilityResult
 } from '../../src/lib/newsletterHelpers';
+import { filterEducationSubscribers } from '../../src/lib/newsletterEducation';
+import {
+  INDEPENDENT_CAMPAIGN_KIND,
+  getUtcDateKey,
+  generateIndependentCampaignId,
+  buildCampaignRecipientKey,
+  buildCampaignRecipientDocId,
+  isIndependentCampaignDoc,
+  isDailyQuotaError,
+  computeCampaignMetricsFromRecipients,
+  hasRecipientAlreadyBeenSent,
+  filterPendingRecipientsForSend,
+  filterRetryableFailedRecipients,
+  resolveConfiguredDailyLimit,
+  buildDailyQuotaState,
+  canDispatchUnderDailyQuota,
+  mapBroadcastRecipientStatus,
+  projectLegacyBroadcastAsCampaign,
+  projectLegacyScheduledAsCampaign,
+  sortCampaignsForDashboard,
+  buildIndependentCampaignsSummary,
+  type IndependentNewsletterCampaign,
+  type IndependentCampaignRecipient,
+  type IndependentCampaignStatus,
+  type DailySendingQuotaState,
+} from '../../src/lib/newsletterCampaigns';
 import {
   DEFAULT_NEWSLETTER_TIMEZONE,
   NewsletterRecurrence,
@@ -108,6 +134,8 @@ interface Env {
   FIREBASE_PROJECT_ID?: string;
   ADMIN_EMAIL?: string;
   RESEND_API_KEY?: string;
+  RESEND_DAILY_LIMIT?: string;
+  NEWSLETTER_DAILY_LIMIT?: string;
   RESEND_WEBHOOK_SECRET?: string;
   RESEND_FROM_EMAIL?: string;
   NEWSLETTER_FROM_NAME?: string;
@@ -2348,6 +2376,462 @@ function recomputeBroadcastCountersPages(job: any) {
   return recomputeBroadcastCounters(job);
 }
 
+function getConfiguredDailyLimitPages(env: any): number {
+  return resolveConfiguredDailyLimit(env?.RESEND_DAILY_LIMIT || env?.NEWSLETTER_DAILY_LIMIT || 0);
+}
+
+async function readDailyQuotaStatePages(env: any, nowMs: number = Date.now()): Promise<DailySendingQuotaState> {
+  const dateKey = getUtcDateKey(nowMs);
+  const existing = await getD1Doc(env.DB, 'newsletter_daily_usage', dateKey).catch(() => null);
+  return buildDailyQuotaState(existing, getConfiguredDailyLimitPages(env), nowMs);
+}
+
+async function recordDailySendUsagePages(
+  env: any,
+  campaignId: string,
+  sentDelta: number,
+  options?: { providerQuotaHit?: boolean; lastError?: string; nowMs?: number }
+): Promise<DailySendingQuotaState> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const dateKey = getUtcDateKey(nowMs);
+  const existing = await getD1Doc(env.DB, 'newsletter_daily_usage', dateKey).catch(() => null);
+  const current = buildDailyQuotaState(existing, getConfiguredDailyLimitPages(env), nowMs);
+  const add = Math.max(0, Number(sentDelta || 0));
+  const nextByCampaign = { ...current.byCampaign };
+  if (add > 0 && campaignId) {
+    nextByCampaign[campaignId] = Math.max(0, Number(nextByCampaign[campaignId] || 0)) + add;
+  }
+  const providerQuotaHit = Boolean(current.providerQuotaHit || options?.providerQuotaHit);
+  const nextSent = current.sentCount + add;
+  const nextDoc: DailySendingQuotaState & { id: string } = {
+    ...current,
+    id: dateKey,
+    dateKey,
+    sentCount: nextSent,
+    remainingCount: current.dailyLimit > 0 ? Math.max(0, current.dailyLimit - nextSent) : null,
+    providerQuotaHit,
+    limitReached: providerQuotaHit || (current.dailyLimit > 0 && nextSent >= current.dailyLimit),
+    lastError: options?.lastError || current.lastError || null,
+    byCampaign: nextByCampaign,
+    updatedAt: new Date(nowMs).toISOString(),
+  };
+  await saveD1Doc(env.DB, 'newsletter_daily_usage', dateKey, nextDoc);
+  return nextDoc;
+}
+
+async function getIndependentCampaignsPages(db: any): Promise<IndependentNewsletterCampaign[]> {
+  const all = await getAllD1CollectionDocs(db, 'newsletterCampaigns');
+  return all.filter((d: any) => isIndependentCampaignDoc(d)) as IndependentNewsletterCampaign[];
+}
+
+async function getIndependentCampaignByIdPages(db: any, campaignId: string): Promise<IndependentNewsletterCampaign | null> {
+  const doc = await getD1Doc(db, 'newsletterCampaigns', campaignId);
+  return isIndependentCampaignDoc(doc) ? (doc as IndependentNewsletterCampaign) : null;
+}
+
+async function getCampaignRecipientsPages(db: any, campaignId: string): Promise<IndependentCampaignRecipient[]> {
+  const all = await getAllD1CollectionDocs(db, 'newsletterCampaignRecipients');
+  return all.filter((r: any) => r && r.campaignId === campaignId) as IndependentCampaignRecipient[];
+}
+
+function appendCampaignHistoryPages(
+  campaign: IndependentNewsletterCampaign,
+  action: string,
+  status: IndependentCampaignStatus,
+  note?: string
+): void {
+  const history = Array.isArray(campaign.history) ? [...campaign.history] : [];
+  history.unshift({
+    id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    action,
+    status,
+    note,
+    sentCount: campaign.sentCount,
+    failedCount: campaign.failedCount,
+    pendingCount: campaign.pendingCount,
+    timestamp: new Date().toISOString(),
+  });
+  campaign.history = history.slice(0, 60);
+}
+
+function syncCampaignMetricsPages(
+  campaign: IndependentNewsletterCampaign,
+  recipients: IndependentCampaignRecipient[]
+): void {
+  const metrics = computeCampaignMetricsFromRecipients(recipients, {
+    totalRecipients: campaign.totalRecipients,
+    excludedCount: campaign.excludedCount,
+  });
+  campaign.totalRecipients = metrics.totalRecipients;
+  campaign.eligibleCount = metrics.eligibleCount;
+  campaign.excludedCount = metrics.excludedCount;
+  campaign.sentCount = metrics.sentCount;
+  campaign.deliveredCount = metrics.deliveredCount;
+  campaign.failedCount = metrics.failedCount;
+  campaign.pendingCount = metrics.pendingCount;
+  campaign.processedCount = metrics.processedCount;
+  campaign.progressPct = metrics.progressPct;
+}
+
+async function runPagesIndependentCampaignTask(
+  env: any,
+  campaignId: string,
+  options?: { retryOnlyFailed?: boolean; expectedLeaseId?: string; origin?: string },
+  waitUntil?: (p: Promise<any>) => void
+): Promise<void> {
+  try {
+    const campaign = await getIndependentCampaignByIdPages(env.DB, campaignId);
+    if (!campaign) return;
+    if (campaign.status === 'paused' && !options?.expectedLeaseId) return;
+    if (options?.expectedLeaseId && campaign.chunkLeaseId && campaign.chunkLeaseId !== options.expectedLeaseId) return;
+
+    const leaseId = options?.expectedLeaseId || `cmp_lease_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const chunkStartMs = Date.now();
+    const startIso = new Date(chunkStartMs).toISOString();
+
+    const recipients = await getCampaignRecipientsPages(env.DB, campaignId);
+    const alreadySentKeys = new Set<string>();
+    for (const r of recipients) {
+      if (hasRecipientAlreadyBeenSent(r)) {
+        alreadySentKeys.add(buildCampaignRecipientKey(campaignId, r.email));
+      }
+    }
+
+    const queue = options?.retryOnlyFailed
+      ? filterRetryableFailedRecipients(recipients, alreadySentKeys)
+      : filterPendingRecipientsForSend(recipients, alreadySentKeys);
+
+    campaign.status = 'sending';
+    campaign.pausedReason = null;
+    campaign.lastError = null;
+    campaign.chunkLeaseId = leaseId;
+    campaign.chunkHeartbeatAt = startIso;
+    if (!campaign.startedAt) campaign.startedAt = startIso;
+    campaign.updatedAt = startIso;
+    campaign.lastActivityAt = startIso;
+    syncCampaignMetricsPages(campaign, recipients);
+    await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+
+    if (queue.length === 0) {
+      campaign.status = campaign.pendingCount > 0 ? 'paused' : (campaign.failedCount > 0 && campaign.sentCount === 0 ? 'failed' : 'completed');
+      if (campaign.status === 'completed') campaign.completedAt = startIso;
+      await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+      return;
+    }
+
+    const suppressionMap = await getD1SuppressionMap(env.DB);
+    const skipBulkScan = campaign.sendToMode === 'specificEmail' || recipients.length <= 5;
+    let subsByEmail: Map<string, any> | undefined;
+    if (!skipBulkScan) {
+      const reconciledSubs = reconcileSubscribers(await getAllD1SubscribersUnified(env.DB), suppressionMap);
+      subsByEmail = new Map<string, any>();
+      for (const s of reconciledSubs) {
+        const em = normalizeNewsletterEmail(s?.email);
+        if (em) subsByEmail.set(em, s);
+      }
+    }
+
+    const apiKey = (env.RESEND_API_KEY || '').trim();
+    const fromAddress = resolveSenderAddressPages(env);
+    const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
+    const plainTextBody = stripHtmlToPlainText(campaign.body) || campaign.subject;
+    const normalizedBanner = normalizePublicAssetUrlPages(campaign.bannerUrl || '', options?.origin);
+    const WAVE_SIZE = queue.length > 1 ? 25 : 1;
+
+    const buildHtml = (email: string) =>
+      generateNewsletterHtmlPages({
+        subject: campaign.subject,
+        heading: campaign.heading || campaign.subject,
+        body: campaign.body,
+        bannerUrl: normalizedBanner,
+        buttonLabel: campaign.buttonLabel || '',
+        buttonUrl: campaign.buttonUrl || '',
+        unsubscribeUrl: `https://www.tonygists.name.ng/unsubscribe?email=${encodeURIComponent(email)}`,
+        embeddedImages: [],
+        imagePosition: 'top',
+        imageDeliveryMethod: 'embed',
+        useCidForEmail: false,
+      });
+
+    let pausedByUser = false;
+    let pausedByDailyLimit = false;
+    let pauseReasonText = '';
+    let processedInChunk = 0;
+
+    for (let i = 0; i < queue.length; i += WAVE_SIZE) {
+      if (processedInChunk >= PAGES_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= PAGES_CHUNK_MAX_MS) {
+        break;
+      }
+      if (i > 0) {
+        const latest = await getIndependentCampaignByIdPages(env.DB, campaignId);
+        if (latest && (latest.status === 'paused' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
+          pausedByUser = latest.status === 'paused';
+          break;
+        }
+      }
+
+      const quota = await readDailyQuotaStatePages(env);
+      const qCheck = canDispatchUnderDailyQuota(quota);
+      if (!qCheck.allowed) {
+        pausedByDailyLimit = true;
+        pauseReasonText = qCheck.reason || 'Shared daily email sending limit reached.';
+        break;
+      }
+
+      const rawWave = queue.slice(i, i + WAVE_SIZE);
+      const maxAllowed = quota.dailyLimit > 0 ? Math.max(0, quota.dailyLimit - quota.sentCount) : rawWave.length;
+      const waveSlice = maxAllowed > 0 ? rawWave.slice(0, maxAllowed) : [];
+      if (waveSlice.length === 0) {
+        pausedByDailyLimit = true;
+        pauseReasonText = `Shared daily email sending limit reached (${quota.sentCount}/${quota.dailyLimit}).`;
+        break;
+      }
+
+      const eligibleWave: IndependentCampaignRecipient[] = [];
+      const touchedDocs: Array<{ id: string; data: any }> = [];
+      const logDocs: Array<{ id: string; data: any }> = [];
+      for (const rec of waveSlice) {
+        const dedupKey = buildCampaignRecipientKey(campaignId, rec.email);
+        if (alreadySentKeys.has(dedupKey) || hasRecipientAlreadyBeenSent(rec)) continue;
+        const elig = await isEligibleNewsletterRecipientPages(env.DB, rec.email, {
+          suppressionMap,
+          subsByEmail,
+          liveCheck: skipBulkScan,
+          skipFullScan: skipBulkScan,
+        });
+        if (!elig.eligible) {
+          rec.status = 'suppressed';
+          rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
+          rec.updatedAt = new Date().toISOString();
+          touchedDocs.push({ id: rec.id, data: rec });
+          continue;
+        }
+        eligibleWave.push(rec);
+      }
+
+      if (eligibleWave.length > 0) {
+        if (eligibleWave.length > 1 && apiKey) {
+          const batchItems = eligibleWave.map((rec) => ({
+            from: fromAddress,
+            to: [rec.email],
+            subject: campaign.subject,
+            html: buildHtml(rec.email),
+            text: plainTextBody,
+            reply_to: replyTo,
+          }));
+          const batchRes = await sendResendBatchRequest(apiKey, batchItems, {
+            idempotencyKey: `cmp-${campaignId}-b${i}-${eligibleWave.length}`,
+            maxAttempts: 3,
+            timeoutMs: 14000,
+          });
+          const nowIso = new Date().toISOString();
+          if (batchRes.ok && batchRes.ids.length === eligibleWave.length) {
+            for (let j = 0; j < eligibleWave.length; j++) {
+              const rec = eligibleWave[j];
+              rec.attempts = Number(rec.attempts || 0) + 1;
+              rec.status = 'sent';
+              rec.resendMessageId = batchRes.ids[j];
+              rec.sentAt = nowIso;
+              delete rec.lastError;
+              rec.updatedAt = nowIso;
+              alreadySentKeys.add(buildCampaignRecipientKey(campaignId, rec.email));
+              touchedDocs.push({ id: rec.id, data: rec });
+              processedInChunk++;
+              logDocs.push({
+                id: `log_${campaignId}_${rec.id}`,
+                data: {
+                  id: `log_${campaignId}_${rec.id}`,
+                  newsletterId: campaignId,
+                  campaignId,
+                  recipientEmail: rec.email,
+                  subject: campaign.subject,
+                  status: 'accepted by resend',
+                  resendMessageId: rec.resendMessageId,
+                  sentAt: nowIso,
+                },
+              });
+            }
+            await recordDailySendUsagePages(env, campaignId, eligibleWave.length);
+          } else if (!batchRes.ok && isDailyQuotaError(batchRes.statusCode, batchRes.error, batchRes.code)) {
+            pausedByDailyLimit = true;
+            pauseReasonText = batchRes.error || 'Daily email sending limit reached.';
+            await recordDailySendUsagePages(env, campaignId, 0, { providerQuotaHit: true, lastError: pauseReasonText });
+            for (const rec of eligibleWave) {
+              rec.status = 'pending';
+              rec.lastError = pauseReasonText;
+              rec.updatedAt = nowIso;
+              touchedDocs.push({ id: rec.id, data: rec });
+            }
+          } else {
+            for (const rec of eligibleWave) {
+              const sendRes = await sendEmailViaResendPages(env, {
+                to: rec.email,
+                subject: campaign.subject,
+                html: buildHtml(rec.email),
+                text: plainTextBody,
+                idempotencyKey: `cmp-${campaignId}-${rec.email}-${options?.retryOnlyFailed ? 'r' + (rec.attempts || 0) : 's1'}`,
+              });
+              const tIso = new Date().toISOString();
+              rec.attempts = Number(rec.attempts || 0) + 1;
+              rec.updatedAt = tIso;
+              if (sendRes.success && sendRes.messageId) {
+                rec.status = 'sent';
+                rec.resendMessageId = sendRes.messageId;
+                rec.sentAt = tIso;
+                delete rec.lastError;
+                alreadySentKeys.add(buildCampaignRecipientKey(campaignId, rec.email));
+                await recordDailySendUsagePages(env, campaignId, 1);
+                processedInChunk++;
+              } else if (isDailyQuotaError(sendRes.statusCode, sendRes.error, sendRes.code)) {
+                rec.status = 'pending';
+                rec.lastError = sendRes.error || 'Daily email sending limit reached.';
+                pausedByDailyLimit = true;
+                pauseReasonText = rec.lastError;
+                await recordDailySendUsagePages(env, campaignId, 0, { providerQuotaHit: true, lastError: pauseReasonText });
+                touchedDocs.push({ id: rec.id, data: rec });
+                break;
+              } else {
+                rec.status = 'failed';
+                rec.lastError = sendRes.error || 'Failed to dispatch email via Resend.';
+                processedInChunk++;
+              }
+              touchedDocs.push({ id: rec.id, data: rec });
+            }
+          }
+        } else {
+          for (const rec of eligibleWave) {
+            const sendRes = await sendEmailViaResendPages(env, {
+              to: rec.email,
+              subject: campaign.subject,
+              html: buildHtml(rec.email),
+              text: plainTextBody,
+              idempotencyKey: `cmp-${campaignId}-${rec.email}-${options?.retryOnlyFailed ? 'r' + (rec.attempts || 0) : 's1'}`,
+            });
+            const tIso = new Date().toISOString();
+            rec.attempts = Number(rec.attempts || 0) + 1;
+            rec.updatedAt = tIso;
+            if (sendRes.success && sendRes.messageId) {
+              rec.status = 'sent';
+              rec.resendMessageId = sendRes.messageId;
+              rec.sentAt = tIso;
+              delete rec.lastError;
+              alreadySentKeys.add(buildCampaignRecipientKey(campaignId, rec.email));
+              await recordDailySendUsagePages(env, campaignId, 1);
+              processedInChunk++;
+              logDocs.push({
+                id: `log_${campaignId}_${rec.id}`,
+                data: {
+                  id: `log_${campaignId}_${rec.id}`,
+                  newsletterId: campaignId,
+                  campaignId,
+                  recipientEmail: rec.email,
+                  subject: campaign.subject,
+                  status: 'accepted by resend',
+                  resendMessageId: rec.resendMessageId,
+                  sentAt: tIso,
+                },
+              });
+            } else if (isDailyQuotaError(sendRes.statusCode, sendRes.error, sendRes.code)) {
+              rec.status = 'pending';
+              rec.lastError = sendRes.error || 'Daily email sending limit reached.';
+              pausedByDailyLimit = true;
+              pauseReasonText = rec.lastError;
+              await recordDailySendUsagePages(env, campaignId, 0, { providerQuotaHit: true, lastError: pauseReasonText });
+              touchedDocs.push({ id: rec.id, data: rec });
+              break;
+            } else {
+              rec.status = 'failed';
+              rec.lastError = sendRes.error || 'Failed to dispatch email via Resend.';
+              processedInChunk++;
+              logDocs.push({
+                id: `log_${campaignId}_${rec.id}`,
+                data: {
+                  id: `log_${campaignId}_${rec.id}`,
+                  newsletterId: campaignId,
+                  campaignId,
+                  recipientEmail: rec.email,
+                  subject: campaign.subject,
+                  status: 'failed',
+                  error: rec.lastError,
+                  sentAt: tIso,
+                },
+              });
+            }
+            touchedDocs.push({ id: rec.id, data: rec });
+          }
+        }
+      }
+
+      if (touchedDocs.length > 0) {
+        await batchSaveD1DocsPages(env.DB, 'newsletterCampaignRecipients', touchedDocs);
+      }
+      if (logDocs.length > 0) {
+        await batchSaveD1DocsPages(env.DB, 'newsletterLogs', logDocs);
+      }
+      syncCampaignMetricsPages(campaign, recipients);
+      campaign.chunkHeartbeatAt = new Date().toISOString();
+      campaign.updatedAt = campaign.chunkHeartbeatAt;
+      campaign.lastActivityAt = campaign.chunkHeartbeatAt;
+      await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+
+      if (pausedByDailyLimit || pausedByUser) break;
+    }
+
+    const endIso = new Date().toISOString();
+    syncCampaignMetricsPages(campaign, recipients);
+    campaign.updatedAt = endIso;
+    campaign.lastActivityAt = endIso;
+
+    if (pausedByUser) {
+      campaign.status = 'paused';
+      campaign.pausedReason = 'manual';
+      campaign.pausedAt = endIso;
+    } else if (pausedByDailyLimit) {
+      campaign.status = 'paused';
+      campaign.pausedReason = 'daily_limit';
+      campaign.pausedAt = endIso;
+      campaign.lastError = pauseReasonText || 'Shared daily email sending limit reached.';
+      appendCampaignHistoryPages(campaign, 'paused_daily_limit', 'paused', campaign.lastError);
+    } else if (campaign.pendingCount > 0) {
+      campaign.status = 'sending';
+      await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+      const cont = triggerContinuationPages(
+        env,
+        options?.origin || PAGES_PUBLIC_ORIGIN,
+        `/api/newsletter/campaigns/${encodeURIComponent(campaignId)}/continue`
+      );
+      if (typeof waitUntil === 'function') waitUntil(cont);
+      return;
+    } else if (campaign.failedCount > 0 && campaign.sentCount === 0) {
+      campaign.status = 'failed';
+      campaign.lastError = recipients.find((r) => r.lastError)?.lastError || 'All recipients failed to send.';
+      appendCampaignHistoryPages(campaign, 'failed', 'failed', campaign.lastError);
+    } else {
+      campaign.status = 'completed';
+      campaign.completedAt = endIso;
+      campaign.pausedReason = null;
+      campaign.lastError = campaign.failedCount > 0 ? `${campaign.failedCount} recipient(s) failed — use Retry Failed Emails.` : null;
+      appendCampaignHistoryPages(
+        campaign,
+        options?.retryOnlyFailed ? 'retry_completed' : 'completed',
+        'completed',
+        `${campaign.sentCount} sent, ${campaign.failedCount} failed, ${campaign.pendingCount} pending.`
+      );
+    }
+    await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+  } catch (err: any) {
+    console.error(`[runPagesIndependentCampaignTask fatal ${campaignId}]:`, err?.message || err);
+    const campaign = await getIndependentCampaignByIdPages(env.DB, campaignId).catch(() => null);
+    if (campaign) {
+      campaign.status = 'failed';
+      campaign.lastError = err?.message || 'Unexpected error in background campaign task.';
+      campaign.updatedAt = new Date().toISOString();
+      campaign.lastActivityAt = campaign.updatedAt;
+      await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+    }
+  }
+}
+
 async function runPagesBroadcastTask(
   env: any,
   broadcastId: string,
@@ -2472,6 +2956,9 @@ async function runPagesBroadcastTask(
           })
         );
         const nowIso = new Date().toISOString();
+        let sentDelta = 0;
+        let sawDailyQuota = false;
+        let dailyQuotaErr = '';
         for (const { item, sendResult } of results) {
           chunkProcessedCount++;
           const { rec, email } = item;
@@ -2485,6 +2972,12 @@ async function runPagesBroadcastTask(
             rec.resendMessageId = sendResult.messageId;
             rec.sentAt = nowIso;
             delete rec.lastError;
+            sentDelta++;
+          } else if (isDailyQuotaError(sendResult.statusCode, sendResult.error, sendResult.code)) {
+            sawDailyQuota = true;
+            dailyQuotaErr = sendResult.error || 'Daily email sending limit reached.';
+            rec.status = 'Queued';
+            rec.lastError = dailyQuotaErr;
           } else if (sendResult.statusCode === 429 && Number(rec.attempts || 0) < 4) {
             rec.status = 'Queued';
             rec.lastError = sendResult.error || 'Temporary rate limit — queued for auto-retry.';
@@ -2515,7 +3008,15 @@ async function runPagesBroadcastTask(
             authError = sendResult.error || 'Resend API key or sender domain rejected.';
           }
         }
-        if (rateLimited) {
+        if (sentDelta > 0) {
+          await recordDailySendUsagePages(env, broadcastId, sentDelta);
+        }
+        if (sawDailyQuota) {
+          await recordDailySendUsagePages(env, broadcastId, 0, { providerQuotaHit: true, lastError: dailyQuotaErr });
+          authAbort = true;
+          authError = `__DAILY_QUOTA__:${dailyQuotaErr}`;
+        }
+        if (rateLimited && !sawDailyQuota) {
           adaptiveConcurrency = Math.max(1, Math.floor(adaptiveConcurrency / 2));
           await new Promise(r => setTimeout(r, 900));
         }
@@ -2649,6 +3150,16 @@ async function runPagesBroadcastTask(
               }
             });
           }
+          await recordDailySendUsagePages(env, broadcastId, wave.length);
+        } else if (!batchRes.ok && isDailyQuotaError(batchRes.statusCode, batchRes.error, batchRes.code)) {
+          authAbort = true;
+          authError = `__DAILY_QUOTA__:${batchRes.error || 'Daily email sending limit reached.'}`;
+          await recordDailySendUsagePages(env, broadcastId, 0, { providerQuotaHit: true, lastError: batchRes.error });
+          for (const w of wave) {
+            w.rec.status = 'Queued';
+            w.rec.lastError = batchRes.error || 'Daily email sending limit reached.';
+            w.rec.updatedAt = new Date().toISOString();
+          }
         } else if (!batchRes.ok && isGlobalAuthFailure(batchRes.statusCode, batchRes.code)) {
           authAbort = true;
           authError = batchRes.error || 'Resend API key or sender domain rejected.';
@@ -2703,10 +3214,22 @@ async function runPagesBroadcastTask(
       job.lastBatchAt = nowIso;
 
       if (authAbort) {
-        job.status = 'Failed';
-        job.chunkState = 'failed';
-        job.errorMessage = authError || 'Resend API key or sender domain rejected.';
+        const isDailyPause = authError.startsWith('__DAILY_QUOTA__:');
+        if (isDailyPause) {
+          for (const r of recs) {
+            if (r.status === 'Sending' || r.status === 'Processing') r.status = 'Queued';
+          }
+          job.status = 'Paused';
+          job.chunkState = 'paused';
+          job.pausedReason = 'daily_limit';
+          job.errorMessage = authError.replace('__DAILY_QUOTA__:', '').trim();
+        } else {
+          job.status = 'Failed';
+          job.chunkState = 'failed';
+          job.errorMessage = authError || 'Resend API key or sender domain rejected.';
+        }
         job.currentEmail = undefined;
+        recomputeBroadcastCountersPages(job);
         await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
         if (job.scheduledNewsletterId) {
           await syncScheduledCampaignWithBroadcastPages(env, job.scheduledNewsletterId, job);
@@ -7020,6 +7543,626 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
         status: 500,
         headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // INDEPENDENT NEWSLETTER CAMPAIGNS ENGINE (Protected by isProtectedNewsletterRoute)
+  // --------------------------------------------------------------------------
+  if (path === '/api/newsletter/education-subscribers' && method === 'GET') {
+    try {
+      const category = String(url.searchParams.get('category') || 'allUpdates').trim() || 'allUpdates';
+      const audience = await getEligibleSubscribersPages(env.DB, 'allUpdates');
+      const edu = filterEducationSubscribers(audience.allReconciled, {
+        suppressionMap: audience.suppressionMap,
+        category,
+      });
+      return new Response(JSON.stringify({
+        success: true,
+        category,
+        totalSubscribers: audience.allReconciled.length,
+        totalMatchedCandidates: edu.totalMatchedCandidates,
+        eligibleCount: edu.eligibleCount,
+        unsubscribedExcludedCount: edu.unsubscribedExcludedCount,
+        excludedUnsubscribedEmails: edu.excludedUnsubscribedEmails,
+        recipients: edu.recipients,
+      }), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+      });
+    } catch (err: any) {
+      return new Response(JSON.stringify({ success: false, error: err?.message || 'Failed to load education subscribers.' }), {
+        status: 500, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+  }
+
+  if (path === '/api/newsletter/campaigns' && method === 'GET') {
+    try {
+      const [independent, broadcasts, scheduledDocs, dailyLimit] = await Promise.all([
+        getIndependentCampaignsPages(env.DB),
+        getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts'),
+        getAllD1CollectionDocs(env.DB, 'scheduledNewsletters'),
+        readDailyQuotaStatePages(env),
+      ]);
+      const linkedIds = new Set<string>();
+      const projectedBroadcasts: IndependentNewsletterCampaign[] = [];
+      for (const b of broadcasts) {
+        if (!b || !b.id) continue;
+        linkedIds.add(String(b.id));
+        const proj = projectLegacyBroadcastAsCampaign(b);
+        if (proj) projectedBroadcasts.push(proj);
+      }
+      const projectedScheduled: IndependentNewsletterCampaign[] = [];
+      for (const s of scheduledDocs) {
+        if (!s || !s.id) continue;
+        if (s.linkedBroadcastId && linkedIds.has(String(s.linkedBroadcastId))) continue;
+        const proj = projectLegacyScheduledAsCampaign(s);
+        if (proj) projectedScheduled.push(proj);
+      }
+      const allCampaigns = sortCampaignsForDashboard([...independent, ...projectedBroadcasts, ...projectedScheduled]);
+      const statusFilter = String(url.searchParams.get('status') || 'all').trim().toLowerCase();
+      const searchFilter = String(url.searchParams.get('search') || '').trim().toLowerCase();
+      const filtered = allCampaigns.filter((c) => {
+        if (statusFilter !== 'all' && c.status !== statusFilter) return false;
+        if (searchFilter) {
+          const hay = `${c.id} ${c.title} ${c.subject} ${c.sendToMode}`.toLowerCase();
+          if (!hay.includes(searchFilter)) return false;
+        }
+        return true;
+      });
+      return new Response(JSON.stringify({
+        success: true,
+        campaigns: filtered,
+        summary: buildIndependentCampaignsSummary(allCampaigns),
+        dailyLimit,
+      }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders } });
+    } catch (err: any) {
+      return new Response(JSON.stringify({ success: false, error: err?.message || 'Failed to load newsletter campaigns.' }), {
+        status: 500, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+  }
+
+  if (path === '/api/newsletter/campaigns' && method === 'POST') {
+    try {
+      const bodyData: any = await request.json().catch(() => ({}));
+      const title = String(bodyData.title || bodyData.subject || '').trim();
+      const subject = String(bodyData.subject || '').trim();
+      const heading = String(bodyData.heading || subject).trim();
+      const content = String(bodyData.body || '').trim();
+      const category = String(bodyData.category || 'allUpdates').trim() || 'allUpdates';
+      const bannerUrl = bodyData.bannerUrl ? String(bodyData.bannerUrl).trim() : null;
+      const buttonLabel = bodyData.buttonLabel ? String(bodyData.buttonLabel).trim() : null;
+      const buttonUrl = bodyData.buttonUrl ? String(bodyData.buttonUrl).trim() : null;
+      const rawMode = String(bodyData.sendToMode || 'entireAudience').trim();
+      const sendToMode: 'entireAudience' | 'batch' | 'specificEmail' | 'education' =
+        rawMode === 'specificEmail' || rawMode === 'education' || rawMode === 'batch' ? rawMode : 'entireAudience';
+      const startImmediately = Boolean(bodyData.startImmediately);
+      const saveAsDraft = Boolean(bodyData.saveAsDraft) && !startImmediately;
+
+      if (!subject || !content) {
+        return new Response(JSON.stringify({ success: false, error: 'Campaign subject and email body are required.' }), {
+          status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      let eligibleSubscribers: Array<{ id?: string; email: string; name?: string }> = [];
+      let totalCandidatesCount = 0;
+      let excludedCount = 0;
+      let blockedUnsubscribedEmails: string[] = [];
+
+      if (sendToMode === 'specificEmail') {
+        const rawSpecific = bodyData.specificRecipientEmails ?? bodyData.specificRecipientEmail ?? '';
+        const rawParsed = parseSpecificEmailList(rawSpecific, new Set());
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        const eligibleList: string[] = [];
+        const suppressedList: string[] = [];
+        for (const candidateEmail of rawParsed.valid) {
+          const elig = await isEligibleNewsletterRecipientPages(env.DB, candidateEmail, {
+            suppressionMap, liveCheck: true, skipFullScan: true,
+          });
+          if (elig.eligible) eligibleList.push(candidateEmail);
+          else suppressedList.push(candidateEmail);
+        }
+        totalCandidatesCount = rawParsed.valid.length;
+        excludedCount = suppressedList.length;
+        blockedUnsubscribedEmails = suppressedList;
+        eligibleSubscribers = eligibleList.map((email) => ({ id: `single_${email.replace(/[^a-z0-9]/g, '_')}`, email }));
+      } else if (sendToMode === 'education') {
+        const audience = await getEligibleSubscribersPages(env.DB, 'allUpdates');
+        const edu = filterEducationSubscribers(audience.allReconciled, {
+          suppressionMap: audience.suppressionMap,
+          category,
+          excludedEmails: Array.isArray(bodyData.excludedEducationEmails) ? bodyData.excludedEducationEmails : undefined,
+          selectedEmails: Array.isArray(bodyData.selectedEducationEmails) ? bodyData.selectedEducationEmails : undefined,
+        });
+        totalCandidatesCount = edu.totalMatchedCandidates;
+        excludedCount = edu.unsubscribedExcludedCount;
+        blockedUnsubscribedEmails = [...edu.excludedUnsubscribedEmails];
+        eligibleSubscribers = edu.recipients.map((r) => ({ id: r.id, email: r.email, name: r.name }));
+      } else if (sendToMode === 'batch' && Array.isArray(bodyData.batchRecipientEmails) && bodyData.batchRecipientEmails.length > 0) {
+        const rawParsed = parseSpecificEmailList(bodyData.batchRecipientEmails, new Set());
+        const suppressionMap = await getD1SuppressionMap(env.DB);
+        const eligibleList: string[] = [];
+        const suppressedList: string[] = [];
+        for (const candidateEmail of rawParsed.valid) {
+          const elig = await isEligibleNewsletterRecipientPages(env.DB, candidateEmail, {
+            suppressionMap, liveCheck: true, skipFullScan: true,
+          });
+          if (elig.eligible) eligibleList.push(candidateEmail);
+          else suppressedList.push(candidateEmail);
+        }
+        totalCandidatesCount = rawParsed.valid.length;
+        excludedCount = suppressedList.length;
+        blockedUnsubscribedEmails = suppressedList;
+        eligibleSubscribers = eligibleList.map((email) => ({ email }));
+      } else {
+        const audience = await getEligibleSubscribersPages(env.DB, category);
+        totalCandidatesCount = audience.totalCandidatesCount;
+        excludedCount = audience.unsubscribedExcludedCount;
+        blockedUnsubscribedEmails = [...audience.blockedUnsubscribedEmails];
+        if (sendToMode === 'batch' && Number(bodyData.batchEnd || 0) > 0) {
+          const start = Math.max(1, Number(bodyData.batchStart || 1));
+          const end = Math.max(start, Number(bodyData.batchEnd));
+          eligibleSubscribers = audience.eligible.slice(start - 1, end);
+          totalCandidatesCount = Math.min(totalCandidatesCount, eligibleSubscribers.length + excludedCount);
+        } else {
+          eligibleSubscribers = audience.eligible;
+        }
+      }
+
+      if (eligibleSubscribers.length === 0) {
+        return new Response(JSON.stringify({
+          success: false,
+          blockedUnsubscribed: excludedCount > 0,
+          blockedUnsubscribedEmails,
+          error: excludedCount > 0 ? BLOCKED_UNSUBSCRIBED_WARNING : 'No eligible active subscribers found for the selected audience.',
+        }), { status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+      }
+
+      const nowIso = new Date().toISOString();
+      const campaignId = generateIndependentCampaignId();
+      const recipients: IndependentCampaignRecipient[] = eligibleSubscribers.map((sub, idx) => {
+        const email = normalizeNewsletterEmail(sub.email);
+        return {
+          id: buildCampaignRecipientDocId(campaignId, email),
+          campaignId,
+          email,
+          name: sub.name || undefined,
+          serialNumber: idx + 1,
+          status: 'pending',
+          attempts: 0,
+          updatedAt: nowIso,
+        };
+      });
+
+      const initialStatus: IndependentCampaignStatus = saveAsDraft ? 'draft' : 'queued';
+      const campaign: IndependentNewsletterCampaign = {
+        id: campaignId,
+        campaignKind: INDEPENDENT_CAMPAIGN_KIND,
+        sourceType: 'independent',
+        title: title || subject,
+        subject,
+        heading,
+        body: content,
+        bannerUrl,
+        buttonLabel,
+        buttonUrl,
+        category,
+        sendToMode,
+        specificRecipientEmail:
+          sendToMode === 'specificEmail'
+            ? String(bodyData.specificRecipientEmails ?? bodyData.specificRecipientEmail ?? '').trim()
+            : undefined,
+        status: initialStatus,
+        pausedReason: null,
+        totalRecipients: Math.max(totalCandidatesCount, recipients.length + excludedCount),
+        eligibleCount: recipients.length,
+        excludedCount,
+        sentCount: 0,
+        deliveredCount: 0,
+        failedCount: 0,
+        pendingCount: recipients.length,
+        processedCount: 0,
+        progressPct: 0,
+        lastError: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastActivityAt: nowIso,
+        startedAt: null,
+        completedAt: null,
+        pausedAt: null,
+        history: [{
+          id: `hist_${Date.now()}_init`,
+          action: saveAsDraft ? 'created_draft' : 'created_queued',
+          status: initialStatus,
+          note: `Prepared for ${recipients.length} eligible recipient(s).`,
+          sentCount: 0,
+          failedCount: 0,
+          pendingCount: recipients.length,
+          timestamp: nowIso,
+        }],
+      };
+
+      await batchSaveD1DocsPages(env.DB, 'newsletterCampaignRecipients', recipients.map((r) => ({ id: r.id, data: r })));
+      await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, campaign);
+
+      if (startImmediately) {
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: 'RESEND_API_KEY is not configured in Cloudflare Pages secrets.',
+            campaign,
+          }), { status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+        }
+        const leaseId = `cmp_start_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        campaign.status = 'sending';
+        campaign.chunkLeaseId = leaseId;
+        campaign.chunkHeartbeatAt = nowIso;
+        await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, campaign);
+        const task = runPagesIndependentCampaignTask(env, campaignId, { expectedLeaseId: leaseId, origin: url.origin }, context?.waitUntil);
+        if (context && typeof context.waitUntil === 'function') context.waitUntil(task);
+        if (recipients.length <= 5) {
+          await Promise.race([task, new Promise<void>((resolve) => setTimeout(resolve, 9000))]);
+        }
+        const fresh = (await getIndependentCampaignByIdPages(env.DB, campaignId)) || campaign;
+        const dailyLimit = await readDailyQuotaStatePages(env);
+        return new Response(JSON.stringify({
+          success: true,
+          campaign: fresh,
+          dailyLimit,
+          message: fresh.status === 'completed'
+            ? `Campaign sent to ${fresh.sentCount} recipient(s) independently.`
+            : `Campaign "${fresh.title}" is now ${fresh.status}.`,
+        }), { status: 201, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+      }
+
+      const dailyLimit = await readDailyQuotaStatePages(env);
+      return new Response(JSON.stringify({
+        success: true,
+        campaign,
+        dailyLimit,
+        message: saveAsDraft ? `Draft campaign "${campaign.title}" created.` : `Campaign "${campaign.title}" queued.`,
+      }), { status: 201, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+    } catch (err: any) {
+      return new Response(JSON.stringify({ success: false, error: err?.message || 'Failed to create campaign.' }), {
+        status: 500, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+  }
+
+  if (path.startsWith('/api/newsletter/campaigns/')) {
+    const rest = path.slice('/api/newsletter/campaigns/'.length);
+    const parts = rest.split('/').filter(Boolean);
+    const campaignId = decodeURIComponent(parts[0] || '');
+    const subAction = parts[1] || '';
+
+    try {
+      if (!subAction && method === 'GET') {
+        const indep = await getIndependentCampaignByIdPages(env.DB, campaignId);
+        if (indep) {
+          const recs = await getCampaignRecipientsPages(env.DB, campaignId);
+          syncCampaignMetricsPages(indep, recs);
+          return new Response(JSON.stringify({ success: true, campaign: indep, dailyLimit: await readDailyQuotaStatePages(env) }), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+          });
+        }
+        const bcast = await getD1Doc(env.DB, 'newsletterBroadcasts', campaignId);
+        if (bcast) {
+          recomputeBroadcastCountersPages(bcast);
+          return new Response(JSON.stringify({ success: true, campaign: projectLegacyBroadcastAsCampaign(bcast), dailyLimit: await readDailyQuotaStatePages(env) }), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+          });
+        }
+        if (campaignId.startsWith('sched:')) {
+          const sched = await getD1Doc(env.DB, 'scheduledNewsletters', campaignId.slice(6));
+          if (sched) {
+            return new Response(JSON.stringify({ success: true, campaign: projectLegacyScheduledAsCampaign(sched), dailyLimit: await readDailyQuotaStatePages(env) }), {
+              headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+            });
+          }
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Campaign not found.' }), {
+          status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      if (!subAction && method === 'PUT') {
+        const indep = await getIndependentCampaignByIdPages(env.DB, campaignId);
+        if (!indep) {
+          return new Response(JSON.stringify({ success: false, error: 'Independent draft campaign not found.' }), {
+            status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        if (indep.status !== 'draft') {
+          return new Response(JSON.stringify({ success: false, error: 'Only Draft campaigns can be edited.' }), {
+            status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const bodyData: any = await request.json().catch(() => ({}));
+        if (typeof bodyData.title === 'string' && bodyData.title.trim()) indep.title = bodyData.title.trim();
+        if (typeof bodyData.subject === 'string' && bodyData.subject.trim()) indep.subject = bodyData.subject.trim();
+        if (typeof bodyData.heading === 'string') indep.heading = bodyData.heading.trim() || indep.subject;
+        if (typeof bodyData.body === 'string' && bodyData.body.trim()) indep.body = bodyData.body.trim();
+        if (bodyData.bannerUrl !== undefined) indep.bannerUrl = bodyData.bannerUrl ? String(bodyData.bannerUrl).trim() : null;
+        if (bodyData.buttonLabel !== undefined) indep.buttonLabel = bodyData.buttonLabel ? String(bodyData.buttonLabel).trim() : null;
+        if (bodyData.buttonUrl !== undefined) indep.buttonUrl = bodyData.buttonUrl ? String(bodyData.buttonUrl).trim() : null;
+        if (typeof bodyData.category === 'string' && bodyData.category.trim()) indep.category = bodyData.category.trim();
+        indep.updatedAt = new Date().toISOString();
+        indep.lastActivityAt = indep.updatedAt;
+        appendCampaignHistoryPages(indep, 'edited_draft', 'draft', 'Draft updated.');
+        await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...indep, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+        return new Response(JSON.stringify({ success: true, campaign: indep, message: 'Draft updated.' }), {
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      if ((subAction === 'start' || subAction === 'resume' || subAction === 'continue') && method === 'POST') {
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured.' }), {
+            status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const indep = await getIndependentCampaignByIdPages(env.DB, campaignId);
+        if (indep) {
+          if (subAction === 'continue' && indep.status === 'paused') {
+            return new Response(JSON.stringify({ success: true, skipped: true, campaign: indep }), {
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const leaseId = `cmp_${subAction}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const nowIso = new Date().toISOString();
+          indep.status = 'sending';
+          indep.chunkLeaseId = leaseId;
+          indep.chunkHeartbeatAt = nowIso;
+          indep.updatedAt = nowIso;
+          indep.lastActivityAt = nowIso;
+          await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...indep, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+          const task = runPagesIndependentCampaignTask(env, campaignId, { expectedLeaseId: leaseId, origin: url.origin }, context?.waitUntil);
+          if (context && typeof context.waitUntil === 'function') context.waitUntil(task);
+          if (subAction !== 'continue' && indep.pendingCount <= 5) {
+            await Promise.race([task, new Promise<void>((resolve) => setTimeout(resolve, 9000))]);
+          }
+          const fresh = (await getIndependentCampaignByIdPages(env.DB, campaignId)) || indep;
+          return new Response(JSON.stringify({ success: true, campaign: fresh, dailyLimit: await readDailyQuotaStatePages(env) }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const bcast = await getD1Doc(env.DB, 'newsletterBroadcasts', campaignId);
+        if (bcast && subAction === 'resume') {
+          const newLeaseId = `bcast_res_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const nowIso = new Date().toISOString();
+          bcast.status = 'Sending';
+          bcast.chunkState = 'running';
+          bcast.chunkLeaseId = newLeaseId;
+          bcast.chunkStartedAt = nowIso;
+          bcast.chunkHeartbeatAt = nowIso;
+          bcast.lastUpdatedAt = nowIso;
+          delete bcast.errorMessage;
+          await saveD1Doc(env.DB, 'newsletterBroadcasts', campaignId, bcast);
+          const task = runPagesBroadcastTask(env, campaignId, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
+          if (context && typeof context.waitUntil === 'function') context.waitUntil(task);
+          return new Response(JSON.stringify({ success: true, campaign: projectLegacyBroadcastAsCampaign(bcast), dailyLimit: await readDailyQuotaStatePages(env) }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Campaign not found.' }), {
+          status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      if (subAction === 'pause' && method === 'POST') {
+        const indep = await getIndependentCampaignByIdPages(env.DB, campaignId);
+        if (indep) {
+          const nowIso = new Date().toISOString();
+          indep.status = 'paused';
+          indep.pausedReason = 'manual';
+          indep.pausedAt = nowIso;
+          indep.updatedAt = nowIso;
+          indep.lastActivityAt = nowIso;
+          appendCampaignHistoryPages(indep, 'paused', 'paused', `Paused by admin. ${indep.pendingCount} pending preserved.`);
+          await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...indep, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+          return new Response(JSON.stringify({ success: true, campaign: indep, message: `Campaign "${indep.title}" paused.` }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const bcast = await getD1Doc(env.DB, 'newsletterBroadcasts', campaignId);
+        if (bcast) {
+          bcast.status = 'Paused';
+          bcast.chunkState = 'paused';
+          bcast.lastUpdatedAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'newsletterBroadcasts', campaignId, bcast);
+          return new Response(JSON.stringify({ success: true, campaign: projectLegacyBroadcastAsCampaign(bcast), message: 'Campaign paused.' }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Campaign not found.' }), {
+          status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      if (subAction === 'retry-failed' && method === 'POST') {
+        if (!(env.RESEND_API_KEY || '').trim()) {
+          return new Response(JSON.stringify({ success: false, code: 'RESEND_KEY_MISSING', error: 'RESEND_API_KEY is not configured.' }), {
+            status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const indep = await getIndependentCampaignByIdPages(env.DB, campaignId);
+        if (indep) {
+          const recs = await getCampaignRecipientsPages(env.DB, campaignId);
+          const retryable = filterRetryableFailedRecipients(recs);
+          if (retryable.length === 0) {
+            return new Response(JSON.stringify({ success: true, retriedCount: 0, campaign: indep, message: 'No failed recipients to retry.' }), {
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const leaseId = `cmp_retry_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          indep.status = 'sending';
+          indep.chunkLeaseId = leaseId;
+          indep.chunkHeartbeatAt = new Date().toISOString();
+          await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...indep, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+          const task = runPagesIndependentCampaignTask(env, campaignId, { retryOnlyFailed: true, expectedLeaseId: leaseId, origin: url.origin }, context?.waitUntil);
+          if (context && typeof context.waitUntil === 'function') context.waitUntil(task);
+          if (retryable.length <= 5) {
+            await Promise.race([task, new Promise<void>((resolve) => setTimeout(resolve, 9000))]);
+          }
+          const fresh = (await getIndependentCampaignByIdPages(env.DB, campaignId)) || indep;
+          return new Response(JSON.stringify({ success: true, retriedCount: retryable.length, campaign: fresh, dailyLimit: await readDailyQuotaStatePages(env) }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const bcast = await getD1Doc(env.DB, 'newsletterBroadcasts', campaignId);
+        if (bcast) {
+          const failedRecs = (bcast.recipients || []).filter((r: any) => (r.status === 'Failed' || r.status === 'Bounced') && !r.resendMessageId);
+          if (failedRecs.length === 0) {
+            return new Response(JSON.stringify({ success: true, retriedCount: 0, campaign: projectLegacyBroadcastAsCampaign(bcast), message: 'No failed recipients to retry.' }), {
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const nowIso = new Date().toISOString();
+          for (const r of failedRecs) {
+            r.status = 'Queued';
+            delete r.lastError;
+            r.updatedAt = nowIso;
+          }
+          const leaseId = `bcast_retry_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          bcast.status = 'Sending';
+          bcast.chunkState = 'running';
+          bcast.chunkLeaseId = leaseId;
+          bcast.chunkHeartbeatAt = nowIso;
+          bcast.lastUpdatedAt = nowIso;
+          recomputeBroadcastCountersPages(bcast);
+          await saveD1Doc(env.DB, 'newsletterBroadcasts', campaignId, bcast);
+          const task = runPagesBroadcastTask(env, campaignId, { retryOnlyFailed: true, expectedLeaseId: leaseId, origin: url.origin }, context?.waitUntil);
+          if (context && typeof context.waitUntil === 'function') context.waitUntil(task);
+          return new Response(JSON.stringify({ success: true, retriedCount: failedRecs.length, campaign: projectLegacyBroadcastAsCampaign(bcast), dailyLimit: await readDailyQuotaStatePages(env) }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        return new Response(JSON.stringify({ success: false, error: 'Campaign not found.' }), {
+          status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      if (subAction === 'recipients' && method === 'GET') {
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
+        const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 25) || 25));
+        const statusFilter = String(url.searchParams.get('status') || 'all').trim().toLowerCase();
+        const search = String(url.searchParams.get('search') || '').trim().toLowerCase();
+        let rows: IndependentCampaignRecipient[] = [];
+        const indep = await getIndependentCampaignByIdPages(env.DB, campaignId);
+        if (indep) {
+          rows = await getCampaignRecipientsPages(env.DB, campaignId);
+        } else {
+          const bcast = await getD1Doc(env.DB, 'newsletterBroadcasts', campaignId);
+          if (!bcast) {
+            return new Response(JSON.stringify({ success: false, error: 'Campaign not found.' }), {
+              status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          rows = (bcast.recipients || []).map((r: any, idx: number) => ({
+            id: r.id || buildCampaignRecipientDocId(campaignId, r.email || String(idx)),
+            campaignId,
+            email: normalizeNewsletterEmail(r.email),
+            serialNumber: idx + 1,
+            status: mapBroadcastRecipientStatus(r.status),
+            attempts: Number(r.attempts || 0),
+            resendMessageId: r.resendMessageId || undefined,
+            lastError: r.lastError || undefined,
+            sentAt: r.sentAt || undefined,
+            updatedAt: r.updatedAt || bcast.lastUpdatedAt || new Date().toISOString(),
+          }));
+        }
+        const filtered = rows.filter((r) => {
+          if (statusFilter !== 'all') {
+            if (statusFilter === 'failed' && r.status !== 'failed' && r.status !== 'bounced') return false;
+            else if (statusFilter === 'sent' && r.status !== 'sent' && r.status !== 'delivered') return false;
+            else if (statusFilter !== 'failed' && statusFilter !== 'sent' && r.status !== statusFilter) return false;
+          }
+          if (search) {
+            const hay = `${r.email} ${r.name || ''} ${r.lastError || ''} ${r.resendMessageId || ''}`.toLowerCase();
+            if (!hay.includes(search)) return false;
+          }
+          return true;
+        });
+        const total = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const offset = (Math.min(page, totalPages) - 1) * limit;
+        return new Response(JSON.stringify({
+          success: true,
+          recipients: filtered.slice(offset, offset + limit),
+          pagination: { page: Math.min(page, totalPages), limit, total, totalPages },
+        }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders } });
+      }
+
+      if (subAction === 'reports' && method === 'GET') {
+        let campaign: IndependentNewsletterCampaign | null = await getIndependentCampaignByIdPages(env.DB, campaignId);
+        let rows: IndependentCampaignRecipient[] = [];
+        if (campaign) {
+          rows = await getCampaignRecipientsPages(env.DB, campaignId);
+          syncCampaignMetricsPages(campaign, rows);
+        } else {
+          const bcast = await getD1Doc(env.DB, 'newsletterBroadcasts', campaignId);
+          if (bcast) {
+            recomputeBroadcastCountersPages(bcast);
+            campaign = projectLegacyBroadcastAsCampaign(bcast);
+            rows = (bcast.recipients || []).map((r: any, idx: number) => ({
+              id: r.id || buildCampaignRecipientDocId(campaignId, r.email || String(idx)),
+              campaignId,
+              email: normalizeNewsletterEmail(r.email),
+              serialNumber: idx + 1,
+              status: mapBroadcastRecipientStatus(r.status),
+              attempts: Number(r.attempts || 0),
+              resendMessageId: r.resendMessageId || undefined,
+              lastError: r.lastError || undefined,
+              sentAt: r.sentAt || undefined,
+              updatedAt: r.updatedAt || bcast.lastUpdatedAt || new Date().toISOString(),
+            }));
+          }
+        }
+        if (!campaign) {
+          return new Response(JSON.stringify({ success: false, error: 'Campaign not found.' }), {
+            status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        const failures = rows
+          .filter((r) => r.status === 'failed' || r.status === 'bounced')
+          .slice(0, 100)
+          .map((r) => ({ email: r.email, status: r.status, error: r.lastError || 'Delivery failed', attempts: r.attempts, updatedAt: r.updatedAt }));
+        const csv = buildNewsletterReportCsv(
+          rows.map((r) => ({
+            email: r.email,
+            status: r.status,
+            resendMessageId: r.resendMessageId || '',
+            sentAt: r.sentAt || '',
+            lastError: r.lastError || '',
+            attempts: r.attempts,
+          })),
+          { campaignId: campaign.id, subject: campaign.subject }
+        );
+        return new Response(JSON.stringify({
+          success: true,
+          campaign,
+          metrics: {
+            totalRecipients: campaign.totalRecipients,
+            eligibleCount: campaign.eligibleCount,
+            excludedCount: campaign.excludedCount,
+            sentCount: campaign.sentCount,
+            deliveredCount: campaign.deliveredCount,
+            failedCount: campaign.failedCount,
+            pendingCount: campaign.pendingCount,
+            processedCount: campaign.processedCount,
+            progressPct: campaign.progressPct,
+          },
+          failures,
+          history: campaign.history || [],
+          csv,
+        }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders } });
+      }
+    } catch (err: any) {
+      return new Response(JSON.stringify({ success: false, error: err?.message || 'Campaign request failed.' }), {
+        status: 500, headers: { 'Content-Type': 'application/json', ...corsHeaders }
       });
     }
   }

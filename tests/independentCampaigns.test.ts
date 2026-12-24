@@ -17,6 +17,7 @@ import {
   type IndependentCampaignRecipient,
 } from '../src/lib/newsletterCampaigns';
 import worker from '../worker';
+import { onRequest as pagesOnRequest } from '../functions/api/[[catchall]]';
 import { NewsletterSchedulingSection } from '../src/components/admin/NewsletterSchedulingSection';
 import { NewsletterCampaignsPanel } from '../src/components/admin/NewsletterCampaignsPanel';
 
@@ -399,4 +400,124 @@ test('4. NewsletterSchedulingSection & NewsletterCampaignsPanel render cleanly w
 
   const panelHtml = renderToStaticMarkup(React.createElement(NewsletterCampaignsPanel));
   assert.ok(panelHtml.includes('Independent Newsletter Campaigns'));
+});
+
+test('5. Cloudflare Pages Function handles /api/newsletter/campaigns* and /api/newsletter/education-subscribers without Endpoint not found', async () => {
+  const mockDb = createMockD1();
+  const campaignA = buildPausedCampaignAFixture();
+  mockDb.setDoc('newsletterBroadcasts', campaignA.id, campaignA);
+  mockDb.setDoc('newsletterCampaigns', 'hdg_cursor_pages_1', { id: 'hdg_cursor_pages_1', highestCompletedPosition: 1177 });
+  mockDb.setDoc('subscribers', 'sub_edu_1', {
+    id: 'sub_edu_1',
+    email: 'admin@university.edu.ng',
+    subscribed: true,
+    status: 'active',
+  });
+  mockDb.setDoc('subscribers', 'sub_gen_1', {
+    id: 'sub_gen_1',
+    email: 'reader@gmail.com',
+    subscribed: true,
+    status: 'active',
+  });
+
+  const env: any = {
+    DB: mockDb,
+    RESEND_API_KEY: 're_test_key_pages_123',
+    RESEND_DAILY_LIMIT: '5',
+    APPSTORE_SYNC_API_KEY: TEST_ADMIN_KEY,
+    FIREBASE_PROJECT_ID: 'demo-proj',
+  };
+
+  const sentPayloads: any[] = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    if (urlStr.includes('api.resend.com/emails')) {
+      const parsed = JSON.parse(String(init?.body || '{}'));
+      const toList: string[] = Array.isArray(parsed.to) ? parsed.to : [parsed.to];
+      sentPayloads.push(...toList);
+      return new Response(JSON.stringify({ id: `re_pages_msg_${sentPayloads.length}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as any;
+
+  try {
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'x-api-key': TEST_ADMIN_KEY,
+    };
+
+    // Unauthenticated call must return 401 (NOT 404 Endpoint not found)
+    const unauthRes = await pagesOnRequest({
+      request: new Request('https://www.tonygists.name.ng/api/newsletter/campaigns'),
+      env,
+    });
+    assert.equal(unauthRes.status, 401);
+
+    // Authenticated GET /api/newsletter/campaigns returns paused Campaign A cleanly
+    const listRes = await pagesOnRequest({
+      request: new Request('https://www.tonygists.name.ng/api/newsletter/campaigns', { headers: authHeaders }),
+      env,
+    });
+    assert.equal(listRes.status, 200);
+    const listData: any = await listRes.json();
+    assert.equal(listData.campaigns.length, 1);
+    assert.equal(listData.campaigns[0].id, campaignA.id);
+    assert.equal(listData.campaigns[0].sentCount, 358);
+    assert.equal(listData.campaigns[0].failedCount, 2);
+    assert.equal(listData.campaigns[0].pendingCount, 1002);
+    assert.equal(listData.campaigns[0].excludedCount, 8);
+    assert.equal(listData.campaigns[0].progressPct, 26);
+    assert.equal(listData.campaigns[0].status, 'paused');
+
+    // Authenticated POST /api/newsletter/campaigns creates & sends Campaign B while Campaign A stays untouched
+    const createBRes = await pagesOnRequest({
+      request: new Request('https://www.tonygists.name.ng/api/newsletter/campaigns', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          title: 'Pages Independent Campaign B',
+          subject: 'Pages VIP Update',
+          body: '<p>Hello single customer!</p>',
+          sendToMode: 'specificEmail',
+          specificRecipientEmails: 'single@customer.com',
+          startImmediately: true,
+        }),
+      }),
+      env,
+    });
+    assert.equal(createBRes.status, 201);
+    const dataB: any = await createBRes.json();
+    assert.equal(dataB.campaign.status, 'completed');
+    assert.equal(dataB.campaign.sentCount, 1);
+    assert.deepEqual(sentPayloads, ['single@customer.com']);
+
+    // Verify Campaign A & batch cursor doc were untouched
+    const afterA = mockDb.getDoc('newsletterBroadcasts', campaignA.id);
+    assert.equal(afterA.status, 'Paused');
+    assert.equal(afterA.acceptedCount, 358);
+    assert.equal(afterA.failedCount, 2);
+    assert.equal(afterA.pendingCount, 1002);
+    assert.equal(afterA.preExcludedCount, 8);
+    assert.equal(mockDb.getDoc('newsletterCampaigns', 'hdg_cursor_pages_1')?.highestCompletedPosition, 1177);
+
+    // Authenticated GET /api/newsletter/education-subscribers returns 200 and matches educational recipient
+    const eduRes = await pagesOnRequest({
+      request: new Request('https://www.tonygists.name.ng/api/newsletter/education-subscribers', { headers: authHeaders }),
+      env,
+    });
+    assert.equal(eduRes.status, 200);
+    const eduData: any = await eduRes.json();
+    assert.ok(Array.isArray(eduData.recipients));
+    assert.equal(eduData.eligibleCount, 1);
+    assert.deepEqual(
+      eduData.recipients.map((r: any) => r.email),
+      ['admin@university.edu.ng']
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

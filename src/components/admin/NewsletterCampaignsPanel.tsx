@@ -399,7 +399,7 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
           <button
             type="button"
             onClick={openCreateModal}
-            className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-extrabold tracking-wide uppercase flex items-center gap-2 cursor-pointer shadow-md shadow-rose-600/25"
+            className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-extrabold tracking-wide uppercase flex items-center gap-2 cursor-pointer shadow-md shadow-rose-600/25 whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" />
             <span>Create New Newsletter Campaign</span>
