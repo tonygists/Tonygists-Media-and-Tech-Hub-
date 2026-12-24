@@ -38,6 +38,32 @@ import {
   type RecipientEligibilityResult
 } from './src/lib/newsletterHelpers';
 import { filterEducationSubscribers } from './src/lib/newsletterEducation';
+import {
+  INDEPENDENT_CAMPAIGN_KIND,
+  getUtcDateKey,
+  generateIndependentCampaignId,
+  buildCampaignRecipientKey,
+  buildCampaignRecipientDocId,
+  isIndependentCampaignDoc,
+  isDailyQuotaError,
+  computeCampaignProgressPct,
+  computeCampaignMetricsFromRecipients,
+  hasRecipientAlreadyBeenSent,
+  filterPendingRecipientsForSend,
+  filterRetryableFailedRecipients,
+  resolveConfiguredDailyLimit,
+  buildDailyQuotaState,
+  canDispatchUnderDailyQuota,
+  mapBroadcastRecipientStatus,
+  projectLegacyBroadcastAsCampaign,
+  projectLegacyScheduledAsCampaign,
+  sortCampaignsForDashboard,
+  buildIndependentCampaignsSummary,
+  type IndependentNewsletterCampaign,
+  type IndependentCampaignRecipient,
+  type IndependentCampaignStatus,
+  type DailySendingQuotaState,
+} from './src/lib/newsletterCampaigns';
 import { filterPublicBankAccounts, mergeBankAccountLists } from './src/lib/bankAccountsPublic';
 import {
   DEFAULT_NEWSLETTER_TIMEZONE,
@@ -279,6 +305,9 @@ const COLLECTION_FILE_MAP: Record<string, string> = {
   comment_replies: 'comment_replies.json',
   editorial_personas: 'editorial_personas.json',
   newsletterBatchCampaigns: 'newsletter_batch_campaigns.json',
+  newsletterCampaigns: 'newsletter_campaigns.json',
+  newsletterCampaignRecipients: 'newsletter_campaign_recipients.json',
+  newsletter_daily_usage: 'newsletter_daily_usage.json',
   scheduledNewsletters: 'scheduledNewsletters.json',
   countdown_events: 'countdown_events.json',
   countdown_settings: 'countdown_settings.json'
@@ -330,6 +359,9 @@ const ADMIN_ONLY_COLLECTIONS = new Set([
   'sentNewsletters',
   'newsletter_drafts',
   'newsletterBatches',
+  'newsletterCampaigns',
+  'newsletterCampaignRecipients',
+  'newsletter_daily_usage',
   'newsletter_campaign_cursors',
   'countdown_events',
   'countdown_settings'
@@ -4455,6 +4487,9 @@ async function runDurableBroadcastRunner(
           );
           const nowIso = new Date().toISOString();
           let saw429 = false;
+          let sawDailyQuota = false;
+          let dailyQuotaErr = '';
+          let sentDelta = 0;
           for (const { item, sendRes } of results) {
             const { rec, email } = item;
             rec.attempts = (rec.attempts || 0) + 1;
@@ -4465,7 +4500,13 @@ async function runDurableBroadcastRunner(
               rec.resendMessageId = sendRes.messageId || `resend_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
               rec.sentAt = nowIso;
               delete rec.lastError;
+              sentDelta++;
               writeLogEntry(rec, email, 'accepted by resend', rec.resendMessageId);
+            } else if (isDailyQuotaError(sendRes.statusCode, sendRes.error, sendRes.code)) {
+              sawDailyQuota = true;
+              dailyQuotaErr = sendRes.error || 'Daily email sending limit reached.';
+              rec.status = 'Queued';
+              rec.lastError = dailyQuotaErr;
             } else if (sendRes.statusCode === 429 && Number(rec.attempts || 0) < 4) {
               rec.status = 'Queued';
               rec.lastError = sendRes.error || 'Temporary rate limit — retrying automatically.';
@@ -4479,7 +4520,15 @@ async function runDurableBroadcastRunner(
               }
             }
           }
-          if (saw429) {
+          if (sentDelta > 0) {
+            recordDailySendUsageExpress(broadcastId, sentDelta);
+          }
+          if (sawDailyQuota) {
+            recordDailySendUsageExpress(broadcastId, 0, { providerQuotaHit: true, lastError: dailyQuotaErr });
+            authAbort = true;
+            authError = `__DAILY_QUOTA__:${dailyQuotaErr}`;
+          }
+          if (saw429 && !sawDailyQuota) {
             job.rateLimitHits = Number(job.rateLimitHits || 0) + 1;
             adaptiveConcurrency = Math.max(1, Math.floor(adaptiveConcurrency / 2));
             await new Promise(r => setTimeout(r, 900));
@@ -4608,6 +4657,16 @@ async function runDurableBroadcastRunner(
               delete rec.lastError;
               writeLogEntry(rec, email, 'accepted by resend', rec.resendMessageId);
             }
+            recordDailySendUsageExpress(broadcastId, wave.length);
+          } else if (!batchRes.ok && isDailyQuotaError(batchRes.statusCode, batchRes.error, batchRes.code)) {
+            authAbort = true;
+            authError = `__DAILY_QUOTA__:${batchRes.error || 'Daily email sending limit reached.'}`;
+            recordDailySendUsageExpress(broadcastId, 0, { providerQuotaHit: true, lastError: batchRes.error });
+            for (const w of wave) {
+              w.rec.status = 'Queued';
+              w.rec.lastError = batchRes.error || 'Daily email sending limit reached.';
+              w.rec.updatedAt = new Date().toISOString();
+            }
           } else if (!batchRes.ok && isGlobalAuthBlocker(batchRes.statusCode, batchRes.code)) {
             authAbort = true;
             authError = batchRes.error || 'Resend API authentication or domain verification failed.';
@@ -4657,14 +4716,25 @@ async function runDurableBroadcastRunner(
         job.lastUpdatedAt = new Date().toISOString();
 
         if (authAbort) {
-          job.status = 'Failed';
-          job.errorMessage = authError || 'Resend API authentication or domain verification failed.';
+          const isDailyPause = authError.startsWith('__DAILY_QUOTA__:');
+          if (isDailyPause) {
+            recipients.forEach((r) => {
+              if (r.status === 'Sending' || r.status === 'Processing') r.status = 'Queued';
+            });
+            job.status = 'Paused';
+            (job as any).pausedReason = 'daily_limit';
+            job.errorMessage = authError.replace('__DAILY_QUOTA__:', '').trim();
+          } else {
+            job.status = 'Failed';
+            job.errorMessage = authError || 'Resend API authentication or domain verification failed.';
+          }
           job.currentEmail = undefined;
+          recomputeBroadcastCounters(job);
           await saveBroadcastDurable(job);
           if (job.scheduledNewsletterId) {
             syncScheduledCampaignWithBroadcast(job.scheduledNewsletterId, job).catch(() => {});
           }
-          console.error(`[Broadcast Worker ABORT] Global Resend error on ${broadcastId}: ${job.errorMessage}`);
+          console.error(`[Broadcast Worker ${isDailyPause ? 'PAUSED (DAILY LIMIT)' : 'ABORT'}] ${broadcastId}: ${job.errorMessage}`);
           return;
         }
 
@@ -5377,6 +5447,1247 @@ app.post('/api/newsletter/broadcast/:id/retry-failed', async (req, res) => {
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || "Failed to retry failed recipients." });
+  }
+});
+
+// ----------------- INDEPENDENT NEWSLETTER CAMPAIGNS ENGINE & ROUTES -----------------
+
+function getConfiguredDailyLimitExpress(): number {
+  return resolveConfiguredDailyLimit(process.env.RESEND_DAILY_LIMIT || process.env.NEWSLETTER_DAILY_LIMIT || 0);
+}
+
+function readDailyQuotaStateExpress(nowMs: number = Date.now()): DailySendingQuotaState {
+  const dateKey = getUtcDateKey(nowMs);
+  const all = readLocalCollection('newsletter_daily_usage');
+  const existing = all.find((d: any) => d && (d.id === dateKey || d.dateKey === dateKey)) || null;
+  return buildDailyQuotaState(existing, getConfiguredDailyLimitExpress(), nowMs);
+}
+
+function recordDailySendUsageExpress(
+  campaignId: string,
+  sentDelta: number,
+  options?: { providerQuotaHit?: boolean; lastError?: string; nowMs?: number }
+): DailySendingQuotaState {
+  const nowMs = options?.nowMs ?? Date.now();
+  const dateKey = getUtcDateKey(nowMs);
+  const all = readLocalCollection('newsletter_daily_usage');
+  const idx = all.findIndex((d: any) => d && (d.id === dateKey || d.dateKey === dateKey));
+  const current = buildDailyQuotaState(idx >= 0 ? all[idx] : null, getConfiguredDailyLimitExpress(), nowMs);
+  const add = Math.max(0, Number(sentDelta || 0));
+  const nextByCampaign = { ...current.byCampaign };
+  if (add > 0 && campaignId) {
+    nextByCampaign[campaignId] = Math.max(0, Number(nextByCampaign[campaignId] || 0)) + add;
+  }
+  const providerQuotaHit = Boolean(current.providerQuotaHit || options?.providerQuotaHit);
+  const nextSent = current.sentCount + add;
+  const nextDoc: DailySendingQuotaState & { id: string } = {
+    ...current,
+    id: dateKey,
+    dateKey,
+    sentCount: nextSent,
+    remainingCount: current.dailyLimit > 0 ? Math.max(0, current.dailyLimit - nextSent) : null,
+    providerQuotaHit,
+    limitReached: providerQuotaHit || (current.dailyLimit > 0 && nextSent >= current.dailyLimit),
+    lastError: options?.lastError || current.lastError || null,
+    byCampaign: nextByCampaign,
+    updatedAt: new Date(nowMs).toISOString(),
+  };
+  if (idx >= 0) {
+    all[idx] = nextDoc;
+  } else {
+    all.unshift(nextDoc);
+  }
+  writeLocalCollection('newsletter_daily_usage', all);
+  saveCloudflareD1Doc('newsletter_daily_usage', dateKey, nextDoc).catch(() => {});
+  return nextDoc;
+}
+
+function readIndependentCampaignsExpress(): IndependentNewsletterCampaign[] {
+  const raw = readLocalCollection('newsletterCampaigns');
+  return raw.filter((d: any) => isIndependentCampaignDoc(d)) as IndependentNewsletterCampaign[];
+}
+
+function getIndependentCampaignByIdExpress(campaignId: string): IndependentNewsletterCampaign | null {
+  const all = readIndependentCampaignsExpress();
+  return all.find((c) => c.id === campaignId) || null;
+}
+
+function saveIndependentCampaignExpress(campaign: IndependentNewsletterCampaign): void {
+  const raw = readLocalCollection('newsletterCampaigns');
+  // Preserve every non-independent doc (e.g. legacy batch cursors) untouched.
+  const idx = raw.findIndex((d: any) => d && d.id === campaign.id && isIndependentCampaignDoc(d));
+  const record = { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND };
+  if (idx >= 0) {
+    raw[idx] = record;
+  } else {
+    raw.unshift(record);
+  }
+  writeLocalCollection('newsletterCampaigns', raw);
+  saveCloudflareD1Doc('newsletterCampaigns', campaign.id, record).catch(() => {});
+}
+
+function readCampaignRecipientsExpress(campaignId: string): IndependentCampaignRecipient[] {
+  const raw = readLocalCollection('newsletterCampaignRecipients');
+  return raw.filter((r: any) => r && r.campaignId === campaignId) as IndependentCampaignRecipient[];
+}
+
+function saveCampaignRecipientsExpress(
+  campaignId: string,
+  updatedRecipients: IndependentCampaignRecipient[]
+): void {
+  const raw = readLocalCollection('newsletterCampaignRecipients');
+  const byId = new Map<string, number>();
+  raw.forEach((item: any, idx: number) => {
+    if (item && item.id) byId.set(String(item.id), idx);
+  });
+  for (const rec of updatedRecipients) {
+    const clean = { ...rec, campaignId };
+    const existingIdx = byId.get(clean.id);
+    if (existingIdx !== undefined) {
+      raw[existingIdx] = clean;
+    } else {
+      raw.push(clean);
+      byId.set(clean.id, raw.length - 1);
+    }
+    saveCloudflareD1Doc('newsletterCampaignRecipients', clean.id, clean).catch(() => {});
+  }
+  writeLocalCollection('newsletterCampaignRecipients', raw);
+}
+
+function appendIndependentCampaignHistory(
+  campaign: IndependentNewsletterCampaign,
+  action: string,
+  status: IndependentCampaignStatus,
+  note?: string
+): void {
+  const history = Array.isArray(campaign.history) ? [...campaign.history] : [];
+  history.unshift({
+    id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    action,
+    status,
+    note,
+    sentCount: campaign.sentCount,
+    failedCount: campaign.failedCount,
+    pendingCount: campaign.pendingCount,
+    timestamp: new Date().toISOString(),
+  });
+  campaign.history = history.slice(0, 60);
+}
+
+function syncCampaignMetricsExpress(
+  campaign: IndependentNewsletterCampaign,
+  recipients: IndependentCampaignRecipient[]
+): void {
+  const metrics = computeCampaignMetricsFromRecipients(recipients, {
+    totalRecipients: campaign.totalRecipients,
+    excludedCount: campaign.excludedCount,
+  });
+  campaign.totalRecipients = metrics.totalRecipients;
+  campaign.eligibleCount = metrics.eligibleCount;
+  campaign.excludedCount = metrics.excludedCount;
+  campaign.sentCount = metrics.sentCount;
+  campaign.deliveredCount = metrics.deliveredCount;
+  campaign.failedCount = metrics.failedCount;
+  campaign.pendingCount = metrics.pendingCount;
+  campaign.processedCount = metrics.processedCount;
+  campaign.progressPct = metrics.progressPct;
+}
+
+function isCampaignUrlSafe(rawUrl: unknown): boolean {
+  const s = String(rawUrl || '').trim();
+  if (!s) return true;
+  if (s.startsWith('/')) return true;
+  try {
+    const parsed = new URL(s);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+async function resolveIndependentCampaignAudienceExpress(payload: {
+  sendToMode: 'entireAudience' | 'batch' | 'specificEmail' | 'education';
+  category: string;
+  specificRecipientEmail?: string;
+  specificRecipientEmails?: string | string[];
+  excludedEducationEmails?: string[];
+  selectedEducationEmails?: string[];
+  batchRecipientEmails?: string[];
+  batchStart?: number;
+  batchEnd?: number;
+}) {
+  const unsubscribedMap = readUnsubscribedEmails();
+  const mode = payload.sendToMode;
+  let eligibleSubscribers: Array<{ id?: string; email: string; name?: string }> = [];
+  let totalCandidatesCount = 0;
+  let excludedCount = 0;
+  let blockedUnsubscribedEmails: string[] = [];
+
+  if (mode === 'specificEmail') {
+    const rawSpecific = payload.specificRecipientEmails ?? payload.specificRecipientEmail ?? '';
+    const rawParsed = parseSpecificEmailList(rawSpecific, new Set());
+    const eligibleList: string[] = [];
+    const suppressedList: string[] = [];
+    for (const candidateEmail of rawParsed.valid) {
+      const elig = await isEligibleNewsletterRecipient(candidateEmail, { unsubMap: unsubscribedMap });
+      if (elig.eligible) {
+        eligibleList.push(candidateEmail);
+      } else {
+        suppressedList.push(candidateEmail);
+      }
+    }
+    totalCandidatesCount = rawParsed.valid.length;
+    excludedCount = suppressedList.length;
+    blockedUnsubscribedEmails = suppressedList;
+    eligibleSubscribers = eligibleList.map((email) => ({
+      id: `single_${email.replace(/[^a-z0-9]/g, '_')}`,
+      email,
+    }));
+  } else if (mode === 'education') {
+    const allReconciled = await getAllSubscribersReconciled();
+    const edu = filterEducationSubscribers(allReconciled, {
+      suppressionMap: unsubscribedMap,
+      category: payload.category || 'allUpdates',
+      excludedEmails: Array.isArray(payload.excludedEducationEmails) ? payload.excludedEducationEmails : undefined,
+      selectedEmails: Array.isArray(payload.selectedEducationEmails) ? payload.selectedEducationEmails : undefined,
+    });
+    totalCandidatesCount = edu.totalMatchedCandidates;
+    excludedCount = edu.unsubscribedExcludedCount;
+    blockedUnsubscribedEmails = [...edu.excludedUnsubscribedEmails];
+    eligibleSubscribers = edu.recipients.map((r) => ({ id: r.id, email: r.email, name: r.name }));
+  } else if (mode === 'batch' && Array.isArray(payload.batchRecipientEmails) && payload.batchRecipientEmails.length > 0) {
+    const rawParsed = parseSpecificEmailList(payload.batchRecipientEmails, new Set());
+    const eligibleList: string[] = [];
+    const suppressedList: string[] = [];
+    for (const candidateEmail of rawParsed.valid) {
+      const elig = await isEligibleNewsletterRecipient(candidateEmail, { unsubMap: unsubscribedMap });
+      if (elig.eligible) {
+        eligibleList.push(candidateEmail);
+      } else {
+        suppressedList.push(candidateEmail);
+      }
+    }
+    totalCandidatesCount = rawParsed.valid.length;
+    excludedCount = suppressedList.length;
+    blockedUnsubscribedEmails = suppressedList;
+    eligibleSubscribers = eligibleList.map((email) => ({ email }));
+  } else {
+    const allReconciled = await getAllSubscribersReconciled();
+    const suppressedSet = new Set(Object.keys(unsubscribedMap).map((k) => normalizeNewsletterEmail(k)));
+    const categoryKey = payload.category || 'allUpdates';
+    const matching: any[] = [];
+    for (const sub of allReconciled) {
+      const email = normalizeNewsletterEmail(sub?.email);
+      if (!email) continue;
+      if (categoryKey !== 'allUpdates' && sub?.preferences && sub.preferences[categoryKey] === false) continue;
+      matching.push(sub);
+    }
+    const eligibleAll: Array<{ id?: string; email: string; name?: string }> = [];
+    for (const sub of matching) {
+      const email = normalizeNewsletterEmail(sub.email);
+      const status = String(sub?.status || 'active').trim().toLowerCase();
+      if (suppressedSet.has(email) || sub?.subscribed === false || NEWSLETTER_INELIGIBLE_STATUSES.has(status)) {
+        excludedCount++;
+        blockedUnsubscribedEmails.push(email);
+        continue;
+      }
+      eligibleAll.push({ id: sub.id, email, name: sub.name });
+    }
+    totalCandidatesCount = matching.length;
+    if (mode === 'batch' && Number(payload.batchEnd || 0) > 0) {
+      const start = Math.max(1, Number(payload.batchStart || 1));
+      const end = Math.max(start, Number(payload.batchEnd));
+      eligibleSubscribers = eligibleAll.slice(start - 1, end);
+      totalCandidatesCount = Math.min(totalCandidatesCount, eligibleSubscribers.length + excludedCount);
+    } else {
+      eligibleSubscribers = eligibleAll;
+    }
+  }
+
+  return {
+    eligibleSubscribers,
+    totalCandidatesCount: Math.max(totalCandidatesCount, eligibleSubscribers.length + excludedCount),
+    excludedCount,
+    blockedUnsubscribedEmails,
+  };
+}
+
+// Per-campaign concurrency locks (completely independent per campaign ID)
+const activeIndependentCampaignWorkers = new Map<string, Promise<void>>();
+const activeIndependentCampaignPauseFlags = new Map<string, boolean>();
+
+async function runIndependentCampaignRunner(
+  campaignId: string,
+  options?: { retryOnlyFailed?: boolean; appBaseUrl?: string }
+): Promise<void> {
+  if (activeIndependentCampaignWorkers.has(campaignId)) {
+    return activeIndependentCampaignWorkers.get(campaignId)!;
+  }
+
+  const promise = (async () => {
+    try {
+      activeIndependentCampaignPauseFlags.set(campaignId, false);
+      const campaign = getIndependentCampaignByIdExpress(campaignId);
+      if (!campaign) return;
+      const recipients = readCampaignRecipientsExpress(campaignId);
+
+      // Build duplicate-send guard strictly scoped to THIS campaign
+      const alreadySentKeys = new Set<string>();
+      for (const r of recipients) {
+        if (hasRecipientAlreadyBeenSent(r)) {
+          alreadySentKeys.add(buildCampaignRecipientKey(campaignId, r.email));
+        }
+      }
+
+      const targetQueue = options?.retryOnlyFailed
+        ? filterRetryableFailedRecipients(recipients, alreadySentKeys)
+        : filterPendingRecipientsForSend(recipients, alreadySentKeys);
+
+      const nowStart = new Date().toISOString();
+      campaign.status = 'sending';
+      campaign.pausedReason = null;
+      campaign.lastError = null;
+      if (!campaign.startedAt) campaign.startedAt = nowStart;
+      campaign.updatedAt = nowStart;
+      campaign.lastActivityAt = nowStart;
+      syncCampaignMetricsExpress(campaign, recipients);
+      saveIndependentCampaignExpress(campaign);
+
+      if (targetQueue.length === 0) {
+        campaign.status = campaign.pendingCount > 0 ? 'paused' : (campaign.failedCount > 0 && campaign.sentCount === 0 ? 'failed' : 'completed');
+        if (campaign.status === 'completed') campaign.completedAt = nowStart;
+        saveIndependentCampaignExpress(campaign);
+        return;
+      }
+
+      const appBaseUrl = options?.appBaseUrl || 'https://tonygists.name.ng';
+      const fromAddress = resolveSenderAddress();
+      const replyTo = (process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
+      const apiKey = (getResendApiKey() || '').trim();
+      const plainTextBody = stripHtmlToPlainText(campaign.body) || campaign.subject;
+      const WAVE_SIZE = targetQueue.length > 1 ? 25 : 1;
+
+      const buildHtml = (email: string, recId?: string) => {
+        const unsubscribeUrl = `${appBaseUrl}/unsubscribe?email=${encodeURIComponent(email)}&token=${encodeURIComponent(recId || email)}`;
+        return generateNewsletterHtml({
+          subject: campaign.subject,
+          heading: campaign.heading || campaign.subject,
+          body: campaign.body,
+          bannerUrl: campaign.bannerUrl || undefined,
+          buttonLabel: campaign.buttonLabel || undefined,
+          buttonUrl: campaign.buttonUrl || undefined,
+          unsubscribeUrl,
+          useCidForEmail: false,
+        });
+      };
+
+      const writeLog = (rec: IndependentCampaignRecipient, status: string, resendMessageId?: string, errorMessage?: string) => {
+        const logEntry: any = {
+          id: `log_${campaignId}_${rec.id}`,
+          newsletterId: campaignId,
+          campaignId,
+          subscriberId: rec.id,
+          recipientEmail: rec.email,
+          sendToMode: campaign.sendToMode,
+          category: campaign.category,
+          subject: campaign.subject,
+          heading: campaign.heading || campaign.subject,
+          body: campaign.body,
+          status,
+          resendMessageId: resendMessageId || null,
+          provider: 'resend',
+          sentAt: new Date().toISOString(),
+          errorMessage: errorMessage || null,
+          contentType: 'newsletter_campaign',
+        };
+        saveCloudflareD1Doc('newsletterLogs', logEntry.id, logEntry).catch(() => {});
+      };
+
+      const touchedRecipients: IndependentCampaignRecipient[] = [];
+      let pausedForDailyLimit = false;
+      let pausedReasonText = '';
+      let manualPaused = false;
+
+      for (let i = 0; i < targetQueue.length; i += WAVE_SIZE) {
+        if (activeIndependentCampaignPauseFlags.get(campaignId) === true) {
+          manualPaused = true;
+          break;
+        }
+
+        const quotaBeforeWave = readDailyQuotaStateExpress();
+        const quotaCheck = canDispatchUnderDailyQuota(quotaBeforeWave);
+        if (!quotaCheck.allowed) {
+          pausedForDailyLimit = true;
+          pausedReasonText = quotaCheck.reason || 'Shared daily sending limit reached.';
+          break;
+        }
+
+        const rawWave = targetQueue.slice(i, i + WAVE_SIZE);
+        // Enforce remaining daily cap strictly if configured
+        const maxAllowedNow = quotaBeforeWave.dailyLimit > 0
+          ? Math.max(0, quotaBeforeWave.dailyLimit - quotaBeforeWave.sentCount)
+          : rawWave.length;
+        const waveSlice = maxAllowedNow > 0 ? rawWave.slice(0, maxAllowedNow) : [];
+        if (waveSlice.length === 0) {
+          pausedForDailyLimit = true;
+          pausedReasonText = `Shared daily sending limit reached (${quotaBeforeWave.sentCount}/${quotaBeforeWave.dailyLimit}).`;
+          break;
+        }
+
+        const eligibleWave: IndependentCampaignRecipient[] = [];
+        for (const rec of waveSlice) {
+          const dedupKey = buildCampaignRecipientKey(campaignId, rec.email);
+          if (alreadySentKeys.has(dedupKey) || hasRecipientAlreadyBeenSent(rec)) {
+            continue;
+          }
+          const elig = await isEligibleNewsletterRecipient(rec.email);
+          if (!elig.eligible) {
+            rec.status = 'suppressed';
+            rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
+            rec.updatedAt = new Date().toISOString();
+            touchedRecipients.push(rec);
+            continue;
+          }
+          eligibleWave.push(rec);
+        }
+
+        if (eligibleWave.length === 0) continue;
+
+        if (eligibleWave.length > 1 && apiKey) {
+          const batchItems = eligibleWave.map((rec) => ({
+            from: fromAddress,
+            to: [rec.email],
+            subject: campaign.subject,
+            html: buildHtml(rec.email, rec.id),
+            text: plainTextBody,
+            reply_to: replyTo,
+          }));
+          const batchRes = await sendResendBatchRequest(apiKey, batchItems, {
+            idempotencyKey: `cmp-${campaignId}-b${i}-${eligibleWave.length}`,
+            maxAttempts: 3,
+            timeoutMs: 15000,
+          });
+          const nowIso = new Date().toISOString();
+          if (batchRes.ok && batchRes.ids.length === eligibleWave.length) {
+            for (let j = 0; j < eligibleWave.length; j++) {
+              const rec = eligibleWave[j];
+              rec.attempts = Number(rec.attempts || 0) + 1;
+              rec.status = 'sent';
+              rec.resendMessageId = batchRes.ids[j];
+              rec.sentAt = nowIso;
+              delete rec.lastError;
+              rec.updatedAt = nowIso;
+              alreadySentKeys.add(buildCampaignRecipientKey(campaignId, rec.email));
+              touchedRecipients.push(rec);
+              writeLog(rec, 'accepted by resend', rec.resendMessageId);
+            }
+            recordDailySendUsageExpress(campaignId, eligibleWave.length);
+          } else if (!batchRes.ok && isDailyQuotaError(batchRes.statusCode, batchRes.error, batchRes.code)) {
+            pausedForDailyLimit = true;
+            pausedReasonText = batchRes.error || 'Daily email sending limit reached.';
+            recordDailySendUsageExpress(campaignId, 0, { providerQuotaHit: true, lastError: pausedReasonText });
+            for (const rec of eligibleWave) {
+              rec.status = 'pending';
+              rec.lastError = pausedReasonText;
+              rec.updatedAt = nowIso;
+              touchedRecipients.push(rec);
+            }
+            break;
+          } else {
+            // Fallback to individual sends for granular per-recipient outcome tracking
+            for (const rec of eligibleWave) {
+              if (activeIndependentCampaignPauseFlags.get(campaignId) === true) {
+                manualPaused = true;
+                break;
+              }
+              const sendRes = await sendEmailViaProvider({
+                to: rec.email,
+                subject: campaign.subject,
+                html: buildHtml(rec.email, rec.id),
+                text: plainTextBody,
+                idempotencyKey: `cmp-${campaignId}-${rec.email}-${options?.retryOnlyFailed ? 'r' + (rec.attempts || 0) : 's1'}`,
+              });
+              const tIso = new Date().toISOString();
+              rec.attempts = Number(rec.attempts || 0) + 1;
+              rec.updatedAt = tIso;
+              if (sendRes.success) {
+                rec.status = 'sent';
+                rec.resendMessageId = sendRes.messageId || `resend_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                rec.sentAt = tIso;
+                delete rec.lastError;
+                alreadySentKeys.add(buildCampaignRecipientKey(campaignId, rec.email));
+                recordDailySendUsageExpress(campaignId, 1);
+                writeLog(rec, 'accepted by resend', rec.resendMessageId);
+              } else if (isDailyQuotaError(sendRes.statusCode, sendRes.error, sendRes.code)) {
+                rec.status = 'pending';
+                rec.lastError = sendRes.error || 'Daily email sending limit reached.';
+                pausedForDailyLimit = true;
+                pausedReasonText = rec.lastError;
+                recordDailySendUsageExpress(campaignId, 0, { providerQuotaHit: true, lastError: pausedReasonText });
+                touchedRecipients.push(rec);
+                break;
+              } else {
+                rec.status = 'failed';
+                rec.lastError = sendRes.error || 'Failed to dispatch email via Resend.';
+                writeLog(rec, 'failed', undefined, rec.lastError);
+              }
+              touchedRecipients.push(rec);
+            }
+            if (pausedForDailyLimit || manualPaused) break;
+          }
+        } else {
+          for (const rec of eligibleWave) {
+            if (activeIndependentCampaignPauseFlags.get(campaignId) === true) {
+              manualPaused = true;
+              break;
+            }
+            const sendRes = await sendEmailViaProvider({
+              to: rec.email,
+              subject: campaign.subject,
+              html: buildHtml(rec.email, rec.id),
+              text: plainTextBody,
+              idempotencyKey: `cmp-${campaignId}-${rec.email}-${options?.retryOnlyFailed ? 'r' + (rec.attempts || 0) : 's1'}`,
+            });
+            const tIso = new Date().toISOString();
+            rec.attempts = Number(rec.attempts || 0) + 1;
+            rec.updatedAt = tIso;
+            if (sendRes.success) {
+              rec.status = 'sent';
+              rec.resendMessageId = sendRes.messageId || `resend_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+              rec.sentAt = tIso;
+              delete rec.lastError;
+              alreadySentKeys.add(buildCampaignRecipientKey(campaignId, rec.email));
+              recordDailySendUsageExpress(campaignId, 1);
+              writeLog(rec, 'accepted by resend', rec.resendMessageId);
+            } else if (isDailyQuotaError(sendRes.statusCode, sendRes.error, sendRes.code)) {
+              rec.status = 'pending';
+              rec.lastError = sendRes.error || 'Daily email sending limit reached.';
+              pausedForDailyLimit = true;
+              pausedReasonText = rec.lastError;
+              recordDailySendUsageExpress(campaignId, 0, { providerQuotaHit: true, lastError: pausedReasonText });
+              touchedRecipients.push(rec);
+              break;
+            } else {
+              rec.status = 'failed';
+              rec.lastError = sendRes.error || 'Failed to dispatch email via Resend.';
+              writeLog(rec, 'failed', undefined, rec.lastError);
+            }
+            touchedRecipients.push(rec);
+          }
+          if (pausedForDailyLimit || manualPaused) break;
+        }
+
+        if (touchedRecipients.length > 0) {
+          saveCampaignRecipientsExpress(campaignId, touchedRecipients.splice(0, touchedRecipients.length));
+        }
+        syncCampaignMetricsExpress(campaign, recipients);
+        campaign.updatedAt = new Date().toISOString();
+        campaign.lastActivityAt = campaign.updatedAt;
+        saveIndependentCampaignExpress(campaign);
+      }
+
+      if (touchedRecipients.length > 0) {
+        saveCampaignRecipientsExpress(campaignId, touchedRecipients);
+      }
+      syncCampaignMetricsExpress(campaign, recipients);
+      const endIso = new Date().toISOString();
+      campaign.updatedAt = endIso;
+      campaign.lastActivityAt = endIso;
+
+      if (manualPaused) {
+        campaign.status = 'paused';
+        campaign.pausedReason = 'manual';
+        campaign.pausedAt = endIso;
+        appendIndependentCampaignHistory(campaign, 'paused', 'paused', `Paused with ${campaign.pendingCount} pending recipient(s) preserved.`);
+      } else if (pausedForDailyLimit) {
+        campaign.status = 'paused';
+        campaign.pausedReason = 'daily_limit';
+        campaign.pausedAt = endIso;
+        campaign.lastError = pausedReasonText || 'Shared daily email sending limit reached.';
+        appendIndependentCampaignHistory(campaign, 'paused_daily_limit', 'paused', campaign.lastError);
+      } else if (campaign.pendingCount > 0) {
+        campaign.status = 'paused';
+        campaign.pausedReason = 'manual';
+        campaign.pausedAt = endIso;
+      } else if (campaign.failedCount > 0 && campaign.sentCount === 0) {
+        campaign.status = 'failed';
+        const firstErr = recipients.find((r) => r.lastError)?.lastError;
+        campaign.lastError = firstErr || 'All recipients failed to send.';
+        appendIndependentCampaignHistory(campaign, 'failed', 'failed', campaign.lastError);
+      } else {
+        campaign.status = 'completed';
+        campaign.completedAt = endIso;
+        campaign.pausedReason = null;
+        campaign.lastError = campaign.failedCount > 0 ? `${campaign.failedCount} recipient(s) failed — use Retry Failed Emails.` : null;
+        appendIndependentCampaignHistory(
+          campaign,
+          options?.retryOnlyFailed ? 'retry_completed' : 'completed',
+          'completed',
+          `${campaign.sentCount} sent, ${campaign.failedCount} failed, ${campaign.pendingCount} pending.`
+        );
+      }
+      saveIndependentCampaignExpress(campaign);
+    } catch (err: any) {
+      console.error(`[Independent Campaign Runner Error ${campaignId}]:`, err);
+      const campaign = getIndependentCampaignByIdExpress(campaignId);
+      if (campaign) {
+        campaign.status = 'failed';
+        campaign.lastError = err?.message || 'Unexpected error while sending campaign.';
+        campaign.updatedAt = new Date().toISOString();
+        campaign.lastActivityAt = campaign.updatedAt;
+        appendIndependentCampaignHistory(campaign, 'error', 'failed', campaign.lastError || undefined);
+        saveIndependentCampaignExpress(campaign);
+      }
+    } finally {
+      activeIndependentCampaignWorkers.delete(campaignId);
+    }
+  })();
+
+  activeIndependentCampaignWorkers.set(campaignId, promise);
+  return promise;
+}
+
+// List all independent campaigns plus read-only projections of legacy broadcasts & unlinked scheduled newsletters
+app.get('/api/newsletter/campaigns', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    setNoCacheHeaders(res);
+
+    const independent = readIndependentCampaignsExpress();
+    const broadcasts = readBroadcastsFromFile();
+    const linkedBroadcastIds = new Set<string>();
+    const projectedBroadcasts: IndependentNewsletterCampaign[] = [];
+    for (const b of broadcasts) {
+      if (!b || !b.id) continue;
+      linkedBroadcastIds.add(String(b.id));
+      const proj = projectLegacyBroadcastAsCampaign(b);
+      if (proj) projectedBroadcasts.push(proj);
+    }
+
+    const scheduledDocs = readLocalCollection('scheduledNewsletters');
+    const projectedScheduled: IndependentNewsletterCampaign[] = [];
+    for (const s of scheduledDocs) {
+      if (!s || !s.id) continue;
+      if (s.linkedBroadcastId && linkedBroadcastIds.has(String(s.linkedBroadcastId))) continue;
+      const proj = projectLegacyScheduledAsCampaign(s);
+      if (proj) projectedScheduled.push(proj);
+    }
+
+    const allCampaigns = sortCampaignsForDashboard([
+      ...independent,
+      ...projectedBroadcasts,
+      ...projectedScheduled,
+    ]);
+    const statusFilter = String(req.query.status || 'all').trim().toLowerCase();
+    const searchFilter = String(req.query.search || '').trim().toLowerCase();
+    const filtered = allCampaigns.filter((c) => {
+      if (statusFilter !== 'all' && c.status !== statusFilter) return false;
+      if (searchFilter) {
+        const hay = `${c.id} ${c.title} ${c.subject} ${c.sendToMode}`.toLowerCase();
+        if (!hay.includes(searchFilter)) return false;
+      }
+      return true;
+    });
+
+    const dailyLimit = readDailyQuotaStateExpress();
+    const summary = buildIndependentCampaignsSummary(allCampaigns);
+
+    return res.json({
+      success: true,
+      campaigns: filtered,
+      summary,
+      dailyLimit,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load newsletter campaigns.' });
+  }
+});
+
+// Get single campaign detail
+app.get('/api/newsletter/campaigns/:id', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    setNoCacheHeaders(res);
+    const id = decodeURIComponent(req.params.id);
+    const indep = getIndependentCampaignByIdExpress(id);
+    if (indep) {
+      const recipients = readCampaignRecipientsExpress(id);
+      syncCampaignMetricsExpress(indep, recipients);
+      return res.json({ success: true, campaign: indep, dailyLimit: readDailyQuotaStateExpress() });
+    }
+    const bcast = getBroadcastById(id);
+    if (bcast) {
+      recomputeBroadcastCounters(bcast);
+      return res.json({ success: true, campaign: projectLegacyBroadcastAsCampaign(bcast), dailyLimit: readDailyQuotaStateExpress() });
+    }
+    if (id.startsWith('sched:')) {
+      const schedId = id.slice(6);
+      const sched = readLocalCollection('scheduledNewsletters').find((s: any) => s && s.id === schedId);
+      if (sched) {
+        return res.json({ success: true, campaign: projectLegacyScheduledAsCampaign(sched), dailyLimit: readDailyQuotaStateExpress() });
+      }
+    }
+    return res.status(404).json({ success: false, error: 'Newsletter campaign not found.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load campaign.' });
+  }
+});
+
+// Create a brand-new independent campaign (NEVER touches other campaigns or resets daily usage)
+app.post('/api/newsletter/campaigns', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    const bodyData = req.body || {};
+    const title = String(bodyData.title || bodyData.subject || '').trim();
+    const subject = String(bodyData.subject || '').trim();
+    const heading = String(bodyData.heading || subject).trim();
+    const content = String(bodyData.body || '').trim();
+    const category = String(bodyData.category || 'allUpdates').trim() || 'allUpdates';
+    const bannerUrl = bodyData.bannerUrl ? String(bodyData.bannerUrl).trim() : null;
+    const buttonLabel = bodyData.buttonLabel ? String(bodyData.buttonLabel).trim() : null;
+    const buttonUrl = bodyData.buttonUrl ? String(bodyData.buttonUrl).trim() : null;
+    const rawMode = String(bodyData.sendToMode || 'entireAudience').trim();
+    const sendToMode: 'entireAudience' | 'batch' | 'specificEmail' | 'education' =
+      rawMode === 'specificEmail' || rawMode === 'education' || rawMode === 'batch' ? rawMode : 'entireAudience';
+    const startImmediately = Boolean(bodyData.startImmediately);
+    const saveAsDraft = Boolean(bodyData.saveAsDraft) && !startImmediately;
+
+    if (!subject || !content) {
+      return res.status(400).json({ success: false, error: 'Campaign subject and email body are required.' });
+    }
+    if (!isCampaignUrlSafe(bannerUrl) || !isCampaignUrlSafe(buttonUrl)) {
+      return res.status(400).json({ success: false, error: 'Banner and button URLs must use http(s) or relative paths.' });
+    }
+
+    const audience = await resolveIndependentCampaignAudienceExpress({
+      sendToMode,
+      category,
+      specificRecipientEmail: bodyData.specificRecipientEmail,
+      specificRecipientEmails: bodyData.specificRecipientEmails,
+      excludedEducationEmails: bodyData.excludedEducationEmails,
+      selectedEducationEmails: bodyData.selectedEducationEmails,
+      batchRecipientEmails: bodyData.batchRecipientEmails,
+      batchStart: bodyData.batchStart,
+      batchEnd: bodyData.batchEnd,
+    });
+
+    if (audience.eligibleSubscribers.length === 0) {
+      return res.status(400).json({
+        success: false,
+        blockedUnsubscribed: audience.excludedCount > 0,
+        blockedUnsubscribedEmails: audience.blockedUnsubscribedEmails,
+        error: audience.excludedCount > 0
+          ? BLOCKED_UNSUBSCRIBED_WARNING
+          : 'No eligible active subscribers found for the selected recipient audience.',
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const campaignId = generateIndependentCampaignId();
+    const recipients: IndependentCampaignRecipient[] = audience.eligibleSubscribers.map((sub, idx) => {
+      const email = normalizeNewsletterEmail(sub.email);
+      return {
+        id: buildCampaignRecipientDocId(campaignId, email),
+        campaignId,
+        email,
+        name: sub.name || undefined,
+        serialNumber: idx + 1,
+        status: 'pending',
+        attempts: 0,
+        updatedAt: nowIso,
+      };
+    });
+
+    const initialStatus: IndependentCampaignStatus = saveAsDraft ? 'draft' : 'queued';
+    const campaign: IndependentNewsletterCampaign = {
+      id: campaignId,
+      campaignKind: INDEPENDENT_CAMPAIGN_KIND,
+      sourceType: 'independent',
+      title: title || subject,
+      subject,
+      heading,
+      body: content,
+      bannerUrl,
+      buttonLabel,
+      buttonUrl,
+      category,
+      sendToMode,
+      specificRecipientEmail:
+        sendToMode === 'specificEmail'
+          ? String(bodyData.specificRecipientEmails ?? bodyData.specificRecipientEmail ?? '').trim()
+          : undefined,
+      status: initialStatus,
+      pausedReason: null,
+      totalRecipients: audience.totalCandidatesCount,
+      eligibleCount: recipients.length,
+      excludedCount: audience.excludedCount,
+      sentCount: 0,
+      deliveredCount: 0,
+      failedCount: 0,
+      pendingCount: recipients.length,
+      processedCount: 0,
+      progressPct: 0,
+      lastError: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastActivityAt: nowIso,
+      startedAt: null,
+      completedAt: null,
+      pausedAt: null,
+      createdBy: (req.headers['x-admin-email'] as string) || 'admin',
+      history: [
+        {
+          id: `hist_${Date.now()}_init`,
+          action: saveAsDraft ? 'created_draft' : 'created_queued',
+          status: initialStatus,
+          note: `Prepared for ${recipients.length} eligible recipient(s)${audience.excludedCount > 0 ? ` (${audience.excludedCount} excluded)` : ''}.`,
+          sentCount: 0,
+          failedCount: 0,
+          pendingCount: recipients.length,
+          timestamp: nowIso,
+        },
+      ],
+    };
+
+    saveCampaignRecipientsExpress(campaignId, recipients);
+    saveIndependentCampaignExpress(campaign);
+
+    if (startImmediately) {
+      if (!getResendApiKey()) {
+        return res.status(400).json({
+          success: false,
+          error: 'RESEND_API_KEY is not configured. Campaign saved as queued.',
+          campaign,
+        });
+      }
+      const runPromise = runIndependentCampaignRunner(campaignId, { appBaseUrl: getPublicAppOrigin(req) });
+      if (recipients.length <= 5) {
+        await Promise.race([runPromise, new Promise<void>((resolve) => setTimeout(resolve, 10000))]);
+      }
+      const fresh = getIndependentCampaignByIdExpress(campaignId) || campaign;
+      return res.status(201).json({
+        success: true,
+        campaign: fresh,
+        dailyLimit: readDailyQuotaStateExpress(),
+        message:
+          fresh.status === 'completed'
+            ? `Campaign sent to ${fresh.sentCount} recipient(s) without affecting other campaigns.`
+            : fresh.status === 'paused'
+              ? `Campaign paused: ${fresh.lastError || 'Daily sending limit reached.'}`
+              : `Independent campaign "${fresh.title}" started for ${fresh.eligibleCount} recipient(s).`,
+      });
+    }
+
+    return res.status(201).json({
+      success: true,
+      campaign,
+      dailyLimit: readDailyQuotaStateExpress(),
+      message: saveAsDraft
+        ? `Draft campaign "${campaign.title}" created.`
+        : `Independent campaign "${campaign.title}" queued for ${campaign.eligibleCount} recipient(s).`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to create newsletter campaign.' });
+  }
+});
+
+// Edit a Draft independent campaign only
+app.put('/api/newsletter/campaigns/:id', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    const id = decodeURIComponent(req.params.id);
+    const campaign = getIndependentCampaignByIdExpress(id);
+    if (!campaign) {
+      return res.status(404).json({ success: false, error: 'Independent draft campaign not found (preserved legacy campaigns cannot be overwritten).' });
+    }
+    if (campaign.status !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only Draft campaigns can be edited. Create a new campaign to send updated content.' });
+    }
+    const bodyData = req.body || {};
+    if (bodyData.bannerUrl !== undefined && !isCampaignUrlSafe(bodyData.bannerUrl)) {
+      return res.status(400).json({ success: false, error: 'Banner URL must use http(s) or a relative path.' });
+    }
+    if (bodyData.buttonUrl !== undefined && !isCampaignUrlSafe(bodyData.buttonUrl)) {
+      return res.status(400).json({ success: false, error: 'Button URL must use http(s) or a relative path.' });
+    }
+
+    if (typeof bodyData.title === 'string' && bodyData.title.trim()) campaign.title = bodyData.title.trim();
+    if (typeof bodyData.subject === 'string' && bodyData.subject.trim()) campaign.subject = bodyData.subject.trim();
+    if (typeof bodyData.heading === 'string') campaign.heading = bodyData.heading.trim() || campaign.subject;
+    if (typeof bodyData.body === 'string' && bodyData.body.trim()) campaign.body = bodyData.body.trim();
+    if (bodyData.bannerUrl !== undefined) campaign.bannerUrl = bodyData.bannerUrl ? String(bodyData.bannerUrl).trim() : null;
+    if (bodyData.buttonLabel !== undefined) campaign.buttonLabel = bodyData.buttonLabel ? String(bodyData.buttonLabel).trim() : null;
+    if (bodyData.buttonUrl !== undefined) campaign.buttonUrl = bodyData.buttonUrl ? String(bodyData.buttonUrl).trim() : null;
+    if (typeof bodyData.category === 'string' && bodyData.category.trim()) campaign.category = bodyData.category.trim();
+
+    if (bodyData.updateAudience) {
+      const nextModeRaw = String(bodyData.sendToMode || campaign.sendToMode);
+      const nextMode: 'entireAudience' | 'batch' | 'specificEmail' | 'education' =
+        nextModeRaw === 'specificEmail' || nextModeRaw === 'education' || nextModeRaw === 'batch' ? nextModeRaw : 'entireAudience';
+      const audience = await resolveIndependentCampaignAudienceExpress({
+        sendToMode: nextMode,
+        category: campaign.category,
+        specificRecipientEmail: bodyData.specificRecipientEmail,
+        specificRecipientEmails: bodyData.specificRecipientEmails,
+        excludedEducationEmails: bodyData.excludedEducationEmails,
+        selectedEducationEmails: bodyData.selectedEducationEmails,
+        batchRecipientEmails: bodyData.batchRecipientEmails,
+      });
+      if (audience.eligibleSubscribers.length === 0) {
+        return res.status(400).json({ success: false, error: 'No eligible recipients found for the updated audience.' });
+      }
+      const nowIso = new Date().toISOString();
+      campaign.sendToMode = nextMode;
+      campaign.specificRecipientEmail =
+        nextMode === 'specificEmail'
+          ? String(bodyData.specificRecipientEmails ?? bodyData.specificRecipientEmail ?? '').trim()
+          : undefined;
+      const allRaw = readLocalCollection('newsletterCampaignRecipients').filter((r: any) => !r || r.campaignId !== id);
+      const newRecs: IndependentCampaignRecipient[] = audience.eligibleSubscribers.map((sub, idx) => {
+        const email = normalizeNewsletterEmail(sub.email);
+        return {
+          id: buildCampaignRecipientDocId(id, email),
+          campaignId: id,
+          email,
+          name: sub.name || undefined,
+          serialNumber: idx + 1,
+          status: 'pending',
+          attempts: 0,
+          updatedAt: nowIso,
+        };
+      });
+      writeLocalCollection('newsletterCampaignRecipients', [...allRaw, ...newRecs]);
+      newRecs.forEach((r) => saveCloudflareD1Doc('newsletterCampaignRecipients', r.id, r).catch(() => {}));
+      campaign.totalRecipients = audience.totalCandidatesCount;
+      campaign.excludedCount = audience.excludedCount;
+      syncCampaignMetricsExpress(campaign, newRecs);
+    }
+
+    campaign.updatedAt = new Date().toISOString();
+    campaign.lastActivityAt = campaign.updatedAt;
+    appendIndependentCampaignHistory(campaign, 'edited_draft', 'draft', 'Draft details updated.');
+    saveIndependentCampaignExpress(campaign);
+    return res.json({ success: true, campaign, message: 'Draft campaign updated.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update campaign.' });
+  }
+});
+
+// Start sending a Draft or Queued independent campaign
+app.post('/api/newsletter/campaigns/:id/start', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    if (!getResendApiKey()) {
+      return res.status(400).json({ success: false, error: 'RESEND_API_KEY is not configured.' });
+    }
+    const id = decodeURIComponent(req.params.id);
+    const campaign = getIndependentCampaignByIdExpress(id);
+    if (!campaign) {
+      return res.status(404).json({ success: false, error: 'Independent campaign not found.' });
+    }
+    const runPromise = runIndependentCampaignRunner(id, { appBaseUrl: getPublicAppOrigin(req) });
+    if (campaign.eligibleCount <= 5) {
+      await Promise.race([runPromise, new Promise<void>((resolve) => setTimeout(resolve, 10000))]);
+    }
+    const fresh = getIndependentCampaignByIdExpress(id) || campaign;
+    return res.json({
+      success: true,
+      campaign: fresh,
+      dailyLimit: readDailyQuotaStateExpress(),
+      message: `Campaign "${fresh.title}" is now ${fresh.status}.`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to start campaign.' });
+  }
+});
+
+// Pause ONLY the specified campaign (independent or legacy broadcast)
+app.post('/api/newsletter/campaigns/:id/pause', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    const id = decodeURIComponent(req.params.id);
+    const indep = getIndependentCampaignByIdExpress(id);
+    if (indep) {
+      activeIndependentCampaignPauseFlags.set(id, true);
+      const nowIso = new Date().toISOString();
+      indep.status = 'paused';
+      indep.pausedReason = 'manual';
+      indep.pausedAt = nowIso;
+      indep.updatedAt = nowIso;
+      indep.lastActivityAt = nowIso;
+      appendIndependentCampaignHistory(indep, 'paused', 'paused', `Paused by admin. ${indep.pendingCount} pending preserved.`);
+      saveIndependentCampaignExpress(indep);
+      return res.json({ success: true, campaign: indep, message: `Campaign "${indep.title}" paused.` });
+    }
+    const bcast = getBroadcastById(id);
+    if (bcast) {
+      activeBroadcastAbortControllers.set(id, true);
+      bcast.status = 'Paused';
+      bcast.lastUpdatedAt = new Date().toISOString();
+      await saveBroadcastDurable(bcast);
+      return res.json({ success: true, campaign: projectLegacyBroadcastAsCampaign(bcast), message: 'Paused campaign safely preserved.' });
+    }
+    return res.status(404).json({ success: false, error: 'Campaign not found.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to pause campaign.' });
+  }
+});
+
+// Resume ONLY the specified campaign (never affects any other paused campaign)
+app.post('/api/newsletter/campaigns/:id/resume', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    if (!getResendApiKey()) {
+      return res.status(400).json({ success: false, error: 'RESEND_API_KEY is not configured.' });
+    }
+    const id = decodeURIComponent(req.params.id);
+    const indep = getIndependentCampaignByIdExpress(id);
+    if (indep) {
+      const runPromise = runIndependentCampaignRunner(id, { appBaseUrl: getPublicAppOrigin(req) });
+      if (indep.pendingCount <= 5) {
+        await Promise.race([runPromise, new Promise<void>((resolve) => setTimeout(resolve, 10000))]);
+      }
+      const fresh = getIndependentCampaignByIdExpress(id) || indep;
+      return res.json({ success: true, campaign: fresh, dailyLimit: readDailyQuotaStateExpress(), message: `Resumed campaign "${fresh.title}".` });
+    }
+    const bcast = getBroadcastById(id);
+    if (bcast) {
+      activeBroadcastCancelControllers.set(id, false);
+      activeBroadcastAbortControllers.set(id, false);
+      delete bcast.errorMessage;
+      bcast.status = 'Sending';
+      bcast.lastUpdatedAt = new Date().toISOString();
+      recomputeBroadcastCounters(bcast);
+      await saveBroadcastDurable(bcast);
+      runDurableBroadcastRunner(id, { appBaseUrl: getPublicAppOrigin(req) });
+      return res.json({ success: true, campaign: projectLegacyBroadcastAsCampaign(bcast), dailyLimit: readDailyQuotaStateExpress(), message: 'Campaign resumed strictly from remaining pending recipients.' });
+    }
+    return res.status(404).json({ success: false, error: 'Campaign not found.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to resume campaign.' });
+  }
+});
+
+// Retry ONLY failed/bounced recipients with no resendMessageId
+app.post('/api/newsletter/campaigns/:id/retry-failed', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    if (!getResendApiKey()) {
+      return res.status(400).json({ success: false, error: 'RESEND_API_KEY is not configured.' });
+    }
+    const id = decodeURIComponent(req.params.id);
+    const indep = getIndependentCampaignByIdExpress(id);
+    if (indep) {
+      const recipients = readCampaignRecipientsExpress(id);
+      const retryable = filterRetryableFailedRecipients(recipients);
+      if (retryable.length === 0) {
+        return res.json({ success: true, retriedCount: 0, campaign: indep, message: 'No failed recipients available to retry.' });
+      }
+      const runPromise = runIndependentCampaignRunner(id, { retryOnlyFailed: true, appBaseUrl: getPublicAppOrigin(req) });
+      if (retryable.length <= 5) {
+        await Promise.race([runPromise, new Promise<void>((resolve) => setTimeout(resolve, 10000))]);
+      }
+      const fresh = getIndependentCampaignByIdExpress(id) || indep;
+      return res.json({
+        success: true,
+        retriedCount: retryable.length,
+        campaign: fresh,
+        dailyLimit: readDailyQuotaStateExpress(),
+        message: `Retrying ${retryable.length} failed recipient(s) only. Already-sent recipients will not be resent.`,
+      });
+    }
+    const bcast = getBroadcastById(id);
+    if (bcast) {
+      const failedRecs = (bcast.recipients || []).filter((r: any) => (r.status === 'Failed' || r.status === 'Bounced') && !r.resendMessageId);
+      if (failedRecs.length === 0) {
+        return res.json({ success: true, retriedCount: 0, campaign: projectLegacyBroadcastAsCampaign(bcast), message: 'No failed recipients available to retry.' });
+      }
+      const nowIso = new Date().toISOString();
+      let queued = 0;
+      for (const r of failedRecs) {
+        const elig = await isEligibleNewsletterRecipient(r.email);
+        if (!elig.eligible) {
+          r.status = 'Suppressed';
+          r.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
+          r.updatedAt = nowIso;
+          continue;
+        }
+        r.status = 'Queued';
+        delete r.lastError;
+        r.updatedAt = nowIso;
+        queued++;
+      }
+      recomputeBroadcastCounters(bcast);
+      if (queued > 0) {
+        bcast.status = 'Sending';
+        bcast.lastUpdatedAt = nowIso;
+        await saveBroadcastDurable(bcast);
+        runDurableBroadcastRunner(id, { retryOnlyFailed: true, appBaseUrl: getPublicAppOrigin(req) });
+      }
+      return res.json({
+        success: true,
+        retriedCount: queued,
+        campaign: projectLegacyBroadcastAsCampaign(bcast),
+        dailyLimit: readDailyQuotaStateExpress(),
+        message: `Retrying ${queued} failed recipient(s) only.`,
+      });
+    }
+    return res.status(404).json({ success: false, error: 'Campaign not found.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to retry failed recipients.' });
+  }
+});
+
+// Paginated & filtered recipient records for any campaign
+app.get('/api/newsletter/campaigns/:id/recipients', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    setNoCacheHeaders(res);
+    const id = decodeURIComponent(req.params.id);
+    const page = Math.max(1, Number(req.query.page || 1) || 1);
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit || 25) || 25));
+    const statusFilter = String(req.query.status || 'all').trim().toLowerCase();
+    const search = String(req.query.search || '').trim().toLowerCase();
+
+    let rows: IndependentCampaignRecipient[] = [];
+    const indep = getIndependentCampaignByIdExpress(id);
+    if (indep) {
+      rows = readCampaignRecipientsExpress(id);
+    } else {
+      const bcast = getBroadcastById(id);
+      if (!bcast) {
+        return res.status(404).json({ success: false, error: 'Campaign not found.' });
+      }
+      rows = (bcast.recipients || []).map((r: any, idx: number) => ({
+        id: r.id || buildCampaignRecipientDocId(id, r.email || String(idx)),
+        campaignId: id,
+        email: normalizeNewsletterEmail(r.email),
+        name: r.name || undefined,
+        serialNumber: idx + 1,
+        status: mapBroadcastRecipientStatus(r.status),
+        attempts: Number(r.attempts || 0),
+        resendMessageId: r.resendMessageId || undefined,
+        lastError: r.lastError || undefined,
+        sentAt: r.sentAt || undefined,
+        deliveredAt: r.deliveredAt || undefined,
+        updatedAt: r.updatedAt || bcast.lastUpdatedAt || new Date().toISOString(),
+      }));
+    }
+
+    const filtered = rows.filter((r) => {
+      if (statusFilter !== 'all') {
+        if (statusFilter === 'failed' && r.status !== 'failed' && r.status !== 'bounced') return false;
+        else if (statusFilter === 'sent' && r.status !== 'sent' && r.status !== 'delivered') return false;
+        else if (statusFilter !== 'failed' && statusFilter !== 'sent' && r.status !== statusFilter) return false;
+      }
+      if (search) {
+        const hay = `${r.email} ${r.name || ''} ${r.lastError || ''} ${r.resendMessageId || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const offset = (Math.min(page, totalPages) - 1) * limit;
+    return res.json({
+      success: true,
+      recipients: filtered.slice(offset, offset + limit),
+      pagination: { page: Math.min(page, totalPages), limit, total, totalPages },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load campaign recipients.' });
+  }
+});
+
+// Delivery reports & sending history for a campaign
+app.get('/api/newsletter/campaigns/:id/reports', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    setNoCacheHeaders(res);
+    const id = decodeURIComponent(req.params.id);
+    let campaign: IndependentNewsletterCampaign | null = getIndependentCampaignByIdExpress(id);
+    let rows: IndependentCampaignRecipient[] = [];
+    if (campaign) {
+      rows = readCampaignRecipientsExpress(id);
+      syncCampaignMetricsExpress(campaign, rows);
+    } else {
+      const bcast = getBroadcastById(id);
+      if (bcast) {
+        recomputeBroadcastCounters(bcast);
+        campaign = projectLegacyBroadcastAsCampaign(bcast);
+        rows = (bcast.recipients || []).map((r: any, idx: number) => ({
+          id: r.id || buildCampaignRecipientDocId(id, r.email || String(idx)),
+          campaignId: id,
+          email: normalizeNewsletterEmail(r.email),
+          serialNumber: idx + 1,
+          status: mapBroadcastRecipientStatus(r.status),
+          attempts: Number(r.attempts || 0),
+          resendMessageId: r.resendMessageId || undefined,
+          lastError: r.lastError || undefined,
+          sentAt: r.sentAt || undefined,
+          updatedAt: r.updatedAt || bcast.lastUpdatedAt || new Date().toISOString(),
+        }));
+      }
+    }
+    if (!campaign) {
+      return res.status(404).json({ success: false, error: 'Campaign not found.' });
+    }
+    const failures = rows
+      .filter((r) => r.status === 'failed' || r.status === 'bounced')
+      .slice(0, 100)
+      .map((r) => ({ email: r.email, status: r.status, error: r.lastError || 'Delivery failed', attempts: r.attempts, updatedAt: r.updatedAt }));
+    const csv = buildNewsletterReportCsv(
+      rows.map((r) => ({
+        email: r.email,
+        status: r.status,
+        resendMessageId: r.resendMessageId || '',
+        sentAt: r.sentAt || '',
+        lastError: r.lastError || '',
+        attempts: r.attempts,
+      })),
+      { campaignId: campaign.id, subject: campaign.subject }
+    );
+    return res.json({
+      success: true,
+      campaign,
+      metrics: {
+        totalRecipients: campaign.totalRecipients,
+        eligibleCount: campaign.eligibleCount,
+        excludedCount: campaign.excludedCount,
+        sentCount: campaign.sentCount,
+        deliveredCount: campaign.deliveredCount,
+        failedCount: campaign.failedCount,
+        pendingCount: campaign.pendingCount,
+        processedCount: campaign.processedCount,
+        progressPct: campaign.progressPct,
+      },
+      failures,
+      history: campaign.history || [],
+      csv,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load campaign report.' });
   }
 });
 

@@ -4721,7 +4721,7 @@ const AdminDashboard: React.FC<{
             },
             { id: 'inquiries', label: 'Customer Inquiries', icon: Mail },
             { id: 'subscribers', label: 'Newsletter List', icon: Users },
-            { id: 'newsletter_scheduling', label: 'Newsletter Scheduler', icon: CalendarClock },
+            { id: 'newsletter_scheduling', label: 'Campaigns & Scheduler', icon: CalendarClock },
             { id: 'newsletter_batch', label: 'Newsletter Batch Send', icon: Layers },
             { id: 'ads', label: 'Banners & Adverts', icon: Megaphone },
             { id: 'html_snippets', label: 'HTML / JS Gadget Manager', icon: Code },
@@ -8374,7 +8374,7 @@ const AdminDashboard: React.FC<{
                     className="px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center space-x-2 cursor-pointer text-sky-300 hover:text-white hover:bg-slate-900 bg-sky-500/10 border border-sky-500/20"
                   >
                     <CalendarClock className="w-4 h-4 text-sky-400" />
-                    <span>Newsletter Scheduler &amp; Analytics</span>
+                    <span>Campaigns &amp; Scheduler</span>
                   </button>
 
                   <button

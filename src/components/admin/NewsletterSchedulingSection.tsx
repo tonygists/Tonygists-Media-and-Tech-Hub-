@@ -56,6 +56,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { NewsletterCampaignsPanel } from './NewsletterCampaignsPanel';
 import {
   NewsletterAnalyticsSummary,
   NewsletterAttachment,
@@ -202,7 +203,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
   onDeleteSubscriber,
   adminEmail,
 }) => {
-  const [activeTab, setActiveTab] = useState<StudioTab>('composer');
+  const [activeTab, setActiveTab] = useState<StudioTab>('campaigns');
+  const [openCreateCampaignNonce, setOpenCreateCampaignNonce] = useState(0);
   const [campaigns, setCampaigns] = useState<ScheduledNewsletter[]>([]);
   const [analytics, setAnalytics] = useState<NewsletterAnalyticsSummary | null>(null);
   const [isLoadingData, setIsLoadingData] = useState(true);
@@ -1447,13 +1449,13 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
             <button
               type="button"
               onClick={() => {
-                resetComposer();
-                setActiveTab('composer');
+                setActiveTab('campaigns');
+                setOpenCreateCampaignNonce((n) => n + 1);
               }}
-              className="px-3.5 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer shadow-sm shadow-rose-600/25"
+              className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-extrabold uppercase tracking-wide flex items-center gap-2 transition-colors cursor-pointer shadow-sm shadow-rose-600/25"
             >
-              <Plus className="w-3.5 h-3.5" />
-              <span>New Newsletter</span>
+              <Plus className="w-4 h-4" />
+              <span>Create New Newsletter Campaign</span>
             </button>
           </div>
         </div>
@@ -2618,9 +2620,20 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
           TAB 2: CAMPAIGN MANAGEMENT (ALL, DRAFTS, SCHEDULED, SENDING, SENT, FAILED)
           ===================================================================== */}
       {activeTab === 'campaigns' && (
-        <div className="bg-slate-950 border border-slate-800 rounded-2xl p-6 space-y-5">
-          {/* Sub-Tabs & Search */}
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-850 pb-4">
+        <div className="space-y-6">
+          <NewsletterCampaignsPanel
+            openCreateNonce={openCreateCampaignNonce}
+            onCampaignsChanged={() => loadData(true)}
+          />
+          <div className="bg-slate-950 border border-slate-800 rounded-2xl p-6 space-y-5">
+            <div className="flex items-center justify-between border-b border-slate-850 pb-3">
+              <div>
+                <h4 className="text-white text-xs font-bold uppercase tracking-wide">Scheduled &amp; Recurring Newsletters</h4>
+                <p className="text-slate-400 text-[11px] mt-0.5">Time-scheduled editions managed separately from instant independent campaigns above.</p>
+              </div>
+            </div>
+            {/* Sub-Tabs & Search */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-850 pb-4">
             <div className="flex flex-wrap items-center gap-2">
               {([
                 { id: 'all', label: `All Newsletters (${campaignCounts.all})` },
@@ -2948,6 +2961,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               })}
             </div>
           )}
+          </div>
         </div>
       )}
 
@@ -3333,6 +3347,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
         onClose={() => setRescheduleCampaign(null)}
         maxWidthClass="max-w-md"
       >
+        {rescheduleCampaign && (
           <form
             onSubmit={handleSubmitReschedule}
             className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-6 space-y-4 shadow-2xl text-xs"
@@ -3419,6 +3434,7 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
               </button>
             </div>
           </form>
+        )}
       </CenteredViewportModal>
 
       {/* =====================================================================

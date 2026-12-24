@@ -9694,6 +9694,194 @@ export async function fetchNewsletterBroadcastHistory(): Promise<any[]> {
   return [];
 }
 
+// ----------------- INDEPENDENT NEWSLETTER CAMPAIGNS API -----------------
+
+export async function fetchIndependentCampaigns(query?: { status?: string; search?: string }): Promise<{
+  campaigns: any[];
+  summary: {
+    totalCampaigns: number;
+    pausedCount: number;
+    hasPausedCampaign: boolean;
+    pausedCampaignIds: string[];
+    activeCount: number;
+    draftCount: number;
+    completedCount: number;
+    failedCount: number;
+  };
+  dailyLimit: any;
+}> {
+  const params = new URLSearchParams();
+  if (query?.status && query.status !== 'all') params.set('status', query.status);
+  if (query?.search && query.search.trim()) params.set('search', query.search.trim());
+  const qs = params.toString();
+  const res = await fetchAdminApi(`/api/newsletter/campaigns${qs ? `?${qs}` : ''}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to load newsletter campaigns (HTTP ${res.status})`);
+  }
+  return {
+    campaigns: Array.isArray(data.campaigns) ? data.campaigns : [],
+    summary: data.summary || {
+      totalCampaigns: 0,
+      pausedCount: 0,
+      hasPausedCampaign: false,
+      pausedCampaignIds: [],
+      activeCount: 0,
+      draftCount: 0,
+      completedCount: 0,
+      failedCount: 0,
+    },
+    dailyLimit: data.dailyLimit || null,
+  };
+}
+
+export async function fetchIndependentCampaignDetail(campaignId: string): Promise<{ campaign: any; dailyLimit: any }> {
+  const res = await fetchAdminApi(`/api/newsletter/campaigns/${encodeURIComponent(campaignId)}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to load campaign detail (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, dailyLimit: data.dailyLimit || null };
+}
+
+export async function createIndependentCampaign(payload: {
+  title: string;
+  subject: string;
+  heading?: string;
+  body: string;
+  bannerUrl?: string | null;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+  category?: string;
+  sendToMode: 'entireAudience' | 'batch' | 'specificEmail' | 'education';
+  specificRecipientEmails?: string;
+  excludedEducationEmails?: string[];
+  selectedEducationEmails?: string[];
+  batchStart?: number;
+  batchEnd?: number;
+  saveAsDraft?: boolean;
+  startImmediately?: boolean;
+}): Promise<{ campaign: any; dailyLimit: any; message: string }> {
+  const res = await fetchAdminApi('/api/newsletter/campaigns', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to create campaign (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, dailyLimit: data.dailyLimit || null, message: data.message || 'Campaign created.' };
+}
+
+export async function updateIndependentCampaign(
+  campaignId: string,
+  payload: Record<string, any>
+): Promise<{ campaign: any; message: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/campaigns/${encodeURIComponent(campaignId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to update draft campaign (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, message: data.message || 'Draft updated.' };
+}
+
+export async function startIndependentCampaign(campaignId: string): Promise<{ campaign: any; dailyLimit: any; message: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/campaigns/${encodeURIComponent(campaignId)}/start`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to start campaign (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, dailyLimit: data.dailyLimit || null, message: data.message || 'Campaign started.' };
+}
+
+export async function pauseIndependentCampaign(campaignId: string): Promise<{ campaign: any; message: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/campaigns/${encodeURIComponent(campaignId)}/pause`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to pause campaign (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, message: data.message || 'Campaign paused.' };
+}
+
+export async function resumeIndependentCampaign(campaignId: string): Promise<{ campaign: any; dailyLimit: any; message: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/campaigns/${encodeURIComponent(campaignId)}/resume`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to resume campaign (HTTP ${res.status})`);
+  }
+  return { campaign: data.campaign, dailyLimit: data.dailyLimit || null, message: data.message || 'Campaign resumed.' };
+}
+
+export async function retryIndependentCampaignFailed(campaignId: string): Promise<{ campaign: any; retriedCount: number; dailyLimit: any; message: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/campaigns/${encodeURIComponent(campaignId)}/retry-failed`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to retry failed emails (HTTP ${res.status})`);
+  }
+  return {
+    campaign: data.campaign,
+    retriedCount: Number(data.retriedCount || 0),
+    dailyLimit: data.dailyLimit || null,
+    message: data.message || 'Retrying failed recipients.',
+  };
+}
+
+export async function fetchIndependentCampaignRecipients(
+  campaignId: string,
+  query?: { page?: number; limit?: number; status?: string; search?: string }
+): Promise<{
+  recipients: any[];
+  pagination: { page: number; limit: number; total: number; totalPages: number };
+}> {
+  const params = new URLSearchParams();
+  if (query?.page) params.set('page', String(query.page));
+  if (query?.limit) params.set('limit', String(query.limit));
+  if (query?.status && query.status !== 'all') params.set('status', query.status);
+  if (query?.search && query.search.trim()) params.set('search', query.search.trim());
+  const qs = params.toString();
+  const res = await fetchAdminApi(`/api/newsletter/campaigns/${encodeURIComponent(campaignId)}/recipients${qs ? `?${qs}` : ''}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to load recipients (HTTP ${res.status})`);
+  }
+  return {
+    recipients: Array.isArray(data.recipients) ? data.recipients : [],
+    pagination: data.pagination || { page: 1, limit: 25, total: 0, totalPages: 1 },
+  };
+}
+
+export async function fetchIndependentCampaignReports(campaignId: string): Promise<{
+  campaign: any;
+  metrics: any;
+  failures: any[];
+  history: any[];
+  csv: string;
+}> {
+  const res = await fetchAdminApi(`/api/newsletter/campaigns/${encodeURIComponent(campaignId)}/reports`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to load delivery report (HTTP ${res.status})`);
+  }
+  return {
+    campaign: data.campaign,
+    metrics: data.metrics,
+    failures: Array.isArray(data.failures) ? data.failures : [],
+    history: Array.isArray(data.history) ? data.history : [],
+    csv: String(data.csv || ''),
+  };
+}
+
 
 
 
