@@ -19,6 +19,10 @@ import {
 import { handleWorkerBlogAutomationRoutes } from '../../src/lib/workerBlogAutomation';
 import { handleWorkerCountdownRoutes } from '../../src/lib/workerCountdownRoutes';
 import {
+  ensureWebsitePopupsD1Table,
+  handleWorkerPopupRoutes,
+} from '../../src/lib/workerPopupRoutes';
+import {
   parseSpecificEmailList,
   recomputeBroadcastCounters,
   recomputeBatchCounters,
@@ -492,6 +496,7 @@ async function ensureD1Tables(db: any) {
     `).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_batches_campaign ON newsletter_campaign_batches(campaign_id, batch_number)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_recipients_lookup ON newsletter_campaign_recipients(campaign_id, status)`).run();
+    await ensureWebsitePopupsD1Table(db);
     d1TablesEnsuredPages = true;
   } catch (e) {
     console.warn('[D1 Table Setup Warning]:', e);
@@ -4911,6 +4916,17 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
   });
   if (countdownResponse) {
     return countdownResponse;
+  }
+
+  // Dynamic Website Popup Management Routes (/api/popups/*)
+  const popupResponse = await handleWorkerPopupRoutes({
+    request,
+    db: env.DB,
+    corsHeaders,
+    authorizeAdmin: () => getAuthorizedPagesAdmin(request, env),
+  });
+  if (popupResponse) {
+    return popupResponse;
   }
 
   // Dedicated Production Database Diagnostic Endpoint (Read-only, Zero PII)

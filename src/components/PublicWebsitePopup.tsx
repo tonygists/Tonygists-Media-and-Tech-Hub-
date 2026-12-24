@@ -1,0 +1,356 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ExternalLink, Image as ImageIcon, Mail, Phone, X } from 'lucide-react';
+import type { PublicWebsitePopupPayload } from '../types';
+import { resolvePopupCtaHref } from '../lib/popupHelpers';
+import {
+  POPUP_BROADCAST_CHANNEL,
+  POPUP_UPDATED_EVENT,
+  POPUP_UPDATED_STORAGE_KEY,
+  fetchPublicActivePopup,
+} from '../lib/popupDb';
+
+interface PublicWebsitePopupProps {
+  disabled?: boolean;
+}
+
+const SESSION_KEY_PREFIX = 'tg_website_popup_session_';
+const VISITOR_KEY_PREFIX = 'tg_website_popup_visitor_';
+
+function getMonogram(title: string): string {
+  const parts = String(title || 'Brand')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return String(title || 'TG').trim().slice(0, 2).toUpperCase() || 'TG';
+}
+
+function isDismissedByFrequency(
+  popup: PublicWebsitePopupPayload,
+  dismissedThisMountRef: React.MutableRefObject<Set<string>>
+): boolean {
+  if (typeof window === 'undefined') return false;
+  if (popup.display_frequency === 'once_per_visitor') {
+    try {
+      return window.localStorage.getItem(`${VISITOR_KEY_PREFIX}${popup.id}`) === '1';
+    } catch {
+      return false;
+    }
+  }
+  if (popup.display_frequency === 'once_per_session') {
+    try {
+      return window.sessionStorage.getItem(`${SESSION_KEY_PREFIX}${popup.id}`) === '1';
+    } catch {
+      return false;
+    }
+  }
+  // 'every_visit': suppress only after visitor closes during this same page view
+  return dismissedThisMountRef.current.has(popup.id);
+}
+
+function recordDismissalForFrequency(
+  popup: PublicWebsitePopupPayload,
+  dismissedThisMountRef: React.MutableRefObject<Set<string>>
+): void {
+  dismissedThisMountRef.current.add(popup.id);
+  if (typeof window === 'undefined') return;
+  try {
+    if (popup.display_frequency === 'once_per_visitor') {
+      window.localStorage.setItem(`${VISITOR_KEY_PREFIX}${popup.id}`, '1');
+    } else if (popup.display_frequency === 'once_per_session') {
+      window.sessionStorage.setItem(`${SESSION_KEY_PREFIX}${popup.id}`, '1');
+    }
+  } catch {}
+}
+
+export const PublicWebsitePopup: React.FC<PublicWebsitePopupProps> = ({ disabled = false }) => {
+  const [activePopup, setActivePopup] = useState<PublicWebsitePopupPayload | null>(null);
+  const [isVisible, setIsVisible] = useState(false);
+  const [isAnimatingIn, setIsAnimatingIn] = useState(false);
+  const [bannerError, setBannerError] = useState(false);
+  const [logoError, setLogoError] = useState(false);
+
+  const dismissedThisMountRef = useRef<Set<string>>(new Set());
+  const delayTimerRef = useRef<number | null>(null);
+  const currentPopupIdRef = useRef<string | null>(null);
+
+  const clearPendingTimer = () => {
+    if (delayTimerRef.current !== null) {
+      window.clearTimeout(delayTimerRef.current);
+      delayTimerRef.current = null;
+    }
+  };
+
+  const hideImmediately = useCallback(() => {
+    clearPendingTimer();
+    setIsAnimatingIn(false);
+    window.setTimeout(() => {
+      setIsVisible(false);
+    }, 200);
+  }, []);
+
+  const syncFromDatabase = useCallback(async () => {
+    if (disabled) {
+      setActivePopup(null);
+      hideImmediately();
+      return;
+    }
+    try {
+      const { popup } = await fetchPublicActivePopup();
+      if (!popup) {
+        currentPopupIdRef.current = null;
+        setActivePopup(null);
+        hideImmediately();
+        return;
+      }
+
+      const idChanged = currentPopupIdRef.current !== popup.id;
+      currentPopupIdRef.current = popup.id;
+      setBannerError(false);
+      setLogoError(false);
+      setActivePopup(popup);
+
+      if (isDismissedByFrequency(popup, dismissedThisMountRef)) {
+        hideImmediately();
+        return;
+      }
+
+      if (isVisible && !idChanged) {
+        return;
+      }
+
+      clearPendingTimer();
+      const delayMs = Math.max(0, (Number(popup.display_delay) || 0) * 1000);
+      if (delayMs === 0) {
+        setIsVisible(true);
+      } else {
+        delayTimerRef.current = window.setTimeout(() => {
+          setIsVisible(true);
+        }, delayMs);
+      }
+    } catch {
+      // Keep current state silently if background network poll experiences transient error
+    }
+  }, [disabled, hideImmediately, isVisible]);
+
+  // Initial load + Real-Time Cross-Tab & Background Synchronization Polling
+  useEffect(() => {
+    syncFromDatabase();
+
+    const pollInterval = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') {
+        syncFromDatabase();
+      }
+    }, 10000);
+
+    const onCustomSync = () => syncFromDatabase();
+    const onStorageSync = (e: StorageEvent) => {
+      if (e.key === POPUP_UPDATED_STORAGE_KEY) syncFromDatabase();
+    };
+    const onFocusOrVisibility = () => {
+      if (document.visibilityState === 'visible') syncFromDatabase();
+    };
+
+    window.addEventListener(POPUP_UPDATED_EVENT, onCustomSync);
+    window.addEventListener('storage', onStorageSync);
+    window.addEventListener('focus', onFocusOrVisibility);
+    document.addEventListener('visibilitychange', onFocusOrVisibility);
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof window.BroadcastChannel !== 'undefined') {
+        bc = new window.BroadcastChannel(POPUP_BROADCAST_CHANNEL);
+        bc.onmessage = () => syncFromDatabase();
+      }
+    } catch {}
+
+    return () => {
+      clearPendingTimer();
+      window.clearInterval(pollInterval);
+      window.removeEventListener(POPUP_UPDATED_EVENT, onCustomSync);
+      window.removeEventListener('storage', onStorageSync);
+      window.removeEventListener('focus', onFocusOrVisibility);
+      document.removeEventListener('visibilitychange', onFocusOrVisibility);
+      if (bc) bc.close();
+    };
+  }, [syncFromDatabase]);
+
+  const handleClose = useCallback(() => {
+    if (activePopup) {
+      recordDismissalForFrequency(activePopup, dismissedThisMountRef);
+    }
+    hideImmediately();
+  }, [activePopup, hideImmediately]);
+
+  // Smooth fade-in + background scroll lock + Escape key dismissal while modal is open
+  useEffect(() => {
+    if (!isVisible) return;
+    const prevHtml = document.documentElement.style.overflow;
+    const prevBody = document.body.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+
+    const frame = window.requestAnimationFrame(() => {
+      setIsAnimatingIn(true);
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') handleClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener('keydown', onKeyDown);
+      document.documentElement.style.overflow = prevHtml;
+      document.body.style.overflow = prevBody;
+    };
+  }, [isVisible, handleClose]);
+
+  const resolvedCta = useMemo(() => {
+    if (!activePopup) return { href: '#', isExternalWeb: false };
+    return resolvePopupCtaHref(activePopup);
+  }, [activePopup]);
+
+  if (disabled || !activePopup || !isVisible) {
+    return null;
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={activePopup.headline || activePopup.title}
+      onClick={(e) => {
+        if (activePopup.close_on_overlay_click && e.target === e.currentTarget) {
+          handleClose();
+        }
+      }}
+      className={`fixed inset-0 z-[2147483000] flex items-center justify-center p-4 sm:p-6 transition-opacity duration-200 backdrop-blur-sm ${
+        isAnimatingIn ? 'opacity-100 bg-slate-950/75' : 'opacity-0 bg-slate-950/0'
+      }`}
+    >
+      <div
+        className={`relative w-full transition-all duration-200 ${
+          isAnimatingIn ? 'opacity-100 translate-y-0 scale-100' : 'opacity-0 translate-y-3 scale-[0.97]'
+        }`}
+        style={{
+          maxWidth: `${activePopup.popup_width || 540}px`,
+          height: activePopup.popup_height && activePopup.popup_height !== 'auto' ? activePopup.popup_height : 'auto',
+          maxHeight: 'calc(100vh - 36px)',
+          borderRadius: `${activePopup.border_radius ?? 18}px`,
+          backgroundColor: activePopup.background_color || '#FFFFFF',
+          color: activePopup.text_color || '#0F172A',
+          fontFamily: `"${activePopup.font_family || 'Manrope'}", "Plus Jakarta Sans", system-ui, sans-serif`,
+          boxShadow: '0 28px 70px -12px rgba(2, 6, 23, 0.52), 0 0 0 1px rgba(15, 23, 42, 0.08)',
+        }}
+      >
+        {/* Top-Right Circular Close (X) Button */}
+        <button
+          type="button"
+          onClick={handleClose}
+          aria-label="Close promotional popup"
+          className="absolute -top-3.5 -right-3.5 z-20 w-10 h-10 sm:w-10 sm:h-10 rounded-full bg-slate-900 hover:bg-slate-800 text-white border-2 border-white/95 flex items-center justify-center shadow-lg transition-transform hover:scale-105 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+        >
+          <X className="w-4 h-4" />
+        </button>
+
+        <div
+          className="flex flex-col overflow-y-auto overflow-x-hidden h-full"
+          style={{ borderRadius: `${activePopup.border_radius ?? 18}px` }}
+        >
+          {/* Header with Business Logo & Popup Name */}
+          <div className="flex items-center gap-3 px-5 sm:px-6 py-3.5 border-b border-slate-400/20 shrink-0">
+            {activePopup.logo && !logoError ? (
+              <img
+                src={activePopup.logo}
+                alt={`${activePopup.title} logo`}
+                referrerPolicy="no-referrer"
+                onError={() => setLogoError(true)}
+                className="w-8 h-8 rounded-lg object-cover shrink-0 bg-slate-900/10"
+              />
+            ) : (
+              <span
+                className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-xs font-bold tracking-wide shrink-0"
+                style={{
+                  backgroundColor: activePopup.button_color || '#B91C1C',
+                  color: activePopup.button_text_color || '#FFFFFF',
+                }}
+              >
+                {getMonogram(activePopup.title)}
+              </span>
+            )}
+            <span className="text-sm font-bold tracking-tight truncate">
+              {activePopup.title}
+            </span>
+          </div>
+
+          {/* 16:9 Promotional Banner Image */}
+          {activePopup.banner_image && (
+            <div className="w-full aspect-video overflow-hidden shrink-0 bg-gradient-to-br from-slate-900 via-red-950 to-slate-900">
+              {!bannerError ? (
+                <img
+                  src={activePopup.banner_image}
+                  alt={activePopup.headline}
+                  referrerPolicy="no-referrer"
+                  onError={() => setBannerError(true)}
+                  className="w-full h-full object-cover block"
+                />
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center gap-2 p-6 text-white/80 text-center">
+                  <ImageIcon className="w-8 h-8 text-amber-300" />
+                  <span className="text-xs font-medium">{activePopup.title}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Headline, Supporting Text & CTA Button */}
+          <div className="px-6 py-6 sm:px-7 sm:py-7 flex flex-col items-center text-center gap-3 flex-1">
+            <h2
+              className="font-extrabold tracking-tight leading-tight text-balance"
+              style={{ fontSize: 'clamp(20px, 2.5vw, 26px)' }}
+            >
+              {activePopup.headline}
+            </h2>
+
+            {activePopup.description && (
+              <p className="text-sm sm:text-[15px] leading-relaxed max-w-[44ch] opacity-85">
+                {activePopup.description}
+              </p>
+            )}
+
+            <div className="w-full flex flex-col items-center gap-2.5 pt-2">
+              <a
+                href={resolvedCta.href}
+                target={resolvedCta.isExternalWeb && activePopup.open_in_new_tab ? '_blank' : undefined}
+                rel={resolvedCta.isExternalWeb && activePopup.open_in_new_tab ? 'noopener noreferrer' : undefined}
+                onClick={handleClose}
+                className="w-full max-w-[340px] min-h-[46px] px-6 py-3 rounded-xl font-bold text-sm sm:text-[15px] inline-flex items-center justify-center gap-2 shadow-md transition-transform hover:-translate-y-0.5 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+                style={{
+                  backgroundColor: activePopup.button_color || '#B91C1C',
+                  color: activePopup.button_text_color || '#FFFFFF',
+                }}
+              >
+                {activePopup.button_action_type === 'EMAIL' && <Mail className="w-4 h-4 shrink-0" />}
+                {activePopup.button_action_type === 'PHONE' && <Phone className="w-4 h-4 shrink-0" />}
+                {activePopup.button_action_type === 'WEBSITE' && <ExternalLink className="w-4 h-4 shrink-0" />}
+                <span className="truncate">{activePopup.button_text || 'Learn More'}</span>
+              </a>
+
+              <button
+                type="button"
+                onClick={handleClose}
+                className="text-xs font-medium opacity-65 hover:opacity-100 underline underline-offset-4 py-1 cursor-pointer"
+              >
+                No thanks, continue to website
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default PublicWebsitePopup;

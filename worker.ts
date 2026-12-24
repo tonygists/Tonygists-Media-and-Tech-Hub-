@@ -138,6 +138,10 @@ import { analyzeCommentSpam } from './src/lib/blogAutomation';
 import { handleWorkerGalleryRoutes } from './src/lib/workerGalleryRoutes';
 import { isGalleryImagePublic, isGallerySectionPublic } from './src/lib/galleryHelpers';
 import { handleWorkerCountdownRoutes } from './src/lib/workerCountdownRoutes';
+import {
+  ensureWebsitePopupsD1Table,
+  handleWorkerPopupRoutes,
+} from './src/lib/workerPopupRoutes';
 
 export interface Env {
   DB: any;
@@ -323,6 +327,8 @@ async function ensureD1Tables(db: any) {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_recips_campaign_status ON newsletter_campaign_recipients(campaign_id, status)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_recips_msg_id ON newsletter_campaign_recipients(resend_message_id)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_recips_batch ON newsletter_campaign_recipients(batch_id)`).run();
+
+    await ensureWebsitePopupsD1Table(db);
 
     d1TablesEnsured = true;
   } catch (e) {
@@ -4930,6 +4936,17 @@ export default {
     });
     if (countdownResponse) {
       return countdownResponse;
+    }
+
+    // Dynamic Website Popup Management Routes (/api/popups/*)
+    const popupResponse = await handleWorkerPopupRoutes({
+      request,
+      db: env.DB,
+      corsHeaders,
+      authorizeAdmin: () => getAuthorizedWorkerAdmin(request, env),
+    });
+    if (popupResponse) {
+      return popupResponse;
     }
 
     // Dedicated Production Database Diagnostic Endpoint

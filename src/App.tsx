@@ -13,6 +13,7 @@ import { PRIORITY_EDITORIAL_CATEGORIES } from './lib/blogAutomation';
 import { useCustomHtmlInjections, CustomHtmlRenderer } from './components/CustomHtmlInjections';
 import { LiveChatWidget } from './components/LiveChatWidget';
 import { GlobalReaderActivityWidget } from './components/GlobalReaderActivityWidget';
+import { PublicWebsitePopup } from './components/PublicWebsitePopup';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { resolveAllSocialLinks } from './lib/socialUtils';
 import {
@@ -1022,6 +1023,9 @@ export default function App() {
 
       {/* Site-wide Body End Custom HTML Placement */}
       <CustomHtmlRenderer placement="body_end" className="w-full text-center py-2 bg-transparent z-10" />
+
+      {/* Dynamic Public Promotional Popup (Database-Backed & Real-Time Synced) */}
+      <PublicWebsitePopup disabled={tab === 'dashboard'} />
 
     </div>
   );

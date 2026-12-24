@@ -129,6 +129,14 @@ import {
   validateAndBuildCountdownEvent,
 } from './src/lib/countdownHelpers';
 import { renderCountdownWidgetScript } from './src/lib/countdownWidgetScript';
+import {
+  hydrateWebsitePopupFromRow,
+  sanitizePopupId,
+  selectActivePublicPopups,
+  sortWebsitePopupsForAdmin,
+  toPublicWebsitePopupPayload,
+  validateAndBuildWebsitePopup,
+} from './src/lib/popupHelpers';
 
 // Load environment variables
 dotenv.config();
@@ -310,7 +318,8 @@ const COLLECTION_FILE_MAP: Record<string, string> = {
   newsletter_daily_usage: 'newsletter_daily_usage.json',
   scheduledNewsletters: 'scheduledNewsletters.json',
   countdown_events: 'countdown_events.json',
-  countdown_settings: 'countdown_settings.json'
+  countdown_settings: 'countdown_settings.json',
+  website_popups: 'website_popups.json'
 };
 
 function getLocalCollectionPath(collectionName: string): string {
@@ -364,7 +373,8 @@ const ADMIN_ONLY_COLLECTIONS = new Set([
   'newsletter_daily_usage',
   'newsletter_campaign_cursors',
   'countdown_events',
-  'countdown_settings'
+  'countdown_settings',
+  'website_popups'
 ]);
 
 const SERVER_ADMIN_EMAILS = new Set([
@@ -12914,6 +12924,199 @@ app.delete('/api/countdowns/:id', async (req, res) => {
     await saveExpressCountdownSettingsToStore({ ...settings, defaultEventId: null, updatedBy: auth.actor || 'admin' });
   }
   return res.json({ success: true, message: 'Countdown event deleted.' });
+});
+
+// ==================== DYNAMIC WEBSITE POPUP MANAGEMENT ROUTES ====================
+async function getExpressWebsitePopupsFromStore() {
+  const local = readLocalCollection('website_popups');
+  if (Array.isArray(local) && local.length > 0) {
+    return sortWebsitePopupsForAdmin(local.map(hydrateWebsitePopupFromRow));
+  }
+  try {
+    const d1Docs = await d1Database.queryDocuments('website_popups');
+    if (Array.isArray(d1Docs) && d1Docs.length > 0) {
+      const hydrated = sortWebsitePopupsForAdmin(d1Docs.map(hydrateWebsitePopupFromRow));
+      writeLocalCollection('website_popups', hydrated);
+      return hydrated;
+    }
+  } catch {}
+  return [];
+}
+
+async function saveExpressWebsitePopupToStore(popup: any) {
+  const list = await getExpressWebsitePopupsFromStore();
+  const idx = list.findIndex((item: any) => item.id === popup.id);
+  if (idx >= 0) list[idx] = popup;
+  else list.unshift(popup);
+  const sorted = sortWebsitePopupsForAdmin(list);
+  writeLocalCollection('website_popups', sorted);
+  try {
+    await saveCloudflareD1Doc('website_popups', popup.id, popup);
+  } catch {}
+  return popup;
+}
+
+async function deleteExpressWebsitePopupFromStore(id: string) {
+  const list = await getExpressWebsitePopupsFromStore();
+  const filtered = list.filter((item: any) => item.id !== id);
+  writeLocalCollection('website_popups', filtered);
+  try {
+    await deleteCloudflareD1Doc('website_popups', id);
+  } catch {}
+}
+
+// Public read-only endpoint: returns ONLY published, enabled, non-expired popups
+app.get('/api/popups/public', async (_req, res) => {
+  try {
+    setNoCacheHeaders(res);
+    const allPopups = await getExpressWebsitePopupsFromStore();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const activeList = selectActivePublicPopups(allPopups, nowMs);
+    const payloads = activeList.map((p) => toPublicWebsitePopupPayload(p, nowIso));
+    const primary = payloads[0] || null;
+    return res.json({
+      success: true,
+      popup: primary,
+      popups: payloads,
+      version: primary ? `${primary.id}:${primary.updated_at}` : 'none',
+      serverTime: nowIso,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load public popup.' });
+  }
+});
+
+// Admin-only listing
+app.get('/api/popups', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const popups = await getExpressWebsitePopupsFromStore();
+  return res.json({ success: true, popups, totalCount: popups.length });
+});
+
+// Admin-only create (or upsert)
+app.post('/api/popups', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const list = await getExpressWebsitePopupsFromStore();
+  const candidateId = req.body?.id ? sanitizePopupId(req.body.id) : '';
+  const existing = candidateId ? list.find((p) => p.id === candidateId) || null : null;
+
+  const validated = validateAndBuildWebsitePopup({
+    payload: req.body,
+    existing,
+    actor: auth.actor || 'admin',
+    forceId: existing?.id,
+  });
+  if (!validated.ok) {
+    const fail = validated as { ok: false; status: number; error: string };
+    return res.status(fail.status).json({ success: false, error: fail.error });
+  }
+
+  await saveExpressWebsitePopupToStore(validated.popup);
+  return res.status(existing ? 200 : 201).json({
+    success: true,
+    popup: validated.popup,
+    message:
+      validated.popup.popup_status === 'published' && validated.popup.is_enabled
+        ? 'Popup saved and published live.'
+        : 'Popup saved.',
+  });
+});
+
+// Admin-only publish / disable / draft toggle
+app.patch('/api/popups/:id/status', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const targetId = sanitizePopupId(req.params.id);
+  const list = await getExpressWebsitePopupsFromStore();
+  const existing = targetId ? list.find((p) => p.id === targetId) || null : null;
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Popup not found.' });
+  }
+  const nextStatus = req.body?.popup_status !== undefined ? req.body.popup_status : existing.popup_status;
+  const nextEnabled =
+    req.body?.is_enabled !== undefined
+      ? Boolean(req.body.is_enabled)
+      : nextStatus === 'disabled'
+      ? false
+      : nextStatus === 'published'
+      ? true
+      : existing.is_enabled;
+
+  const validated = validateAndBuildWebsitePopup({
+    payload: {
+      ...existing,
+      popup_status: nextStatus,
+      is_enabled: nextEnabled,
+    },
+    existing,
+    actor: auth.actor || 'admin',
+    forceId: existing.id,
+  });
+  if (!validated.ok) {
+    const fail = validated as { ok: false; status: number; error: string };
+    return res.status(fail.status).json({ success: false, error: fail.error });
+  }
+
+  await saveExpressWebsitePopupToStore(validated.popup);
+  return res.json({ success: true, popup: validated.popup, message: 'Popup status updated.' });
+});
+
+// Admin-only edit
+app.put('/api/popups/:id', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const targetId = sanitizePopupId(req.params.id);
+  const list = await getExpressWebsitePopupsFromStore();
+  const existing = targetId ? list.find((p) => p.id === targetId) || null : null;
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Popup not found.' });
+  }
+
+  const validated = validateAndBuildWebsitePopup({
+    payload: req.body,
+    existing,
+    actor: auth.actor || 'admin',
+    forceId: existing.id,
+  });
+  if (!validated.ok) {
+    const fail = validated as { ok: false; status: number; error: string };
+    return res.status(fail.status).json({ success: false, error: fail.error });
+  }
+
+  await saveExpressWebsitePopupToStore(validated.popup);
+  return res.json({ success: true, popup: validated.popup, message: 'Popup updated and synced.' });
+});
+
+// Admin-only delete
+app.delete('/api/popups/:id', async (req, res) => {
+  setNoCacheHeaders(res);
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const targetId = sanitizePopupId(req.params.id);
+  const list = await getExpressWebsitePopupsFromStore();
+  const existing = targetId ? list.find((p) => p.id === targetId) || null : null;
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Popup not found.' });
+  }
+  await deleteExpressWebsitePopupFromStore(targetId);
+  return res.json({ success: true, deletedId: targetId, message: 'Popup deleted.' });
 });
 
 // ==================== PAYSTACK LIVE API ROUTES ====================

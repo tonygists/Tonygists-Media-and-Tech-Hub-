@@ -2056,6 +2056,86 @@ export interface PublicCountdownPayload {
   updatedAt: string;
 }
 
+export type WebsitePopupActionType = 'WEBSITE' | 'EMAIL' | 'PHONE';
+
+export type WebsitePopupFrequency =
+  | 'once_per_session'
+  | 'once_per_visitor'
+  | 'every_visit';
+
+export type WebsitePopupStoredStatus = 'published' | 'draft' | 'disabled';
+
+export type WebsitePopupEffectiveStatus =
+  | 'published'
+  | 'draft'
+  | 'disabled'
+  | 'expired'
+  | 'scheduled';
+
+export interface WebsitePopup {
+  id: string;
+  title: string;
+  headline: string;
+  description: string;
+  banner_image: string;
+  logo: string;
+  button_text: string;
+  button_action_type: WebsitePopupActionType;
+  button_destination: string;
+  email_subject: string;
+  open_in_new_tab: boolean;
+  popup_status: WebsitePopupStoredStatus;
+  is_enabled: boolean;
+  display_delay: number;
+  display_frequency: WebsitePopupFrequency;
+  start_date: string | null;
+  end_date: string | null;
+  background_color: string;
+  button_color: string;
+  button_text_color: string;
+  text_color: string;
+  font_family: string;
+  popup_width: number;
+  popup_height: string;
+  border_radius: number;
+  close_on_overlay_click: boolean;
+  created_by?: string;
+  updated_by?: string;
+  created_at: string;
+  updated_at: string;
+  effective_status?: WebsitePopupEffectiveStatus;
+}
+
+export interface PublicWebsitePopupPayload {
+  id: string;
+  title: string;
+  headline: string;
+  description: string;
+  banner_image: string;
+  logo: string;
+  button_text: string;
+  button_action_type: WebsitePopupActionType;
+  button_destination: string;
+  email_subject: string;
+  open_in_new_tab: boolean;
+  display_delay: number;
+  display_frequency: WebsitePopupFrequency;
+  start_date: string | null;
+  end_date: string | null;
+  background_color: string;
+  button_color: string;
+  button_text_color: string;
+  text_color: string;
+  font_family: string;
+  popup_width: number;
+  popup_height: string;
+  border_radius: number;
+  close_on_overlay_click: boolean;
+  updated_at: string;
+  server_time: string;
+}
+
+
 
 
 
