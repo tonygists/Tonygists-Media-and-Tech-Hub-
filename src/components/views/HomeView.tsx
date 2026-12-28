@@ -12,6 +12,7 @@ import {
   Mail,
   MessageSquare,
   RotateCcw,
+  Sparkles,
   Users,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
@@ -382,6 +383,89 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 </a>
               );
             })}
+
+            {/* Dedicated Ecosystem Platform Card: TonyGists Weddings */}
+            <a
+              href="https://wed.tonygists.name.ng"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="TonyGists Weddings — Explore Platform"
+              className={`group relative overflow-hidden sm:col-span-2 lg:col-span-3 rounded-2xl bg-white dark:bg-[#10152B] border border-slate-200/90 dark:border-slate-800 ${ACCENT_TOKENS.rose.borderHover} p-6 sm:p-7 shadow-xs hover:shadow-xl hover:shadow-pink-500/5 dark:hover:shadow-black/30 transition-all duration-300`}
+            >
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-[#EC4899]/10 via-[#6C35D9]/5 to-transparent opacity-80 group-hover:opacity-100 transition-opacity duration-300"
+              />
+              <div className="relative grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+                <div className="lg:col-span-8 space-y-3 text-left">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div
+                      className={`w-12 h-12 rounded-2xl ${ACCENT_TOKENS.rose.iconBg} ${ACCENT_TOKENS.rose.iconText} border border-[#EC4899]/20 flex items-center justify-center shrink-0 transition-transform duration-300 group-hover:scale-105`}
+                      aria-hidden="true"
+                    >
+                      <Heart className="w-6 h-6" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className={`text-[11px] font-mono uppercase tracking-wider font-semibold ${ACCENT_TOKENS.rose.badgeText}`}>
+                        Weddings &amp; Celebrations
+                      </p>
+                      <h3 className="font-display font-extrabold text-xl sm:text-2xl text-[#10152B] dark:text-white tracking-tight group-hover:text-[#DB2777] dark:group-hover:text-[#F472B6] transition-colors">
+                        TonyGists Weddings
+                      </h3>
+                    </div>
+                  </div>
+                  <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
+                    Your complete wedding companion. Discover wedding inspiration, connect with vendors, explore wedding services, and plan your perfect celebration.
+                  </p>
+                  <div className="pt-1 flex flex-wrap items-center gap-4">
+                    <span
+                      className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl font-display font-bold text-xs sm:text-sm shadow-md transition-colors whitespace-nowrap ${ACCENT_TOKENS.rose.buttonBg}`}
+                    >
+                      <span>Explore Platform</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </span>
+                    <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                      wed.tonygists.name.ng
+                    </span>
+                  </div>
+                </div>
+
+                {/* Wedding-themed preview visual matching existing ecosystem UI cards */}
+                <div
+                  aria-hidden="true"
+                  className="lg:col-span-4 rounded-2xl bg-gradient-to-br from-pink-50/90 via-white to-rose-50/70 dark:from-[#1B132C] dark:via-slate-900/95 dark:to-[#241227] border border-[#EC4899]/20 dark:border-[#EC4899]/25 p-4 space-y-2.5 text-left"
+                >
+                  <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400 pb-1 border-b border-pink-200/60 dark:border-pink-500/20">
+                    <span className="font-semibold text-[#DB2777] dark:text-[#F472B6] flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      Wedding Companion
+                    </span>
+                    <Heart className="w-3.5 h-3.5 text-[#EC4899] fill-[#EC4899]/20" />
+                  </div>
+                  <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-white/90 dark:bg-slate-950/70 border border-pink-100 dark:border-slate-800 text-xs">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2">
+                      <Sparkles className="w-3.5 h-3.5 text-[#EC4899] shrink-0" />
+                      Wedding Inspiration
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                  </div>
+                  <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-white/90 dark:bg-slate-950/70 border border-pink-100 dark:border-slate-800 text-xs">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2">
+                      <Users className="w-3.5 h-3.5 text-[#EC4899] shrink-0" />
+                      Vendors &amp; Services
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                  </div>
+                  <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-white/90 dark:bg-slate-950/70 border border-pink-100 dark:border-slate-800 text-xs">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2">
+                      <Calendar className="w-3.5 h-3.5 text-[#EC4899] shrink-0" />
+                      Celebration Planning
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                  </div>
+                </div>
+              </div>
+            </a>
           </div>
         </section>
 

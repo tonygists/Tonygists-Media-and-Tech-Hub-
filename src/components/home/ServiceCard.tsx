@@ -31,10 +31,12 @@ export const ServiceCard: React.FC<ServiceCardProps> = ({
     onNavigateInternal(service.internalTab, null, service.internalUrlPush);
   };
 
-  return (
-    <article
-      className={`group relative overflow-hidden rounded-2xl bg-white dark:bg-slate-900/95 border border-slate-200/90 dark:border-slate-800 ${token.borderHover} p-6 shadow-xs hover:shadow-xl hover:shadow-slate-900/5 dark:hover:shadow-black/30 transition-all duration-300 flex flex-col justify-between gap-5 text-left`}
-    >
+  const isFullCardExternal = service.id === 'weddings';
+
+  const cardClasses = `group relative overflow-hidden rounded-2xl bg-white dark:bg-slate-900/95 border border-slate-200/90 dark:border-slate-800 ${token.borderHover} p-6 shadow-xs hover:shadow-xl hover:shadow-slate-900/5 dark:hover:shadow-black/30 transition-all duration-300 flex flex-col justify-between gap-5 text-left`;
+
+  const cardBody = (
+    <>
       {/* Top Hairline Hover Glow */}
       <div
         aria-hidden="true"
@@ -89,7 +91,14 @@ export const ServiceCard: React.FC<ServiceCardProps> = ({
 
       {/* Footer Actions */}
       <div className="relative pt-4 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-2.5">
-        {isPrimaryInternal && service.internalTab ? (
+        {isFullCardExternal ? (
+          <span
+            className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl font-display font-bold text-xs shadow-sm transition-all whitespace-nowrap ${token.buttonBg}`}
+          >
+            <span>{service.primaryCtaLabel}</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </span>
+        ) : isPrimaryInternal && service.internalTab ? (
           <button
             type="button"
             onClick={() => onNavigateInternal(service.internalTab!)}
@@ -115,7 +124,7 @@ export const ServiceCard: React.FC<ServiceCardProps> = ({
           </a>
         )}
 
-        {service.secondaryCtaLabel && (
+        {!isFullCardExternal && service.secondaryCtaLabel && (
           service.secondaryMode === 'internal' && service.internalTab ? (
             <button
               type="button"
@@ -138,6 +147,22 @@ export const ServiceCard: React.FC<ServiceCardProps> = ({
           )
         )}
       </div>
-    </article>
+    </>
   );
+
+  if (isFullCardExternal) {
+    return (
+      <a
+        href={resolvedUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={`${title} — ${service.primaryCtaLabel}`}
+        className={cardClasses}
+      >
+        {cardBody}
+      </a>
+    );
+  }
+
+  return <article className={cardClasses}>{cardBody}</article>;
 };

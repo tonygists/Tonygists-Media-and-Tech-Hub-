@@ -503,6 +503,28 @@ export const ECOSYSTEM_SERVICES: EcosystemService[] = [
     featured: true,
     featuredSize: 'medium',
   },
+  {
+    id: 'weddings',
+    name: 'TonyGists Weddings',
+    shortLabel: 'Weddings',
+    subtitle: 'Events, Vendors & Celebrations',
+    tagline: 'Inspiration, Vendors & Celebration Planning',
+    description:
+      'Your complete wedding companion. Discover wedding inspiration, connect with vendors, explore wedding services, and plan your perfect celebration.',
+    primaryCategory: 'Creative & Technology',
+    categories: ['Creative & Technology', 'Digital Tools'],
+    accent: 'rose',
+    externalUrl: 'https://wed.tonygists.name.ng',
+    primaryCtaLabel: 'Explore Platform',
+    features: [
+      'Curated wedding inspiration & style ideas',
+      'Connect with trusted vendors & wedding services',
+      'Organize timelines & plan every celebration detail',
+      'Responsive experience across mobile, tablet & desktop',
+    ],
+    featured: true,
+    featuredSize: 'medium',
+  },
 ];
 
 export interface AccentToken {
