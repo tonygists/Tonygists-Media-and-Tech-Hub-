@@ -34,6 +34,7 @@ export interface MfmStoreAdapter {
   getCertificateById(id: string): Promise<MfmCertificateRecord | null>;
   findCertificateByTokenOrNumber(tokenOrNumber: string): Promise<MfmCertificateRecord | null>;
   saveCertificate(cert: MfmCertificateRecord): Promise<void>;
+  deleteCertificate(id: string): Promise<boolean>;
   listTrainings(): Promise<MfmTrainingProgramme[]>;
   getTrainingById(id: string): Promise<MfmTrainingProgramme | null>;
   saveTraining(training: MfmTrainingProgramme): Promise<void>;
@@ -289,6 +290,20 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           cert.updatedAt
         )
         .run();
+    },
+
+    async deleteCertificate(id: string) {
+      await ensureMfmCertificatesD1Tables(db);
+      await db
+        .prepare('DELETE FROM mfm_certificate_emails WHERE certificate_id = ?')
+        .bind(id)
+        .run()
+        .catch(() => {});
+      const res = await db
+        .prepare('DELETE FROM mfm_certificates WHERE id = ?')
+        .bind(id)
+        .run();
+      return Number(res?.meta?.changes || 0) > 0;
     },
 
     async listTrainings() {
@@ -1573,6 +1588,145 @@ export async function handleMfmCertificateRequestCore(params: {
     );
   }
 
+  // ------------------------------------------------------------------
+  // 9. DELETE CERTIFICATE (SINGLE & BULK)
+  // ------------------------------------------------------------------
+  if (path === '/api/mfm-certificates/bulk-delete' && method === 'POST') {
+    const rawIds = Array.isArray(body?.certificateIds) ? body.certificateIds : [];
+    const ids: string[] = Array.from(
+      new Set<string>(
+        rawIds.map((v: unknown) => String(v || '').trim()).filter(Boolean)
+      )
+    );
+    if (ids.length === 0) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Select at least one certificate to delete.' }),
+        { status: 400, headers: jsonHeaders }
+      );
+    }
+    if (ids.length > 250) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Delete at most 250 certificates at a time.' }),
+        { status: 400, headers: jsonHeaders }
+      );
+    }
+
+    const reason = sanitizeCleanText(body?.reason, 300) || 'Deleted by administrator';
+    const deletedIds: string[] = [];
+    const deletedNumbers: string[] = [];
+    const failedIds: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const id of ids) {
+      const existing = await store.getCertificateById(id);
+      if (!existing) {
+        failedIds.push(id);
+        continue;
+      }
+      const deleted = await store.deleteCertificate(id);
+      if (!deleted) {
+        failedIds.push(id);
+        continue;
+      }
+      deletedIds.push(id);
+      deletedNumbers.push(existing.certificateNumber);
+      await store.appendAuditLog({
+        id: makeShortId('mfm_aud'),
+        certificateId: existing.id,
+        certificateNumber: existing.certificateNumber,
+        trainingId: existing.trainingId || null,
+        action: 'deleted',
+        actor: auth.actor,
+        actorRole: auth.role,
+        details: `Deleted certificate ${existing.certificateNumber} (${existing.studentName}): ${reason}`,
+        metadata: {
+          deletedCertificateId: existing.id,
+          studentName: existing.studentName,
+          studentEmail: existing.studentEmail,
+          reason,
+        },
+        createdAt: nowIso,
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        success: deletedIds.length > 0,
+        deletedCount: deletedIds.length,
+        deletedIds,
+        deletedNumbers,
+        failedCount: failedIds.length,
+        failedIds,
+      }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  if (
+    path.startsWith('/api/mfm-certificates/') &&
+    method === 'DELETE'
+  ) {
+    const rawSegment = path.slice('/api/mfm-certificates/'.length);
+    if (
+      !rawSegment ||
+      rawSegment.includes('/') ||
+      ['overview', 'trainings', 'audit-logs', 'emails', 'export', 'generate', 'bulk-generate', 'bulk-delete', 'send-bulk-email', 'verify'].includes(rawSegment)
+    ) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Invalid certificate identifier.' }),
+        { status: 400, headers: jsonHeaders }
+      );
+    }
+
+    const certId = decodeURIComponent(rawSegment);
+    const cert = await store.getCertificateById(certId);
+    if (!cert) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Certificate not found.' }),
+        { status: 404, headers: jsonHeaders }
+      );
+    }
+
+    const reason =
+      sanitizeCleanText(body?.reason ?? searchParams.get('reason'), 300) ||
+      'Deleted by administrator';
+
+    const deleted = await store.deleteCertificate(cert.id);
+    if (!deleted) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Could not delete certificate.' }),
+        { status: 500, headers: jsonHeaders }
+      );
+    }
+
+    await store.appendAuditLog({
+      id: makeShortId('mfm_aud'),
+      certificateId: cert.id,
+      certificateNumber: cert.certificateNumber,
+      trainingId: cert.trainingId || null,
+      action: 'deleted',
+      actor: auth.actor,
+      actorRole: auth.role,
+      details: `Deleted certificate ${cert.certificateNumber} (${cert.studentName}): ${reason}`,
+      metadata: {
+        deletedCertificateId: cert.id,
+        studentName: cert.studentName,
+        studentEmail: cert.studentEmail,
+        reason,
+      },
+      createdAt: new Date().toISOString(),
+    });
+
+    return new Response(
+      JSON.stringify({
+        success: true,
+        deletedId: cert.id,
+        certificateNumber: cert.certificateNumber,
+      }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
   return new Response(
     JSON.stringify({ success: false, error: 'MFM Certificate API endpoint not found.' }),
     { status: 404, headers: jsonHeaders }
@@ -1610,7 +1764,7 @@ export async function handleWorkerMfmCertificateRoutes(params: {
 
   const method = request.method.toUpperCase();
   const body =
-    method === 'POST' || method === 'PUT' || method === 'PATCH'
+    method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE'
       ? await request.json().catch(() => null)
       : null;
 

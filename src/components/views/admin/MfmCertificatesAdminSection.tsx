@@ -52,7 +52,9 @@ import {
   revalidateBulkPreviewRow,
 } from '../../../lib/mfmCertificateHelpers';
 import {
+  bulkDeleteMfmCertificatesAdmin,
   bulkGenerateMfmCertificatesAdmin,
+  deleteMfmCertificateAdmin,
   downloadBulkMfmCertificatesZip,
   downloadSampleBulkSpreadsheet,
   downloadSingleMfmCertificatePdf,
@@ -117,10 +119,15 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busyCertId, setBusyCertId] = useState<string | null>(null);
 
-  // Preview / Revoke / Reissue Modals
+  // Preview / Revoke / Reissue / Delete Modals
   const [previewCert, setPreviewCert] = useState<MfmCertificateRecord | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<MfmCertificateRecord | null>(null);
   const [revokeReason, setRevokeReason] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<MfmCertificateRecord | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleteReason, setBulkDeleteReason] = useState('');
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
   const [reissueTarget, setReissueTarget] = useState<MfmCertificateRecord | null>(null);
   const [reissueForm, setReissueForm] = useState({
     studentName: '',
@@ -381,6 +388,56 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
       setNotice({ type: 'error', text: err?.message || 'Revocation failed.' });
     } finally {
       setBusyCertId(null);
+    }
+  };
+
+  const handleDeleteConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteTarget) return;
+    setBusyCertId(deleteTarget.id);
+    setNotice(null);
+    try {
+      const deleted = await deleteMfmCertificateAdmin(deleteTarget.id, deleteReason);
+      setNotice({
+        type: 'success',
+        text: `Certificate ${deleted.certificateNumber || deleteTarget.certificateNumber} (${deleteTarget.studentName}) has been permanently deleted.`,
+      });
+      setSelectedCertIds((prev) => {
+        const next = new Set(prev);
+        next.delete(deleteTarget.id);
+        return next;
+      });
+      if (previewCert?.id === deleteTarget.id) setPreviewCert(null);
+      setDeleteTarget(null);
+      setDeleteReason('');
+      await loadAllData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err?.message || 'Failed to delete certificate.' });
+    } finally {
+      setBusyCertId(null);
+    }
+  };
+
+  const handleBulkDeleteConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ids: string[] = Array.from(selectedCertIds) as string[];
+    if (ids.length === 0) return;
+    setIsBulkDeleting(true);
+    setNotice(null);
+    try {
+      const res = await bulkDeleteMfmCertificatesAdmin(ids, bulkDeleteReason);
+      setNotice({
+        type: 'success',
+        text: `Deleted ${res.deletedCount} certificate(s) permanently.`,
+      });
+      setSelectedCertIds(new Set());
+      setBulkDeleteOpen(false);
+      setBulkDeleteReason('');
+      await loadAllData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err?.message || 'Bulk delete failed.' });
+    } finally {
+      setIsBulkDeleting(false);
     }
   };
 
@@ -861,6 +918,17 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                 </button>
                 <button
                   type="button"
+                  onClick={() => {
+                    setBulkDeleteReason('');
+                    setBulkDeleteOpen(true);
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Selected</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSelectedCertIds(new Set())}
                   className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
                 >
@@ -1017,6 +1085,18 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                               </button>
                             </>
                           )}
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setDeleteTarget(cert);
+                              setDeleteReason('');
+                            }}
+                            title="Delete Certificate"
+                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-red-700 hover:text-white text-rose-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -2148,6 +2228,96 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                 className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold cursor-pointer"
               >
                 Issue Corrected Replacement
+              </button>
+            </div>
+          </form>
+        </CenteredViewportModal>
+      )}
+
+      {deleteTarget && (
+        <CenteredViewportModal
+          isOpen={true}
+          onClose={() => setDeleteTarget(null)}
+          title={`Delete Certificate ${deleteTarget.certificateNumber}`}
+          maxWidthClass="max-w-lg"
+        >
+          <form onSubmit={handleDeleteConfirm} className="space-y-4 text-xs">
+            <p className="text-slate-300 leading-relaxed">
+              Permanently delete certificate{' '}
+              <strong className="font-mono text-white">{deleteTarget.certificateNumber}</strong>{' '}
+              issued to <strong>{deleteTarget.studentName}</strong>? This action removes the
+              certificate from the active registry and its verification link will show as{' '}
+              <strong className="text-rose-400">INVALID</strong>. An entry will remain in the audit log.
+            </p>
+            <div className="space-y-1">
+              <label className="text-slate-300 font-bold block">Deletion Reason (Optional)</label>
+              <input
+                type="text"
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder="e.g. Test record or duplicate entry removed"
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyCertId === deleteTarget.id}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{busyCertId === deleteTarget.id ? 'Deleting...' : 'Delete Permanently'}</span>
+              </button>
+            </div>
+          </form>
+        </CenteredViewportModal>
+      )}
+
+      {bulkDeleteOpen && selectedCertIds.size > 0 && (
+        <CenteredViewportModal
+          isOpen={true}
+          onClose={() => setBulkDeleteOpen(false)}
+          title={`Delete ${selectedCertIds.size} Selected Certificate(s)`}
+          maxWidthClass="max-w-lg"
+        >
+          <form onSubmit={handleBulkDeleteConfirm} className="space-y-4 text-xs">
+            <p className="text-slate-300 leading-relaxed">
+              Permanently delete <strong>{selectedCertIds.size}</strong> selected certificate(s)?
+              Deleted certificates are removed from the registry and their QR verification URLs
+              will show <strong className="text-rose-400">INVALID</strong>.
+            </p>
+            <div className="space-y-1">
+              <label className="text-slate-300 font-bold block">Deletion Reason (Optional)</label>
+              <input
+                type="text"
+                value={bulkDeleteReason}
+                onChange={(e) => setBulkDeleteReason(e.target.value)}
+                placeholder="e.g. Cleanup of batch test certificates"
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBulkDeleteOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isBulkDeleting}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isBulkDeleting ? 'Deleting...' : `Delete ${selectedCertIds.size} Certificate(s)`}</span>
               </button>
             </div>
           </form>

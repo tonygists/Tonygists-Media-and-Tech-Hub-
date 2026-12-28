@@ -214,6 +214,48 @@ export async function revokeMfmCertificateAdmin(
   return data.certificate;
 }
 
+export async function deleteMfmCertificateAdmin(
+  certificateId: string,
+  reason?: string
+): Promise<{ deletedId: string; certificateNumber: string }> {
+  const res = await fetchAdminApi(
+    `/api/mfm-certificates/${encodeURIComponent(certificateId)}`,
+    {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: reason || '' }),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to delete certificate.');
+  }
+  return {
+    deletedId: data.deletedId || certificateId,
+    certificateNumber: data.certificateNumber || '',
+  };
+}
+
+export async function bulkDeleteMfmCertificatesAdmin(
+  certificateIds: string[],
+  reason?: string
+): Promise<{ deletedCount: number; deletedIds: string[]; failedCount: number }> {
+  const res = await fetchAdminApi('/api/mfm-certificates/bulk-delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ certificateIds, reason: reason || '' }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to delete selected certificates.');
+  }
+  return {
+    deletedCount: Number(data.deletedCount || 0),
+    deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : [],
+    failedCount: Number(data.failedCount || 0),
+  };
+}
+
 export async function sendMfmCertificateEmailAdmin(certificateId: string): Promise<{
   certificate: MfmCertificateRecord;
   emailLog: MfmCertificateEmailLog;

@@ -67,6 +67,13 @@ function createMemoryMfmStore(): {
     async saveCertificate(cert: MfmCertificateRecord) {
       certificates.set(cert.id, cert);
     },
+    async deleteCertificate(id: string) {
+      const existed = certificates.delete(id);
+      for (const [eid, email] of emails.entries()) {
+        if (email.certificateId === id) emails.delete(eid);
+      }
+      return existed;
+    },
     async listTrainings() {
       return Array.from(trainings.values());
     },
@@ -602,4 +609,127 @@ test('SSR rendering of Public Portal and Certificate Preview displays official M
   assert.ok(previewHtml.includes('MFM-DID-2026-000001'));
   assert.ok(previewHtml.includes('/assets/aistudio/3333_e24adf91.png'));
   assert.equal(previewHtml.includes('IHQ DID'), false);
+});
+
+test('Authorized admins can delete single or bulk certificates while unauthenticated callers are rejected', async () => {
+  const { store, certificates, auditLogs } = createMemoryMfmStore();
+
+  const genA = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/generate',
+    searchParams: new URLSearchParams(),
+    body: {
+      studentName: 'Delete Test One',
+      studentEmail: 'del1@example.com',
+      trainingTitle: 'Introduction to IT',
+      certificateType: 'attendance',
+      commencementDate: '2026-12-01',
+      completionDate: '2026-12-28',
+      issueDate: '2026-12-28',
+      sendEmail: false,
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  const certA = ((await genA.json()) as any).certificate as MfmCertificateRecord;
+
+  const genB = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/generate',
+    searchParams: new URLSearchParams(),
+    body: {
+      studentName: 'Delete Test Two',
+      studentEmail: 'del2@example.com',
+      trainingTitle: 'Introduction to IT',
+      certificateType: 'completion',
+      commencementDate: '2026-12-01',
+      completionDate: '2026-12-28',
+      issueDate: '2026-12-28',
+      sendEmail: false,
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  const certB = ((await genB.json()) as any).certificate as MfmCertificateRecord;
+  assert.equal(certificates.size, 2);
+
+  // Unauthenticated delete must return 401
+  const unauthDel = await handleMfmCertificateRequestCore({
+    method: 'DELETE',
+    path: `/api/mfm-certificates/${certA.id}`,
+    searchParams: new URLSearchParams(),
+    body: null,
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: unauthRejected,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(unauthDel.status, 401);
+  assert.equal(certificates.size, 2);
+
+  // Authenticated single delete removes certA & logs audit entry
+  const delRes = await handleMfmCertificateRequestCore({
+    method: 'DELETE',
+    path: `/api/mfm-certificates/${certA.id}`,
+    searchParams: new URLSearchParams(),
+    body: { reason: 'Duplicate entry' },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(delRes.status, 200);
+  assert.equal(certificates.size, 1);
+
+  // Public verification for deleted certificate returns 404 INVALID
+  const verifyDeleted = await handleMfmCertificateRequestCore({
+    method: 'GET',
+    path: `/api/mfm-certificates/verify/${encodeURIComponent(certA.verificationToken)}`,
+    searchParams: new URLSearchParams(),
+    body: null,
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: unauthRejected,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(verifyDeleted.status, 404);
+
+  // Bulk delete removes certB
+  const bulkDelRes = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/bulk-delete',
+    searchParams: new URLSearchParams(),
+    body: { certificateIds: [certB.id], reason: 'Cleanup batch' },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(bulkDelRes.status, 200);
+  const bulkDelJson: any = await bulkDelRes.json();
+  assert.equal(bulkDelJson.deletedCount, 1);
+  assert.equal(certificates.size, 0);
+  assert.ok(auditLogs.some((a) => a.action === 'deleted'));
 });

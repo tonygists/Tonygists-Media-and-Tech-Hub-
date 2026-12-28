@@ -13195,6 +13195,24 @@ function createExpressMfmStore(): MfmStoreAdapter {
       writeLocalCollection('mfm_certificates', list);
       saveCloudflareD1Doc('mfm_certificates', cert.id, cert).catch(() => {});
     },
+    async deleteCertificate(id: string) {
+      const localCerts = readLocalCollection('mfm_certificates') as MfmCertificateRecord[];
+      const existedLocally = localCerts.some((c) => c.id === id);
+      writeLocalCollection(
+        'mfm_certificates',
+        localCerts.filter((c) => c.id !== id)
+      );
+      const localEmails = readLocalCollection('mfm_certificate_emails') as MfmCertificateEmailLog[];
+      const remainingEmails = localEmails.filter((e) => e.certificateId !== id);
+      if (remainingEmails.length !== localEmails.length) {
+        writeLocalCollection('mfm_certificate_emails', remainingEmails);
+        for (const removed of localEmails.filter((e) => e.certificateId === id)) {
+          deleteCloudflareD1Doc('mfm_certificate_emails', removed.id).catch(() => {});
+        }
+      }
+      const deletedRemote = await deleteCloudflareD1Doc('mfm_certificates', id).catch(() => false);
+      return existedLocally || deletedRemote;
+    },
     async listTrainings() {
       return getSyncedCollection<MfmTrainingProgramme>('mfm_trainings');
     },
