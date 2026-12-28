@@ -600,4 +600,6 @@ test('SSR rendering of Public Portal and Certificate Preview displays official M
   assert.ok(previewHtml.includes('13 Olasimbo Street, Onike, Yaba'));
   assert.ok(previewHtml.includes('Samuel Adeyemi'));
   assert.ok(previewHtml.includes('MFM-DID-2026-000001'));
+  assert.ok(previewHtml.includes('/assets/aistudio/3333_e24adf91.png'));
+  assert.equal(previewHtml.includes('IHQ DID'), false);
 });

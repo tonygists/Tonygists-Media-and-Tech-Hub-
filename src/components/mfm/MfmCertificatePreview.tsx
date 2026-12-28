@@ -6,6 +6,10 @@ import {
   formatDisplayDateLong,
   formatMfmCertificateTypeLabel,
 } from '../../lib/mfmCertificateHelpers';
+import {
+  MFM_OFFICIAL_LOGO_DATA_URI,
+  MFM_OFFICIAL_LOGO_PUBLIC_PATH,
+} from '../../lib/mfmLogoAsset';
 import type { MfmCertificateType } from '../../types';
 
 export interface MfmCertificatePreviewProps {
@@ -88,15 +92,17 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
           {/* Top Navy Institutional Banner */}
           <div className="bg-[#0F1E3D] text-white px-4 sm:px-8 py-4 sm:py-5 border-b-[3px] border-[#B88D18] relative">
             <div className="flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-5 text-center">
-              <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#B88D18] p-[3px] shrink-0 shadow-md">
-                <div className="w-full h-full rounded-full bg-[#0F1E3D] border border-[#E8CE80] flex flex-col items-center justify-center">
-                  <span className="font-serif font-bold text-sm text-[#E8CE80] leading-none tracking-wide">
-                    MFM
-                  </span>
-                  <span className="text-[7px] font-sans font-bold text-[#E8CE80]/90 tracking-[0.16em] mt-1">
-                    IHQ DID
-                  </span>
-                </div>
+              <div className="h-16 sm:h-[72px] px-1 py-0.5 rounded-xl bg-white border-2 border-[#B88D18] shrink-0 shadow-md flex items-center justify-center overflow-hidden">
+                <img
+                  src={MFM_OFFICIAL_LOGO_PUBLIC_PATH}
+                  onError={(e) => {
+                    if (e.currentTarget.src !== MFM_OFFICIAL_LOGO_DATA_URI) {
+                      e.currentTarget.src = MFM_OFFICIAL_LOGO_DATA_URI;
+                    }
+                  }}
+                  alt="Mountain of Fire and Miracles Ministries Official Logo"
+                  className="h-full w-auto object-contain"
+                />
               </div>
               <div className="min-w-0">
                 <p className="font-serif font-bold text-sm sm:text-lg md:text-xl tracking-wide text-white leading-tight">

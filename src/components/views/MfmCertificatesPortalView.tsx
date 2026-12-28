@@ -18,6 +18,10 @@ import {
   formatDisplayDateLong,
 } from '../../lib/mfmCertificateHelpers';
 import { verifyMfmCertificatePublic } from '../../lib/mfmCertificatesDb';
+import {
+  MFM_OFFICIAL_LOGO_DATA_URI,
+  MFM_OFFICIAL_LOGO_PUBLIC_PATH,
+} from '../../lib/mfmLogoAsset';
 import { MfmCertificatePreview } from '../mfm/MfmCertificatePreview';
 
 interface MfmCertificatesPortalViewProps {
@@ -86,10 +90,17 @@ export const MfmCertificatesPortalView: React.FC<MfmCertificatesPortalViewProps>
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-12 sm:py-16">
           <div className="max-w-3xl space-y-4 text-left">
             <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-full bg-[#B88D18] p-[2px] shrink-0">
-                <div className="w-full h-full rounded-full bg-[#0F1E3D] border border-[#E8CE80] flex items-center justify-center font-serif font-bold text-xs text-[#E8CE80]">
-                  MFM
-                </div>
+              <div className="h-12 px-1 py-0.5 rounded-xl bg-white border-2 border-[#B88D18] shrink-0 shadow-sm flex items-center justify-center overflow-hidden">
+                <img
+                  src={MFM_OFFICIAL_LOGO_PUBLIC_PATH}
+                  onError={(e) => {
+                    if (e.currentTarget.src !== MFM_OFFICIAL_LOGO_DATA_URI) {
+                      e.currentTarget.src = MFM_OFFICIAL_LOGO_DATA_URI;
+                    }
+                  }}
+                  alt="MFM Official Logo"
+                  className="h-full w-auto object-contain"
+                />
               </div>
               <div className="text-xs font-mono uppercase tracking-[0.14em] text-[#E8CE80]">
                 {MFM_OFFICIAL_BRANDING.institution} &middot; {MFM_OFFICIAL_BRANDING.department}

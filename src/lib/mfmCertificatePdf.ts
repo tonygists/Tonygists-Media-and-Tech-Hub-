@@ -8,6 +8,11 @@ import {
   formatDisplayDateLong,
   formatMfmCertificateTypeLabel,
 } from './mfmCertificateHelpers';
+import {
+  MFM_OFFICIAL_LOGO_DATA_URI,
+  MFM_OFFICIAL_LOGO_HEIGHT,
+  MFM_OFFICIAL_LOGO_WIDTH,
+} from './mfmLogoAsset';
 
 // Official MFM Certificate Palette: Deep Navy Blue, Pure Ivory/White, and Ceremonial Gold
 const NAVY_DARK: [number, number, number] = [15, 30, 61]; // #0F1E3D
@@ -152,23 +157,18 @@ export function buildMfmCertificatePdfDocument(
   doc.setLineWidth(0.9);
   doc.line(16, 49.5, pageW - 16, 49.5);
 
-  // Institutional Gold Emblem Seal on left side of header
-  const sealX = 33;
-  const sealY = 32.5;
-  doc.setFillColor(...GOLD_RICH);
-  doc.circle(sealX, sealY, 10.5, 'F');
-  doc.setFillColor(...NAVY_DARK);
-  doc.circle(sealX, sealY, 8.8, 'F');
-  doc.setDrawColor(...GOLD_LIGHT);
-  doc.setLineWidth(0.4);
-  doc.circle(sealX, sealY, 7.6, 'S');
-  doc.setTextColor(...GOLD_LIGHT);
-  doc.setFont('times', 'bold');
-  doc.setFontSize(9.5);
-  doc.text('MFM', sealX, sealY - 0.8, { align: 'center' });
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(5.4);
-  doc.text('IHQ DID', sealX, sealY + 3.4, { align: 'center' });
+  // Official MFM Logo Emblem on left side of header (for all existing and new certificates)
+  const logoCenterX = 34;
+  const logoCenterY = 32.5;
+  const logoH = 20.5;
+  const logoW = (logoH * MFM_OFFICIAL_LOGO_WIDTH) / MFM_OFFICIAL_LOGO_HEIGHT;
+  const logoX = logoCenterX - logoW / 2;
+  const logoY = logoCenterY - logoH / 2;
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(...GOLD_RICH);
+  doc.setLineWidth(0.75);
+  doc.roundedRect(logoX - 0.8, logoY - 0.8, logoW + 1.6, logoH + 1.6, 2.8, 2.8, 'FD');
+  doc.addImage(MFM_OFFICIAL_LOGO_DATA_URI, 'PNG', logoX, logoY, logoW, logoH);
 
   // Official Institutional 4-Line Heading (prominent & exact per requirements)
   doc.setTextColor(255, 255, 255);
