@@ -1,0 +1,250 @@
+import React, { useMemo } from 'react';
+import QRCode from 'qrcode';
+import {
+  MFM_OFFICIAL_BRANDING,
+  buildMfmVerificationUrl,
+  formatDisplayDateLong,
+  formatMfmCertificateTypeLabel,
+} from '../../lib/mfmCertificateHelpers';
+import type { MfmCertificateType } from '../../types';
+
+export interface MfmCertificatePreviewProps {
+  certificateNumber: string;
+  verificationToken: string;
+  studentName: string;
+  trainingTitle: string;
+  certificateType: MfmCertificateType;
+  commencementDate: string;
+  completionDate: string;
+  issueDate: string;
+  remarks?: string;
+  status?: 'valid' | 'revoked' | 'superseded' | 'VALID' | 'REVOKED' | 'INVALID';
+  origin?: string;
+  showRemarks?: boolean;
+}
+
+export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
+  certificateNumber,
+  verificationToken,
+  studentName,
+  trainingTitle,
+  certificateType,
+  commencementDate,
+  completionDate,
+  issueDate,
+  remarks,
+  status = 'valid',
+  origin,
+  showRemarks = false,
+}) => {
+  const resolvedOrigin =
+    origin || (typeof window !== 'undefined' ? window.location.origin : 'https://www.tonygists.name.ng');
+
+  const verificationUrl = buildMfmVerificationUrl(
+    resolvedOrigin,
+    verificationToken || 'PREVIEW-TOKEN'
+  );
+
+  const qrMatrix = useMemo(() => {
+    try {
+      const qr = QRCode.create(verificationUrl, { errorCorrectionLevel: 'M' });
+      const size = qr.modules.size;
+      const cells: Array<{ x: number; y: number }> = [];
+      for (let r = 0; r < size; r++) {
+        for (let c = 0; c < size; c++) {
+          if (qr.modules.get(r, c)) cells.push({ x: c, y: r });
+        }
+      }
+      return { size, cells };
+    } catch {
+      return { size: 21, cells: [] };
+    }
+  }, [verificationUrl]);
+
+  const certLabel = formatMfmCertificateTypeLabel(certificateType).toUpperCase();
+  const normalizedStatus = String(status).toUpperCase();
+  const isRevoked = normalizedStatus === 'REVOKED' || normalizedStatus === 'SUPERSEDED';
+
+  const displayName = studentName?.trim() || 'Participant Full Name';
+  const nameLength = displayName.length;
+  const nameFontClass =
+    nameLength > 42
+      ? 'text-lg sm:text-xl md:text-2xl'
+      : nameLength > 28
+      ? 'text-xl sm:text-2xl md:text-[26px]'
+      : 'text-2xl sm:text-3xl md:text-[32px]';
+
+  const displayTraining = trainingTitle?.trim() || 'Training Programme Title';
+  const trainingFontClass =
+    displayTraining.length > 75
+      ? 'text-sm sm:text-base md:text-lg'
+      : 'text-base sm:text-lg md:text-xl';
+
+  return (
+    <div className="relative w-full max-w-[960px] mx-auto bg-[#FDFCF8] text-[#142038] shadow-2xl border-[6px] border-[#0F1E3D] p-2 sm:p-3 overflow-hidden select-none">
+      {/* Gold & Navy Inner Framing */}
+      <div className="relative border-[2px] border-[#B88D18] p-1 sm:p-1.5">
+        <div className="relative border border-[#183466]/60 bg-[#FDFCF8] pb-4">
+          {/* Top Navy Institutional Banner */}
+          <div className="bg-[#0F1E3D] text-white px-4 sm:px-8 py-4 sm:py-5 border-b-[3px] border-[#B88D18] relative">
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-5 text-center">
+              <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#B88D18] p-[3px] shrink-0 shadow-md">
+                <div className="w-full h-full rounded-full bg-[#0F1E3D] border border-[#E8CE80] flex flex-col items-center justify-center">
+                  <span className="font-serif font-bold text-sm text-[#E8CE80] leading-none tracking-wide">
+                    MFM
+                  </span>
+                  <span className="text-[7px] font-sans font-bold text-[#E8CE80]/90 tracking-[0.16em] mt-1">
+                    IHQ DID
+                  </span>
+                </div>
+              </div>
+              <div className="min-w-0">
+                <p className="font-serif font-bold text-sm sm:text-lg md:text-xl tracking-wide text-white leading-tight">
+                  {MFM_OFFICIAL_BRANDING.institution}
+                </p>
+                <p className="font-sans font-bold text-[11px] sm:text-xs tracking-[0.2em] text-[#E8CE80] mt-1">
+                  {MFM_OFFICIAL_BRANDING.headquarters}
+                </p>
+                <p className="font-sans text-[11px] text-slate-200 mt-0.5">
+                  {MFM_OFFICIAL_BRANDING.address}
+                </p>
+                <p className="font-sans font-bold text-xs sm:text-sm tracking-[0.14em] text-white mt-1.5">
+                  {MFM_OFFICIAL_BRANDING.department}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Certificate Main Body */}
+          <div className="px-5 sm:px-10 pt-6 pb-4 text-center space-y-4">
+            <div>
+              <h2 className="font-serif font-bold text-xl sm:text-2xl md:text-3xl tracking-wider text-[#0F1E3D]">
+                {certLabel}
+              </h2>
+              <div className="w-40 sm:w-56 h-[2px] bg-[#B88D18] mx-auto mt-2" />
+            </div>
+
+            <p className="font-serif italic text-xs sm:text-sm text-[#4E5C76]">
+              This is to officially certify that
+            </p>
+
+            <div className="max-w-2xl mx-auto px-2">
+              <p
+                className={`font-serif font-bold text-[#0F1E3D] leading-snug break-words ${nameFontClass}`}
+              >
+                {displayName}
+              </p>
+              <div className="w-48 sm:w-72 h-[1.5px] bg-[#B88D18] mx-auto mt-2" />
+            </div>
+
+            <p className="text-xs sm:text-sm text-[#142038] max-w-xl mx-auto leading-relaxed">
+              {certificateType === 'attendance'
+                ? 'faithfully attended and participated in the training programme entitled'
+                : 'successfully completed all requirements for the training programme entitled'}
+            </p>
+
+            <div className="max-w-2xl mx-auto px-2">
+              <p
+                className={`font-serif font-bold text-[#183466] leading-snug break-words ${trainingFontClass}`}
+              >
+                {displayTraining}
+              </p>
+            </div>
+
+            <p className="text-[11px] sm:text-xs text-[#142038] pt-1">
+              <span>
+                Training Period:{' '}
+                <strong className="font-semibold">
+                  {formatDisplayDateLong(commencementDate)}
+                </strong>{' '}
+                to{' '}
+                <strong className="font-semibold">
+                  {formatDisplayDateLong(completionDate)}
+                </strong>
+              </span>
+              <span className="mx-2 text-[#B88D18]">|</span>
+              <span>
+                Date Issued:{' '}
+                <strong className="font-semibold">{formatDisplayDateLong(issueDate)}</strong>
+              </span>
+            </p>
+
+            {showRemarks && remarks?.trim() && (
+              <p className="font-serif italic text-xs text-[#4E5C76] max-w-xl mx-auto">
+                Remarks: {remarks.trim()}
+              </p>
+            )}
+
+            {/* Signatures + Center QR Verification Block */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 items-end gap-6 pt-5 pb-2">
+              <div className="text-center order-2 sm:order-1">
+                <div className="w-40 mx-auto border-b border-[#183466] mb-1.5" />
+                <p className="font-serif font-bold text-xs text-[#0F1E3D]">Head of Department</p>
+                <p className="text-[10px] text-[#4E5C76]">Digital Innovation Department</p>
+              </div>
+
+              <div className="flex flex-col items-center order-1 sm:order-2">
+                <div className="bg-white p-1.5 border border-[#B88D18] shadow-sm">
+                  <svg
+                    viewBox={`0 0 ${qrMatrix.size + 2} ${qrMatrix.size + 2}`}
+                    className="w-20 h-20"
+                    role="img"
+                    aria-label="Certificate Verification QR Code"
+                  >
+                    <rect
+                      x={0}
+                      y={0}
+                      width={qrMatrix.size + 2}
+                      height={qrMatrix.size + 2}
+                      fill="#FFFFFF"
+                    />
+                    {qrMatrix.cells.map((cell, idx) => (
+                      <rect
+                        key={idx}
+                        x={cell.x + 1}
+                        y={cell.y + 1}
+                        width={1}
+                        height={1}
+                        fill="#0F1E3D"
+                      />
+                    ))}
+                  </svg>
+                </div>
+                <p className="font-mono font-bold text-[10px] text-[#0F1E3D] mt-1.5 tabular-nums">
+                  ID: {certificateNumber || 'MFM-DID-PREVIEW'}
+                </p>
+                <p className="text-[8px] font-bold tracking-[0.14em] text-[#B88D18] uppercase">
+                  Scan QR to Verify Authenticity
+                </p>
+              </div>
+
+              <div className="text-center order-3">
+                <div className="w-40 mx-auto border-b border-[#183466] mb-1.5" />
+                <p className="font-serif font-bold text-xs text-[#0F1E3D]">
+                  Authorized Coordinator
+                </p>
+                <p className="text-[10px] text-[#4E5C76]">MFM International Headquarters</p>
+              </div>
+            </div>
+          </div>
+
+          {/* Bottom Institutional Strip */}
+          <div className="mx-5 sm:mx-8 pt-2.5 border-t border-[#E8CE80] flex flex-col sm:flex-row items-center justify-between gap-1 text-[10px] text-[#4E5C76]">
+            <span className="truncate max-w-full font-mono text-[9px]">
+              Verify: {verificationUrl}
+            </span>
+            <span className="italic shrink-0">{MFM_OFFICIAL_BRANDING.poweredBy}</span>
+          </div>
+
+          {isRevoked && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-red-950/10">
+              <div className="border-4 border-red-700/80 text-red-700/85 font-sans font-black text-3xl sm:text-5xl tracking-[0.2em] px-6 py-2 -rotate-12 bg-white/75">
+                {normalizedStatus === 'SUPERSEDED' ? 'SUPERSEDED' : 'REVOKED'}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

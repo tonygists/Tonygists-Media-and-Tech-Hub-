@@ -228,6 +228,7 @@ export const Header: React.FC<HeaderProps> = ({
     { id: 'services', label: 'Tech & Software Services', path: '/services' },
     { id: 'products', label: 'Applications Directory', path: '/products' },
     { id: 'copyright-verify', label: 'Copyright Documentation', path: '/copyright/', pushPath: '/copyright/' },
+    { id: 'mfm-certificates', label: 'MFM Certificate Verification', path: '/certificates', pushPath: '/certificates' },
     { id: 'research', label: 'Research & Assignment Portal', path: '/research' },
     { id: 'smart-test-hub', label: 'Smart Test Hub Overview', path: '/smart-test-hub' },
     { id: 'tonygists-mail', label: 'TonyGists Mail Overview', path: '/tonygists-mail' },
@@ -1460,6 +1461,11 @@ export const Footer: React.FC<FooterProps> = ({ setTab, siteSettings }) => {
               <li>
                 <a href="/copyright/" onClick={(e) => handleFooterNavClick(e, 'copyright-verify', undefined, '/copyright/')} className="hover:text-white transition-colors">
                   Copyright Verification
+                </a>
+              </li>
+              <li>
+                <a href="/certificates" onClick={(e) => handleFooterNavClick(e, 'mfm-certificates', undefined, '/certificates')} className="hover:text-white transition-colors">
+                  MFM Certificate Verification
                 </a>
               </li>
             </ul>

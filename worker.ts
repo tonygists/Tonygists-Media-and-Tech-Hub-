@@ -142,6 +142,10 @@ import {
   ensureWebsitePopupsD1Table,
   handleWorkerPopupRoutes,
 } from './src/lib/workerPopupRoutes';
+import {
+  ensureMfmCertificatesD1Tables,
+  handleWorkerMfmCertificateRoutes,
+} from './src/lib/workerMfmCertificateRoutes';
 
 export interface Env {
   DB: any;
@@ -329,6 +333,7 @@ async function ensureD1Tables(db: any) {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_recips_batch ON newsletter_campaign_recipients(batch_id)`).run();
 
     await ensureWebsitePopupsD1Table(db);
+    await ensureMfmCertificatesD1Tables(db);
 
     d1TablesEnsured = true;
   } catch (e) {
@@ -4947,6 +4952,18 @@ export default {
     });
     if (popupResponse) {
       return popupResponse;
+    }
+
+    // MFM International Headquarters Certificate Management & Verification Routes (/api/mfm-certificates/*)
+    const mfmCertResponse = await handleWorkerMfmCertificateRoutes({
+      request,
+      env,
+      corsHeaders,
+      authorizeAdmin: () => getAuthorizedWorkerAdmin(request, env),
+      origin: url.origin,
+    });
+    if (mfmCertResponse) {
+      return mfmCertResponse;
     }
 
     // Dedicated Production Database Diagnostic Endpoint

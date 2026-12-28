@@ -23,6 +23,10 @@ import {
   handleWorkerPopupRoutes,
 } from '../../src/lib/workerPopupRoutes';
 import {
+  ensureMfmCertificatesD1Tables,
+  handleWorkerMfmCertificateRoutes,
+} from '../../src/lib/workerMfmCertificateRoutes';
+import {
   parseSpecificEmailList,
   recomputeBroadcastCounters,
   recomputeBatchCounters,
@@ -497,6 +501,7 @@ async function ensureD1Tables(db: any) {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_batches_campaign ON newsletter_campaign_batches(campaign_id, batch_number)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_recipients_lookup ON newsletter_campaign_recipients(campaign_id, status)`).run();
     await ensureWebsitePopupsD1Table(db);
+    await ensureMfmCertificatesD1Tables(db);
     d1TablesEnsuredPages = true;
   } catch (e) {
     console.warn('[D1 Table Setup Warning]:', e);
@@ -4927,6 +4932,18 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
   });
   if (popupResponse) {
     return popupResponse;
+  }
+
+  // MFM International Headquarters Certificate Management & Verification Routes (/api/mfm-certificates/*)
+  const mfmCertResponse = await handleWorkerMfmCertificateRoutes({
+    request,
+    env,
+    corsHeaders,
+    authorizeAdmin: () => getAuthorizedPagesAdmin(request, env),
+    origin: url.origin,
+  });
+  if (mfmCertResponse) {
+    return mfmCertResponse;
   }
 
   // Dedicated Production Database Diagnostic Endpoint (Read-only, Zero PII)

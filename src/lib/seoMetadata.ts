@@ -182,6 +182,13 @@ const STATIC_PAGE_SEO: Record<string, { title: string; description: string; imag
     image: `${CANONICAL_ORIGIN}/images/editorial/cybersecurity.jpg`,
     canonicalPath: '/certifications',
   },
+  '/certificates': {
+    title: 'MFM Certificate Verification Portal | Digital Innovation Department',
+    description:
+      'Verify official Training Certificates issued by Mountain of Fire and Miracles Ministries (MFM) International Headquarters, Digital Innovation Department.',
+    image: `${CANONICAL_ORIGIN}/images/editorial/cybersecurity.jpg`,
+    canonicalPath: '/certificates',
+  },
   '/community-guidelines': {
     title: 'Community Guidelines | TonyGists Media & Tech Hub',
     description:
@@ -1106,6 +1113,19 @@ export function resolvePageSeoMetadata(ctx: SeoResolutionContext): SeoMetadata {
         ogImage: info.image || globalOgFallback,
       });
     }
+  }
+
+  // 9b. MFM Certificate Verification detail path (/certificates/verify/:tokenOrId)
+  if (lowerPath.startsWith('/certificates/verify/')) {
+    const tokenPart = pathname.slice('/certificates/verify/'.length).split('/')[0] || '';
+    return makeMeta({
+      title: 'Certificate Verification | MFM Digital Innovation Department',
+      description:
+        'Official certificate authenticity lookup for Mountain of Fire and Miracles Ministries (MFM) International Headquarters Digital Innovation Department training programmes.',
+      canonicalUrl: `${CANONICAL_ORIGIN}/certificates/verify/${encodeURIComponent(decodeURIComponent(tokenPart))}`,
+      ogImage: globalOgFallback,
+      robots: 'noindex, nofollow',
+    });
   }
 
   // 10. Exact Static & Hub Pages (with alias normalization)

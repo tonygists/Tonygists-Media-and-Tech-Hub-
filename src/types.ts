@@ -2135,6 +2135,175 @@ export interface PublicWebsitePopupPayload {
   server_time: string;
 }
 
+// ------------------------------------------------------------------
+// MFM International Headquarters — Certificate Management System Types
+// ------------------------------------------------------------------
+
+export type MfmCertificateType = 'attendance' | 'completion';
+
+export type MfmCertificateStatus = 'valid' | 'revoked' | 'superseded';
+
+export type MfmVerificationBadgeStatus = 'VALID' | 'REVOKED' | 'INVALID';
+
+export type MfmCertificateEmailStatus = 'not_sent' | 'sent' | 'failed' | 'pending';
+
+export interface MfmTrainingProgramme {
+  id: string;
+  title: string;
+  description: string;
+  defaultCertificateType: MfmCertificateType;
+  commencementDate: string; // YYYY-MM-DD
+  completionDate: string; // YYYY-MM-DD
+  defaultIssueDate: string; // YYYY-MM-DD
+  facilitator: string;
+  venue: string;
+  remarks: string;
+  status: 'active' | 'archived';
+  createdBy?: string;
+  updatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MfmCertificateRecord {
+  id: string;
+  certificateNumber: string; // e.g. MFM-DID-2026-000001
+  verificationToken: string; // High-entropy cryptographic token (non-sequential)
+  version: number;
+  parentCertificateId?: string | null;
+  supersedesCertificateNumber?: string | null;
+  supersededByCertificateId?: string | null;
+  trainingId?: string | null;
+  trainingTitle: string;
+  certificateType: MfmCertificateType;
+  studentName: string;
+  studentEmail: string;
+  commencementDate: string; // YYYY-MM-DD
+  completionDate: string; // YYYY-MM-DD
+  issueDate: string; // YYYY-MM-DD
+  remarks?: string;
+  status: MfmCertificateStatus;
+  revocationReason?: string;
+  revokedAt?: string | null;
+  revokedBy?: string | null;
+  verificationCount: number;
+  lastVerifiedAt?: string | null;
+  emailStatus: MfmCertificateEmailStatus;
+  lastEmailedAt?: string | null;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MfmPublicVerificationCertificate {
+  certificateNumber: string;
+  verificationToken: string;
+  version: number;
+  studentName: string;
+  trainingTitle: string;
+  certificateType: MfmCertificateType;
+  certificateTypeLabel: string;
+  institution: string;
+  headquarters: string;
+  address: string;
+  department: string;
+  poweredBy: string;
+  commencementDate: string;
+  completionDate: string;
+  issueDate: string;
+  status: MfmVerificationBadgeStatus;
+  revokedAt?: string | null;
+  supersededByCertificateNumber?: string | null;
+}
+
+export interface MfmPublicVerificationResponse {
+  success: boolean;
+  status: MfmVerificationBadgeStatus;
+  message: string;
+  verifiedAt: string;
+  certificate: MfmPublicVerificationCertificate | null;
+}
+
+export interface MfmCertificateEmailLog {
+  id: string;
+  certificateId: string;
+  certificateNumber: string;
+  recipientEmail: string;
+  recipientName: string;
+  subject: string;
+  status: 'sent' | 'failed' | 'pending';
+  provider: string;
+  providerMessageId?: string;
+  errorMessage?: string;
+  attemptCount: number;
+  sentBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MfmCertificateAuditLog {
+  id: string;
+  certificateId?: string | null;
+  certificateNumber?: string | null;
+  trainingId?: string | null;
+  action:
+    | 'generated'
+    | 'reissued'
+    | 'revoked'
+    | 'emailed'
+    | 'email_retried'
+    | 'email_failed'
+    | 'verified'
+    | 'downloaded'
+    | 'bulk_imported'
+    | 'training_created'
+    | 'training_updated'
+    | string;
+  actor: string;
+  actorRole: string;
+  details: string;
+  metadata?: Record<string, any>;
+  createdAt: string;
+}
+
+export interface MfmDashboardOverview {
+  totalGenerated: number;
+  totalValid: number;
+  totalVerified: number;
+  totalRevoked: number;
+  totalSuperseded: number;
+  emailsSent: number;
+  emailsFailed: number;
+  totalTrainings: number;
+  programmeBreakdown: Array<{
+    trainingTitle: string;
+    total: number;
+    valid: number;
+    revoked: number;
+    verified: number;
+  }>;
+  recentActivity: MfmCertificateAuditLog[];
+}
+
+export interface MfmBulkImportPreviewRow {
+  rowIndex: number;
+  studentName: string;
+  studentEmail: string;
+  trainingTitle: string;
+  certificateType: MfmCertificateType | '';
+  rawCertificateType?: string;
+  commencementDate: string;
+  completionDate: string;
+  issueDate: string;
+  remarks: string;
+  errors: string[];
+  warnings: string[];
+  isDuplicateInFile: boolean;
+  isDuplicateInDb: boolean;
+  isValid: boolean;
+}
+
+
 
 
 

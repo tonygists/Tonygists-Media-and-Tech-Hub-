@@ -115,6 +115,7 @@ import { ProductionDatabaseDiagnostic } from './admin/ProductionDatabaseDiagnost
 import { AiBlogGeneratorModal } from './admin/AiBlogGeneratorModal';
 import { CountdownManagerSection } from './admin/CountdownManagerSection';
 import { PopupManagementSection } from './admin/PopupManagementSection';
+import { MfmCertificatesAdminSection } from './admin/MfmCertificatesAdminSection';
 import { MASTER_BLOG_CATEGORIES, DEFAULT_COMMENT_MODERATION_SETTINGS } from '../../lib/blogAutomation';
 import { isSuperAdmin } from '../../lib/copyrightDb';
 import { FALLBACK_SERVICES, FALLBACK_PRODUCTS, FALLBACK_PORTFOLIO, FALLBACK_POSTS } from '../../data/mockData';
@@ -268,7 +269,7 @@ type AdminSection =
   | 'services' | 'products' | 'portfolio' | 'specialists'
   | 'comments' | 'inquiries' | 'subscribers' | 'newsletter_batch' | 'newsletter_scheduling'
   | 'ads' | 'settings' | 'about_us_manager' | 'post_template'
-  | 'html_snippets' | 'google_analytics' | 'certifications' | 'contact_hubs' | 'testimonials' | 'downloads' | 'seo_resources' | 'info_hub' | 'community_guidelines' | 'gallery_pictures' | 'donations_payment' | 'countdown_manager' | 'popup_management';
+  | 'html_snippets' | 'google_analytics' | 'certifications' | 'mfm_certificates' | 'contact_hubs' | 'testimonials' | 'downloads' | 'seo_resources' | 'info_hub' | 'community_guidelines' | 'gallery_pictures' | 'donations_payment' | 'countdown_manager' | 'popup_management';
 
 const toInputDateString = (timestamp: any): string => {
   if (!timestamp) return '';
@@ -569,11 +570,13 @@ const AdminDashboard: React.FC<{
         setActiveAdminSection('countdown_manager');
       } else if (path.includes('/popup-management') || path.includes('/popups') || path.includes('/popup_management')) {
         setActiveAdminSection('popup_management');
+      } else if (path.includes('/mfm-certificates') || path.includes('/mfm_certificates')) {
+        setActiveAdminSection('mfm_certificates');
       } else if (path.startsWith('/admin/') || path.startsWith('/dashboard/')) {
         const seg = path.split('/')[2];
         if (seg) {
           const knownSections: AdminSection[] = [
-            'overview', 'copyright_registration', 'newsletter_sent', 'newsletter_scheduling', 'newsletter_batch', 'page_management', 'users', 'advert_bookings', 'live_chat', 'blogger_import', 'blog_posts', 'blogs', 
+            'overview', 'copyright_registration', 'mfm_certificates', 'newsletter_sent', 'newsletter_scheduling', 'newsletter_batch', 'page_management', 'users', 'advert_bookings', 'live_chat', 'blogger_import', 'blog_posts', 'blogs', 
             'sidebar_manager', 'countdown_manager', 'popup_management',
             'services', 'products', 'portfolio', 'specialists', 'comments', 'inquiries', 
             'subscribers', 'ads', 'settings', 'about_us_manager',
@@ -598,6 +601,7 @@ const AdminDashboard: React.FC<{
     if (sec === 'sidebar_manager') url = '/admin/sidebar';
     if (sec === 'countdown_manager') url = '/admin/countdown';
     if (sec === 'popup_management') url = '/admin/popup-management';
+    if (sec === 'mfm_certificates') url = '/admin/mfm-certificates';
     if (sec === 'specialists') url = '/admin/specialists';
     if (sec === 'info_hub') url = '/admin/policies';
     if (sec === 'newsletter_sent') url = '/admin/newsletter-sent';
@@ -4712,6 +4716,7 @@ const AdminDashboard: React.FC<{
             { id: 'portfolio', label: 'Manage Portfolio', icon: Briefcase },
             { id: 'specialists', label: 'Technical Team Specialists', icon: Users },
             { id: 'certifications', label: 'Manage Certifications', icon: Award },
+            { id: 'mfm_certificates', label: 'MFM Certificates', icon: Award, badge: 'MFM IHQ' },
             { id: 'gallery_pictures', label: 'Gallery Pictures & Media', icon: ImageIcon },
             { id: 'about_us_manager', label: 'About & Contact Us', icon: HelpCircle },
             { id: 'contact_hubs', label: 'Brand Cards', icon: Phone },
@@ -4827,6 +4832,13 @@ const AdminDashboard: React.FC<{
 
             {activeAdminSection === 'popup_management' && (
               <PopupManagementSection
+                isDarkMode={isDarkMode}
+                userEmail={user?.email}
+              />
+            )}
+
+            {activeAdminSection === 'mfm_certificates' && (
+              <MfmCertificatesAdminSection
                 isDarkMode={isDarkMode}
                 userEmail={user?.email}
               />

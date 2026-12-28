@@ -66,6 +66,7 @@ const DynamicPageView = lazyWithRetry(() => import('./components/views/DynamicPa
 const CommunityGuidelinesView = lazyWithRetry(() => import('./components/views/CommunityGuidelinesView'), 'CommunityGuidelinesView');
 const TonyGistsMoneyTransferView = lazyWithRetry(() => import('./components/views/TonyGistsMoneyTransferView'), 'TonyGistsMoneyTransferView');
 const CopyrightVerificationView = lazyWithRetry(() => import('./components/views/CopyrightVerificationView'), 'CopyrightVerificationView');
+const MfmCertificatesPortalView = lazyWithRetry(() => import('./components/views/MfmCertificatesPortalView'), 'MfmCertificatesPortalView');
 const AuthorProfileView = lazyWithRetry(() => import('./components/views/AuthorProfileView'), 'AuthorProfileView');
 const CommunicationView = lazyWithRetry(() => import('./components/views/ecosystem/CommunicationView'), 'CommunicationView');
 const ProductivityView = lazyWithRetry(() => import('./components/views/ecosystem/ProductivityView'), 'ProductivityView');
@@ -396,6 +397,17 @@ export default function App() {
       if (match && match[1]) {
         resolvedItemId = decodeURIComponent(match[1]);
       }
+    } else if (path === '/certificates' || path.startsWith('/certificates/')) {
+      resolvedTab = 'mfm-certificates';
+      const certVerifyMatch = originalPath.match(/^\/certificates\/verify\/([^/?#]+)/i);
+      if (certVerifyMatch && certVerifyMatch[1]) {
+        resolvedItemId = decodeURIComponent(certVerifyMatch[1]);
+      } else {
+        const verifyParam = params.get('verify') || params.get('id') || params.get('token');
+        if (verifyParam) {
+          resolvedItemId = verifyParam.trim();
+        }
+      }
     } else if (path === '/dashboard' || path === '/admin' || path.startsWith('/admin/') || path.startsWith('/dashboard/')) {
       resolvedTab = 'dashboard';
     } else {
@@ -487,6 +499,8 @@ export default function App() {
       newPath = '/community-guidelines';
     } else if (normalizedTab === 'tonygists-money-transfer') {
       newPath = '/services/tonygists-money-transfer';
+    } else if (normalizedTab === 'mfm-certificates') {
+      newPath = itemId ? `/certificates/verify/${encodeURIComponent(itemId)}` : '/certificates';
     } else if (normalizedTab === 'dashboard') {
       newPath = '/dashboard';
     } else if (normalizedTab === 'info-hub') {
@@ -957,6 +971,18 @@ export default function App() {
             </ErrorBoundary>
           )}
 
+          {tab === 'mfm-certificates' && (
+            <ErrorBoundary inline onReset={() => handleNavigate('home')}>
+              <React.Suspense fallback={<ViewLoadingSkeleton />}>
+                <MfmCertificatesPortalView
+                  isDarkMode={isDarkMode}
+                  initialVerifyQuery={selectedItemId}
+                  setTab={handleNavigate}
+                />
+              </React.Suspense>
+            </ErrorBoundary>
+          )}
+
           {tab === 'not-found' && (
             <div className="min-h-[60vh] flex flex-col items-center justify-center p-8 text-center my-12 mx-auto max-w-2xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl">
               <h2 className="text-2xl font-bold mb-2 text-slate-900 dark:text-white">Page Not Found</h2>
@@ -975,7 +1001,7 @@ export default function App() {
           {/* Dynamic Custom Pages Handler */}
           {(() => {
             const customPage = sitePages.find(p => p.pageId === tab || p.slug.replace(/^\/+|\/+$/g, '') === tab.replace(/^\/+|\/+$/g, ''));
-            if (customPage && !['home', 'blog', 'services', 'products', 'portfolio', 'about', 'contact', 'author', 'certifications', 'gallery-pictures', 'rss-feed', 'downloads', 'research', 'smart-test-hub', 'advert-booking', 'my-advert-bookings', 'tonygists-mail', 'donations-payment', 'dashboard', 'faq', 'support', 'communication', 'productivity', 'business', 'education', 'creative-tech', 'app-store', 'info-hub', 'forms', 'not-found', 'community-guidelines', 'tonygists-money-transfer', 'copyright-verify'].includes(tab)) {
+            if (customPage && !['home', 'blog', 'services', 'products', 'portfolio', 'about', 'contact', 'author', 'certifications', 'gallery-pictures', 'rss-feed', 'downloads', 'research', 'smart-test-hub', 'advert-booking', 'my-advert-bookings', 'tonygists-mail', 'donations-payment', 'dashboard', 'faq', 'support', 'communication', 'productivity', 'business', 'education', 'creative-tech', 'app-store', 'info-hub', 'forms', 'not-found', 'community-guidelines', 'tonygists-money-transfer', 'copyright-verify', 'mfm-certificates'].includes(tab)) {
               return renderViewWithPublishCheck(customPage.pageId, (
                 <DynamicPageView page={customPage} isDarkMode={isDarkMode} isAdmin={isAdmin} />
               ));

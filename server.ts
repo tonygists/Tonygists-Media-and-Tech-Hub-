@@ -137,6 +137,16 @@ import {
   toPublicWebsitePopupPayload,
   validateAndBuildWebsitePopup,
 } from './src/lib/popupHelpers';
+import {
+  handleMfmCertificateRequestCore,
+  type MfmStoreAdapter,
+} from './src/lib/workerMfmCertificateRoutes';
+import type {
+  MfmCertificateAuditLog,
+  MfmCertificateEmailLog,
+  MfmCertificateRecord,
+  MfmTrainingProgramme,
+} from './src/types';
 
 // Load environment variables
 dotenv.config();
@@ -13117,6 +13127,185 @@ app.delete('/api/popups/:id', async (req, res) => {
   }
   await deleteExpressWebsitePopupFromStore(targetId);
   return res.json({ success: true, deletedId: targetId, message: 'Popup deleted.' });
+});
+
+// ==================== MFM INTERNATIONAL HEADQUARTERS CERTIFICATE ROUTES ====================
+function mergeByIdWithUpdatedAt<T extends { id: string; updatedAt?: string; createdAt?: string }>(
+  localList: T[],
+  remoteList: T[]
+): T[] {
+  const merged = new Map<string, T>();
+  for (const item of localList) {
+    if (item && item.id) merged.set(item.id, item);
+  }
+  for (const item of remoteList) {
+    if (!item || !item.id) continue;
+    const prev = merged.get(item.id);
+    if (!prev) {
+      merged.set(item.id, item);
+    } else {
+      const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+      const nextTs = Date.parse(item.updatedAt || item.createdAt || '') || 0;
+      if (nextTs >= prevTs) merged.set(item.id, item);
+    }
+  }
+  return Array.from(merged.values()).sort(
+    (a, b) =>
+      (Date.parse(b.createdAt || b.updatedAt || '') || 0) -
+      (Date.parse(a.createdAt || a.updatedAt || '') || 0)
+  );
+}
+
+function createExpressMfmStore(): MfmStoreAdapter {
+  const getSyncedCollection = async <T extends { id: string; updatedAt?: string; createdAt?: string }>(
+    name: string
+  ): Promise<T[]> => {
+    const localList = readLocalCollection(name) as T[];
+    let remoteList: T[] = [];
+    try {
+      const remote = await queryCloudflareD1Docs(name);
+      if (Array.isArray(remote)) remoteList = remote as T[];
+    } catch {}
+    return mergeByIdWithUpdatedAt(localList, remoteList);
+  };
+
+  return {
+    async listCertificates() {
+      return getSyncedCollection<MfmCertificateRecord>('mfm_certificates');
+    },
+    async getCertificateById(id: string) {
+      const list = await getSyncedCollection<MfmCertificateRecord>('mfm_certificates');
+      return list.find((c) => c.id === id) || null;
+    },
+    async findCertificateByTokenOrNumber(tokenOrNumber: string) {
+      const clean = String(tokenOrNumber || '').trim();
+      if (!clean) return null;
+      const list = await getSyncedCollection<MfmCertificateRecord>('mfm_certificates');
+      return (
+        list.find((c) => c.verificationToken === clean) ||
+        list.find((c) => c.certificateNumber.toUpperCase() === clean.toUpperCase()) ||
+        null
+      );
+    },
+    async saveCertificate(cert: MfmCertificateRecord) {
+      const list = readLocalCollection('mfm_certificates') as MfmCertificateRecord[];
+      const idx = list.findIndex((c) => c.id === cert.id);
+      if (idx >= 0) list[idx] = cert;
+      else list.unshift(cert);
+      writeLocalCollection('mfm_certificates', list);
+      saveCloudflareD1Doc('mfm_certificates', cert.id, cert).catch(() => {});
+    },
+    async listTrainings() {
+      return getSyncedCollection<MfmTrainingProgramme>('mfm_trainings');
+    },
+    async getTrainingById(id: string) {
+      const list = await getSyncedCollection<MfmTrainingProgramme>('mfm_trainings');
+      return list.find((t) => t.id === id) || null;
+    },
+    async saveTraining(training: MfmTrainingProgramme) {
+      const list = readLocalCollection('mfm_trainings') as MfmTrainingProgramme[];
+      const idx = list.findIndex((t) => t.id === training.id);
+      if (idx >= 0) list[idx] = training;
+      else list.unshift(training);
+      writeLocalCollection('mfm_trainings', list);
+      saveCloudflareD1Doc('mfm_trainings', training.id, training).catch(() => {});
+    },
+    async listEmails(certificateId?: string) {
+      const list = await getSyncedCollection<MfmCertificateEmailLog>('mfm_certificate_emails');
+      return certificateId ? list.filter((e) => e.certificateId === certificateId) : list;
+    },
+    async getEmailById(id: string) {
+      const list = await getSyncedCollection<MfmCertificateEmailLog>('mfm_certificate_emails');
+      return list.find((e) => e.id === id) || null;
+    },
+    async saveEmail(log: MfmCertificateEmailLog) {
+      const list = readLocalCollection('mfm_certificate_emails') as MfmCertificateEmailLog[];
+      const idx = list.findIndex((e) => e.id === log.id);
+      if (idx >= 0) list[idx] = log;
+      else list.unshift(log);
+      writeLocalCollection('mfm_certificate_emails', list);
+      saveCloudflareD1Doc('mfm_certificate_emails', log.id, log).catch(() => {});
+    },
+    async listAuditLogs(limit: number = 500) {
+      const list = await getSyncedCollection<MfmCertificateAuditLog>('mfm_certificate_audit_logs');
+      return list.slice(0, limit);
+    },
+    async appendAuditLog(log: MfmCertificateAuditLog) {
+      const list = readLocalCollection('mfm_certificate_audit_logs') as MfmCertificateAuditLog[];
+      list.unshift(log);
+      writeLocalCollection('mfm_certificate_audit_logs', list.slice(0, 2000));
+      saveCloudflareD1Doc('mfm_certificate_audit_logs', log.id, log).catch(() => {});
+    },
+  };
+}
+
+const expressMfmStore = createExpressMfmStore();
+
+app.all(['/api/mfm-certificates', '/api/mfm-certificates/*'], async (req, res) => {
+  try {
+    const queryIndex = req.originalUrl.indexOf('?');
+    const searchParams = new URLSearchParams(queryIndex >= 0 ? req.originalUrl.slice(queryIndex + 1) : '');
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
+    const origin = `${proto}://${host}`;
+    const clientIp =
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+      req.ip ||
+      'local';
+
+    const webRes = await handleMfmCertificateRequestCore({
+      method: req.method.toUpperCase(),
+      path: req.path,
+      searchParams,
+      body: req.body,
+      origin,
+      clientIp,
+      corsHeaders: {},
+      authorizeAdmin: () => getExpressAdminCheck(req),
+      store: expressMfmStore,
+      resendConfigured: Boolean(getResendApiKey()),
+      sendEmail: async (mail) => {
+        const result = await sendEmailViaProvider({
+          to: mail.to,
+          subject: mail.subject,
+          html: mail.html,
+          text: mail.text,
+          from: `${mail.fromName} <${process.env.MFM_FROM_EMAIL || process.env.RESEND_FROM_EMAIL || DEFAULT_NEWSLETTER_SENDER_EMAIL}>`,
+          attachments: mail.attachments.map((att) => ({
+            filename: att.filename,
+            content: att.content,
+            type: att.content_type,
+          })),
+          idempotencyKey: mail.idempotencyKey,
+        });
+        return {
+          success: result.success,
+          provider: result.provider,
+          messageId: result.messageId,
+          error: result.error,
+          code: result.code,
+          statusCode: result.statusCode,
+        };
+      },
+    });
+
+    if (!webRes) {
+      return res.status(404).json({ success: false, error: 'Route not found.' });
+    }
+
+    webRes.headers.forEach((val, key) => {
+      if (key.toLowerCase() !== 'content-length') {
+        res.setHeader(key, val);
+      }
+    });
+    const arrBuf = await webRes.arrayBuffer();
+    return res.status(webRes.status).send(Buffer.from(arrBuf));
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Internal error in MFM certificate API.',
+    });
+  }
 });
 
 // ==================== PAYSTACK LIVE API ROUTES ====================
