@@ -115,6 +115,47 @@ export async function fileToBase64(file: File): Promise<string> {
   });
 }
 
+export async function archiveSourceDocumentOnServer(params: {
+  file: File;
+  trainingId?: string | null;
+  trainingTitle?: string;
+  certificateType?: MfmCertificateType | '';
+}): Promise<{
+  importBatchId: string;
+  privateStorageArchived: boolean;
+  participants: MfmParticipantRecord[];
+} | null> {
+  try {
+    if (params.file.size > 15 * 1024 * 1024) return null;
+    const base64Data = await fileToBase64(params.file);
+    const endpoint = '/api/mfm-certificates/extract-document';
+    const { res, data } = await safeFetchMfmAdmin(
+      endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: params.file.name,
+          mimeType: params.file.type || '',
+          base64Data,
+          trainingId: params.trainingId || null,
+          trainingTitle: params.trainingTitle || '',
+          certificateType: params.certificateType || '',
+        }),
+      },
+      `Could not archive "${params.file.name}".`
+    );
+    if (!res.ok || !data?.success) return null;
+    return {
+      importBatchId: data.importBatchId,
+      privateStorageArchived: Boolean(data.privateStorageArchived),
+      participants: Array.isArray(data.participants) ? data.participants : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function extractDocumentOnServer(params: {
   file: File;
   trainingId?: string | null;
@@ -125,6 +166,7 @@ export async function extractDocumentOnServer(params: {
   source: MfmParticipantImportSource;
   fileName: string;
   extractionMethod: string;
+  clientOcrRequired?: boolean;
   privateStorageArchived: boolean;
   participants: MfmParticipantRecord[];
 }> {
@@ -144,16 +186,17 @@ export async function extractDocumentOnServer(params: {
         certificateType: params.certificateType || '',
       }),
     },
-    `Failed to extract data from "${params.file.name}".`
+    `Failed to validate "${params.file.name}".`
   );
   if (!res.ok || !data?.success) {
-    throw new Error(formatMfmApiError(res, data, `Failed to extract data from "${params.file.name}".`, endpoint));
+    throw new Error(formatMfmApiError(res, data, `Failed to validate "${params.file.name}".`, endpoint));
   }
   return {
     importBatchId: data.importBatchId,
     source: data.source,
     fileName: data.fileName || params.file.name,
-    extractionMethod: data.extractionMethod || 'server_extraction',
+    extractionMethod: data.extractionMethod || 'open_source_extraction',
+    clientOcrRequired: Boolean(data.clientOcrRequired),
     privateStorageArchived: Boolean(data.privateStorageArchived),
     participants: Array.isArray(data.participants) ? data.participants : [],
   };

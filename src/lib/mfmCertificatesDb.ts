@@ -76,9 +76,9 @@ export interface MfmBackendHealth {
   };
   services?: {
     emailConfigured: boolean;
-    geminiOcrConfigured: boolean;
-    tonyGistsFormsConfigured: boolean;
     privateStorageConfigured: boolean;
+    openSourceExtraction?: boolean;
+    localOcrEngine?: string;
   };
   routes?: {
     overview: boolean;

@@ -51,17 +51,26 @@ import {
   exportParticipantsToPdf,
 } from '../../../lib/mfmParticipantExports';
 import {
+  archiveSourceDocumentOnServer,
   bulkDeleteMfmParticipantsAdmin,
   bulkSaveMfmParticipantsAdmin,
   deleteMfmParticipantAdmin,
   downloadPrivateImportSourceFile,
-  extractDocumentOnServer,
   fetchMfmImportBatchesWithFallback,
   fetchMfmParticipantsWithFallback,
   fetchTonyGistsFormSubmissions,
   fetchTonyGistsFormsList,
   updateMfmParticipantAdmin,
 } from '../../../lib/mfmParticipantsDb';
+import {
+  extractDocxWithMammoth,
+  extractImagesWithTesseract,
+  extractPdfWithPdfJsAndOcr,
+  parseParticipantsFromExtractedText,
+  parseSpreadsheetFileLocal,
+  type ExtractionProgressEvent,
+  type ImagePreprocessMode,
+} from '../../../lib/mfmClientDocumentExtractor';
 
 type ImportMethod = 'pdf' | 'docx' | 'excel' | 'csv' | 'image' | 'forms';
 
@@ -91,6 +100,12 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
   const [isDragging, setIsDragging] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
   const [extractStatusText, setExtractStatusText] = useState('');
+  const [extractProgress, setExtractProgress] = useState<number>(0);
+  const [preprocessMode, setPreprocessMode] = useState<ImagePreprocessMode>('auto');
+  const [forcePdfOcr, setForcePdfOcr] = useState(false);
+  const [rawExtractedText, setRawExtractedText] = useState('');
+  const [showRawTextEditor, setShowRawTextEditor] = useState(false);
+  const [extractionEngineLabel, setExtractionEngineLabel] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Target programme defaults for the current import
@@ -226,72 +241,194 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
     }
   };
 
+  const handleReparseEditedText = () => {
+    if (!rawExtractedText.trim()) {
+      onNotice({ type: 'error', text: 'Enter or paste text before re-parsing.' });
+      return;
+    }
+    const parsed = parseParticipantsFromExtractedText(rawExtractedText, {
+      source: currentImportSource,
+      sourceFileName: currentSourceFileName || 'manual-correction',
+      trainingId: targetTrainingId || null,
+      trainingTitle: targetTrainingTitle,
+      certificateType: targetCertType,
+    });
+    const checked = applyDuplicateCheck(parsed);
+    if (checked.length === 0) {
+      onNotice({
+        type: 'warning',
+        text: 'No participant rows recognized in the edited text. Try formatting each person on one line (e.g. Full Name | email@example.com | phone).',
+      });
+    } else {
+      onNotice({
+        type: 'success',
+        text: `Re-parsed ${checked.length} participant record${checked.length === 1 ? '' : 's'} from corrected text.`,
+      });
+    }
+  };
+
   const handleFilesSelected = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
 
     setIsExtracting(true);
+    setExtractProgress(2);
+    setRawExtractedText('');
+    setShowRawTextEditor(false);
+    setExtractionEngineLabel('');
+
+    const onProgress = (evt: ExtractionProgressEvent) => {
+      setExtractStatusText(evt.message);
+      setExtractProgress(Math.max(0, Math.min(100, evt.percent)));
+    };
+
     try {
       const first = files[0];
       const ext = (first.name.split('.').pop() || '').toLowerCase();
 
-      // Spreadsheets (Excel / CSV) — parsed client-side with manual column mapping support
+      // 1. Spreadsheets (Excel .xlsx / .xls via SheetJS & native .csv)
       if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') {
         setExtractStatusText(`Reading ${first.name}...`);
-        const buf = new Uint8Array(await first.arrayBuffer());
-        const parsed = parseSpreadsheetBytesToMatrix(buf);
-        setRawWorkbookFile(buf);
+        setExtractProgress(45);
+        const parsed = await parseSpreadsheetFileLocal(first);
+        setRawWorkbookFile(parsed.bytes);
         setSheetNames(parsed.sheetNames);
-        setActiveSheetName(parsed.activeSheet);
-        processSpreadsheetMatrix(parsed.matrix, ext as 'xlsx' | 'xls' | 'csv', first.name);
+        setActiveSheetName(parsed.sheetNames[0] || '');
+        setExtractionEngineLabel(parsed.source === 'csv' ? 'Native CSV Parser' : 'SheetJS (xlsx)');
+        processSpreadsheetMatrix(parsed.matrix, parsed.source, first.name);
+        setExtractProgress(100);
         return;
       }
 
-      // PDF, DOCX, or Images (multi-image supported) — extracted via real server route
-      const collected: MfmParticipantRecord[] = [];
-      let lastBatchId: string | null = null;
-      let lastSource: MfmParticipantImportSource = importMethod === 'docx' ? 'docx' : importMethod === 'image' ? 'image' : 'pdf';
+      const defaults = {
+        source: 'pdf' as MfmParticipantImportSource,
+        sourceFileName: first.name,
+        trainingId: targetTrainingId || null,
+        trainingTitle: targetTrainingTitle,
+        certificateType: targetCertType,
+      };
 
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        setExtractStatusText(
-          `Extracting "${file.name}" (${i + 1} of ${files.length})...`
-        );
-        const res = await extractDocumentOnServer({
-          file,
+      const collected: MfmParticipantRecord[] = [];
+      const rawBlocks: string[] = [];
+      const allWarnings: string[] = [];
+      let lastSource: MfmParticipantImportSource =
+        ext === 'docx' ? 'docx' : ['jpg', 'jpeg', 'png', 'webp'].includes(ext) ? 'image' : 'pdf';
+      let methodLabel = '';
+      let archiveBatchId: string | null = null;
+
+      // 2. Multiple Images (JPG / JPEG / PNG / WEBP) -> Browser Tesseract.js OCR
+      const imageFiles = files.filter((f) => {
+        const e = (f.name.split('.').pop() || '').toLowerCase();
+        return ['jpg', 'jpeg', 'png', 'webp'].includes(e) || f.type.startsWith('image/');
+      });
+      if (imageFiles.length > 0 && imageFiles.length === files.length) {
+        const imgRes = await extractImagesWithTesseract(imageFiles, { ...defaults, source: 'image' }, {
+          preprocessMode,
+          onProgress,
+        });
+        collected.push(...imgRes.participants);
+        if (imgRes.rawText) rawBlocks.push(imgRes.rawText);
+        allWarnings.push(...imgRes.warnings);
+        lastSource = 'image';
+        methodLabel = 'Tesseract.js OCR (English)';
+
+        // Optional background archival to private Cloudflare R2 (never blocks OCR)
+        void archiveSourceDocumentOnServer({
+          file: imageFiles[0],
           trainingId: targetTrainingId || null,
           trainingTitle: targetTrainingTitle,
           certificateType: targetCertType,
+        }).then((arch) => {
+          if (arch?.importBatchId) setCurrentImportBatchId(arch.importBatchId);
         });
-        collected.push(...res.participants);
-        lastBatchId = res.importBatchId;
-        lastSource = res.source;
+      } else if (ext === 'pdf' || first.type === 'application/pdf') {
+        // 3. PDF (text-based via PDF.js, scanned pages automatically rendered + Tesseract.js OCR)
+        const pdfRes = await extractPdfWithPdfJsAndOcr(first, { ...defaults, source: 'pdf' }, {
+          forceOcr: forcePdfOcr,
+          preprocessMode,
+          onProgress,
+        });
+        collected.push(...pdfRes.participants);
+        if (pdfRes.rawText) rawBlocks.push(pdfRes.rawText);
+        allWarnings.push(...pdfRes.warnings);
+        lastSource = 'pdf';
+        methodLabel =
+          pdfRes.ocrPagesCount > 0
+            ? `PDF.js + Tesseract.js OCR (${pdfRes.ocrPagesCount}/${pdfRes.pagesProcessed} OCR page${pdfRes.ocrPagesCount === 1 ? '' : 's'})`
+            : `PDF.js Direct Text (${pdfRes.pagesProcessed} page${pdfRes.pagesProcessed === 1 ? '' : 's'})`;
+
+        // Optional background archival to private Cloudflare R2 (never blocks extraction)
+        void archiveSourceDocumentOnServer({
+          file: first,
+          trainingId: targetTrainingId || null,
+          trainingTitle: targetTrainingTitle,
+          certificateType: targetCertType,
+        }).then((arch) => {
+          if (arch?.importBatchId) setCurrentImportBatchId(arch.importBatchId);
+        });
+      } else if (
+        ext === 'docx' ||
+        first.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      ) {
+        // 4. Word (.docx) -> Mammoth.js (tables + paragraphs)
+        setExtractStatusText(`Extracting "${first.name}" with Mammoth.js...`);
+        setExtractProgress(35);
+        const buf = await first.arrayBuffer();
+        const docxRes = await extractDocxWithMammoth(buf, { ...defaults, source: 'docx', fileName: first.name });
+        collected.push(...docxRes.participants);
+        if (docxRes.rawText) rawBlocks.push(docxRes.rawText);
+        allWarnings.push(...docxRes.warnings);
+        lastSource = 'docx';
+        methodLabel = docxRes.extractionMethod === 'mammoth_table_parser'
+          ? 'Mammoth.js (Table Parser)'
+          : 'Mammoth.js (Text Parser)';
+        setExtractProgress(90);
+
+        void archiveSourceDocumentOnServer({
+          file: first,
+          trainingId: targetTrainingId || null,
+          trainingTitle: targetTrainingTitle,
+          certificateType: targetCertType,
+        }).then((arch) => {
+          if (arch?.importBatchId) setCurrentImportBatchId(arch.importBatchId);
+        });
+      } else {
+        throw new Error(
+          `Unsupported file "${first.name}". Upload PDF, Word (.docx), Excel (.xlsx/.xls), CSV, JPG, JPEG, PNG, or WEBP.`
+        );
       }
 
       setShowMappingStep(false);
-      setCurrentImportBatchId(lastBatchId);
+      setCurrentImportBatchId(archiveBatchId);
       setCurrentImportSource(lastSource);
+      setExtractionEngineLabel(methodLabel);
+      setRawExtractedText(rawBlocks.join('\n\n'));
       setCurrentSourceFileName(
         files.length === 1 ? files[0].name : `${files.length} files (${files[0].name}...)`
       );
       const checked = applyDuplicateCheck(collected);
       if (checked.length === 0) {
+        setShowRawTextEditor(Boolean(rawBlocks.join('').trim()));
         onNotice({
-          type: 'error',
-          text: 'No participant records were detected in the uploaded file(s). Try a clearer scan or spreadsheet.',
+          type: 'warning',
+          text:
+            rawBlocks.join('').trim().length > 0
+              ? `Text was extracted via ${methodLabel}, but no structured participant rows were auto-detected. Edit the extracted text below and click "Re-parse Text".`
+              : `No readable text or participant records were detected in "${first.name}". Try enabling High-Contrast Binarized preprocessing or uploading a clearer scan.`,
         });
       } else {
         onNotice({
           type: 'success',
-          text: `Extracted ${checked.length} participant record${checked.length === 1 ? '' : 's'}. Review and approve before saving.`,
+          text: `Extracted ${checked.length} participant record${checked.length === 1 ? '' : 's'} using ${methodLabel}${allWarnings.length ? ` (${allWarnings.length} note${allWarnings.length === 1 ? '' : 's'} — review below)` : ''}.`,
         });
       }
-      await loadRegistry();
+      setExtractProgress(100);
     } catch (err: any) {
       onNotice({ type: 'error', text: err?.message || 'Failed to extract participant data.' });
     } finally {
       setIsExtracting(false);
       setExtractStatusText('');
+      setExtractProgress(0);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -638,12 +775,12 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
           {(
             [
-              { id: 'pdf', label: 'Upload PDF', sub: 'Text & Scanned OCR', icon: FileText },
-              { id: 'docx', label: 'Upload Word', sub: '.docx Tables & Lists', icon: FileType },
-              { id: 'excel', label: 'Upload Excel', sub: '.xlsx / .xls Sheets', icon: FileSpreadsheet },
-              { id: 'csv', label: 'Upload CSV', sub: '.csv Auto-Map', icon: FileSpreadsheet },
-              { id: 'image', label: 'Upload Images', sub: 'JPG / PNG / WEBP', icon: FileImage },
-              { id: 'forms', label: 'TonyGists Forms', sub: 'Live Submissions', icon: Users },
+              { id: 'pdf', label: 'Upload PDF', sub: 'PDF.js & Local OCR', icon: FileText },
+              { id: 'docx', label: 'Upload Word', sub: 'Mammoth.js .docx', icon: FileType },
+              { id: 'excel', label: 'Upload Excel', sub: 'SheetJS .xlsx/.xls', icon: FileSpreadsheet },
+              { id: 'csv', label: 'Upload CSV', sub: 'Native CSV Parser', icon: FileSpreadsheet },
+              { id: 'image', label: 'Upload Images', sub: 'Tesseract.js OCR', icon: FileImage },
+              { id: 'forms', label: 'Forms Export', sub: 'Optional Import', icon: Users },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;
@@ -667,7 +804,36 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
           })}
         </div>
 
-        {/* Dropzone OR TonyGists Forms Panel */}
+        {/* OCR Preprocessing Options for PDF & Image tabs */}
+        {(importMethod === 'pdf' || importMethod === 'image') && (
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-[#081122] border border-[#1C2F52] rounded-xl px-4 py-2.5 text-xs">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-slate-400 font-semibold">OCR Enhancement:</span>
+              <select
+                value={preprocessMode}
+                onChange={(e) => setPreprocessMode(e.target.value as ImagePreprocessMode)}
+                className="bg-[#0F1E3D] border border-[#243B6B] rounded-lg px-2.5 py-1 text-xs text-white"
+              >
+                <option value="auto">Auto Enhanced (Recommended)</option>
+                <option value="binarized">High-Contrast Black/White (Scans & Photos)</option>
+                <option value="original">Original Unmodified Image</option>
+              </select>
+            </div>
+            {importMethod === 'pdf' && (
+              <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={forcePdfOcr}
+                  onChange={(e) => setForcePdfOcr(e.target.checked)}
+                  className="rounded border-slate-500"
+                />
+                Force Tesseract.js OCR on every PDF page
+              </label>
+            )}
+          </div>
+        )}
+
+        {/* Dropzone OR Optional Forms Export Helper */}
         {importMethod !== 'forms' ? (
           <div
             onDragOver={(e) => {
@@ -701,10 +867,18 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
               className="hidden"
             />
             {isExtracting ? (
-              <div className="flex flex-col items-center gap-2 text-[#E8CE80]">
+              <div className="flex flex-col items-center gap-3 text-[#E8CE80] max-w-md mx-auto">
                 <Loader2 className="w-8 h-8 animate-spin" />
                 <p className="text-sm font-semibold">{extractStatusText || 'Extracting participants...'}</p>
-                <p className="text-xs text-slate-400">Real document parsing & OCR in progress — please wait.</p>
+                <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-[#E8CE80] transition-all duration-200"
+                    style={{ width: `${Math.max(4, extractProgress)}%` }}
+                  />
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Processing locally with open-source libraries (PDF.js / Tesseract.js / Mammoth.js / SheetJS) — {extractProgress}%
+                </p>
               </div>
             ) : (
               <div className="flex flex-col items-center gap-3">
@@ -716,11 +890,11 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
                     Drag & drop your {importMethod.toUpperCase()} {importMethod === 'image' ? 'files' : 'file'} here, or browse
                   </p>
                   <p className="text-xs text-slate-400 mt-1">
-                    {importMethod === 'pdf' && 'Accepted: .pdf (text-based & scanned via OCR) • Max 15 MB per file'}
-                    {importMethod === 'docx' && 'Accepted: .docx (extracts tables, lists & structured text) • Max 15 MB'}
-                    {importMethod === 'excel' && 'Accepted: .xlsx, .xls (auto-detects headings + manual column mapping)'}
-                    {importMethod === 'csv' && 'Accepted: .csv (auto-detects columns + manual remapping)'}
-                    {importMethod === 'image' && 'Accepted: JPG, JPEG, PNG, WEBP (multiple files supported) • Max 15 MB each'}
+                    {importMethod === 'pdf' && 'Accepted: .pdf (PDF.js text extraction + automatic Tesseract.js OCR for scanned pages) • Max 15 MB'}
+                    {importMethod === 'docx' && 'Accepted: .docx (Mammoth.js extracts tables, lists & paragraphs locally) • Max 15 MB'}
+                    {importMethod === 'excel' && 'Accepted: .xlsx, .xls (SheetJS auto-detects headings + manual column mapping)'}
+                    {importMethod === 'csv' && 'Accepted: .csv (Native CSV parser + manual column remapping)'}
+                    {importMethod === 'image' && 'Accepted: JPG, JPEG, PNG, WEBP (multiple files, Tesseract.js English OCR locally)'}
                   </p>
                 </div>
                 <button
@@ -735,91 +909,88 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
           </div>
         ) : (
           <div className="bg-[#081122] border border-[#1E3560] rounded-2xl p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#132547] border border-[#2B4A84] flex items-center justify-center shrink-0">
+                <Info className="w-5 h-5 text-[#E8CE80]" />
+              </div>
               <div>
-                <h4 className="text-sm font-bold text-white">Import from TonyGists Forms</h4>
-                <p className="text-xs text-slate-400">
-                  Pull real submitted registrations directly from your TonyGists Forms endpoint without re-entering participant details.
+                <h4 className="text-sm font-bold text-white">Import Registration Form Exports (No API Key Required)</h4>
+                <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                  No external Forms API URL or API key is required. Export your registrations from TonyGists Forms, Google Forms, or any registration sheet as Excel, CSV, PDF, or Word (.docx) and upload them directly below.
                 </p>
               </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => void handleLoadFormsList()}
-                disabled={isLoadingForms}
-                className="px-3 py-1.5 rounded-lg bg-[#132547] hover:bg-[#1B3463] border border-[#2C4B86] text-xs text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                onClick={() => setImportMethod('excel')}
+                className="px-3.5 py-2 rounded-lg bg-[#162B54] hover:bg-[#1E3A70] border border-[#2F4F8C] text-xs font-semibold text-white cursor-pointer"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingForms ? 'animate-spin' : ''}`} />
-                Refresh Forms List
+                Upload Excel (.xlsx / .xls)
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportMethod('csv')}
+                className="px-3.5 py-2 rounded-lg bg-[#162B54] hover:bg-[#1E3A70] border border-[#2F4F8C] text-xs font-semibold text-white cursor-pointer"
+              >
+                Upload CSV (.csv)
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportMethod('pdf')}
+                className="px-3.5 py-2 rounded-lg bg-[#162B54] hover:bg-[#1E3A70] border border-[#2F4F8C] text-xs font-semibold text-white cursor-pointer"
+              >
+                Upload PDF / Scanned Sheet
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportMethod('docx')}
+                className="px-3.5 py-2 rounded-lg bg-[#162B54] hover:bg-[#1E3A70] border border-[#2F4F8C] text-xs font-semibold text-white cursor-pointer"
+              >
+                Upload Word (.docx)
               </button>
             </div>
+          </div>
+        )}
 
-            {formsList.length > 0 && (
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-400 mb-1">Select Available Form</label>
-                <select
-                  onChange={(e) => {
-                    if (e.target.value) setFormsUrlOrSlug(e.target.value);
-                  }}
-                  className="w-full bg-[#0F1E3D] border border-[#243B6B] rounded-lg px-3 py-2 text-sm text-white"
-                >
-                  <option value="">-- Choose a form from TonyGists Forms --</option>
-                  {formsList.map((f) => (
-                    <option key={f.id} value={f.url || f.slug}>
-                      {f.title} {typeof f.submissionCount === 'number' ? `(${f.submissionCount} responses)` : ''}
-                    </option>
-                  ))}
-                </select>
+        {/* Raw Extracted Text & Manual OCR Correction Panel */}
+        {rawExtractedText && (
+          <div className="bg-[#081122] border border-[#1E3560] rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-300">
+                <span className="font-bold text-[#E8CE80]">Extracted Text Review</span>
+                {extractionEngineLabel && (
+                  <span className="ml-2 text-[11px] text-slate-400">&middot; Engine: {extractionEngineLabel}</span>
+                )}
               </div>
-            )}
-
-            <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-3 items-end">
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                  Form URL or Slug
-                </label>
-                <input
-                  type="text"
-                  value={formsUrlOrSlug}
-                  onChange={(e) => setFormsUrlOrSlug(e.target.value)}
-                  placeholder="https://forms.tonygists.name.ng/f/training-bootcamp-registration"
-                  className="w-full bg-[#0F1E3D] border border-[#243B6B] rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500"
+              <button
+                type="button"
+                onClick={() => setShowRawTextEditor((v) => !v)}
+                className="text-xs font-semibold text-blue-300 hover:text-white cursor-pointer"
+              >
+                {showRawTextEditor ? 'Hide Raw Text' : 'View / Correct OCR Text'}
+              </button>
+            </div>
+            {showRawTextEditor && (
+              <div className="space-y-2">
+                <textarea
+                  value={rawExtractedText}
+                  onChange={(e) => setRawExtractedText(e.target.value)}
+                  rows={8}
+                  className="w-full bg-[#0F1E3D] border border-[#243B6B] rounded-lg p-3 text-xs font-mono text-slate-100 leading-relaxed"
+                  placeholder="Fix any OCR spelling issues here, then click Re-parse Text."
                 />
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleFetchFormsSubmissions()}
-                disabled={isLoadingForms}
-                className="px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                {isLoadingForms ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                Fetch Submissions
-              </button>
-            </div>
-
-            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={formsOnlyNew}
-                onChange={(e) => setFormsOnlyNew(e.target.checked)}
-                className="rounded border-slate-500"
-              />
-              Import only newly registered participants (skip previously synced submissions)
-            </label>
-
-            {formsStatusBanner && (
-              <div
-                className={`rounded-xl p-3.5 text-xs border flex items-start gap-2.5 ${
-                  formsStatusBanner.configured
-                    ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-200'
-                    : 'bg-amber-950/40 border-amber-600/50 text-amber-200'
-                }`}
-              >
-                <Info className="w-4 h-4 shrink-0 mt-0.5" />
-                <div>
-                  <p className="font-semibold">
-                    {formsStatusBanner.configured ? 'Connected to TonyGists Forms' : 'External API Configuration Required'}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <p className="text-[11px] text-slate-400">
+                    Tip: Put one participant per line (e.g. <code className="font-mono">Full Name | email@example.com | phone</code>) for instant parsing.
                   </p>
-                  <p className="mt-0.5 opacity-90">{formsStatusBanner.message}</p>
+                  <button
+                    type="button"
+                    onClick={handleReparseEditedText}
+                    className="px-3.5 py-1.5 rounded-lg bg-[#B88D18] hover:bg-[#cca022] text-[#081122] text-xs font-bold cursor-pointer"
+                  >
+                    Re-parse Text
+                  </button>
                 </div>
               </div>
             )}

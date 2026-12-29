@@ -432,11 +432,13 @@ test('health endpoint enforces auth and returns live counts and route flags', as
   assert.equal(body.routes.extractDocument, true);
   assert.equal(body.routes.formsSync, true);
   assert.equal(body.services.emailConfigured, false);
-  assert.equal(body.services.geminiOcrConfigured, false);
-  assert.equal(body.services.tonyGistsFormsConfigured, false);
+  assert.equal(body.services.openSourceExtraction, true);
+  assert.equal(body.services.localOcrEngine, 'pdfjs+tesseract+mammoth+xlsx');
+  assert.equal('geminiOcrConfigured' in body.services, false);
+  assert.equal('tonyGistsFormsConfigured' in body.services, false);
 });
 
-test('worker-native extract-document, forms proxy, and 404 routes respond honestly', async () => {
+test('worker-native extract-document, forms routes, and 404 operate with zero Gemini or Forms API keys', async () => {
   const store = createInMemoryStore();
   const authAdmin = async () => ({
     isAdmin: true,
@@ -484,7 +486,33 @@ test('worker-native extract-document, forms proxy, and 404 routes respond honest
   });
   assert.equal(badExtract?.status, 400);
 
-  // Forms list without API key -> honest setupRequired: true, zero fake forms
+  // PDF upload WITHOUT GEMINI_API_KEY -> succeeds with clientOcrRequired: true (no 503 Gemini error!)
+  const pdfValidate = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/extract-document',
+    searchParams: new URLSearchParams(),
+    body: {
+      fileName: 'attendees.pdf',
+      mimeType: 'application/pdf',
+      base64Data: Buffer.from('%PDF-1.4\n%test').toString('base64'),
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: authAdmin,
+    store,
+    resendConfigured: false,
+    runtime: 'cloudflare',
+    env: {},
+    sendEmail: async () => ({ success: false, provider: 'none' }),
+  });
+  assert.equal(pdfValidate?.status, 200);
+  const pdfValidateBody: any = await pdfValidate?.json();
+  assert.equal(pdfValidateBody.success, true);
+  assert.equal(pdfValidateBody.clientOcrRequired, true);
+  assert.equal(pdfValidateBody.extractionMethod, 'client_pdfjs_tesseract');
+
+  // Forms list without API key -> externalApiDisabled: true, zero fake forms, no secret error
   const formsList = await handleMfmCertificateRequestCore({
     method: 'GET',
     path: '/api/mfm-certificates/forms/list',
@@ -503,10 +531,10 @@ test('worker-native extract-document, forms proxy, and 404 routes respond honest
   assert.equal(formsList?.status, 200);
   const formsBody: any = await formsList?.json();
   assert.equal(formsBody.configured, false);
-  assert.equal(formsBody.setupRequired, true);
+  assert.equal(formsBody.externalApiDisabled, true);
   assert.deepEqual(formsBody.forms, []);
 
-  // Forms submissions without API key -> honest setupRequired: true, zero fake rows
+  // Forms submissions without API key -> externalApiDisabled: true, zero fake rows
   const formsSubs = await handleMfmCertificateRequestCore({
     method: 'POST',
     path: '/api/mfm-certificates/forms/submissions',
@@ -525,7 +553,7 @@ test('worker-native extract-document, forms proxy, and 404 routes respond honest
   assert.equal(formsSubs?.status, 200);
   const subsBody: any = await formsSubs?.json();
   assert.equal(subsBody.configured, false);
-  assert.equal(subsBody.setupRequired, true);
+  assert.equal(subsBody.externalApiDisabled, true);
   assert.deepEqual(subsBody.participants, []);
 
   // Unknown route -> structured 404 with code, path, method, runtime
@@ -550,4 +578,123 @@ test('worker-native extract-document, forms proxy, and 404 routes respond honest
   assert.equal(missingBody.method, 'GET');
   assert.equal(missingBody.runtime, 'cloudflare');
 });
+
+test('Mammoth.js extracts real DOCX tables and deterministic parser handles OCR text without Gemini', async () => {
+  const { extractDocxWithMammoth, parseParticipantsFromExtractedText } = await import(
+    '../src/lib/mfmClientDocumentExtractor'
+  );
+
+  const doc = new Document({
+    sections: [
+      {
+        children: [
+          new Paragraph('MFM Digital Innovation Attendance Register'),
+          new Table({
+            rows: [
+              new TableRow({
+                children: ['Full Name', 'Email Address', 'Phone', 'Department'].map(
+                  (h) => new TableCell({ children: [new Paragraph(h)] })
+                ),
+              }),
+              new TableRow({
+                children: ['Esther Adebola', 'esther@example.org', '+2348033334444', 'Media'].map(
+                  (v) => new TableCell({ children: [new Paragraph(v)] })
+                ),
+              }),
+              new TableRow({
+                children: ['Daniel Ojo', 'daniel.ojo@example.com', '08077778888', 'Engineering'].map(
+                  (v) => new TableCell({ children: [new Paragraph(v)] })
+                ),
+              }),
+            ],
+          }),
+        ],
+      },
+    ],
+  });
+  const docxBytes = new Uint8Array(await Packer.toBuffer(doc));
+  const mRes = await extractDocxWithMammoth(docxBytes, {
+    source: 'docx',
+    fileName: 'mammoth-attendance.docx',
+    trainingTitle: 'Digital Innovation 2026',
+  });
+  assert.equal(mRes.extractionMethod, 'mammoth_table_parser');
+  assert.equal(mRes.participants.length, 2);
+  assert.equal(mRes.participants[0].fullName, 'Esther Adebola');
+  assert.equal(mRes.participants[0].email, 'esther@example.org');
+  assert.equal(mRes.participants[1].department, 'Engineering');
+
+  // OCR text with header noise, spacing glitches around @, and page markers
+  const ocrSample = [
+    'MOUNTAIN OF FIRE AND MIRACLES MINISTRIES',
+    'Attendance Sheet',
+    'Page 1 of 2',
+    '1. Deborah Akande | deborah @example . com | +2348011119999',
+    '2. Victor Chukwu | victor.chukwu@example.org | 08022228888',
+    'Signature: _______________',
+  ].join('\n');
+  const parsedOcr = parseParticipantsFromExtractedText(ocrSample, {
+    source: 'image',
+    ocrConfidence: 0.68,
+    trainingTitle: 'Bootcamp 2026',
+  });
+  assert.equal(parsedOcr.length, 2);
+  assert.equal(parsedOcr[0].fullName, 'Deborah Akande');
+  assert.equal(parsedOcr[0].email, 'deborah@example.com');
+  assert.equal(parsedOcr[0].status, 'needs_review'); // flagged low OCR confidence honestly
+  assert.equal(parsedOcr[1].email, 'victor.chukwu@example.org');
+
+  // Name-only attendance list fallback (never fabricates emails)
+  const namesOnly = [
+    'Attendance List',
+    '1. Grace Oluwatobi',
+    '2. Samuel Ibrahim',
+  ].join('\n');
+  const parsedNames = parseParticipantsFromExtractedText(namesOnly, { source: 'image' });
+  assert.equal(parsedNames.length, 2);
+  assert.equal(parsedNames[0].email, '');
+  assert.equal(parsedNames[0].status, 'needs_review');
+});
+
+test('PDF.js extracts real participant text from a generated PDF without Gemini', async () => {
+  const { jsPDF } = await import('jspdf');
+  const pdfjsLib: any = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const { parseParticipantsFromExtractedText } = await import('../src/lib/mfmClientDocumentExtractor');
+
+  const doc = new jsPDF();
+  doc.setFontSize(12);
+  doc.text('Full Name | Email Address | Phone | Department', 14, 20);
+  doc.text('Kemi Adeyinka | kemi.adeyinka@example.org | +2348044445555 | Choir', 14, 32);
+  doc.text('Peter Okeke | peter.okeke@example.com | 08066667777 | Technical', 14, 44);
+  const pdfBytes = new Uint8Array(doc.output('arraybuffer'));
+
+  const loadingTask = pdfjsLib.getDocument({ data: pdfBytes, useSystemFonts: true });
+  const pdf = await loadingTask.promise;
+  assert.equal(pdf.numPages, 1);
+  const page = await pdf.getPage(1);
+  const textContent = await page.getTextContent();
+  const extractedText = (textContent.items || [])
+    .map((it: any) => String(it.str || ''))
+    .join(' ');
+  assert.ok(extractedText.includes('Kemi Adeyinka'));
+  assert.ok(extractedText.includes('peter.okeke@example.com'));
+
+  // Group lines with our parser (newline-separated rows)
+  const lineText = [
+    'Full Name | Email Address | Phone | Department',
+    'Kemi Adeyinka | kemi.adeyinka@example.org | +2348044445555 | Choir',
+    'Peter Okeke | peter.okeke@example.com | 08066667777 | Technical',
+  ].join('\n');
+  const parsed = parseParticipantsFromExtractedText(lineText, {
+    source: 'pdf',
+    sourceFileName: 'attendees.pdf',
+    trainingTitle: 'Media Summit',
+  });
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].fullName, 'Kemi Adeyinka');
+  assert.equal(parsed[1].email, 'peter.okeke@example.com');
+  assert.equal(parsed[1].department, 'Technical');
+});
+
+
 

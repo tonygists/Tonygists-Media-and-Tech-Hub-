@@ -13370,36 +13370,6 @@ function isR2ConfiguredForPrivateUploads(): boolean {
   return Boolean(key && secret);
 }
 
-function isAllowedTonyGistsFormsUrl(candidateUrl: string): boolean {
-  try {
-    const parsed = new URL(candidateUrl);
-    if (parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    // Block loopback, private, and link-local IP targets (SSRF protection)
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      /^169\.254\./.test(host)
-    ) {
-      return false;
-    }
-    const allowedHosts = new Set<string>(['forms.tonygists.name.ng', 'www.forms.tonygists.name.ng']);
-    const configuredBase = String(process.env.TONYGISTS_FORMS_API_URL || '').trim();
-    if (configuredBase) {
-      try {
-        allowedHosts.add(new URL(configuredBase).hostname.toLowerCase());
-      } catch {}
-    }
-    return allowedHosts.has(host);
-  } catch {
-    return false;
-  }
-}
-
 function parseFormsSlugAndDraft(input: string): { slug: string; draft: string } {
   const trimmed = String(input || '').trim();
   if (!trimmed) return { slug: '', draft: '' };
@@ -13418,110 +13388,7 @@ function parseFormsSlugAndDraft(input: string): { slug: string; draft: string } 
   return { slug: trimmed.replace(/[^a-zA-Z0-9_-]/g, ''), draft: '' };
 }
 
-async function runGeminiParticipantExtraction(params: {
-  base64Data?: string;
-  mimeType?: string;
-  rawText?: string;
-  fileName: string;
-}): Promise<Array<Record<string, any>>> {
-  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
-    const err = new Error('GEMINI_API_KEY is not configured on the server. Add it in Secrets to enable PDF/image OCR extraction.');
-    (err as any).statusCode = 503;
-    throw err;
-  }
-
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-
-  const extractionSchema = {
-    type: 'object',
-    properties: {
-      participants: {
-        type: 'array',
-        items: {
-          type: 'object',
-          properties: {
-            fullName: { type: 'string' },
-            firstName: { type: 'string' },
-            middleName: { type: 'string' },
-            lastName: { type: 'string' },
-            email: { type: 'string' },
-            phone: { type: 'string' },
-            gender: { type: 'string' },
-            organisation: { type: 'string' },
-            department: { type: 'string' },
-            position: { type: 'string' },
-            state: { type: 'string' },
-            country: { type: 'string' },
-            registrationNumber: { type: 'string' },
-            trainingTitle: { type: 'string' },
-            confidenceScore: { type: 'number' },
-          },
-          required: ['fullName'],
-        },
-      },
-    },
-    required: ['participants'],
-  };
-
-  const instructionText =
-    `Extract ALL real training participant / attendee records visible in this file ("${params.fileName}"). ` +
-    `CRITICAL RULES: ` +
-    `1) NEVER invent, guess, or fabricate missing fields. Leave unavailable fields as empty strings "". ` +
-    `2) Preserve exact spelling of names, emails, and phone numbers from the document. ` +
-    `3) Do NOT include table header rows, document titles, page numbers, or signature footers as participants. ` +
-    `4) Assign confidenceScore from 0.0 to 1.0 based on legibility (lower if handwritten/blurry). ` +
-    `5) If no participant records exist in the document, return an empty participants array.`;
-
-  const inputBlocks: any[] = [{ type: 'text', text: instructionText }];
-  if (params.rawText) {
-    inputBlocks.push({ type: 'text', text: `Document text:\n${params.rawText.slice(0, 28000)}` });
-  } else if (params.base64Data && params.mimeType) {
-    if (params.mimeType === 'application/pdf') {
-      inputBlocks.push({
-        type: 'document',
-        data: params.base64Data,
-        mime_type: 'application/pdf',
-      });
-    } else {
-      inputBlocks.push({
-        type: 'image',
-        data: params.base64Data,
-        mime_type: params.mimeType,
-      });
-    }
-  }
-
-  const interaction: any = await ai.interactions.create({
-    model: 'gemini-helium',
-    store: false,
-    input: inputBlocks,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: extractionSchema,
-    } as any,
-  });
-
-  const outputs: any[] = Array.isArray(interaction?.outputs) ? interaction.outputs : [];
-  const textOutput = outputs.find((o) => o?.type === 'text' && typeof o?.text === 'string')?.text || '';
-  if (!textOutput) {
-    throw new Error('Extraction service returned an empty response. Please try a clearer scan or spreadsheet.');
-  }
-
-  let parsed: any;
-  try {
-    parsed = JSON.parse(textOutput);
-  } catch {
-    throw new Error('Extraction service returned unreadable JSON. Please retry or check the uploaded document.');
-  }
-  return Array.isArray(parsed?.participants) ? parsed.participants : [];
-}
-
-// 1. Server-side document & image extraction (PDF, DOCX, JPG/JPEG/PNG/WEBP) — Admin Only
+// 1. Validate & optionally archive uploaded source document to private R2 (DOCX parsed locally without Gemini; PDF/images processed client-side with PDF.js + Tesseract.js)
 app.post('/api/mfm-certificates/extract-document', async (req, res) => {
   const auth = await getExpressAdminCheck(req);
   if (!auth.isAdmin) {
@@ -13610,7 +13477,8 @@ app.post('/api/mfm-certificates/extract-document', async (req, res) => {
     }
 
     let extractedParticipants: MfmParticipantRecord[] = [];
-    let extractionMethod = 'gemini_ocr';
+    let extractionMethod = 'client_open_source_ocr';
+    let clientOcrRequired = false;
 
     if (source === 'docx') {
       const docxRes = await extractFromDocxBytes(fileBuffer, {
@@ -13622,45 +13490,11 @@ app.post('/api/mfm-certificates/extract-document', async (req, res) => {
         certificateType,
         createdBy: auth.actor,
       });
-      if (docxRes.participants.length > 0) {
-        extractedParticipants = docxRes.participants;
-        extractionMethod = docxRes.usedTableExtraction ? 'docx_table_parser' : 'docx_text_parser';
-      } else if (docxRes.rawTextPreview.trim().length > 0) {
-        const aiRows = await runGeminiParticipantExtraction({
-          rawText: docxRes.rawTextPreview,
-          fileName,
-        });
-        extractedParticipants = aiRows.map((row) =>
-          normalizeExtractedParticipant(row, {
-            source: 'docx',
-            sourceFileName: fileName,
-            importBatchId,
-            trainingId,
-            trainingTitle,
-            certificateType,
-            createdBy: auth.actor,
-          })
-        );
-        extractionMethod = 'docx_ai_text_extraction';
-      }
+      extractedParticipants = docxRes.participants;
+      extractionMethod = docxRes.usedTableExtraction ? 'docx_table_parser' : 'docx_text_parser';
     } else {
-      const aiRows = await runGeminiParticipantExtraction({
-        base64Data: base64Clean,
-        mimeType: resolvedMime === 'image/jpg' ? 'image/jpeg' : resolvedMime,
-        fileName,
-      });
-      extractedParticipants = aiRows.map((row) =>
-        normalizeExtractedParticipant(row, {
-          source,
-          sourceFileName: fileName,
-          importBatchId,
-          trainingId,
-          trainingTitle,
-          certificateType,
-          createdBy: auth.actor,
-        })
-      );
-      extractionMethod = source === 'pdf' ? 'gemini_pdf_ocr' : 'gemini_image_ocr';
+      clientOcrRequired = true;
+      extractionMethod = source === 'pdf' ? 'client_pdfjs_tesseract' : 'client_tesseract_ocr';
     }
 
     const nowIso = new Date().toISOString();
@@ -13693,13 +13527,20 @@ app.post('/api/mfm-certificates/extract-document', async (req, res) => {
       source,
       fileName,
       extractionMethod,
+      clientOcrRequired,
       privateStorageArchived: Boolean(privateStorageKey),
       participants: extractedParticipants,
+      ...(clientOcrRequired
+        ? {
+            message:
+              'Document validated and archived. Text extraction and OCR run locally in your browser using PDF.js and Tesseract.js — no external AI API key required.',
+          }
+        : {}),
     });
   } catch (err: any) {
     const status = Number(err?.statusCode) || 500;
-    const message = err?.message || 'Failed to extract participant data from document.';
-    console.warn('[MFM Document Extraction Error]:', message);
+    const message = err?.message || 'Failed to process uploaded document.';
+    console.warn('[MFM Document Processing Error]:', message);
     return res.status(status >= 400 && status < 600 ? status : 500).json({
       success: false,
       error: message,
@@ -13727,69 +13568,21 @@ app.get('/api/mfm-certificates/import-batches/:id/file', async (req, res) => {
   return res.status(200).send(buf);
 });
 
-// 3. Authenticated TonyGists Forms Integration Proxy (SSRF-protected, ZERO fake data)
+// 3. Optional TonyGists Forms endpoints (no external API URL/key required)
 app.get('/api/mfm-certificates/forms/list', async (req, res) => {
   const auth = await getExpressAdminCheck(req);
   if (!auth.isAdmin) {
     return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
   }
-
-  const baseUrl = String(process.env.TONYGISTS_FORMS_API_URL || 'https://forms.tonygists.name.ng').trim().replace(/\/+$/, '');
-  const apiKey = String(process.env.TONYGISTS_FORMS_API_KEY || '').trim();
-
-  if (!apiKey) {
-    return res.status(200).json({
-      success: true,
-      configured: false,
-      setupRequired: true,
-      source: 'none',
-      forms: [],
-      message:
-        'Live TonyGists Forms sync requires TONYGISTS_FORMS_API_KEY on the server (and a matching authenticated endpoint at TONYGISTS_FORMS_API_URL). No simulated forms are shown.',
-    });
-  }
-
-  const targetUrl = `${baseUrl}/api/v1/forms`;
-  if (!isAllowedTonyGistsFormsUrl(targetUrl)) {
-    return res.status(400).json({
-      success: false,
-      error: 'Configured TONYGISTS_FORMS_API_URL host is not permitted.',
-    });
-  }
-
-  try {
-    const upstream = await fetch(targetUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(12000),
-    });
-    const data: any = await upstream.json().catch(() => null);
-    if (!upstream.ok) {
-      return res.status(502).json({
-        success: false,
-        configured: true,
-        error: data?.error || data?.message || `TonyGists Forms API returned HTTP ${upstream.status}.`,
-        forms: [],
-      });
-    }
-    const formsList = Array.isArray(data?.forms) ? data.forms : Array.isArray(data) ? data : [];
-    return res.status(200).json({
-      success: true,
-      configured: true,
-      source: 'external_api',
-      forms: formsList,
-    });
-  } catch (err: any) {
-    return res.status(502).json({
-      success: false,
-      configured: true,
-      error: `Unable to reach TonyGists Forms API: ${err?.message || 'network error'}.`,
-      forms: [],
-    });
-  }
+  return res.status(200).json({
+    success: true,
+    configured: false,
+    externalApiDisabled: true,
+    source: 'none',
+    forms: [],
+    message:
+      'External Forms API credentials are not required. Export form responses as Excel (.xlsx), CSV, PDF, or Word (.docx) and upload them directly in Import Participants.',
+  });
 });
 
 app.post('/api/mfm-certificates/forms/submissions', async (req, res) => {
@@ -13797,157 +13590,22 @@ app.post('/api/mfm-certificates/forms/submissions', async (req, res) => {
   if (!auth.isAdmin) {
     return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
   }
-
-  const formInput = String(req.body?.formUrlOrSlug || req.body?.slug || '').trim();
-  const trainingId = String(req.body?.trainingId || '').trim() || null;
-  const trainingTitle = String(req.body?.trainingTitle || '').trim();
-  const onlyNew = req.body?.onlyNew !== false;
-  const { slug, draft } = parseFormsSlugAndDraft(formInput);
-
-  if (!slug) {
-    return res.status(400).json({
-      success: false,
-      error: 'Enter a valid TonyGists Forms URL or form slug.',
-    });
-  }
-
-  const baseUrl = String(process.env.TONYGISTS_FORMS_API_URL || 'https://forms.tonygists.name.ng').trim().replace(/\/+$/, '');
-  const apiKey = String(process.env.TONYGISTS_FORMS_API_KEY || '').trim();
-
-  if (!apiKey) {
-    return res.status(200).json({
-      success: true,
-      configured: false,
-      setupRequired: true,
-      source: 'none',
-      form: { id: slug, slug, title: slug, url: `${baseUrl}/f/${slug}` },
-      totalRegistered: 0,
-      newCount: 0,
-      alreadyImportedCount: 0,
-      participants: [],
-      message:
-        `Live sync for form "${slug}" requires TONYGISTS_FORMS_API_KEY in server environment secrets (and an authenticated submissions endpoint on ${baseUrl}). No fake submissions were generated.`,
-    });
-  }
-
-  const qs = new URLSearchParams();
-  if (draft) qs.set('draft', draft);
-  const targetUrl = `${baseUrl}/api/v1/forms/${encodeURIComponent(slug)}/submissions${qs.toString() ? `?${qs.toString()}` : ''}`;
-
-  if (!isAllowedTonyGistsFormsUrl(targetUrl)) {
-    return res.status(400).json({
-      success: false,
-      error: 'Target TonyGists Forms host is not allowed.',
-    });
-  }
-
-  try {
-    const upstream = await fetch(targetUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(15000),
-    });
-    const data: any = await upstream.json().catch(() => null);
-    if (!upstream.ok) {
-      return res.status(502).json({
-        success: false,
-        configured: true,
-        source: 'external_api',
-        error: data?.error || data?.message || `TonyGists Forms API returned HTTP ${upstream.status}.`,
-        participants: [],
-      });
-    }
-
-    const rawSubmissions: any[] = Array.isArray(data?.submissions)
-      ? data.submissions
-      : Array.isArray(data?.responses)
-      ? data.responses
-      : Array.isArray(data)
-      ? data
-      : [];
-
-    const existingParticipants = (await expressMfmStore.listParticipants?.()) || [];
-    const importedSubIds = new Set(
-      existingParticipants.map((p) => p.formsSubmissionId).filter(Boolean) as string[]
-    );
-
-    const mapped = rawSubmissions.map((sub: any) => {
-      const answers = sub?.answers || sub?.data || sub?.fields || sub || {};
-      const pick = (...keys: string[]) => {
-        for (const k of keys) {
-          const hit = Object.entries(answers).find(([ak]) => ak.toLowerCase().includes(k));
-          if (hit && hit[1] !== undefined && hit[1] !== null && String(hit[1]).trim()) {
-            return String(hit[1]).trim();
-          }
-        }
-        return '';
-      };
-      const submissionId = String(sub?.id || sub?.submissionId || sub?.responseId || '').trim() || null;
-      return normalizeExtractedParticipant(
-        {
-          fullName: pick('full name', 'fullname', 'participant name', 'name'),
-          firstName: pick('first name', 'firstname'),
-          middleName: pick('middle name', 'other name'),
-          lastName: pick('last name', 'surname', 'lastname'),
-          email: pick('email', 'e-mail'),
-          phone: pick('phone', 'mobile', 'whatsapp', 'tel'),
-          gender: pick('gender', 'sex'),
-          organisation: pick('organisation', 'organization', 'church', 'company', 'institution'),
-          department: pick('department', 'dept', 'unit'),
-          position: pick('position', 'designation', 'role'),
-          state: pick('state', 'region'),
-          country: pick('country', 'nationality'),
-          registrationNumber: pick('reg', 'student id', 'matric'),
-          trainingTitle: trainingTitle || pick('programme', 'program', 'training', 'course'),
-          formsSubmissionId: submissionId,
-          formsSlug: slug,
-        },
-        {
-          source: 'tonygists_forms',
-          sourceFileName: `TonyGists Forms: ${slug}`,
-          trainingId,
-          trainingTitle,
-          createdBy: auth.actor,
-        }
-      );
-    });
-
-    const alreadyImportedCount = mapped.filter(
-      (p) => p.formsSubmissionId && importedSubIds.has(p.formsSubmissionId)
-    ).length;
-    const filtered = onlyNew
-      ? mapped.filter((p) => !p.formsSubmissionId || !importedSubIds.has(p.formsSubmissionId))
-      : mapped;
-
-    return res.status(200).json({
-      success: true,
-      configured: true,
-      source: 'external_api',
-      form: {
-        id: data?.form?.id || slug,
-        slug,
-        title: data?.form?.title || slug,
-        submissionCount: rawSubmissions.length,
-        url: `${baseUrl}/f/${slug}`,
-      },
-      totalRegistered: rawSubmissions.length,
-      newCount: mapped.length - alreadyImportedCount,
-      alreadyImportedCount,
-      participants: filtered,
-    });
-  } catch (err: any) {
-    return res.status(502).json({
-      success: false,
-      configured: true,
-      source: 'external_api',
-      error: `Failed to fetch submissions from TonyGists Forms: ${err?.message || 'network error'}.`,
-      participants: [],
-    });
-  }
+  const { slug } = parseFormsSlugAndDraft(String(req.body?.formUrlOrSlug || req.body?.slug || ''));
+  return res.status(200).json({
+    success: true,
+    configured: false,
+    externalApiDisabled: true,
+    source: 'none',
+    form: slug ? { id: slug, slug, title: slug, url: `https://forms.tonygists.name.ng/f/${slug}` } : undefined,
+    totalRegistered: 0,
+    newCount: 0,
+    alreadyImportedCount: 0,
+    participants: [],
+    message:
+      'External Forms API credentials are not used in this deployment. Export your registration responses as Excel/CSV/PDF/DOCX and upload them directly under Import Participants.',
+  });
 });
+
 
 app.all(['/api/mfm-certificates', '/api/mfm-certificates/*'], async (req, res) => {
   try {
@@ -13975,8 +13633,6 @@ app.all(['/api/mfm-certificates', '/api/mfm-certificates/*'], async (req, res) =
       env: process.env,
       runtime: 'express',
       capabilities: {
-        geminiConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
-        formsConfigured: Boolean(String(process.env.TONYGISTS_FORMS_API_KEY || '').trim()),
         r2Configured: isR2ConfiguredForPrivateUploads(),
       },
       sendEmail: async (mail) => {

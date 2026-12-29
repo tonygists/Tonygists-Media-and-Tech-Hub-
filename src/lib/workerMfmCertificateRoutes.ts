@@ -1058,8 +1058,6 @@ export async function handleMfmCertificateRequestCore(params: {
   env?: any;
   runtime?: 'express' | 'cloudflare';
   capabilities?: {
-    geminiConfigured?: boolean;
-    formsConfigured?: boolean;
     r2Configured?: boolean;
   };
 }): Promise<Response | null> {
@@ -1209,10 +1207,6 @@ export async function handleMfmCertificateRequestCore(params: {
         store.listParticipants ? store.listParticipants() : Promise.resolve([]),
         store.listImportBatches ? store.listImportBatches() : Promise.resolve([]),
       ]);
-      const geminiConfigured =
-        capabilities?.geminiConfigured ?? Boolean(String(env?.GEMINI_API_KEY || '').trim());
-      const formsConfigured =
-        capabilities?.formsConfigured ?? Boolean(String(env?.TONYGISTS_FORMS_API_KEY || '').trim());
       const r2Configured =
         capabilities?.r2Configured ?? Boolean(env?.R2_BUCKET && typeof env.R2_BUCKET.put === 'function');
 
@@ -1232,9 +1226,9 @@ export async function handleMfmCertificateRequestCore(params: {
           },
           services: {
             emailConfigured: resendConfigured,
-            geminiOcrConfigured: geminiConfigured,
-            tonyGistsFormsConfigured: formsConfigured,
             privateStorageConfigured: r2Configured,
+            openSourceExtraction: true,
+            localOcrEngine: 'pdfjs+tesseract+mammoth+xlsx',
           },
           routes: {
             overview: true,
@@ -1263,37 +1257,9 @@ export async function handleMfmCertificateRequestCore(params: {
   }
 
   // ------------------------------------------------------------------
-  // 2C. WORKER-NATIVE DOCUMENT OCR, PRIVATE R2 DOWNLOAD & TONYGISTS FORMS PROXY
+  // 2C. CLOUDFLARE-COMPATIBLE UPLOAD VALIDATION, R2 ARCHIVAL & DOCX PARSER
+  // (No Gemini API key, no external OCR API, no mandatory Forms API credentials)
   // ------------------------------------------------------------------
-  const isAllowedFormsHost = (candidateUrl: string): boolean => {
-    try {
-      const parsed = new URL(candidateUrl);
-      if (parsed.protocol !== 'https:') return false;
-      const host = parsed.hostname.toLowerCase();
-      if (
-        host === 'localhost' ||
-        host === '127.0.0.1' ||
-        host === '::1' ||
-        /^10\./.test(host) ||
-        /^192\.168\./.test(host) ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-        /^169\.254\./.test(host)
-      ) {
-        return false;
-      }
-      const allowedHosts = new Set<string>(['forms.tonygists.name.ng', 'www.forms.tonygists.name.ng']);
-      const cfg = String(env?.TONYGISTS_FORMS_API_URL || '').trim();
-      if (cfg) {
-        try {
-          allowedHosts.add(new URL(cfg).hostname.toLowerCase());
-        } catch {}
-      }
-      return allowedHosts.has(host);
-    } catch {
-      return false;
-    }
-  };
-
   const parseFormsInput = (input: string): { slug: string; draft: string } => {
     const trimmed = String(input || '').trim();
     if (!trimmed) return { slug: '', draft: '' };
@@ -1331,102 +1297,6 @@ export async function handleMfmCertificateRequestCore(params: {
       .replace(/[^a-zA-Z0-9._-]+/g, '_')
       .replace(/\.{2,}/g, '.')
       .slice(0, 120) || 'document';
-
-  const runGeminiRestExtraction = async (opts: {
-    base64Data?: string;
-    mimeType?: string;
-    rawText?: string;
-    fileName: string;
-  }): Promise<Array<Record<string, any>>> => {
-    const apiKey = String(env?.GEMINI_API_KEY || '').trim();
-    if (!apiKey) {
-      const err = new Error(
-        'GEMINI_API_KEY is not configured on this backend deployment. Add it in server/Cloudflare secrets to enable PDF and image OCR extraction.'
-      );
-      (err as any).statusCode = 503;
-      throw err;
-    }
-
-    const extractionSchema = {
-      type: 'object',
-      properties: {
-        participants: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              fullName: { type: 'string' },
-              firstName: { type: 'string' },
-              middleName: { type: 'string' },
-              lastName: { type: 'string' },
-              email: { type: 'string' },
-              phone: { type: 'string' },
-              gender: { type: 'string' },
-              organisation: { type: 'string' },
-              department: { type: 'string' },
-              position: { type: 'string' },
-              state: { type: 'string' },
-              country: { type: 'string' },
-              registrationNumber: { type: 'string' },
-              trainingTitle: { type: 'string' },
-              confidenceScore: { type: 'number' },
-            },
-            required: ['fullName'],
-          },
-        },
-      },
-      required: ['participants'],
-    };
-
-    const instruction =
-      `Extract ALL real training participant / attendee records visible in this file ("${opts.fileName}"). ` +
-      `RULES: NEVER invent or guess missing fields (leave unavailable fields empty string ""). ` +
-      `Preserve exact spelling. Do NOT include header rows or footers. ` +
-      `Assign confidenceScore between 0 and 1. Return an empty array if no participants are found.`;
-
-    const inputBlocks: any[] = [{ type: 'text', text: instruction }];
-    if (opts.rawText) {
-      inputBlocks.push({ type: 'text', text: `Document text:\n${opts.rawText.slice(0, 28000)}` });
-    } else if (opts.base64Data && opts.mimeType) {
-      inputBlocks.push({
-        type: opts.mimeType === 'application/pdf' ? 'document' : 'image',
-        data: opts.base64Data,
-        mime_type: opts.mimeType,
-      });
-    }
-
-    const apiRes = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-        'User-Agent': 'aistudio-build',
-      },
-      body: JSON.stringify({
-        model: 'gemini-helium',
-        store: false,
-        input: inputBlocks,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: extractionSchema,
-        },
-      }),
-    });
-    const json: any = await apiRes.json().catch(() => ({}));
-    if (!apiRes.ok) {
-      const err = new Error(json?.error?.message || `OCR extraction failed (HTTP ${apiRes.status}).`);
-      (err as any).statusCode = apiRes.status === 429 ? 429 : 502;
-      throw err;
-    }
-    const outputs: any[] = Array.isArray(json?.outputs) ? json.outputs : [];
-    const textOutput = outputs.find((o) => o?.type === 'text' && typeof o?.text === 'string')?.text || '';
-    if (!textOutput) {
-      throw new Error('OCR service returned an empty response.');
-    }
-    const parsed = JSON.parse(textOutput);
-    return Array.isArray(parsed?.participants) ? parsed.participants : [];
-  };
 
   if (path === '/api/mfm-certificates/extract-document' && method === 'POST') {
     try {
@@ -1518,7 +1388,8 @@ export async function handleMfmCertificateRequestCore(params: {
       }
 
       let participants: MfmParticipantRecord[] = [];
-      let extractionMethod = 'gemini_ocr';
+      let extractionMethod = 'client_open_source_ocr';
+      let clientOcrRequired = false;
 
       if (source === 'docx') {
         const docxRes = await extractFromDocxBytes(bytes, {
@@ -1530,45 +1401,11 @@ export async function handleMfmCertificateRequestCore(params: {
           certificateType,
           createdBy: auth.actor,
         });
-        if (docxRes.participants.length > 0) {
-          participants = docxRes.participants;
-          extractionMethod = docxRes.usedTableExtraction ? 'docx_table_parser' : 'docx_text_parser';
-        } else if (docxRes.rawTextPreview.trim()) {
-          const aiRows = await runGeminiRestExtraction({
-            rawText: docxRes.rawTextPreview,
-            fileName,
-          });
-          participants = aiRows.map((row) =>
-            normalizeExtractedParticipant(row, {
-              source: 'docx',
-              sourceFileName: fileName,
-              importBatchId,
-              trainingId,
-              trainingTitle,
-              certificateType,
-              createdBy: auth.actor,
-            })
-          );
-          extractionMethod = 'docx_ai_text_extraction';
-        }
+        participants = docxRes.participants;
+        extractionMethod = docxRes.usedTableExtraction ? 'docx_table_parser' : 'docx_text_parser';
       } else {
-        const aiRows = await runGeminiRestExtraction({
-          base64Data: base64Clean,
-          mimeType: resolvedMime === 'image/jpg' ? 'image/jpeg' : resolvedMime,
-          fileName,
-        });
-        participants = aiRows.map((row) =>
-          normalizeExtractedParticipant(row, {
-            source,
-            sourceFileName: fileName,
-            importBatchId,
-            trainingId,
-            trainingTitle,
-            certificateType,
-            createdBy: auth.actor,
-          })
-        );
-        extractionMethod = source === 'pdf' ? 'gemini_pdf_ocr' : 'gemini_image_ocr';
+        clientOcrRequired = true;
+        extractionMethod = source === 'pdf' ? 'client_pdfjs_tesseract' : 'client_tesseract_ocr';
       }
 
       const nowIso = new Date().toISOString();
@@ -1604,8 +1441,15 @@ export async function handleMfmCertificateRequestCore(params: {
           source,
           fileName,
           extractionMethod,
+          clientOcrRequired,
           privateStorageArchived: Boolean(privateStorageKey),
           participants,
+          ...(clientOcrRequired
+            ? {
+                message:
+                  'File validated and archived. Text extraction and OCR run locally in the browser using PDF.js and Tesseract.js — no external AI API key required.',
+              }
+            : {}),
         }),
         { status: 200, headers: jsonHeaders }
       );
@@ -1615,7 +1459,7 @@ export async function handleMfmCertificateRequestCore(params: {
         JSON.stringify({
           success: false,
           code: 'EXTRACTION_FAILED',
-          error: err?.message || 'Failed to extract participant data from document.',
+          error: err?.message || 'Failed to process uploaded document.',
         }),
         { status: status >= 400 && status < 600 ? status : 500, headers: jsonHeaders }
       );
@@ -1660,223 +1504,40 @@ export async function handleMfmCertificateRequestCore(params: {
   }
 
   if (path === '/api/mfm-certificates/forms/list' && method === 'GET') {
-    const baseUrl = String(env?.TONYGISTS_FORMS_API_URL || 'https://forms.tonygists.name.ng')
-      .trim()
-      .replace(/\/+$/, '');
-    const apiKey = String(env?.TONYGISTS_FORMS_API_KEY || '').trim();
-    if (!apiKey) {
-      return new Response(
-        JSON.stringify({
-          success: true,
-          configured: false,
-          setupRequired: true,
-          source: 'none',
-          forms: [],
-          message:
-            'Live TonyGists Forms sync requires TONYGISTS_FORMS_API_KEY on the server/Cloudflare deployment (and a matching authenticated endpoint at TONYGISTS_FORMS_API_URL). No simulated forms are shown.',
-        }),
-        { status: 200, headers: jsonHeaders }
-      );
-    }
-    const targetUrl = `${baseUrl}/api/v1/forms`;
-    if (!isAllowedFormsHost(targetUrl)) {
-      return new Response(
-        JSON.stringify({ success: false, error: 'Configured TONYGISTS_FORMS_API_URL host is not allowed.' }),
-        { status: 400, headers: jsonHeaders }
-      );
-    }
-    try {
-      const upstream = await fetch(targetUrl, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-      });
-      const data: any = await upstream.json().catch(() => null);
-      if (!upstream.ok) {
-        return new Response(
-          JSON.stringify({
-            success: false,
-            configured: true,
-            error: data?.error || data?.message || `TonyGists Forms API returned HTTP ${upstream.status}.`,
-            forms: [],
-          }),
-          { status: 502, headers: jsonHeaders }
-        );
-      }
-      const formsList = Array.isArray(data?.forms) ? data.forms : Array.isArray(data) ? data : [];
-      return new Response(
-        JSON.stringify({ success: true, configured: true, source: 'external_api', forms: formsList }),
-        { status: 200, headers: jsonHeaders }
-      );
-    } catch (err: any) {
-      return new Response(
-        JSON.stringify({
-          success: false,
-          configured: true,
-          error: `Unable to reach TonyGists Forms API: ${err?.message || 'network error'}.`,
-          forms: [],
-        }),
-        { status: 502, headers: jsonHeaders }
-      );
-    }
+    return new Response(
+      JSON.stringify({
+        success: true,
+        configured: false,
+        externalApiDisabled: true,
+        source: 'none',
+        forms: [],
+        message:
+          'External Forms API credentials are not required. Export form responses as Excel (.xlsx), CSV, PDF, or Word (.docx) and upload them directly in Import Participants.',
+      }),
+      { status: 200, headers: jsonHeaders }
+    );
   }
 
   if (path === '/api/mfm-certificates/forms/submissions' && method === 'POST') {
-    const formInput = String(body?.formUrlOrSlug || body?.slug || '').trim();
-    const trainingId = String(body?.trainingId || '').trim() || null;
-    const trainingTitle = String(body?.trainingTitle || '').trim();
-    const onlyNew = body?.onlyNew !== false;
-    const { slug, draft } = parseFormsInput(formInput);
-
-    if (!slug) {
-      return new Response(
-        JSON.stringify({ success: false, error: 'Enter a valid TonyGists Forms URL or form slug.' }),
-        { status: 400, headers: jsonHeaders }
-      );
-    }
-
-    const baseUrl = String(env?.TONYGISTS_FORMS_API_URL || 'https://forms.tonygists.name.ng')
-      .trim()
-      .replace(/\/+$/, '');
-    const apiKey = String(env?.TONYGISTS_FORMS_API_KEY || '').trim();
-    if (!apiKey) {
-      return new Response(
-        JSON.stringify({
-          success: true,
-          configured: false,
-          setupRequired: true,
-          source: 'none',
-          form: { id: slug, slug, title: slug, url: `${baseUrl}/f/${slug}` },
-          totalRegistered: 0,
-          newCount: 0,
-          alreadyImportedCount: 0,
-          participants: [],
-          message: `Live sync for form "${slug}" requires TONYGISTS_FORMS_API_KEY in server/Cloudflare secrets (and an authenticated submissions endpoint on ${baseUrl}). No fake submissions were generated.`,
-        }),
-        { status: 200, headers: jsonHeaders }
-      );
-    }
-
-    const qs = new URLSearchParams();
-    if (draft) qs.set('draft', draft);
-    const targetUrl = `${baseUrl}/api/v1/forms/${encodeURIComponent(slug)}/submissions${qs.toString() ? `?${qs.toString()}` : ''}`;
-    if (!isAllowedFormsHost(targetUrl)) {
-      return new Response(
-        JSON.stringify({ success: false, error: 'Target TonyGists Forms host is not allowed.' }),
-        { status: 400, headers: jsonHeaders }
-      );
-    }
-
-    try {
-      const upstream = await fetch(targetUrl, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-      });
-      const data: any = await upstream.json().catch(() => null);
-      if (!upstream.ok) {
-        return new Response(
-          JSON.stringify({
-            success: false,
-            configured: true,
-            source: 'external_api',
-            error: data?.error || data?.message || `TonyGists Forms API returned HTTP ${upstream.status}.`,
-            participants: [],
-          }),
-          { status: 502, headers: jsonHeaders }
-        );
-      }
-
-      const rawSubmissions: any[] = Array.isArray(data?.submissions)
-        ? data.submissions
-        : Array.isArray(data?.responses)
-        ? data.responses
-        : Array.isArray(data)
-        ? data
-        : [];
-      const existingParticipants = store.listParticipants ? await store.listParticipants() : [];
-      const importedSubIds = new Set(
-        existingParticipants.map((p) => p.formsSubmissionId).filter(Boolean) as string[]
-      );
-
-      const mapped = rawSubmissions.map((sub: any) => {
-        const answers = sub?.answers || sub?.data || sub?.fields || sub || {};
-        const pick = (...keys: string[]) => {
-          for (const k of keys) {
-            const hit = Object.entries(answers).find(([ak]) => ak.toLowerCase().includes(k));
-            if (hit && hit[1] !== undefined && hit[1] !== null && String(hit[1]).trim()) {
-              return String(hit[1]).trim();
-            }
-          }
-          return '';
-        };
-        const submissionId = String(sub?.id || sub?.submissionId || sub?.responseId || '').trim() || null;
-        return normalizeExtractedParticipant(
-          {
-            fullName: pick('full name', 'fullname', 'participant name', 'name'),
-            firstName: pick('first name', 'firstname'),
-            middleName: pick('middle name', 'other name'),
-            lastName: pick('last name', 'surname', 'lastname'),
-            email: pick('email', 'e-mail'),
-            phone: pick('phone', 'mobile', 'whatsapp', 'tel'),
-            gender: pick('gender', 'sex'),
-            organisation: pick('organisation', 'organization', 'church', 'company', 'institution'),
-            department: pick('department', 'dept', 'unit'),
-            position: pick('position', 'designation', 'role'),
-            state: pick('state', 'region'),
-            country: pick('country', 'nationality'),
-            registrationNumber: pick('reg', 'student id', 'matric'),
-            trainingTitle: trainingTitle || pick('programme', 'program', 'training', 'course'),
-            formsSubmissionId: submissionId,
-            formsSlug: slug,
-          },
-          {
-            source: 'tonygists_forms',
-            sourceFileName: `TonyGists Forms: ${slug}`,
-            trainingId,
-            trainingTitle,
-            createdBy: auth.actor,
-          }
-        );
-      });
-
-      const alreadyImportedCount = mapped.filter(
-        (p) => p.formsSubmissionId && importedSubIds.has(p.formsSubmissionId)
-      ).length;
-      const filtered = onlyNew
-        ? mapped.filter((p) => !p.formsSubmissionId || !importedSubIds.has(p.formsSubmissionId))
-        : mapped;
-
-      return new Response(
-        JSON.stringify({
-          success: true,
-          configured: true,
-          source: 'external_api',
-          form: {
-            id: data?.form?.id || slug,
-            slug,
-            title: data?.form?.title || slug,
-            submissionCount: rawSubmissions.length,
-            url: `${baseUrl}/f/${slug}`,
-          },
-          totalRegistered: rawSubmissions.length,
-          newCount: mapped.length - alreadyImportedCount,
-          alreadyImportedCount,
-          participants: filtered,
-        }),
-        { status: 200, headers: jsonHeaders }
-      );
-    } catch (err: any) {
-      return new Response(
-        JSON.stringify({
-          success: false,
-          configured: true,
-          source: 'external_api',
-          error: `Failed to fetch submissions from TonyGists Forms: ${err?.message || 'network error'}.`,
-          participants: [],
-        }),
-        { status: 502, headers: jsonHeaders }
-      );
-    }
+    const { slug } = parseFormsInput(String(body?.formUrlOrSlug || body?.slug || ''));
+    return new Response(
+      JSON.stringify({
+        success: true,
+        configured: false,
+        externalApiDisabled: true,
+        source: 'none',
+        form: slug ? { id: slug, slug, title: slug, url: `https://forms.tonygists.name.ng/f/${slug}` } : undefined,
+        totalRegistered: 0,
+        newCount: 0,
+        alreadyImportedCount: 0,
+        participants: [],
+        message:
+          'External Forms API credentials are not used in this deployment. Export your registration responses as Excel/CSV/PDF/DOCX and upload them directly under Import Participants.',
+      }),
+      { status: 200, headers: jsonHeaders }
+    );
   }
+
 
   // ------------------------------------------------------------------
   // 3. OVERVIEW & ANALYTICS
