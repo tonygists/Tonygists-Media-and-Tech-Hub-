@@ -26,6 +26,7 @@ export interface MfmCertificatePreviewProps {
   signatory?: string;
   categoryLabel?: string;
   institutionName?: string;
+  template?: string;
   status?: 'valid' | 'revoked' | 'superseded' | 'VALID' | 'REVOKED' | 'INVALID';
   origin?: string;
   showRemarks?: boolean;
@@ -45,10 +46,12 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
   signatory,
   categoryLabel,
   institutionName,
+  template,
   status = 'valid',
   origin,
   showRemarks = false,
 }) => {
+  const isPortrait = String(template || '').toLowerCase() === 'official_mfm_portrait';
   const resolvedOrigin =
     origin || (typeof window !== 'undefined' ? window.location.origin : 'https://www.tonygists.name.ng');
 
@@ -94,7 +97,11 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
       : 'text-base sm:text-lg md:text-xl';
 
   return (
-    <div className="relative w-full max-w-[960px] mx-auto bg-[#FDFCF8] text-[#142038] shadow-2xl border-[6px] border-[#0F1E3D] p-2 sm:p-3 overflow-hidden select-none">
+    <div
+      className={`relative w-full mx-auto bg-[#FDFCF8] text-[#142038] shadow-2xl border-[6px] border-[#0F1E3D] p-2 sm:p-3 overflow-hidden select-none ${
+        isPortrait ? 'max-w-[600px]' : 'max-w-[960px]'
+      }`}
+    >
       {/* Gold & Navy Inner Framing */}
       <div className="relative border-[2px] border-[#B88D18] p-1 sm:p-1.5">
         <div className="relative border border-[#183466]/60 bg-[#FDFCF8] pb-4">

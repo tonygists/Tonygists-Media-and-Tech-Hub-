@@ -115,15 +115,16 @@ export function buildMfmCertificatePdfDocument(
   cert: MfmCertificateRecord,
   origin: string = 'https://www.tonygists.name.ng'
 ): jsPDF {
+  const isPortrait = String(cert.template || '').toLowerCase() === 'official_mfm_portrait';
   const doc = new jsPDF({
-    orientation: 'landscape',
+    orientation: isPortrait ? 'portrait' : 'landscape',
     unit: 'mm',
     format: 'a4',
     compress: true,
   });
 
-  const pageW = 297;
-  const pageH = 210;
+  const pageW = isPortrait ? 210 : 297;
+  const pageH = isPortrait ? 297 : 210;
   const centerX = pageW / 2;
 
   // 1. Warm Ivory Parchment Background
@@ -150,17 +151,18 @@ export function buildMfmCertificatePdfDocument(
   drawCornerOrnament(doc, pageW - 15, pageH - 15, -1, -1);
 
   // 3. Official MFM Navy Header Band
+  const headerH = isPortrait ? 44 : 33;
   doc.setFillColor(...NAVY_DARK);
-  doc.rect(16, 16, pageW - 32, 33, 'F');
+  doc.rect(16, 16, pageW - 32, headerH, 'F');
 
   doc.setDrawColor(...GOLD_RICH);
   doc.setLineWidth(0.9);
-  doc.line(16, 49.5, pageW - 16, 49.5);
+  doc.line(16, 16 + headerH + 0.5, pageW - 16, 16 + headerH + 0.5);
 
   // Official MFM Logo Emblem on left side of header (for all existing and new certificates)
-  const logoCenterX = 34;
-  const logoCenterY = 32.5;
-  const logoH = 20.5;
+  const logoCenterX = isPortrait ? centerX : 34;
+  const logoCenterY = isPortrait ? 26.5 : 32.5;
+  const logoH = isPortrait ? 14.5 : 20.5;
   const logoW = (logoH * MFM_OFFICIAL_LOGO_WIDTH) / MFM_OFFICIAL_LOGO_HEIGHT;
   const logoX = logoCenterX - logoW / 2;
   const logoY = logoCenterY - logoH / 2;
@@ -172,58 +174,60 @@ export function buildMfmCertificatePdfDocument(
 
   // Official Institutional 4-Line Heading (prominent & exact per requirements)
   const institutionHeading = (cert.institutionName || '').trim() || MFM_OFFICIAL_BRANDING.institution;
+  const headingX = isPortrait ? centerX : centerX + 5;
   doc.setTextColor(255, 255, 255);
   doc.setFont('times', 'bold');
-  doc.setFontSize(institutionHeading.length > 44 ? 12.2 : 14.5);
-  doc.text(institutionHeading.toUpperCase(), centerX + 5, 24.5, { align: 'center' });
+  doc.setFontSize(isPortrait ? 12 : institutionHeading.length > 44 ? 12.2 : 14.5);
+  doc.text(institutionHeading.toUpperCase(), headingX, isPortrait ? 40 : 24.5, { align: 'center' });
 
   doc.setTextColor(...GOLD_LIGHT);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.2);
-  doc.text(MFM_OFFICIAL_BRANDING.headquarters, centerX + 5, 31, { align: 'center' });
+  doc.setFontSize(isPortrait ? 9 : 10.2);
+  doc.text(MFM_OFFICIAL_BRANDING.headquarters, headingX, isPortrait ? 45.5 : 31, { align: 'center' });
 
   doc.setTextColor(226, 232, 240);
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.8);
-  doc.text(MFM_OFFICIAL_BRANDING.address, centerX + 5, 37, { align: 'center' });
+  doc.setFontSize(isPortrait ? 8 : 8.8);
+  doc.text(MFM_OFFICIAL_BRANDING.address, headingX, isPortrait ? 50.5 : 37, { align: 'center' });
 
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.4);
-  doc.text(MFM_OFFICIAL_BRANDING.department, centerX + 5, 44.2, { align: 'center' });
+  doc.setFontSize(isPortrait ? 9.2 : 10.4);
+  doc.text(MFM_OFFICIAL_BRANDING.department, headingX, isPortrait ? 56.2 : 44.2, { align: 'center' });
 
   // 4. Certificate Category Title
   const certTypeLabel = formatMfmCertificateTypeLabel(
     cert.certificateType,
     cert.categoryLabel
   ).toUpperCase();
+  const titleY = isPortrait ? 84 : 62.5;
   doc.setTextColor(...NAVY_DARK);
   doc.setFont('times', 'bold');
-  doc.setFontSize(certTypeLabel.length > 30 ? 18.5 : 22);
-  doc.text(certTypeLabel, centerX, 62.5, { align: 'center' });
+  doc.setFontSize(isPortrait ? 19.5 : certTypeLabel.length > 30 ? 18.5 : 22);
+  doc.text(certTypeLabel, centerX, titleY, { align: 'center' });
 
   // Gold horizontal divider beneath title
   doc.setDrawColor(...GOLD_RICH);
   doc.setLineWidth(0.7);
-  doc.line(centerX - 58, 66, centerX + 58, 66);
+  doc.line(centerX - 58, titleY + 3.8, centerX + 58, titleY + 3.8);
 
   // 5. Presentation Line
   doc.setTextColor(...TEXT_MUTED);
   doc.setFont('times', 'italic');
   doc.setFontSize(11.5);
-  doc.text('This is to officially certify that', centerX, 75, { align: 'center' });
+  doc.text('This is to officially certify that', centerX, isPortrait ? 108 : 75, { align: 'center' });
 
   // 6. Student's Full Name (Auto-fitted to prevent overflow/collision)
   const fittedName = fitTextLines(doc, cert.studentName.trim(), {
     fontName: 'times',
     fontStyle: 'bold',
-    maxWidthMm: 225,
+    maxWidthMm: isPortrait ? 160 : 225,
     maxLines: 2,
-    startFontSize: 27,
+    startFontSize: isPortrait ? 25 : 27,
     minFontSize: 16,
   });
 
-  let cursorY = fittedName.lines.length === 1 ? 89 : 85;
+  let cursorY = isPortrait ? (fittedName.lines.length === 1 ? 128 : 122) : fittedName.lines.length === 1 ? 89 : 85;
   doc.setTextColor(...NAVY_DARK);
   doc.setFont('times', 'bold');
   doc.setFontSize(fittedName.fontSize);
@@ -257,9 +261,9 @@ export function buildMfmCertificatePdfDocument(
   const fittedTraining = fitTextLines(doc, cert.trainingTitle.trim(), {
     fontName: 'times',
     fontStyle: 'bold',
-    maxWidthMm: 222,
-    maxLines: 2,
-    startFontSize: 17.5,
+    maxWidthMm: isPortrait ? 160 : 222,
+    maxLines: isPortrait ? 3 : 2,
+    startFontSize: isPortrait ? 16.5 : 17.5,
     minFontSize: 12,
   });
 
@@ -303,7 +307,7 @@ export function buildMfmCertificatePdfDocument(
       startFontSize: 9.2,
       minFontSize: 7.8,
     });
-    const remarksY = Math.min(trainingBottomY + 6.5, 149);
+    const remarksY = Math.min(trainingBottomY + 6.5, isPortrait ? 205 : 149);
     doc.setTextColor(...TEXT_MUTED);
     doc.setFont('times', 'italic');
     doc.setFontSize(fittedRemarks.fontSize);
@@ -314,11 +318,11 @@ export function buildMfmCertificatePdfDocument(
 
   // 10. Lower Verification & Authorized Signatures Band (Fixed Safe Coordinates)
   // Left Signature Block
-  const sigLeftX = 56;
-  const sigY = 171;
+  const sigLeftX = isPortrait ? 46 : 56;
+  const sigY = isPortrait ? 244 : 171;
   doc.setDrawColor(...NAVY_MID);
   doc.setLineWidth(0.45);
-  doc.line(sigLeftX - 32, sigY, sigLeftX + 32, sigY);
+  doc.line(sigLeftX - (isPortrait ? 25 : 32), sigY, sigLeftX + (isPortrait ? 25 : 32), sigY);
   doc.setTextColor(...NAVY_DARK);
   doc.setFont('times', 'bold');
   doc.setFontSize(9.5);
@@ -334,7 +338,7 @@ export function buildMfmCertificatePdfDocument(
   const verificationUrl = buildMfmVerificationUrl(origin, cert.verificationToken);
   const qrSize = 27;
   const qrX = centerX - qrSize / 2;
-  const qrY = 152;
+  const qrY = isPortrait ? 218 : 152;
   drawVectorQrCode(doc, verificationUrl, qrX, qrY, qrSize);
 
   doc.setTextColor(...NAVY_DARK);
@@ -347,10 +351,10 @@ export function buildMfmCertificatePdfDocument(
   doc.text('SCAN QR TO VERIFY AUTHENTICITY', centerX, qrY + qrSize + 7.8, { align: 'center' });
 
   // Right Signature Block
-  const sigRightX = pageW - 56;
+  const sigRightX = pageW - (isPortrait ? 46 : 56);
   doc.setDrawColor(...NAVY_MID);
   doc.setLineWidth(0.45);
-  doc.line(sigRightX - 32, sigY, sigRightX + 32, sigY);
+  doc.line(sigRightX - (isPortrait ? 25 : 32), sigY, sigRightX + (isPortrait ? 25 : 32), sigY);
   doc.setTextColor(...NAVY_DARK);
   doc.setFont('times', 'bold');
   doc.setFontSize(9.5);
@@ -361,30 +365,32 @@ export function buildMfmCertificatePdfDocument(
   doc.text('MFM International Headquarters', sigRightX, sigY + 9, { align: 'center' });
 
   // 11. Institutional Footer & Discreet Technology Attribution
+  const footerLineY = isPortrait ? 276 : 192.5;
+  const footerTextY = isPortrait ? 280.5 : 196.8;
   doc.setDrawColor(...GOLD_LIGHT);
   doc.setLineWidth(0.35);
-  doc.line(18, 192.5, pageW - 18, 192.5);
+  doc.line(18, footerLineY, pageW - 18, footerLineY);
 
   doc.setTextColor(...TEXT_MUTED);
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.2);
+  doc.setFontSize(isPortrait ? 6.6 : 7.2);
   doc.text(
     `Verify online: ${verificationUrl}`,
     18,
-    196.8,
-    { align: 'left', maxWidth: 185 }
+    footerTextY,
+    { align: 'left', maxWidth: isPortrait ? 120 : 185 }
   );
 
   doc.setFont('helvetica', 'italic');
-  doc.setFontSize(7.2);
-  doc.text(MFM_OFFICIAL_BRANDING.poweredBy, pageW - 18, 196.8, { align: 'right' });
+  doc.setFontSize(isPortrait ? 6.6 : 7.2);
+  doc.text(MFM_OFFICIAL_BRANDING.poweredBy, pageW - 18, footerTextY, { align: 'right' });
 
   // 12. Revocation Watermark if certificate has been revoked/superseded
   if (cert.status === 'revoked' || cert.status === 'superseded') {
     doc.setTextColor(...CRIMSON);
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(46);
-    doc.text(cert.status === 'revoked' ? 'REVOKED' : 'SUPERSEDED', centerX, 128, {
+    doc.setFontSize(isPortrait ? 40 : 46);
+    doc.text(cert.status === 'revoked' ? 'REVOKED' : 'SUPERSEDED', centerX, isPortrait ? 160 : 128, {
       align: 'center',
       angle: 22,
     });
@@ -420,11 +426,12 @@ export function generateMfmCertificatePdfBase64(
 
 export function buildMfmCertificatePdfFilename(cert: MfmCertificateRecord): string {
   const cleanName = String(cert.studentName || 'Participant')
+    .trim()
     .replace(/[^a-zA-Z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 48);
   const cleanNum = String(cert.certificateNumber || cert.id).replace(/[^a-zA-Z0-9-]+/g, '_');
-  return `${cleanNum}_${cleanName || 'Certificate'}.pdf`;
+  return `MFM_${cleanName || 'Recipient'}_${cleanNum}.pdf`;
 }
 
 export async function buildBulkMfmCertificatesZip(

@@ -32,6 +32,10 @@ import {
   generateMfmCertificatePdfBase64,
   generateMfmCertificatePdfBytes,
 } from './mfmCertificatePdf';
+import {
+  buildMfmCertificateDocxFilename,
+  generateMfmCertificateDocxBytes,
+} from './mfmCertificateDocx';
 
 export interface MfmDirectoryLookupHit {
   email: string;
@@ -1867,6 +1871,43 @@ export async function handleMfmCertificateRequestCore(params: {
       status: 200,
       headers: {
         'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Cache-Control': 'no-store',
+        ...corsHeaders,
+      },
+    });
+  }
+
+  if (path.startsWith('/api/mfm-certificates/') && path.endsWith('/docx') && method === 'GET') {
+    const certId = decodeURIComponent(
+      path.replace('/api/mfm-certificates/', '').replace(/\/docx$/, '')
+    );
+    const cert = await store.getCertificateById(certId);
+    if (!cert) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Certificate not found.' }),
+        { status: 404, headers: jsonHeaders }
+      );
+    }
+    const docxBytes = await generateMfmCertificateDocxBytes(cert, origin);
+    const filename = buildMfmCertificateDocxFilename(cert);
+    await store.appendAuditLog({
+      id: makeShortId('mfm_aud'),
+      certificateId: cert.id,
+      certificateNumber: cert.certificateNumber,
+      trainingId: cert.trainingId || null,
+      action: 'downloaded',
+      actor: auth.actor,
+      actorRole: auth.role,
+      details: `Downloaded editable DOCX for ${cert.certificateNumber}`,
+      createdAt: new Date().toISOString(),
+    });
+
+    return new Response(docxBytes, {
+      status: 200,
+      headers: {
+        'Content-Type':
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'Content-Disposition': `attachment; filename="${filename}"`,
         'Cache-Control': 'no-store',
         ...corsHeaders,

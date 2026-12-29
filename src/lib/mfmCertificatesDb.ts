@@ -24,7 +24,14 @@ import {
   buildBulkMfmCertificatesZip,
   buildMfmCertificatePdfDocument,
   buildMfmCertificatePdfFilename,
+  generateMfmCertificatePdfBytes,
 } from './mfmCertificatePdf';
+import {
+  buildBulkMfmCertificatesCombinedZip,
+  buildBulkMfmCertificatesDocxZip,
+  buildMfmCertificateDocxFilename,
+  generateMfmCertificateDocxBytes,
+} from './mfmCertificateDocx';
 
 // ------------------------------------------------------------------
 // Public Verification API (No Admin Auth Required)
@@ -102,6 +109,7 @@ export async function generateMfmCertificateAdmin(payload: {
   completionDate: string;
   issueDate: string;
   remarks?: string;
+  template?: string;
   sendEmail?: boolean;
 }): Promise<{
   certificate: MfmCertificateRecord;
@@ -649,6 +657,28 @@ export async function downloadSingleMfmCertificatePdf(
   } catch {}
 }
 
+export async function downloadSingleMfmCertificateDocx(
+  cert: MfmCertificateRecord,
+  origin?: string
+): Promise<void> {
+  const resolvedOrigin =
+    origin || (typeof window !== 'undefined' ? window.location.origin : 'https://www.tonygists.name.ng');
+  const docxBytes = await generateMfmCertificateDocxBytes(cert, resolvedOrigin);
+  const blob = new Blob([docxBytes], {
+    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+  triggerBrowserBlobDownload(blob, buildMfmCertificateDocxFilename(cert));
+
+  // Best-effort download audit recording via server DOCX endpoint if admin session active
+  try {
+    const headers = await getAdminAuthHeaders();
+    fetchApiWithWorkerFallback(`/api/mfm-certificates/${encodeURIComponent(cert.id)}/docx`, {
+      method: 'GET',
+      headers,
+    }).catch(() => {});
+  } catch {}
+}
+
 export async function downloadBulkMfmCertificatesZip(
   certificates: MfmCertificateRecord[],
   origin?: string,
@@ -660,8 +690,80 @@ export async function downloadBulkMfmCertificatesZip(
   const blob = new Blob([zipBytes], { type: 'application/zip' });
   triggerBrowserBlobDownload(
     blob,
-    `MFM_Certificates_Batch_${new Date().toISOString().slice(0, 10)}.zip`
+    `MFM_Certificates_PDF_Batch_${new Date().toISOString().slice(0, 10)}.zip`
   );
+}
+
+export async function downloadBulkMfmCertificatesDocxZip(
+  certificates: MfmCertificateRecord[],
+  origin?: string,
+  onProgress?: (completed: number, total: number) => void
+): Promise<void> {
+  const resolvedOrigin =
+    origin || (typeof window !== 'undefined' ? window.location.origin : 'https://www.tonygists.name.ng');
+  const zipBytes = await buildBulkMfmCertificatesDocxZip(certificates, resolvedOrigin, onProgress);
+  const blob = new Blob([zipBytes], { type: 'application/zip' });
+  triggerBrowserBlobDownload(
+    blob,
+    `MFM_Certificates_DOCX_Batch_${new Date().toISOString().slice(0, 10)}.zip`
+  );
+}
+
+export async function downloadBulkMfmCertificatesCombinedZip(
+  certificates: MfmCertificateRecord[],
+  origin?: string,
+  onProgress?: (completed: number, total: number) => void
+): Promise<void> {
+  const resolvedOrigin =
+    origin || (typeof window !== 'undefined' ? window.location.origin : 'https://www.tonygists.name.ng');
+  const zipBytes = await buildBulkMfmCertificatesCombinedZip(certificates, resolvedOrigin, onProgress);
+  const blob = new Blob([zipBytes], { type: 'application/zip' });
+  triggerBrowserBlobDownload(
+    blob,
+    `MFM_Certificates_PDF_and_DOCX_Batch_${new Date().toISOString().slice(0, 10)}.zip`
+  );
+}
+
+export function printMfmCertificatePdf(
+  cert: MfmCertificateRecord,
+  origin?: string
+): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const resolvedOrigin = origin || window.location.origin;
+  const pdfBytes = generateMfmCertificatePdfBytes(cert, resolvedOrigin);
+  const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+  const blobUrl = URL.createObjectURL(blob);
+
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.src = blobUrl;
+
+  const cleanup = () => {
+    setTimeout(() => {
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      URL.revokeObjectURL(blobUrl);
+    }, 60_000);
+  };
+
+  iframe.onload = () => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch {
+      // Fallback: trigger PDF download if iframe print is restricted by browser sandbox
+      triggerBrowserBlobDownload(blob, buildMfmCertificatePdfFilename(cert));
+    } finally {
+      cleanup();
+    }
+  };
+
+  document.body.appendChild(iframe);
 }
 
 function triggerBrowserBlobDownload(blob: Blob, filename: string): void {

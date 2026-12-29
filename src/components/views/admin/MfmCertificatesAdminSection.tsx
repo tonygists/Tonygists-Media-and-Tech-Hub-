@@ -17,6 +17,7 @@ import {
   Loader2,
   Mail,
   Plus,
+  Printer,
   RefreshCw,
   RotateCcw,
   Search,
@@ -57,13 +58,17 @@ import {
   bulkDeleteMfmCertificatesAdmin,
   bulkGenerateMfmCertificatesAdmin,
   deleteMfmCertificateAdmin,
+  downloadBulkMfmCertificatesCombinedZip,
+  downloadBulkMfmCertificatesDocxZip,
   downloadBulkMfmCertificatesZip,
   downloadSampleBulkSpreadsheet,
+  downloadSingleMfmCertificateDocx,
   downloadSingleMfmCertificatePdf,
   exportMfmCertificatesToCsvDownload,
   exportMfmCertificatesToExcel,
   exportMfmDeliveryReportCsv,
   exportMfmDeliveryReportExcel,
+  printMfmCertificatePdf,
   fetchMfmAuditLogsAdmin,
   fetchMfmBatchesAdmin,
   fetchMfmCertificatesList,
@@ -160,6 +165,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
     trainingId: '',
     trainingTitle: '',
     certificateType: '' as '' | MfmCertificateType,
+    template: 'official_mfm_v1',
     commencementDate: todayIso(),
     completionDate: todayIso(),
     issueDate: todayIso(),
@@ -167,16 +173,20 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
     sendEmail: true,
   });
   const [isGeneratingSingle, setIsGeneratingSingle] = useState(false);
+  const [lastGeneratedSingleCert, setLastGeneratedSingleCert] =
+    useState<MfmCertificateRecord | null>(null);
 
   // Bulk Upload State
   const [bulkDefaultTrainingId, setBulkDefaultTrainingId] = useState('');
   const [bulkDefaultType, setBulkDefaultType] = useState<MfmCertificateType>('completion');
+  const [bulkTemplate, setBulkTemplate] = useState('official_mfm_v1');
+  const [bulkOutputFormat, setBulkOutputFormat] = useState<'pdf' | 'docx' | 'both'>('both');
   const [bulkRows, setBulkRows] = useState<MfmBulkImportPreviewRow[]>([]);
   const [bulkSendEmails, setBulkSendEmails] = useState(false);
   const [isParsingBulk, setIsParsingBulk] = useState(false);
   const [isRunningBulk, setIsRunningBulk] = useState(false);
   const [bulkSheetProgress, setBulkSheetProgress] = useState<{ done: number; total: number } | null>(null);
-  const [bulkZipProgress, setBulkZipProgress] = useState<{ done: number; total: number } | null>(null);
+  const [bulkZipProgress, setBulkZipProgress] = useState<{ done: number; total: number; label?: string } | null>(null);
   const [bulkOutcome, setBulkOutcome] = useState<{
     generated: MfmCertificateRecord[];
     skippedDuplicates?: Array<{
@@ -302,6 +312,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
         trainingId: singleForm.trainingId || null,
         trainingTitle: singleForm.trainingTitle,
         certificateType: singleForm.certificateType,
+        template: singleForm.template,
         commencementDate: singleForm.commencementDate,
         completionDate: singleForm.completionDate,
         issueDate: singleForm.issueDate,
@@ -319,6 +330,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
         type: res.emailResult && !res.emailResult.sent ? 'error' : 'success',
         text: `Generated certificate ${res.certificate.certificateNumber} for ${res.certificate.studentName}.${emailMsg}`,
       });
+      setLastGeneratedSingleCert(res.certificate);
       setPreviewCert(res.certificate);
       setSingleForm((prev) => ({
         ...prev,
@@ -377,14 +389,20 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
     }
   };
 
-  const handleBulkZipSelected = async () => {
+  const handleBulkZipSelected = async (format: 'pdf' | 'docx' | 'both' = 'pdf') => {
     const selected = certificates.filter((c) => selectedCertIds.has(c.id));
     if (selected.length === 0) return;
-    setBulkZipProgress({ done: 0, total: selected.length });
+    const label = format === 'docx' ? 'DOCX' : format === 'both' ? 'PDF + DOCX' : 'PDF';
+    setBulkZipProgress({ done: 0, total: selected.length, label });
     try {
-      await downloadBulkMfmCertificatesZip(selected, window.location.origin, (done, total) =>
-        setBulkZipProgress({ done, total })
-      );
+      const onProg = (done: number, total: number) => setBulkZipProgress({ done, total, label });
+      if (format === 'docx') {
+        await downloadBulkMfmCertificatesDocxZip(selected, window.location.origin, onProg);
+      } else if (format === 'both') {
+        await downloadBulkMfmCertificatesCombinedZip(selected, window.location.origin, onProg);
+      } else {
+        await downloadBulkMfmCertificatesZip(selected, window.location.origin, onProg);
+      }
     } finally {
       setBulkZipProgress(null);
     }
@@ -604,6 +622,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
             trainingId: bulkDefaultTrainingId || null,
             trainingTitle: r.trainingTitle,
             certificateType: r.certificateType,
+            template: bulkTemplate,
             commencementDate: r.commencementDate,
             completionDate: r.completionDate,
             issueDate: r.issueDate,
@@ -611,6 +630,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
           })),
           trainingId: bulkDefaultTrainingId || null,
           batchId: batchRecord?.id || null,
+          template: bulkTemplate,
           sendEmails: bulkSendEmails,
         });
         allGenerated.push(...outcome.generated);
@@ -988,15 +1008,41 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                 </button>
                 <button
                   type="button"
-                  onClick={handleBulkZipSelected}
+                  onClick={() => handleBulkZipSelected('pdf')}
                   disabled={Boolean(bulkZipProgress)}
                   className="px-3.5 py-1.5 rounded-lg bg-[#B88D18] hover:bg-[#a17a12] text-[#0F1E3D] font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>
-                    {bulkZipProgress
+                    {bulkZipProgress?.label === 'PDF'
                       ? `Zipping ${bulkZipProgress.done}/${bulkZipProgress.total}…`
-                      : 'Download Selected ZIP'}
+                      : 'PDFs (ZIP)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleBulkZipSelected('docx')}
+                  disabled={Boolean(bulkZipProgress)}
+                  className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>
+                    {bulkZipProgress?.label === 'DOCX'
+                      ? `Zipping ${bulkZipProgress.done}/${bulkZipProgress.total}…`
+                      : 'DOCX (ZIP)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleBulkZipSelected('both')}
+                  disabled={Boolean(bulkZipProgress)}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-[#B88D18]/60 text-[#E8CE80] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>
+                    {bulkZipProgress?.label === 'PDF + DOCX'
+                      ? `Zipping ${bulkZipProgress.done}/${bulkZipProgress.total}…`
+                      : 'Both (ZIP)'}
                   </span>
                 </button>
                 <button
@@ -1123,6 +1169,14 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                             className="p-1.5 rounded-lg bg-slate-800 hover:bg-[#B88D18] hover:text-[#0F1E3D] text-slate-200 cursor-pointer"
                           >
                             <Download className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => downloadSingleMfmCertificateDocx(cert)}
+                            title="Download Editable Word (.docx)"
+                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-sky-600 hover:text-white text-sky-300 cursor-pointer"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
@@ -1360,6 +1414,18 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
             </div>
 
             <div className="space-y-1">
+              <label className="text-slate-400 block">Template / Page Layout</label>
+              <select
+                value={singleForm.template}
+                onChange={(e) => setSingleForm((p) => ({ ...p, template: e.target.value }))}
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
+              >
+                <option value="official_mfm_v1">Official MFM A4 Landscape (Navy &amp; Gold)</option>
+                <option value="official_mfm_portrait">Official MFM A4 Portrait (Navy &amp; Gold)</option>
+              </select>
+            </div>
+
+            <div className="space-y-1">
               <label className="text-slate-400 block">Optional Remarks</label>
               <textarea
                 rows={2}
@@ -1398,11 +1464,11 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
             </button>
           </form>
 
-          {/* Live Certificate Preview */}
+          {/* Live Certificate Preview & Post-Generation Download Actions */}
           <div className="xl:col-span-7 space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-mono uppercase tracking-[0.14em] text-slate-400">
-                Live Official Certificate Preview (A4 Landscape Layout)
+                Live Official Certificate Preview ({singleForm.template === 'official_mfm_portrait' ? 'A4 Portrait' : 'A4 Landscape'} Layout)
               </h3>
             </div>
             <MfmCertificatePreview
@@ -1411,12 +1477,63 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
               studentName={singleForm.studentName || 'Participant Full Name'}
               trainingTitle={singleForm.trainingTitle || 'Digital Innovation Department Training'}
               certificateType={singleForm.certificateType || 'completion'}
+              template={singleForm.template}
               commencementDate={singleForm.commencementDate}
               completionDate={singleForm.completionDate}
               issueDate={singleForm.issueDate}
               remarks={singleForm.remarks}
               showRemarks={true}
             />
+
+            {lastGeneratedSingleCert && (
+              <div className="rounded-2xl bg-slate-900 border border-emerald-600/50 p-4 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-emerald-300">
+                      Certificate Issued: {lastGeneratedSingleCert.certificateNumber}
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      {lastGeneratedSingleCert.studentName} &middot; Both PDF and editable Word DOCX share the exact same certificate number and QR verification code.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => downloadSingleMfmCertificatePdf(lastGeneratedSingleCert)}
+                    className="px-4 py-2 rounded-xl bg-[#B88D18] hover:bg-[#a17a12] text-[#0F1E3D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download as PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadSingleMfmCertificateDocx(lastGeneratedSingleCert)}
+                    className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Download as DOCX</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => printMfmCertificatePdf(lastGeneratedSingleCert)}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print Certificate</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyCertId === lastGeneratedSingleCert.id}
+                    onClick={() => handleSendSingleEmail(lastGeneratedSingleCert)}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    <span>Email Certificate</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
         </div>
@@ -1487,7 +1604,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
               </button>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
               <div className="space-y-1">
                 <label className="text-slate-400 block">Fallback Training Programme</label>
                 <select
@@ -1515,6 +1632,17 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                 </select>
               </div>
               <div className="space-y-1">
+                <label className="text-slate-400 block">Template / Layout</label>
+                <select
+                  value={bulkTemplate}
+                  onChange={(e) => setBulkTemplate(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
+                >
+                  <option value="official_mfm_v1">A4 Landscape (Navy &amp; Gold)</option>
+                  <option value="official_mfm_portrait">A4 Portrait (Navy &amp; Gold)</option>
+                </select>
+              </div>
+              <div className="space-y-1">
                 <label className="text-slate-400 block">Upload .xlsx or .csv Spreadsheet *</label>
                 <label className="flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0F1E3D] hover:bg-[#183466] border border-[#B88D18]/70 text-white font-bold cursor-pointer">
                   <Upload className="w-4 h-4 text-[#E8CE80]" />
@@ -1527,6 +1655,33 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                   />
                 </label>
               </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-800 text-xs">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-slate-400 font-semibold">Output Format:</span>
+                {([
+                  { id: 'pdf', label: 'PDF only' },
+                  { id: 'docx', label: 'DOCX only' },
+                  { id: 'both', label: 'Both PDF and DOCX' },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setBulkOutputFormat(opt.id)}
+                    className={`px-3 py-1.5 rounded-lg font-bold cursor-pointer transition-colors ${
+                      bulkOutputFormat === opt.id
+                        ? 'bg-[#0F1E3D] border border-[#B88D18] text-[#E8CE80]'
+                        : 'bg-slate-950 border border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Both formats are generated from one database record with identical Certificate ID and QR link.
+              </span>
             </div>
           </div>
 
@@ -1708,9 +1863,9 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
             </div>
           )}
 
-          {/* Post-Batch Results + ZIP Download */}
+          {/* Post-Batch Results + Multi-Format ZIP Downloads */}
           {bulkOutcome && (
-            <div className="rounded-2xl bg-slate-900 border border-emerald-700/50 p-5 space-y-3">
+            <div className="rounded-2xl bg-slate-900 border border-emerald-700/50 p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h4 className="text-sm font-bold text-white">
@@ -1718,36 +1873,115 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                   </h4>
                   <p className="text-xs text-slate-400">
                     Failed rows: {bulkOutcome.failedRows.length} &middot; Email failures:{' '}
-                    {bulkOutcome.emailFailures.length}
+                    {bulkOutcome.emailFailures.length} &middot; Format preference: {bulkOutputFormat === 'both' ? 'Both PDF and DOCX' : bulkOutputFormat.toUpperCase()}
                   </p>
                 </div>
-                {bulkOutcome.generated.length > 0 && (
+              </div>
+
+              {bulkOutcome.generated.length > 0 && (
+                <div className="flex flex-wrap gap-2.5">
                   <button
                     type="button"
                     disabled={Boolean(bulkZipProgress)}
                     onClick={async () => {
-                      setBulkZipProgress({ done: 0, total: bulkOutcome.generated.length });
+                      setBulkZipProgress({ done: 0, total: bulkOutcome.generated.length, label: 'PDF' });
                       try {
                         await downloadBulkMfmCertificatesZip(
                           bulkOutcome.generated,
                           window.location.origin,
-                          (done, total) => setBulkZipProgress({ done, total })
+                          (done, total) => setBulkZipProgress({ done, total, label: 'PDF' })
                         );
                       } finally {
                         setBulkZipProgress(null);
                       }
                     }}
-                    className="px-4 py-2 rounded-xl bg-[#B88D18] hover:bg-[#a17a12] text-[#0F1E3D] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    className={`px-4 py-2 rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                      bulkOutputFormat === 'pdf'
+                        ? 'bg-[#B88D18] hover:bg-[#a17a12] text-[#0F1E3D]'
+                        : 'bg-slate-800 hover:bg-slate-700 text-amber-300'
+                    }`}
                   >
                     <Download className="w-4 h-4" />
                     <span>
-                      {bulkZipProgress
-                        ? `Building ZIP (${bulkZipProgress.done}/${bulkZipProgress.total})…`
-                        : 'Download All Generated PDFs as ZIP'}
+                      {bulkZipProgress?.label === 'PDF'
+                        ? `Building PDF ZIP (${bulkZipProgress.done}/${bulkZipProgress.total})…`
+                        : 'Download All as PDF (ZIP)'}
                     </span>
                   </button>
-                )}
-              </div>
+
+                  <button
+                    type="button"
+                    disabled={Boolean(bulkZipProgress)}
+                    onClick={async () => {
+                      setBulkZipProgress({ done: 0, total: bulkOutcome.generated.length, label: 'DOCX' });
+                      try {
+                        await downloadBulkMfmCertificatesDocxZip(
+                          bulkOutcome.generated,
+                          window.location.origin,
+                          (done, total) => setBulkZipProgress({ done, total, label: 'DOCX' })
+                        );
+                      } finally {
+                        setBulkZipProgress(null);
+                      }
+                    }}
+                    className={`px-4 py-2 rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                      bulkOutputFormat === 'docx'
+                        ? 'bg-sky-600 hover:bg-sky-500 text-white'
+                        : 'bg-slate-800 hover:bg-slate-700 text-sky-300'
+                    }`}
+                  >
+                    <FileText className="w-4 h-4" />
+                    <span>
+                      {bulkZipProgress?.label === 'DOCX'
+                        ? `Building DOCX ZIP (${bulkZipProgress.done}/${bulkZipProgress.total})…`
+                        : 'Download All as DOCX (ZIP)'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={Boolean(bulkZipProgress)}
+                    onClick={async () => {
+                      setBulkZipProgress({ done: 0, total: bulkOutcome.generated.length, label: 'BOTH' });
+                      try {
+                        await downloadBulkMfmCertificatesCombinedZip(
+                          bulkOutcome.generated,
+                          window.location.origin,
+                          (done, total) => setBulkZipProgress({ done, total, label: 'BOTH' })
+                        );
+                      } finally {
+                        setBulkZipProgress(null);
+                      }
+                    }}
+                    className={`px-4 py-2 rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                      bulkOutputFormat === 'both'
+                        ? 'bg-[#B88D18] hover:bg-[#a17a12] text-[#0F1E3D]'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+                    }`}
+                  >
+                    <Layers className="w-4 h-4" />
+                    <span>
+                      {bulkZipProgress?.label === 'BOTH'
+                        ? `Building Combined ZIP (${bulkZipProgress.done}/${bulkZipProgress.total})…`
+                        : 'Download PDFs and DOCX Files (ZIP)'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      exportMfmCertificatesToExcel(
+                        bulkOutcome.generated,
+                        `MFM_Spreadsheet_Register_${new Date().toISOString().slice(0, 10)}.xlsx`
+                      )
+                    }
+                    className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Download Certificate Register (Excel)</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -2232,18 +2466,47 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                           {b.downloadCount || 0}
                         </td>
                         <td className="p-3 text-right">
-                          <button
-                            type="button"
-                            disabled={batchCerts.length === 0}
-                            onClick={async () => {
-                              await downloadBulkMfmCertificatesZip(batchCerts, window.location.origin);
-                              await trackMfmBatchDownloadAdmin(b.id, 'zip');
-                              await loadAllData();
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-[#B88D18] hover:text-[#0F1E3D] disabled:opacity-40 text-slate-200 text-[11px] font-semibold cursor-pointer"
-                          >
-                            ZIP ({batchCerts.length})
-                          </button>
+                          <div className="inline-flex items-center gap-1 whitespace-nowrap">
+                            <button
+                              type="button"
+                              disabled={batchCerts.length === 0}
+                              onClick={async () => {
+                                await downloadBulkMfmCertificatesZip(batchCerts, window.location.origin);
+                                await trackMfmBatchDownloadAdmin(b.id, 'pdf_zip');
+                                await loadAllData();
+                              }}
+                              title={`Download ${batchCerts.length} PDF(s)`}
+                              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-[#B88D18] hover:text-[#0F1E3D] disabled:opacity-40 text-amber-300 text-[11px] font-semibold cursor-pointer"
+                            >
+                              PDF
+                            </button>
+                            <button
+                              type="button"
+                              disabled={batchCerts.length === 0}
+                              onClick={async () => {
+                                await downloadBulkMfmCertificatesDocxZip(batchCerts, window.location.origin);
+                                await trackMfmBatchDownloadAdmin(b.id, 'docx_zip');
+                                await loadAllData();
+                              }}
+                              title={`Download ${batchCerts.length} editable DOCX file(s)`}
+                              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-sky-600 hover:text-white disabled:opacity-40 text-sky-300 text-[11px] font-semibold cursor-pointer"
+                            >
+                              DOCX
+                            </button>
+                            <button
+                              type="button"
+                              disabled={batchCerts.length === 0}
+                              onClick={async () => {
+                                await downloadBulkMfmCertificatesCombinedZip(batchCerts, window.location.origin);
+                                await trackMfmBatchDownloadAdmin(b.id, 'combined_zip');
+                                await loadAllData();
+                              }}
+                              title={`Download ${batchCerts.length} PDF + DOCX pair(s)`}
+                              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-[11px] font-semibold cursor-pointer"
+                            >
+                              Both ({batchCerts.length})
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -2322,6 +2585,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
               studentName={previewCert.studentName}
               trainingTitle={previewCert.trainingTitle}
               certificateType={previewCert.certificateType}
+              template={previewCert.template}
               commencementDate={previewCert.commencementDate}
               completionDate={previewCert.completionDate}
               issueDate={previewCert.issueDate}
@@ -2333,13 +2597,14 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
               status={previewCert.status}
               showRemarks={true}
             />
-            <div className="flex items-center justify-end gap-2.5 pt-2">
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
               <button
                 type="button"
                 onClick={() => handleCopyVerifyLink(previewCert)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
               >
-                Copy Verification URL
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy Verification URL</span>
               </button>
               <button
                 type="button"
@@ -2347,8 +2612,35 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                 className="px-4 py-2 rounded-xl bg-[#B88D18] hover:bg-[#a17a12] text-[#0F1E3D] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Download A4 PDF</span>
+                <span>Download as PDF</span>
               </button>
+              <button
+                type="button"
+                onClick={() => downloadSingleMfmCertificateDocx(previewCert)}
+                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Download as DOCX</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => printMfmCertificatePdf(previewCert)}
+                className="px-4 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Certificate</span>
+              </button>
+              {previewCert.status === 'valid' && (
+                <button
+                  type="button"
+                  disabled={busyCertId === previewCert.id}
+                  onClick={() => handleSendSingleEmail(previewCert)}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  <span>Email Certificate</span>
+                </button>
+              )}
             </div>
           </div>
         </CenteredViewportModal>

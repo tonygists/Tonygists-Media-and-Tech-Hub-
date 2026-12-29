@@ -23,8 +23,15 @@ import {
 } from '../src/lib/mfmCertificateHelpers';
 import {
   buildBulkMfmCertificatesZip,
+  buildMfmCertificatePdfFilename,
   generateMfmCertificatePdfBytes,
 } from '../src/lib/mfmCertificatePdf';
+import {
+  buildBulkMfmCertificatesCombinedZip,
+  buildBulkMfmCertificatesDocxZip,
+  buildMfmCertificateDocxFilename,
+  generateMfmCertificateDocxBytes,
+} from '../src/lib/mfmCertificateDocx';
 import {
   handleMfmCertificateRequestCore,
   type MfmEmailSenderFn,
@@ -1035,4 +1042,133 @@ test('Bulk recipient lookup, duplicate protection vs replacement, batch history,
   );
   assert.ok(bulkPanelHtml.includes('Bulk Certificate Generation by Email'));
   assert.ok(bulkPanelHtml.includes('Bulk Certificate Configuration'));
+  assert.ok(bulkPanelHtml.includes('Output Format:'));
+  assert.ok(bulkPanelHtml.includes('Official MFM A4 Portrait'));
+});
+
+test('Section 14: PDF & genuine editable DOCX formats, A4 Portrait, exact filenames, combined ZIP, and auth-gated /docx route', async () => {
+  const { store, certificates, auditLogs } = createMemoryMfmStore();
+
+  // Generate a portrait certificate record
+  const genRes = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/generate',
+    searchParams: new URLSearchParams(),
+    body: {
+      studentName: 'Oluwaseun Daniel Adeyemi',
+      studentEmail: 'oluwaseun@example.org',
+      studentId: 'MFM-REG-2026-44',
+      trainingTitle: 'Cloud Engineering & Ministry Media Systems',
+      certificateType: 'completion',
+      template: 'official_mfm_portrait',
+      commencementDate: '2026-08-01',
+      completionDate: '2026-08-14',
+      issueDate: '2026-08-15',
+      signatory: 'Director of Digital Innovation',
+      remarks: 'Awarded with honours',
+      sendEmail: false,
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(genRes.status, 201);
+  const cert = ((await genRes.json()) as any).certificate as MfmCertificateRecord;
+  assert.equal(cert.template, 'official_mfm_portrait');
+  // Exactly ONE DB record created
+  assert.equal(certificates.size, 1);
+
+  // Exact file naming convention: MFM_<Recipient_Name>_<Certificate_Number>.(pdf|docx)
+  const pdfName = buildMfmCertificatePdfFilename(cert);
+  const docxName = buildMfmCertificateDocxFilename(cert);
+  assert.equal(pdfName, `MFM_Oluwaseun_Daniel_Adeyemi_${cert.certificateNumber}.pdf`);
+  assert.equal(docxName, `MFM_Oluwaseun_Daniel_Adeyemi_${cert.certificateNumber}.docx`);
+
+  // A4 Portrait PDF validity check
+  const pdfBytes = generateMfmCertificatePdfBytes(cert, 'https://www.tonygists.name.ng');
+  const pdfHeader = new TextDecoder().decode(pdfBytes.slice(0, 8));
+  assert.ok(pdfHeader.startsWith('%PDF-1.'), `Expected valid PDF header, got ${pdfHeader}`);
+  assert.ok(pdfBytes.length > 2000);
+
+  // Genuine editable DOCX check (must be OOXML ZIP, NOT renamed PDF)
+  const docxBytes = await generateMfmCertificateDocxBytes(cert, 'https://www.tonygists.name.ng');
+  assert.equal(docxBytes[0], 0x50); // 'P'
+  assert.equal(docxBytes[1], 0x4b); // 'K'
+  const docxZip = await JSZip.loadAsync(docxBytes);
+  const documentXml = await docxZip.file('word/document.xml')?.async('string');
+  assert.ok(documentXml, 'DOCX must contain word/document.xml');
+  assert.ok(documentXml.includes('MOUNTAIN OF FIRE AND MIRACLES MINISTRIES'));
+  assert.ok(documentXml.includes('Oluwaseun Daniel Adeyemi'));
+  assert.ok(documentXml.includes(cert.certificateNumber));
+  assert.ok(documentXml.includes('Cloud Engineering &amp; Ministry Media Systems'));
+  assert.ok(documentXml.includes('Director of Digital Innovation'));
+  assert.ok(documentXml.includes(cert.verificationToken));
+  // Embedded PNG media: official MFM logo + crisp QR code PNG
+  const mediaFiles = Object.keys(docxZip.files).filter((k) => k.startsWith('word/media/'));
+  assert.ok(mediaFiles.length >= 2, `Expected embedded logo and QR PNGs, found: ${mediaFiles.join(', ')}`);
+
+  // Bulk DOCX ZIP check
+  const docxZipBytes = await buildBulkMfmCertificatesDocxZip(
+    [cert],
+    'https://www.tonygists.name.ng'
+  );
+  const parsedDocxZip = await JSZip.loadAsync(docxZipBytes);
+  const docxEntries = Object.keys(parsedDocxZip.files).filter((k) => k.endsWith('.docx'));
+  assert.equal(docxEntries.length, 1);
+  assert.ok(docxEntries[0].endsWith(docxName));
+
+  // Combined PDF + DOCX ZIP check (separate folders, zero duplicate DB records)
+  const combinedBytes = await buildBulkMfmCertificatesCombinedZip(
+    [cert],
+    'https://www.tonygists.name.ng'
+  );
+  const parsedCombined = await JSZip.loadAsync(combinedBytes);
+  assert.ok(parsedCombined.file(`PDF/${pdfName}`), 'Combined ZIP must include PDF/<name>.pdf');
+  assert.ok(parsedCombined.file(`DOCX/${docxName}`), 'Combined ZIP must include DOCX/<name>.docx');
+  assert.equal(certificates.size, 1);
+
+  // Unauthenticated GET /api/mfm-certificates/:id/docx must return 401
+  const unauthDocxRes = await handleMfmCertificateRequestCore({
+    method: 'GET',
+    path: `/api/mfm-certificates/${cert.id}/docx`,
+    searchParams: new URLSearchParams(),
+    body: null,
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: unauthRejected,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(unauthDocxRes.status, 401);
+
+  // Authenticated GET /api/mfm-certificates/:id/docx returns 200 with OOXML Content-Type & logs audit
+  const authDocxRes = await handleMfmCertificateRequestCore({
+    method: 'GET',
+    path: `/api/mfm-certificates/${cert.id}/docx`,
+    searchParams: new URLSearchParams(),
+    body: null,
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(authDocxRes.status, 200);
+  assert.equal(
+    authDocxRes.headers.get('Content-Type'),
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  );
+  assert.ok((authDocxRes.headers.get('Content-Disposition') || '').includes(docxName));
+  const respBytes = new Uint8Array(await authDocxRes.arrayBuffer());
+  assert.equal(respBytes[0], 0x50);
+  assert.equal(respBytes[1], 0x4b);
+  assert.ok(auditLogs.some((a) => a.action === 'downloaded' && a.details.includes('DOCX')));
 });
