@@ -14,6 +14,11 @@ import {
   browserLocalPersistence,
   User
 } from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  getDocFromServer,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 /**
@@ -42,10 +47,68 @@ function getEffectiveFirebaseConfig() {
 }
 
 // Initialize Firebase App with dynamic custom authDomain
-const app = initializeApp(getEffectiveFirebaseConfig());
+const effectiveConfig = getEffectiveFirebaseConfig();
+const app = initializeApp(effectiveConfig);
 
 // Initialize Firebase Auth
 export const auth = getAuth(app);
+
+// Initialize Firestore bound to the provisioned named databaseId
+export const db = getFirestore(app, (effectiveConfig as any).firestoreDatabaseId || '(default)');
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId: string | undefined;
+    email: string | null | undefined;
+    emailVerified: boolean | undefined;
+    isAnonymous: boolean | undefined;
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    operationType,
+    path,
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+    },
+  };
+  console.error('Firestore Error:', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+export async function testFirestoreConnection(): Promise<boolean> {
+  try {
+    await getDocFromServer(doc(db, 'site_settings', 'global'));
+    return true;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('the client is offline')) {
+      console.warn('Firestore client appears offline.');
+      return false;
+    }
+    return false;
+  }
+}
 
 // Enable persistent authentication across browser tabs and sessions
 if (typeof window !== 'undefined') {

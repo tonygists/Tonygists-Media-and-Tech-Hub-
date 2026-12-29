@@ -35,7 +35,8 @@
     "read-excel-file": "^9.3.32",
     "recharts": "^3.10.1",
     "vite": "^6.2.3",
-    "write-excel-file": "^4.1.23"
+    "write-excel-file": "^4.1.23",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@types/compression": "^1.8.1",

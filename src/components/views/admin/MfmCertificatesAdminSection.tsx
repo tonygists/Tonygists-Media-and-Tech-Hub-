@@ -45,6 +45,7 @@ import type {
   MfmCertificateRecord,
   MfmCertificateType,
   MfmDashboardOverview,
+  MfmParticipantRecord,
   MfmTrainingProgramme,
 } from '../../../types';
 import {
@@ -88,12 +89,17 @@ import {
 } from '../../../lib/mfmCertificatesDb';
 import { MfmCertificatePreview } from '../../mfm/MfmCertificatePreview';
 import { CenteredViewportModal } from '../../common/CenteredViewportModal';
-import { MfmBulkEmailGeneratorPanel } from './MfmBulkEmailGeneratorPanel';
+import {
+  MfmBulkEmailGeneratorPanel,
+  type MfmPreloadedParticipantsPayload,
+} from './MfmBulkEmailGeneratorPanel';
+import { MfmParticipantsImportPanel } from './MfmParticipantsImportPanel';
 
 type SubTab =
   | 'overview'
   | 'certificates'
   | 'generate'
+  | 'import_participants'
   | 'bulk_email'
   | 'bulk'
   | 'trainings'
@@ -122,6 +128,8 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   const [emailLogs, setEmailLogs] = useState<MfmCertificateEmailLog[]>([]);
   const [auditLogs, setAuditLogs] = useState<MfmCertificateAuditLog[]>([]);
   const [batches, setBatches] = useState<MfmBulkGenerationBatch[]>([]);
+  const [preloadedBulkPayload, setPreloadedBulkPayload] =
+    useState<MfmPreloadedParticipantsPayload | null>(null);
 
   // Certificate filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -726,6 +734,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
     { id: 'overview', label: 'Overview', icon: BarChart3 },
     { id: 'certificates', label: 'Certificates', icon: Award },
     { id: 'generate', label: 'Generate Single', icon: Plus },
+    { id: 'import_participants', label: 'Import Participants', icon: Upload },
     { id: 'bulk_email', label: 'Bulk Generate', icon: Layers },
     { id: 'bulk', label: 'Bulk Excel / CSV', icon: FileSpreadsheet },
     { id: 'trainings', label: 'Trainings', icon: BookOpen },
@@ -1542,9 +1551,27 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
       {/* ================================================================
           SUB-TAB 3B: BULK GENERATE CERTIFICATES BY EMAIL (CHUNKED ENGINE)
           ================================================================ */}
+      {subTab === 'import_participants' && (
+        <MfmParticipantsImportPanel
+          trainings={trainings}
+          existingCertificates={certificates}
+          onNotice={(n) => setNotice(n)}
+          onSendToCertificateGenerator={(participants: MfmParticipantRecord[], meta) => {
+            setPreloadedBulkPayload({
+              token: Date.now(),
+              participants,
+              trainingId: meta.trainingId,
+              trainingTitle: meta.trainingTitle,
+              certificateType: meta.certificateType,
+            });
+            setSubTab('bulk_email');
+          }}
+        />
+      )}
+
       {subTab === 'bulk_email' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <button
               type="button"
               onClick={() => setSubTab('generate')}
@@ -1555,6 +1582,17 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                 <span>Generate Single Certificate</span>
               </span>
               <span className="text-[10px] font-mono uppercase text-slate-400">Individual</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('import_participants')}
+              className="flex items-center justify-between px-4 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-[#B88D18]/50 hover:border-[#E8CE80] text-[#E8CE80] text-xs sm:text-sm font-bold cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Upload className="w-4 h-4 text-[#E8CE80]" />
+                <span>Import Participants' Data</span>
+              </span>
+              <span className="text-[10px] font-mono uppercase text-slate-300">PDF / DOCX / OCR</span>
             </button>
             <button
               type="button"
@@ -1572,6 +1610,8 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
             trainings={trainings}
             existingCertificates={certificates}
             resendConfigured={resendConfigured}
+            preloadedPayload={preloadedBulkPayload}
+            onImportParticipantsClick={() => setSubTab('import_participants')}
             onBatchCompleted={loadAllData}
             onPreviewCertificate={(cert) => setPreviewCert(cert)}
             onNotice={(n) => setNotice(n)}

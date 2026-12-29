@@ -145,8 +145,15 @@ import type {
   MfmCertificateAuditLog,
   MfmCertificateEmailLog,
   MfmCertificateRecord,
+  MfmParticipantImportBatch,
+  MfmParticipantRecord,
   MfmTrainingProgramme,
 } from './src/types';
+import {
+  extractFromDocxBytes,
+  makeParticipantId,
+  normalizeExtractedParticipant,
+} from './src/lib/mfmParticipantExtractor';
 
 // Load environment variables
 dotenv.config();
@@ -13298,10 +13305,649 @@ function createExpressMfmStore(): MfmStoreAdapter {
 
       return hits;
     },
+    async listParticipants() {
+      return getSyncedCollection<MfmParticipantRecord>('mfm_participants');
+    },
+    async getParticipantById(id: string) {
+      const list = await getSyncedCollection<MfmParticipantRecord>('mfm_participants');
+      return list.find((p) => p.id === id) || null;
+    },
+    async saveParticipant(participant: MfmParticipantRecord) {
+      const list = readLocalCollection('mfm_participants') as MfmParticipantRecord[];
+      const idx = list.findIndex((p) => p.id === participant.id);
+      if (idx >= 0) list[idx] = participant;
+      else list.unshift(participant);
+      writeLocalCollection('mfm_participants', list.slice(0, 10000));
+      saveCloudflareD1Doc('mfm_participants', participant.id, participant).catch(() => {});
+    },
+    async deleteParticipant(id: string) {
+      const localList = readLocalCollection('mfm_participants') as MfmParticipantRecord[];
+      const existed = localList.some((p) => p.id === id);
+      writeLocalCollection('mfm_participants', localList.filter((p) => p.id !== id));
+      const deletedRemote = await deleteCloudflareD1Doc('mfm_participants', id).catch(() => false);
+      return existed || deletedRemote;
+    },
+    async listImportBatches() {
+      return getSyncedCollection<MfmParticipantImportBatch>('mfm_import_batches');
+    },
+    async getImportBatchById(id: string) {
+      const list = await getSyncedCollection<MfmParticipantImportBatch>('mfm_import_batches');
+      return list.find((b) => b.id === id) || null;
+    },
+    async saveImportBatch(batch: MfmParticipantImportBatch) {
+      const list = readLocalCollection('mfm_import_batches') as MfmParticipantImportBatch[];
+      const idx = list.findIndex((b) => b.id === batch.id);
+      if (idx >= 0) list[idx] = batch;
+      else list.unshift(batch);
+      writeLocalCollection('mfm_import_batches', list.slice(0, 1000));
+      saveCloudflareD1Doc('mfm_import_batches', batch.id, batch).catch(() => {});
+    },
   };
 }
 
 const expressMfmStore = createExpressMfmStore();
+
+const MFM_IMPORT_MAX_BYTES = 15 * 1024 * 1024; // 15 MB per file
+const MFM_ALLOWED_DOC_MIMES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+]);
+
+function sanitizeR2FileName(name: string): string {
+  return String(name || 'document')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .slice(0, 120) || 'document';
+}
+
+function isR2ConfiguredForPrivateUploads(): boolean {
+  const key = process.env.R2_ACCESS_KEY_ID || process.env.ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID || '';
+  const secret = process.env.R2_SECRET_ACCESS_KEY || process.env.SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY || '';
+  return Boolean(key && secret);
+}
+
+function isAllowedTonyGistsFormsUrl(candidateUrl: string): boolean {
+  try {
+    const parsed = new URL(candidateUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    // Block loopback, private, and link-local IP targets (SSRF protection)
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^169\.254\./.test(host)
+    ) {
+      return false;
+    }
+    const allowedHosts = new Set<string>(['forms.tonygists.name.ng', 'www.forms.tonygists.name.ng']);
+    const configuredBase = String(process.env.TONYGISTS_FORMS_API_URL || '').trim();
+    if (configuredBase) {
+      try {
+        allowedHosts.add(new URL(configuredBase).hostname.toLowerCase());
+      } catch {}
+    }
+    return allowedHosts.has(host);
+  } catch {
+    return false;
+  }
+}
+
+function parseFormsSlugAndDraft(input: string): { slug: string; draft: string } {
+  const trimmed = String(input || '').trim();
+  if (!trimmed) return { slug: '', draft: '' };
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    try {
+      const u = new URL(trimmed);
+      const parts = u.pathname.split('/').filter(Boolean);
+      const fIdx = parts.findIndex((p) => p === 'f' || p === 'forms');
+      const slug = fIdx >= 0 && parts[fIdx + 1] ? parts[fIdx + 1] : parts[parts.length - 1] || '';
+      const draft = u.searchParams.get('draft') || '';
+      return { slug: slug.replace(/[^a-zA-Z0-9_-]/g, ''), draft: draft.replace(/[^a-zA-Z0-9_-]/g, '') };
+    } catch {
+      return { slug: '', draft: '' };
+    }
+  }
+  return { slug: trimmed.replace(/[^a-zA-Z0-9_-]/g, ''), draft: '' };
+}
+
+async function runGeminiParticipantExtraction(params: {
+  base64Data?: string;
+  mimeType?: string;
+  rawText?: string;
+  fileName: string;
+}): Promise<Array<Record<string, any>>> {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    const err = new Error('GEMINI_API_KEY is not configured on the server. Add it in Secrets to enable PDF/image OCR extraction.');
+    (err as any).statusCode = 503;
+    throw err;
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  const extractionSchema = {
+    type: 'object',
+    properties: {
+      participants: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            fullName: { type: 'string' },
+            firstName: { type: 'string' },
+            middleName: { type: 'string' },
+            lastName: { type: 'string' },
+            email: { type: 'string' },
+            phone: { type: 'string' },
+            gender: { type: 'string' },
+            organisation: { type: 'string' },
+            department: { type: 'string' },
+            position: { type: 'string' },
+            state: { type: 'string' },
+            country: { type: 'string' },
+            registrationNumber: { type: 'string' },
+            trainingTitle: { type: 'string' },
+            confidenceScore: { type: 'number' },
+          },
+          required: ['fullName'],
+        },
+      },
+    },
+    required: ['participants'],
+  };
+
+  const instructionText =
+    `Extract ALL real training participant / attendee records visible in this file ("${params.fileName}"). ` +
+    `CRITICAL RULES: ` +
+    `1) NEVER invent, guess, or fabricate missing fields. Leave unavailable fields as empty strings "". ` +
+    `2) Preserve exact spelling of names, emails, and phone numbers from the document. ` +
+    `3) Do NOT include table header rows, document titles, page numbers, or signature footers as participants. ` +
+    `4) Assign confidenceScore from 0.0 to 1.0 based on legibility (lower if handwritten/blurry). ` +
+    `5) If no participant records exist in the document, return an empty participants array.`;
+
+  const inputBlocks: any[] = [{ type: 'text', text: instructionText }];
+  if (params.rawText) {
+    inputBlocks.push({ type: 'text', text: `Document text:\n${params.rawText.slice(0, 28000)}` });
+  } else if (params.base64Data && params.mimeType) {
+    if (params.mimeType === 'application/pdf') {
+      inputBlocks.push({
+        type: 'document',
+        data: params.base64Data,
+        mime_type: 'application/pdf',
+      });
+    } else {
+      inputBlocks.push({
+        type: 'image',
+        data: params.base64Data,
+        mime_type: params.mimeType,
+      });
+    }
+  }
+
+  const interaction: any = await ai.interactions.create({
+    model: 'gemini-helium',
+    store: false,
+    input: inputBlocks,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: extractionSchema,
+    } as any,
+  });
+
+  const outputs: any[] = Array.isArray(interaction?.outputs) ? interaction.outputs : [];
+  const textOutput = outputs.find((o) => o?.type === 'text' && typeof o?.text === 'string')?.text || '';
+  if (!textOutput) {
+    throw new Error('Extraction service returned an empty response. Please try a clearer scan or spreadsheet.');
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(textOutput);
+  } catch {
+    throw new Error('Extraction service returned unreadable JSON. Please retry or check the uploaded document.');
+  }
+  return Array.isArray(parsed?.participants) ? parsed.participants : [];
+}
+
+// 1. Server-side document & image extraction (PDF, DOCX, JPG/JPEG/PNG/WEBP) — Admin Only
+app.post('/api/mfm-certificates/extract-document', async (req, res) => {
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+
+  try {
+    const fileName = String(req.body?.fileName || 'uploaded-document').trim().slice(0, 240);
+    const mimeTypeRaw = String(req.body?.mimeType || '').trim().toLowerCase();
+    const rawBase64Input = String(req.body?.base64Data || '').trim();
+    const trainingId = String(req.body?.trainingId || '').trim() || null;
+    const trainingTitle = String(req.body?.trainingTitle || '').trim();
+    const certificateType =
+      req.body?.certificateType === 'attendance' || req.body?.certificateType === 'completion'
+        ? req.body.certificateType
+        : '';
+
+    const ext = fileName.includes('.') ? fileName.split('.').pop()!.toLowerCase() : '';
+    const resolvedMime =
+      mimeTypeRaw ||
+      (ext === 'pdf'
+        ? 'application/pdf'
+        : ext === 'docx'
+        ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        : ext === 'png'
+        ? 'image/png'
+        : ext === 'webp'
+        ? 'image/webp'
+        : ext === 'jpg' || ext === 'jpeg'
+        ? 'image/jpeg'
+        : '');
+
+    if (!MFM_ALLOWED_DOC_MIMES.has(resolvedMime)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Unsupported file type. Upload PDF, Word (.docx), JPG, JPEG, PNG, or WEBP.',
+      });
+    }
+
+    const base64Clean = rawBase64Input.includes(',') ? rawBase64Input.split(',')[1] : rawBase64Input;
+    if (!base64Clean) {
+      return res.status(400).json({ success: false, error: 'Uploaded file payload is empty.' });
+    }
+    const fileBuffer = Buffer.from(base64Clean, 'base64');
+    if (fileBuffer.byteLength === 0) {
+      return res.status(400).json({ success: false, error: 'Uploaded file could not be decoded.' });
+    }
+    if (fileBuffer.byteLength > MFM_IMPORT_MAX_BYTES) {
+      return res.status(400).json({
+        success: false,
+        error: 'File exceeds the 15 MB upload limit. Please compress or split the document.',
+      });
+    }
+
+    const importBatchId = makeParticipantId('mfm_imp');
+    const source: MfmParticipantRecord['source'] =
+      resolvedMime === 'application/pdf'
+        ? 'pdf'
+        : resolvedMime.includes('wordprocessingml')
+        ? 'docx'
+        : 'image';
+
+    // Optional private R2 archival (strictly private — never returns a public URL)
+    let privateStorageKey: string | null = null;
+    if (isR2ConfiguredForPrivateUploads()) {
+      const candidateKey = `mfm/imports/${importBatchId}/${sanitizeR2FileName(fileName)}`;
+      try {
+        const client = getR2Client();
+        await client.send(
+          new PutObjectCommand({
+            Bucket: R2_BUCKET_NAME,
+            Key: candidateKey,
+            Body: fileBuffer,
+            ContentType: resolvedMime,
+            Metadata: {
+              uploadedBy: auth.actor,
+              importBatchId,
+              visibility: 'private-admin-only',
+            },
+          })
+        );
+        privateStorageKey = candidateKey;
+      } catch (r2Err) {
+        console.warn('[MFM Import] Private R2 archival skipped:', (r2Err as any)?.message || r2Err);
+      }
+    }
+
+    let extractedParticipants: MfmParticipantRecord[] = [];
+    let extractionMethod = 'gemini_ocr';
+
+    if (source === 'docx') {
+      const docxRes = await extractFromDocxBytes(fileBuffer, {
+        source: 'docx',
+        sourceFileName: fileName,
+        importBatchId,
+        trainingId,
+        trainingTitle,
+        certificateType,
+        createdBy: auth.actor,
+      });
+      if (docxRes.participants.length > 0) {
+        extractedParticipants = docxRes.participants;
+        extractionMethod = docxRes.usedTableExtraction ? 'docx_table_parser' : 'docx_text_parser';
+      } else if (docxRes.rawTextPreview.trim().length > 0) {
+        const aiRows = await runGeminiParticipantExtraction({
+          rawText: docxRes.rawTextPreview,
+          fileName,
+        });
+        extractedParticipants = aiRows.map((row) =>
+          normalizeExtractedParticipant(row, {
+            source: 'docx',
+            sourceFileName: fileName,
+            importBatchId,
+            trainingId,
+            trainingTitle,
+            certificateType,
+            createdBy: auth.actor,
+          })
+        );
+        extractionMethod = 'docx_ai_text_extraction';
+      }
+    } else {
+      const aiRows = await runGeminiParticipantExtraction({
+        base64Data: base64Clean,
+        mimeType: resolvedMime === 'image/jpg' ? 'image/jpeg' : resolvedMime,
+        fileName,
+      });
+      extractedParticipants = aiRows.map((row) =>
+        normalizeExtractedParticipant(row, {
+          source,
+          sourceFileName: fileName,
+          importBatchId,
+          trainingId,
+          trainingTitle,
+          certificateType,
+          createdBy: auth.actor,
+        })
+      );
+      extractionMethod = source === 'pdf' ? 'gemini_pdf_ocr' : 'gemini_image_ocr';
+    }
+
+    const nowIso = new Date().toISOString();
+    await expressMfmStore.saveImportBatch?.({
+      id: importBatchId,
+      source,
+      sourceFileName: fileName,
+      sourceFileMime: resolvedMime,
+      sourceFileSize: fileBuffer.byteLength,
+      privateStorageKey,
+      trainingId,
+      trainingTitle,
+      totalDetected: extractedParticipants.length,
+      extractedCount: extractedParticipants.filter((p) => p.status !== 'invalid').length,
+      savedCount: 0,
+      updatedCount: 0,
+      skippedDuplicateCount: 0,
+      reviewCount: extractedParticipants.filter((p) => p.status === 'needs_review').length,
+      invalidCount: extractedParticipants.filter((p) => p.status === 'invalid').length,
+      status: 'preview',
+      notes: `Extraction method: ${extractionMethod}`,
+      createdBy: auth.actor,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    return res.status(200).json({
+      success: true,
+      importBatchId,
+      source,
+      fileName,
+      extractionMethod,
+      privateStorageArchived: Boolean(privateStorageKey),
+      participants: extractedParticipants,
+    });
+  } catch (err: any) {
+    const status = Number(err?.statusCode) || 500;
+    const message = err?.message || 'Failed to extract participant data from document.';
+    console.warn('[MFM Document Extraction Error]:', message);
+    return res.status(status >= 400 && status < 600 ? status : 500).json({
+      success: false,
+      error: message,
+    });
+  }
+});
+
+// 2. Private admin-only download of archived import source document
+app.get('/api/mfm-certificates/import-batches/:id/file', async (req, res) => {
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+  const batch = await expressMfmStore.getImportBatchById?.(req.params.id);
+  if (!batch || !batch.privateStorageKey) {
+    return res.status(404).json({ success: false, error: 'Archived source document not found.' });
+  }
+  const buf = await getPdfFromR2(batch.privateStorageKey);
+  if (!buf) {
+    return res.status(404).json({ success: false, error: 'Source document could not be retrieved from private storage.' });
+  }
+  res.setHeader('Content-Type', batch.sourceFileMime || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${sanitizeR2FileName(batch.sourceFileName)}"`);
+  res.setHeader('Cache-Control', 'no-store, private');
+  return res.status(200).send(buf);
+});
+
+// 3. Authenticated TonyGists Forms Integration Proxy (SSRF-protected, ZERO fake data)
+app.get('/api/mfm-certificates/forms/list', async (req, res) => {
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+
+  const baseUrl = String(process.env.TONYGISTS_FORMS_API_URL || 'https://forms.tonygists.name.ng').trim().replace(/\/+$/, '');
+  const apiKey = String(process.env.TONYGISTS_FORMS_API_KEY || '').trim();
+
+  if (!apiKey) {
+    return res.status(200).json({
+      success: true,
+      configured: false,
+      setupRequired: true,
+      source: 'none',
+      forms: [],
+      message:
+        'Live TonyGists Forms sync requires TONYGISTS_FORMS_API_KEY on the server (and a matching authenticated endpoint at TONYGISTS_FORMS_API_URL). No simulated forms are shown.',
+    });
+  }
+
+  const targetUrl = `${baseUrl}/api/v1/forms`;
+  if (!isAllowedTonyGistsFormsUrl(targetUrl)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Configured TONYGISTS_FORMS_API_URL host is not permitted.',
+    });
+  }
+
+  try {
+    const upstream = await fetch(targetUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    const data: any = await upstream.json().catch(() => null);
+    if (!upstream.ok) {
+      return res.status(502).json({
+        success: false,
+        configured: true,
+        error: data?.error || data?.message || `TonyGists Forms API returned HTTP ${upstream.status}.`,
+        forms: [],
+      });
+    }
+    const formsList = Array.isArray(data?.forms) ? data.forms : Array.isArray(data) ? data : [];
+    return res.status(200).json({
+      success: true,
+      configured: true,
+      source: 'external_api',
+      forms: formsList,
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      success: false,
+      configured: true,
+      error: `Unable to reach TonyGists Forms API: ${err?.message || 'network error'}.`,
+      forms: [],
+    });
+  }
+});
+
+app.post('/api/mfm-certificates/forms/submissions', async (req, res) => {
+  const auth = await getExpressAdminCheck(req);
+  if (!auth.isAdmin) {
+    return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+  }
+
+  const formInput = String(req.body?.formUrlOrSlug || req.body?.slug || '').trim();
+  const trainingId = String(req.body?.trainingId || '').trim() || null;
+  const trainingTitle = String(req.body?.trainingTitle || '').trim();
+  const onlyNew = req.body?.onlyNew !== false;
+  const { slug, draft } = parseFormsSlugAndDraft(formInput);
+
+  if (!slug) {
+    return res.status(400).json({
+      success: false,
+      error: 'Enter a valid TonyGists Forms URL or form slug.',
+    });
+  }
+
+  const baseUrl = String(process.env.TONYGISTS_FORMS_API_URL || 'https://forms.tonygists.name.ng').trim().replace(/\/+$/, '');
+  const apiKey = String(process.env.TONYGISTS_FORMS_API_KEY || '').trim();
+
+  if (!apiKey) {
+    return res.status(200).json({
+      success: true,
+      configured: false,
+      setupRequired: true,
+      source: 'none',
+      form: { id: slug, slug, title: slug, url: `${baseUrl}/f/${slug}` },
+      totalRegistered: 0,
+      newCount: 0,
+      alreadyImportedCount: 0,
+      participants: [],
+      message:
+        `Live sync for form "${slug}" requires TONYGISTS_FORMS_API_KEY in server environment secrets (and an authenticated submissions endpoint on ${baseUrl}). No fake submissions were generated.`,
+    });
+  }
+
+  const qs = new URLSearchParams();
+  if (draft) qs.set('draft', draft);
+  const targetUrl = `${baseUrl}/api/v1/forms/${encodeURIComponent(slug)}/submissions${qs.toString() ? `?${qs.toString()}` : ''}`;
+
+  if (!isAllowedTonyGistsFormsUrl(targetUrl)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Target TonyGists Forms host is not allowed.',
+    });
+  }
+
+  try {
+    const upstream = await fetch(targetUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await upstream.json().catch(() => null);
+    if (!upstream.ok) {
+      return res.status(502).json({
+        success: false,
+        configured: true,
+        source: 'external_api',
+        error: data?.error || data?.message || `TonyGists Forms API returned HTTP ${upstream.status}.`,
+        participants: [],
+      });
+    }
+
+    const rawSubmissions: any[] = Array.isArray(data?.submissions)
+      ? data.submissions
+      : Array.isArray(data?.responses)
+      ? data.responses
+      : Array.isArray(data)
+      ? data
+      : [];
+
+    const existingParticipants = (await expressMfmStore.listParticipants?.()) || [];
+    const importedSubIds = new Set(
+      existingParticipants.map((p) => p.formsSubmissionId).filter(Boolean) as string[]
+    );
+
+    const mapped = rawSubmissions.map((sub: any) => {
+      const answers = sub?.answers || sub?.data || sub?.fields || sub || {};
+      const pick = (...keys: string[]) => {
+        for (const k of keys) {
+          const hit = Object.entries(answers).find(([ak]) => ak.toLowerCase().includes(k));
+          if (hit && hit[1] !== undefined && hit[1] !== null && String(hit[1]).trim()) {
+            return String(hit[1]).trim();
+          }
+        }
+        return '';
+      };
+      const submissionId = String(sub?.id || sub?.submissionId || sub?.responseId || '').trim() || null;
+      return normalizeExtractedParticipant(
+        {
+          fullName: pick('full name', 'fullname', 'participant name', 'name'),
+          firstName: pick('first name', 'firstname'),
+          middleName: pick('middle name', 'other name'),
+          lastName: pick('last name', 'surname', 'lastname'),
+          email: pick('email', 'e-mail'),
+          phone: pick('phone', 'mobile', 'whatsapp', 'tel'),
+          gender: pick('gender', 'sex'),
+          organisation: pick('organisation', 'organization', 'church', 'company', 'institution'),
+          department: pick('department', 'dept', 'unit'),
+          position: pick('position', 'designation', 'role'),
+          state: pick('state', 'region'),
+          country: pick('country', 'nationality'),
+          registrationNumber: pick('reg', 'student id', 'matric'),
+          trainingTitle: trainingTitle || pick('programme', 'program', 'training', 'course'),
+          formsSubmissionId: submissionId,
+          formsSlug: slug,
+        },
+        {
+          source: 'tonygists_forms',
+          sourceFileName: `TonyGists Forms: ${slug}`,
+          trainingId,
+          trainingTitle,
+          createdBy: auth.actor,
+        }
+      );
+    });
+
+    const alreadyImportedCount = mapped.filter(
+      (p) => p.formsSubmissionId && importedSubIds.has(p.formsSubmissionId)
+    ).length;
+    const filtered = onlyNew
+      ? mapped.filter((p) => !p.formsSubmissionId || !importedSubIds.has(p.formsSubmissionId))
+      : mapped;
+
+    return res.status(200).json({
+      success: true,
+      configured: true,
+      source: 'external_api',
+      form: {
+        id: data?.form?.id || slug,
+        slug,
+        title: data?.form?.title || slug,
+        submissionCount: rawSubmissions.length,
+        url: `${baseUrl}/f/${slug}`,
+      },
+      totalRegistered: rawSubmissions.length,
+      newCount: mapped.length - alreadyImportedCount,
+      alreadyImportedCount,
+      participants: filtered,
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      success: false,
+      configured: true,
+      source: 'external_api',
+      error: `Failed to fetch submissions from TonyGists Forms: ${err?.message || 'network error'}.`,
+      participants: [],
+    });
+  }
+});
 
 app.all(['/api/mfm-certificates', '/api/mfm-certificates/*'], async (req, res) => {
   try {

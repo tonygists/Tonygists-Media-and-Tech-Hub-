@@ -2318,7 +2318,17 @@ export interface MfmBulkImportPreviewRow {
 
 export interface MfmBulkGenerationBatch {
   id: string;
-  source: 'email_paste' | 'spreadsheet';
+  source:
+    | 'email_paste'
+    | 'spreadsheet'
+    | 'pdf'
+    | 'docx'
+    | 'xlsx'
+    | 'xls'
+    | 'csv'
+    | 'image'
+    | 'tonygists_forms'
+    | 'participants_db';
   trainingId?: string | null;
   trainingTitle: string;
   certificateType: MfmCertificateType;
@@ -2351,6 +2361,163 @@ export interface MfmRecipientLookupMatch {
   existingDuplicate: boolean;
   existingCertificateNumber?: string | null;
 }
+
+export type MfmParticipantImportSource =
+  | 'pdf'
+  | 'docx'
+  | 'xlsx'
+  | 'xls'
+  | 'csv'
+  | 'image'
+  | 'tonygists_forms'
+  | 'manual'
+  | 'email_paste';
+
+export type MfmParticipantDuplicateType =
+  | 'none'
+  | 'exact_email'
+  | 'reg_number'
+  | 'name_and_programme'
+  | 'similar_name';
+
+export type MfmParticipantDuplicateAction =
+  | 'skip'
+  | 'update'
+  | 'replace'
+  | 'keep_review';
+
+export type MfmParticipantStatus =
+  | 'extracted'
+  | 'needs_review'
+  | 'invalid'
+  | 'approved'
+  | 'certified';
+
+export interface MfmParticipantRecord {
+  id: string;
+  fullName: string;
+  firstName: string;
+  middleName: string;
+  lastName: string;
+  email: string;
+  phone: string;
+  gender: string;
+  organisation: string;
+  department: string;
+  position: string;
+  state: string;
+  country: string;
+  registrationNumber: string;
+  trainingId?: string | null;
+  trainingTitle: string;
+  certificateType: MfmCertificateType | '';
+  customFields?: Record<string, string>;
+  source: MfmParticipantImportSource;
+  sourceFileName?: string;
+  importBatchId?: string | null;
+  formsSubmissionId?: string | null;
+  formsSlug?: string | null;
+  status: MfmParticipantStatus;
+  confidenceScore?: number;
+  extractionWarnings?: string[];
+  extractionErrors?: string[];
+  duplicateType?: MfmParticipantDuplicateType;
+  duplicateMatchedId?: string | null;
+  duplicateMatchedLabel?: string | null;
+  duplicateAction?: MfmParticipantDuplicateAction;
+  certificateId?: string | null;
+  certificateNumber?: string | null;
+  createdBy: string;
+  updatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MfmParticipantImportBatch {
+  id: string;
+  source: MfmParticipantImportSource;
+  sourceFileName: string;
+  sourceFileMime?: string;
+  sourceFileSize?: number;
+  privateStorageKey?: string | null;
+  formsSlug?: string | null;
+  formsTitle?: string | null;
+  trainingId?: string | null;
+  trainingTitle: string;
+  totalDetected: number;
+  extractedCount: number;
+  savedCount: number;
+  updatedCount: number;
+  skippedDuplicateCount: number;
+  reviewCount: number;
+  invalidCount: number;
+  status: 'processing' | 'preview' | 'completed' | 'failed';
+  errorMessage?: string;
+  notes?: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MfmExtractionSummary {
+  totalDetected: number;
+  successfullyExtracted: number;
+  duplicateRecords: number;
+  requiringReview: number;
+  invalidIncomplete: number;
+  approvedCount: number;
+}
+
+export type MfmMappableField =
+  | 'ignore'
+  | 'fullName'
+  | 'firstName'
+  | 'middleName'
+  | 'lastName'
+  | 'email'
+  | 'phone'
+  | 'gender'
+  | 'organisation'
+  | 'department'
+  | 'position'
+  | 'state'
+  | 'country'
+  | 'registrationNumber'
+  | 'trainingTitle'
+  | 'certificateType'
+  | 'custom';
+
+export interface MfmColumnMappingItem {
+  columnIndex: number;
+  header: string;
+  mappedField: MfmMappableField;
+  confidence: number;
+  sampleValues: string[];
+}
+
+export interface MfmFormsListItem {
+  id: string;
+  slug: string;
+  title: string;
+  description?: string;
+  submissionCount?: number;
+  status?: string;
+  url?: string;
+}
+
+export interface MfmFormsSyncResponse {
+  success: boolean;
+  configured: boolean;
+  setupRequired?: boolean;
+  source: 'external_api' | 'firestore' | 'none';
+  message?: string;
+  form?: MfmFormsListItem | null;
+  totalRegistered?: number;
+  newCount?: number;
+  alreadyImportedCount?: number;
+  participants: MfmParticipantRecord[];
+}
+
 
 
 

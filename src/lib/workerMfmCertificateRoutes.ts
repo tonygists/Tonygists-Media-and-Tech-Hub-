@@ -3,9 +3,20 @@ import type {
   MfmCertificateAuditLog,
   MfmCertificateEmailLog,
   MfmCertificateRecord,
+  MfmParticipantDuplicateAction,
+  MfmParticipantImportBatch,
+  MfmParticipantImportSource,
+  MfmParticipantRecord,
   MfmRecipientLookupMatch,
   MfmTrainingProgramme,
 } from '../types';
+import {
+  hydrateMfmImportBatchFromRow,
+  hydrateMfmParticipantFromRow,
+  makeParticipantId,
+  normalizeExtractedParticipant,
+  normalizeNameForCompare,
+} from './mfmParticipantExtractor';
 import type { AdminAuthorizationResult } from './firebaseTokenVerifier';
 import {
   MFM_OFFICIAL_BRANDING,
@@ -61,6 +72,13 @@ export interface MfmStoreAdapter {
   listBatches?(): Promise<MfmBulkGenerationBatch[]>;
   getBatchById?(id: string): Promise<MfmBulkGenerationBatch | null>;
   saveBatch?(batch: MfmBulkGenerationBatch): Promise<void>;
+  listParticipants?(): Promise<MfmParticipantRecord[]>;
+  getParticipantById?(id: string): Promise<MfmParticipantRecord | null>;
+  saveParticipant?(participant: MfmParticipantRecord): Promise<void>;
+  deleteParticipant?(id: string): Promise<boolean>;
+  listImportBatches?(): Promise<MfmParticipantImportBatch[]>;
+  getImportBatchById?(id: string): Promise<MfmParticipantImportBatch | null>;
+  saveImportBatch?(batch: MfmParticipantImportBatch): Promise<void>;
   lookupDirectoryByEmails?(emails: string[]): Promise<MfmDirectoryLookupHit[]>;
 }
 
@@ -255,6 +273,87 @@ export async function ensureMfmCertificatesD1Tables(db: any): Promise<void> {
       // Column likely already exists
     }
   }
+
+  await db
+    .prepare(`
+      CREATE TABLE IF NOT EXISTS mfm_import_batches (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        source_file_name TEXT NOT NULL DEFAULT '',
+        source_file_mime TEXT NOT NULL DEFAULT '',
+        source_file_size INTEGER NOT NULL DEFAULT 0,
+        private_storage_key TEXT,
+        forms_slug TEXT,
+        forms_title TEXT,
+        training_id TEXT,
+        training_title TEXT NOT NULL DEFAULT '',
+        total_detected INTEGER NOT NULL DEFAULT 0,
+        extracted_count INTEGER NOT NULL DEFAULT 0,
+        saved_count INTEGER NOT NULL DEFAULT 0,
+        updated_count INTEGER NOT NULL DEFAULT 0,
+        skipped_duplicate_count INTEGER NOT NULL DEFAULT 0,
+        review_count INTEGER NOT NULL DEFAULT 0,
+        invalid_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'completed',
+        error_message TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `)
+    .run();
+
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_import_batches_created ON mfm_import_batches(created_at DESC)`)
+    .run();
+
+  await db
+    .prepare(`
+      CREATE TABLE IF NOT EXISTS mfm_participants (
+        id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        first_name TEXT NOT NULL DEFAULT '',
+        middle_name TEXT NOT NULL DEFAULT '',
+        last_name TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL DEFAULT '',
+        phone TEXT NOT NULL DEFAULT '',
+        gender TEXT NOT NULL DEFAULT '',
+        organisation TEXT NOT NULL DEFAULT '',
+        department TEXT NOT NULL DEFAULT '',
+        position TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT '',
+        country TEXT NOT NULL DEFAULT '',
+        registration_number TEXT NOT NULL DEFAULT '',
+        training_id TEXT,
+        training_title TEXT NOT NULL DEFAULT '',
+        certificate_type TEXT NOT NULL DEFAULT '',
+        custom_fields_json TEXT NOT NULL DEFAULT '{}',
+        source TEXT NOT NULL DEFAULT 'manual',
+        source_file_name TEXT NOT NULL DEFAULT '',
+        import_batch_id TEXT,
+        forms_submission_id TEXT,
+        forms_slug TEXT,
+        status TEXT NOT NULL DEFAULT 'approved',
+        confidence_score REAL,
+        extraction_warnings_json TEXT NOT NULL DEFAULT '[]',
+        extraction_errors_json TEXT NOT NULL DEFAULT '[]',
+        certificate_id TEXT,
+        certificate_number TEXT,
+        created_by TEXT NOT NULL DEFAULT '',
+        updated_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `)
+    .run();
+
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_participants_email ON mfm_participants(email)`)
+    .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_participants_batch ON mfm_participants(import_batch_id)`)
+    .run();
 
   mfmD1TablesEnsured = true;
 }
@@ -636,6 +735,96 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
       } catch {}
 
       return hits;
+    },
+    async listParticipants() {
+      await ensureMfmCertificatesD1Tables(db);
+      const res = await db
+        .prepare('SELECT * FROM mfm_participants ORDER BY created_at DESC LIMIT 5000')
+        .all();
+      return (Array.isArray(res?.results) ? res.results : []).map(hydrateMfmParticipantFromRow);
+    },
+    async getParticipantById(id: string) {
+      await ensureMfmCertificatesD1Tables(db);
+      const row = await db.prepare('SELECT * FROM mfm_participants WHERE id = ? LIMIT 1').bind(id).first();
+      return row ? hydrateMfmParticipantFromRow(row) : null;
+    },
+    async saveParticipant(p: MfmParticipantRecord) {
+      await ensureMfmCertificatesD1Tables(db);
+      await db
+        .prepare(`
+          INSERT INTO mfm_participants (
+            id, full_name, first_name, middle_name, last_name, email, phone, gender,
+            organisation, department, position, state, country, registration_number,
+            training_id, training_title, certificate_type, custom_fields_json,
+            source, source_file_name, import_batch_id, forms_submission_id, forms_slug,
+            status, confidence_score, extraction_warnings_json, extraction_errors_json,
+            certificate_id, certificate_number, created_by, updated_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            full_name=excluded.full_name, first_name=excluded.first_name, middle_name=excluded.middle_name,
+            last_name=excluded.last_name, email=excluded.email, phone=excluded.phone, gender=excluded.gender,
+            organisation=excluded.organisation, department=excluded.department, position=excluded.position,
+            state=excluded.state, country=excluded.country, registration_number=excluded.registration_number,
+            training_id=excluded.training_id, training_title=excluded.training_title,
+            certificate_type=excluded.certificate_type, custom_fields_json=excluded.custom_fields_json,
+            status=excluded.status, extraction_warnings_json=excluded.extraction_warnings_json,
+            extraction_errors_json=excluded.extraction_errors_json, certificate_id=excluded.certificate_id,
+            certificate_number=excluded.certificate_number, updated_by=excluded.updated_by, updated_at=excluded.updated_at
+        `)
+        .bind(
+          p.id, p.fullName, p.firstName, p.middleName, p.lastName, p.email, p.phone, p.gender,
+          p.organisation, p.department, p.position, p.state, p.country, p.registrationNumber,
+          p.trainingId || null, p.trainingTitle, p.certificateType || '', JSON.stringify(p.customFields || {}),
+          p.source, p.sourceFileName || '', p.importBatchId || null, p.formsSubmissionId || null, p.formsSlug || null,
+          p.status, p.confidenceScore ?? null, JSON.stringify(p.extractionWarnings || []),
+          JSON.stringify(p.extractionErrors || []), p.certificateId || null, p.certificateNumber || null,
+          p.createdBy || '', p.updatedBy || '', p.createdAt, p.updatedAt
+        )
+        .run();
+    },
+    async deleteParticipant(id: string) {
+      await ensureMfmCertificatesD1Tables(db);
+      const res = await db.prepare('DELETE FROM mfm_participants WHERE id = ?').bind(id).run();
+      return Boolean(res?.meta?.changes);
+    },
+    async listImportBatches() {
+      await ensureMfmCertificatesD1Tables(db);
+      const res = await db
+        .prepare('SELECT * FROM mfm_import_batches ORDER BY created_at DESC LIMIT 500')
+        .all();
+      return (Array.isArray(res?.results) ? res.results : []).map(hydrateMfmImportBatchFromRow);
+    },
+    async getImportBatchById(id: string) {
+      await ensureMfmCertificatesD1Tables(db);
+      const row = await db.prepare('SELECT * FROM mfm_import_batches WHERE id = ? LIMIT 1').bind(id).first();
+      return row ? hydrateMfmImportBatchFromRow(row) : null;
+    },
+    async saveImportBatch(b: MfmParticipantImportBatch) {
+      await ensureMfmCertificatesD1Tables(db);
+      await db
+        .prepare(`
+          INSERT INTO mfm_import_batches (
+            id, source, source_file_name, source_file_mime, source_file_size, private_storage_key,
+            forms_slug, forms_title, training_id, training_title, total_detected, extracted_count,
+            saved_count, updated_count, skipped_duplicate_count, review_count, invalid_count,
+            status, error_message, notes, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            total_detected=excluded.total_detected, extracted_count=excluded.extracted_count,
+            saved_count=excluded.saved_count, updated_count=excluded.updated_count,
+            skipped_duplicate_count=excluded.skipped_duplicate_count, review_count=excluded.review_count,
+            invalid_count=excluded.invalid_count, status=excluded.status,
+            error_message=excluded.error_message, notes=excluded.notes, updated_at=excluded.updated_at
+        `)
+        .bind(
+          b.id, b.source, b.sourceFileName || '', b.sourceFileMime || '', Number(b.sourceFileSize || 0),
+          b.privateStorageKey || null, b.formsSlug || null, b.formsTitle || null,
+          b.trainingId || null, b.trainingTitle || '', Number(b.totalDetected || 0),
+          Number(b.extractedCount || 0), Number(b.savedCount || 0), Number(b.updatedCount || 0),
+          Number(b.skippedDuplicateCount || 0), Number(b.reviewCount || 0), Number(b.invalidCount || 0),
+          b.status, b.errorMessage || '', b.notes || '', b.createdBy || '', b.createdAt, b.updatedAt
+        )
+        .run();
     },
   };
 }
@@ -1272,6 +1461,363 @@ export async function handleMfmCertificateRequestCore(params: {
         duplicateCount,
       }),
       { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // 5b. PARTICIPANT REGISTRY & IMPORT BATCH HISTORY (ADMIN-ONLY)
+  // ------------------------------------------------------------------
+  if (path === '/api/mfm-certificates/participants' && method === 'GET') {
+    const all = store.listParticipants ? await store.listParticipants() : [];
+    const search = (searchParams.get('search') || '').trim().toLowerCase();
+    const programme = (searchParams.get('programme') || '').trim().toLowerCase();
+    const batchId = (searchParams.get('batchId') || '').trim();
+    const source = (searchParams.get('source') || '').trim().toLowerCase();
+    const status = (searchParams.get('status') || '').trim().toLowerCase();
+
+    const filtered = all.filter((p) => {
+      if (programme && programme !== 'all' && p.trainingTitle.toLowerCase() !== programme) return false;
+      if (batchId && batchId !== 'all' && p.importBatchId !== batchId) return false;
+      if (source && source !== 'all' && p.source.toLowerCase() !== source) return false;
+      if (status && status !== 'all' && p.status.toLowerCase() !== status) return false;
+      if (search) {
+        const hay = `${p.fullName} ${p.email} ${p.phone} ${p.organisation} ${p.department} ${p.registrationNumber} ${p.trainingTitle}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    return new Response(
+      JSON.stringify({ success: true, participants: filtered, total: all.length }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  if (path === '/api/mfm-certificates/participants/bulk-save' && method === 'POST') {
+    if (!store.saveParticipant || !store.listParticipants) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Participant registry storage unavailable.' }),
+        { status: 501, headers: jsonHeaders }
+      );
+    }
+
+    const rawItems: any[] = Array.isArray(body?.participants) ? body.participants : [];
+    if (rawItems.length === 0) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'No participant records provided to save.' }),
+        { status: 400, headers: jsonHeaders }
+      );
+    }
+    if (rawItems.length > 2000) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Maximum 2,000 participants per save request.' }),
+        { status: 400, headers: jsonHeaders }
+      );
+    }
+
+    const duplicateStrategy: MfmParticipantDuplicateAction =
+      body?.duplicateStrategy === 'update' ||
+      body?.duplicateStrategy === 'replace' ||
+      body?.duplicateStrategy === 'keep_review'
+        ? body.duplicateStrategy
+        : 'skip';
+    const importBatchId = sanitizeCleanText(body?.importBatchId, 120) || makeParticipantId('mfm_imp');
+    const sourceFileName = sanitizeCleanText(body?.sourceFileName, 260) || '';
+    const source: MfmParticipantImportSource = (body?.source || 'manual') as MfmParticipantImportSource;
+    const defaultTrainingId = sanitizeCleanText(body?.trainingId, 120) || null;
+    const defaultTrainingTitle = sanitizeCleanText(body?.trainingTitle, 220) || '';
+    const defaultCertType = body?.certificateType === 'attendance' || body?.certificateType === 'completion'
+      ? body.certificateType
+      : '';
+
+    const existingList = await store.listParticipants();
+    const byEmail = new Map<string, MfmParticipantRecord>();
+    const byReg = new Map<string, MfmParticipantRecord>();
+    const byFormsSub = new Map<string, MfmParticipantRecord>();
+    const byNameProg = new Map<string, MfmParticipantRecord>();
+    for (const ex of existingList) {
+      if (ex.email) byEmail.set(ex.email.toLowerCase(), ex);
+      if (ex.registrationNumber) byReg.set(ex.registrationNumber.toUpperCase(), ex);
+      if (ex.formsSubmissionId) byFormsSub.set(ex.formsSubmissionId, ex);
+      const np = `${normalizeNameForCompare(ex.fullName)}|${normalizeNameForCompare(ex.trainingTitle)}`;
+      if (normalizeNameForCompare(ex.fullName)) byNameProg.set(np, ex);
+    }
+
+    const saved: MfmParticipantRecord[] = [];
+    const updated: MfmParticipantRecord[] = [];
+    const skipped: Array<{ fullName: string; email: string; reason: string }> = [];
+    const failed: Array<{ fullName: string; email: string; error: string }> = [];
+    const nowIso = new Date().toISOString();
+
+    for (const raw of rawItems) {
+      const normalized = normalizeExtractedParticipant(
+        { ...raw, source: raw?.source || source, sourceFileName: raw?.sourceFileName || sourceFileName },
+        {
+          source,
+          sourceFileName,
+          importBatchId,
+          trainingId: defaultTrainingId,
+          trainingTitle: defaultTrainingTitle,
+          certificateType: defaultCertType,
+          createdBy: auth.actor,
+        }
+      );
+
+      if ((normalized.extractionErrors || []).length > 0 && !normalized.fullName) {
+        failed.push({
+          fullName: normalized.fullName || '(missing)',
+          email: normalized.email,
+          error: normalized.extractionErrors?.join('; ') || 'Invalid participant row.',
+        });
+        continue;
+      }
+
+      const normNameProg = `${normalizeNameForCompare(normalized.fullName)}|${normalizeNameForCompare(normalized.trainingTitle)}`;
+      const matched =
+        (normalized.formsSubmissionId && byFormsSub.get(normalized.formsSubmissionId)) ||
+        (normalized.registrationNumber && byReg.get(normalized.registrationNumber.toUpperCase())) ||
+        (normalized.email && byEmail.get(normalized.email.toLowerCase())) ||
+        (normalizeNameForCompare(normalized.fullName) && normalized.trainingTitle ? byNameProg.get(normNameProg) : undefined);
+
+      const actionForRow: MfmParticipantDuplicateAction =
+        raw?.duplicateAction === 'skip' ||
+        raw?.duplicateAction === 'update' ||
+        raw?.duplicateAction === 'replace' ||
+        raw?.duplicateAction === 'keep_review'
+          ? raw.duplicateAction
+          : duplicateStrategy;
+
+      if (matched && actionForRow === 'skip') {
+        skipped.push({
+          fullName: normalized.fullName,
+          email: normalized.email,
+          reason: `Matched existing record: ${matched.fullName}${matched.email ? ` (${matched.email})` : ''}`,
+        });
+        continue;
+      }
+
+      if (matched && (actionForRow === 'update' || actionForRow === 'replace')) {
+        const merged: MfmParticipantRecord = {
+          ...matched,
+          fullName: actionForRow === 'replace' ? normalized.fullName : (normalized.fullName || matched.fullName),
+          firstName: normalized.firstName || matched.firstName,
+          middleName: normalized.middleName || matched.middleName,
+          lastName: normalized.lastName || matched.lastName,
+          email: normalized.email || matched.email,
+          phone: normalized.phone || matched.phone,
+          gender: normalized.gender || matched.gender,
+          organisation: normalized.organisation || matched.organisation,
+          department: normalized.department || matched.department,
+          position: normalized.position || matched.position,
+          state: normalized.state || matched.state,
+          country: normalized.country || matched.country,
+          registrationNumber: normalized.registrationNumber || matched.registrationNumber,
+          trainingId: normalized.trainingId || matched.trainingId || null,
+          trainingTitle: normalized.trainingTitle || matched.trainingTitle,
+          certificateType: normalized.certificateType || matched.certificateType,
+          customFields: { ...(matched.customFields || {}), ...(normalized.customFields || {}) },
+          formsSubmissionId: normalized.formsSubmissionId || matched.formsSubmissionId || null,
+          formsSlug: normalized.formsSlug || matched.formsSlug || null,
+          status: matched.status === 'certified' ? 'certified' : 'approved',
+          updatedBy: auth.actor,
+          updatedAt: nowIso,
+        };
+        await store.saveParticipant(merged);
+        updated.push(merged);
+        if (merged.email) byEmail.set(merged.email.toLowerCase(), merged);
+        continue;
+      }
+
+      const toSave: MfmParticipantRecord = {
+        ...normalized,
+        id: makeParticipantId('mfm_ptc'),
+        status: normalized.extractionErrors && normalized.extractionErrors.length > 0
+          ? 'needs_review'
+          : actionForRow === 'keep_review' && matched
+          ? 'needs_review'
+          : 'approved',
+        importBatchId,
+        createdBy: auth.actor,
+        updatedBy: auth.actor,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await store.saveParticipant(toSave);
+      saved.push(toSave);
+      if (toSave.email) byEmail.set(toSave.email.toLowerCase(), toSave);
+      if (toSave.registrationNumber) byReg.set(toSave.registrationNumber.toUpperCase(), toSave);
+      if (toSave.formsSubmissionId) byFormsSub.set(toSave.formsSubmissionId, toSave);
+    }
+
+    if (store.saveImportBatch) {
+      const existingBatch = store.getImportBatchById ? await store.getImportBatchById(importBatchId) : null;
+      const batchRecord: MfmParticipantImportBatch = {
+        id: importBatchId,
+        source: existingBatch?.source || source,
+        sourceFileName: existingBatch?.sourceFileName || sourceFileName || `${source} import`,
+        sourceFileMime: existingBatch?.sourceFileMime || '',
+        sourceFileSize: existingBatch?.sourceFileSize || 0,
+        privateStorageKey: existingBatch?.privateStorageKey || body?.privateStorageKey || null,
+        formsSlug: existingBatch?.formsSlug || sanitizeCleanText(body?.formsSlug, 160) || null,
+        formsTitle: existingBatch?.formsTitle || sanitizeCleanText(body?.formsTitle, 200) || null,
+        trainingId: defaultTrainingId || existingBatch?.trainingId || null,
+        trainingTitle: defaultTrainingTitle || existingBatch?.trainingTitle || '',
+        totalDetected: Math.max(existingBatch?.totalDetected || 0, rawItems.length),
+        extractedCount: Math.max(existingBatch?.extractedCount || 0, saved.length + updated.length),
+        savedCount: (existingBatch?.savedCount || 0) + saved.length,
+        updatedCount: (existingBatch?.updatedCount || 0) + updated.length,
+        skippedDuplicateCount: (existingBatch?.skippedDuplicateCount || 0) + skipped.length,
+        reviewCount: saved.filter((s) => s.status === 'needs_review').length,
+        invalidCount: failed.length,
+        status: 'completed',
+        notes: sanitizeCleanText(body?.notes, 300) || '',
+        createdBy: existingBatch?.createdBy || auth.actor,
+        createdAt: existingBatch?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+      await store.saveImportBatch(batchRecord);
+    }
+
+    await store.appendAuditLog({
+      id: makeShortId('mfm_aud'),
+      trainingId: defaultTrainingId,
+      action: 'participants_imported',
+      actor: auth.actor,
+      actorRole: auth.role,
+      details: `Imported participants from ${source}${sourceFileName ? ` (${sourceFileName})` : ''}: ${saved.length} saved, ${updated.length} updated, ${skipped.length} duplicate(s) skipped, ${failed.length} failed.`,
+      metadata: {
+        importBatchId,
+        source,
+        savedCount: saved.length,
+        updatedCount: updated.length,
+        skippedCount: skipped.length,
+        failedCount: failed.length,
+      },
+      createdAt: nowIso,
+    });
+
+    return new Response(
+      JSON.stringify({
+        success: true,
+        importBatchId,
+        saved,
+        updated,
+        skipped,
+        failed,
+        savedCount: saved.length,
+        updatedCount: updated.length,
+        skippedCount: skipped.length,
+        failedCount: failed.length,
+      }),
+      { status: 201, headers: jsonHeaders }
+    );
+  }
+
+  if (path === '/api/mfm-certificates/participants/bulk-delete' && method === 'POST') {
+    if (!store.deleteParticipant) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Participant deletion unavailable.' }),
+        { status: 501, headers: jsonHeaders }
+      );
+    }
+    const ids: string[] = Array.isArray(body?.ids)
+      ? body.ids.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+      : [];
+    let deletedCount = 0;
+    for (const id of ids.slice(0, 1000)) {
+      const ok = await store.deleteParticipant(id);
+      if (ok) deletedCount += 1;
+    }
+    return new Response(
+      JSON.stringify({ success: true, deletedCount }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  if (path.startsWith('/api/mfm-certificates/participants/') && method === 'PUT') {
+    if (!store.getParticipantById || !store.saveParticipant) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Participant storage unavailable.' }),
+        { status: 501, headers: jsonHeaders }
+      );
+    }
+    const id = decodeURIComponent(path.slice('/api/mfm-certificates/participants/'.length));
+    const existing = await store.getParticipantById(id);
+    if (!existing) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Participant not found.' }),
+        { status: 404, headers: jsonHeaders }
+      );
+    }
+    const merged = normalizeExtractedParticipant(
+      {
+        ...existing,
+        ...body,
+        id: existing.id,
+        source: existing.source,
+        createdBy: existing.createdBy,
+        createdAt: existing.createdAt,
+        updatedBy: auth.actor,
+        updatedAt: new Date().toISOString(),
+        status: body?.status || existing.status,
+      },
+      { source: existing.source, createdBy: existing.createdBy }
+    );
+    await store.saveParticipant(merged);
+    return new Response(
+      JSON.stringify({ success: true, participant: merged }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  if (path.startsWith('/api/mfm-certificates/participants/') && method === 'DELETE') {
+    if (!store.deleteParticipant) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Participant deletion unavailable.' }),
+        { status: 501, headers: jsonHeaders }
+      );
+    }
+    const id = decodeURIComponent(path.slice('/api/mfm-certificates/participants/'.length));
+    const ok = await store.deleteParticipant(id);
+    if (!ok) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Participant not found.' }),
+        { status: 404, headers: jsonHeaders }
+      );
+    }
+    return new Response(
+      JSON.stringify({ success: true, deletedId: id }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  if (path === '/api/mfm-certificates/import-batches' && method === 'GET') {
+    const batches = store.listImportBatches ? await store.listImportBatches() : [];
+    return new Response(
+      JSON.stringify({ success: true, batches }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  if (path === '/api/mfm-certificates/import-batches' && method === 'POST') {
+    if (!store.saveImportBatch) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Import batch storage unavailable.' }),
+        { status: 501, headers: jsonHeaders }
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const record = hydrateMfmImportBatchFromRow({
+      ...body,
+      id: sanitizeCleanText(body?.id, 120) || makeParticipantId('mfm_imp'),
+      createdBy: auth.actor,
+      createdAt: body?.createdAt || nowIso,
+      updatedAt: nowIso,
+    });
+    await store.saveImportBatch(record);
+    return new Response(
+      JSON.stringify({ success: true, batch: record }),
+      { status: 201, headers: jsonHeaders }
     );
   }
 
@@ -2218,7 +2764,7 @@ export async function handleMfmCertificateRequestCore(params: {
     if (
       !rawSegment ||
       rawSegment.includes('/') ||
-      ['overview', 'trainings', 'audit-logs', 'emails', 'export', 'generate', 'bulk-generate', 'bulk-delete', 'send-bulk-email', 'verify', 'lookup-recipients', 'batches'].includes(rawSegment)
+      ['overview', 'trainings', 'audit-logs', 'emails', 'export', 'generate', 'bulk-generate', 'bulk-delete', 'send-bulk-email', 'verify', 'lookup-recipients', 'batches', 'participants', 'import-batches', 'extract-document', 'forms'].includes(rawSegment)
     ) {
       return new Response(
         JSON.stringify({ success: false, error: 'Invalid certificate identifier.' }),

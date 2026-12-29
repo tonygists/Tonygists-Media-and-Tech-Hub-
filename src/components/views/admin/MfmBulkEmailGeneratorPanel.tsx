@@ -24,6 +24,7 @@ import type {
   MfmCertificateEmailLog,
   MfmCertificateRecord,
   MfmCertificateType,
+  MfmParticipantRecord,
   MfmTrainingProgramme,
 } from '../../../types';
 import {
@@ -64,10 +65,20 @@ export interface MfmBulkEmailRecipientRow {
   lookedUp: boolean;
 }
 
+export interface MfmPreloadedParticipantsPayload {
+  token: number;
+  participants: MfmParticipantRecord[];
+  trainingId?: string | null;
+  trainingTitle?: string;
+  certificateType?: MfmCertificateType;
+}
+
 interface MfmBulkEmailGeneratorPanelProps {
   trainings: MfmTrainingProgramme[];
   existingCertificates: MfmCertificateRecord[];
   resendConfigured: boolean;
+  preloadedPayload?: MfmPreloadedParticipantsPayload | null;
+  onImportParticipantsClick?: () => void;
   onBatchCompleted: () => Promise<void> | void;
   onPreviewCertificate: (cert: MfmCertificateRecord) => void;
   onNotice: (notice: { type: 'success' | 'error'; text: string }) => void;
@@ -81,6 +92,8 @@ export const MfmBulkEmailGeneratorPanel: React.FC<MfmBulkEmailGeneratorPanelProp
   trainings,
   existingCertificates,
   resendConfigured,
+  preloadedPayload,
+  onImportParticipantsClick,
   onBatchCompleted,
   onPreviewCertificate,
   onNotice,
@@ -151,6 +164,49 @@ export const MfmBulkEmailGeneratorPanel: React.FC<MfmBulkEmailGeneratorPanelProp
   } | null>(null);
 
   const livePasteStats = useMemo(() => parseBulkEmailList(rawEmailsText), [rawEmailsText]);
+
+  React.useEffect(() => {
+    if (!preloadedPayload || !preloadedPayload.participants.length) return;
+    if (preloadedPayload.trainingId) {
+      setSelectedTrainingId(preloadedPayload.trainingId);
+      const found = trainings.find((t) => t.id === preloadedPayload.trainingId);
+      if (found) {
+        setTrainingTitle(found.title);
+        setCertificateType(preloadedPayload.certificateType || found.defaultCertificateType);
+        setCommencementDate(found.commencementDate);
+        setCompletionDate(found.completionDate);
+        setIssueDate(found.defaultIssueDate);
+      }
+    } else if (preloadedPayload.trainingTitle) {
+      setTrainingTitle(preloadedPayload.trainingTitle);
+    }
+    if (preloadedPayload.certificateType) {
+      setCertificateType(preloadedPayload.certificateType);
+    }
+
+    const mapped: MfmBulkEmailRecipientRow[] = preloadedPayload.participants.map((p, idx) => ({
+      id: `imp_${preloadedPayload.token}_${idx}_${p.id}`,
+      email: (p.email || '').trim().toLowerCase(),
+      studentName: p.fullName || '',
+      studentId: p.registrationNumber || '',
+      certificateType:
+        (p.certificateType === 'attendance' || p.certificateType === 'completion'
+          ? p.certificateType
+          : preloadedPayload.certificateType) || 'completion',
+      trainingTitle: p.trainingTitle || preloadedPayload.trainingTitle || '',
+      source: 'spreadsheet',
+      existingDuplicate: false,
+      existingCertificateNumber: null,
+      lookedUp: true,
+    }));
+    setRows(mapped);
+    setInvalidEntries([]);
+    setDuplicatesRemovedCount(0);
+    onNotice({
+      type: 'success',
+      text: `Loaded ${mapped.length} confirmed participant${mapped.length === 1 ? '' : 's'} into Bulk Certificate Generator. Review details below and click Generate Certificates.`,
+    });
+  }, [preloadedPayload?.token]);
 
   const handleSelectTraining = (id: string) => {
     setSelectedTrainingId(id);

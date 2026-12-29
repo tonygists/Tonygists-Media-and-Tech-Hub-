@@ -372,5 +372,38 @@ service cloud.firestore {
         incoming().widgetBaseUrl is string && incoming().widgetBaseUrl.size() <= 300
       );
     }
+
+    // 36. MFM Certificate Participant Import & Batch History (Strictly Admin-Only PII Protection)
+    function isValidMfmParticipantDoc() {
+      return incoming().keys().hasAll(['id', 'fullName', 'source', 'status', 'createdAt', 'updatedAt']) &&
+        incoming().id is string && incoming().id.size() > 0 && incoming().id.size() <= 128 &&
+        incoming().fullName is string && incoming().fullName.size() <= 200 &&
+        incoming().source in ['pdf', 'docx', 'xlsx', 'xls', 'csv', 'image', 'tonygists_forms', 'manual', 'email_paste'] &&
+        incoming().status in ['extracted', 'needs_review', 'invalid', 'approved', 'certified'] &&
+        (!('email' in incoming()) || (incoming().email is string && incoming().email.size() <= 200)) &&
+        (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 80)) &&
+        (!('trainingTitle' in incoming()) || (incoming().trainingTitle is string && incoming().trainingTitle.size() <= 300));
+    }
+
+    function isValidMfmImportBatchDoc() {
+      return incoming().keys().hasAll(['id', 'source', 'status', 'createdAt', 'updatedAt']) &&
+        incoming().id is string && incoming().id.size() > 0 && incoming().id.size() <= 128 &&
+        incoming().source in ['pdf', 'docx', 'xlsx', 'xls', 'csv', 'image', 'tonygists_forms', 'manual', 'email_paste'] &&
+        incoming().status in ['processing', 'preview', 'completed', 'failed'] &&
+        (!('sourceFileName' in incoming()) || (incoming().sourceFileName is string && incoming().sourceFileName.size() <= 300)) &&
+        (!('trainingTitle' in incoming()) || (incoming().trainingTitle is string && incoming().trainingTitle.size() <= 300));
+    }
+
+    match /mfm_participants/{participantId} {
+      allow read: if isVerifiedAdmin();
+      allow create, update: if isVerifiedAdmin() && isValidId(participantId) && isValidMfmParticipantDoc();
+      allow delete: if isVerifiedAdmin();
+    }
+
+    match /mfm_import_batches/{batchId} {
+      allow read: if isVerifiedAdmin();
+      allow create, update: if isVerifiedAdmin() && isValidId(batchId) && isValidMfmImportBatchDoc();
+      allow delete: if isVerifiedAdmin();
+    }
   }
 }

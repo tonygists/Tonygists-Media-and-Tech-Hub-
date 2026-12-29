@@ -557,6 +557,75 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "widgetBaseUrl", "defaultAdminPermissions", "updatedAt"]
+    },
+    "MfmParticipant": {
+      "title": "MFM Training Participant",
+      "description": "Imported or registered participant record linked to MFM Digital Innovation Department certificate programmes.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "fullName": { "type": "string" },
+        "firstName": { "type": "string" },
+        "middleName": { "type": "string" },
+        "lastName": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "gender": { "type": "string" },
+        "organisation": { "type": "string" },
+        "department": { "type": "string" },
+        "position": { "type": "string" },
+        "state": { "type": "string" },
+        "country": { "type": "string" },
+        "registrationNumber": { "type": "string" },
+        "trainingId": { "type": "string" },
+        "trainingTitle": { "type": "string" },
+        "certificateType": { "type": "string" },
+        "customFields": { "type": "object" },
+        "source": { "type": "string" },
+        "sourceFileName": { "type": "string" },
+        "importBatchId": { "type": "string" },
+        "formsSubmissionId": { "type": "string" },
+        "formsSlug": { "type": "string" },
+        "status": { "type": "string", "enum": ["extracted", "needs_review", "invalid", "approved", "certified"] },
+        "certificateId": { "type": "string" },
+        "certificateNumber": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "fullName", "source", "status", "createdAt", "updatedAt"]
+    },
+    "MfmImportBatch": {
+      "title": "MFM Participant Import Batch",
+      "description": "Audit and metadata record for bulk participant imports from PDF, DOCX, Excel, CSV, images, or TonyGists Forms.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "source": { "type": "string" },
+        "sourceFileName": { "type": "string" },
+        "sourceFileMime": { "type": "string" },
+        "sourceFileSize": { "type": "integer" },
+        "privateStorageKey": { "type": "string" },
+        "formsSlug": { "type": "string" },
+        "formsTitle": { "type": "string" },
+        "trainingId": { "type": "string" },
+        "trainingTitle": { "type": "string" },
+        "totalDetected": { "type": "integer" },
+        "extractedCount": { "type": "integer" },
+        "savedCount": { "type": "integer" },
+        "updatedCount": { "type": "integer" },
+        "skippedDuplicateCount": { "type": "integer" },
+        "reviewCount": { "type": "integer" },
+        "invalidCount": { "type": "integer" },
+        "status": { "type": "string", "enum": ["processing", "preview", "completed", "failed"] },
+        "errorMessage": { "type": "string" },
+        "notes": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "source", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -679,6 +748,14 @@
     "countdown_settings": {
       "schema": "CountdownSettings",
       "description": "Global Smart Countdown Manager widget configuration and RBAC permission matrix."
+    },
+    "mfm_participants": {
+      "schema": "MfmParticipant",
+      "description": "Admin-only PII-protected participant records imported for MFM certificate generation."
+    },
+    "mfm_import_batches": {
+      "schema": "MfmImportBatch",
+      "description": "Admin-only metadata and history for participant import batches."
     }
   }
 }
