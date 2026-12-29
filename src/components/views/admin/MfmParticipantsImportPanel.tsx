@@ -133,6 +133,7 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
   const [duplicateStrategy, setDuplicateStrategy] = useState<MfmParticipantDuplicateAction>('skip');
   const [isSavingBatch, setIsSavingBatch] = useState(false);
   const [saveProgress, setSaveProgress] = useState<{ done: number; total: number } | null>(null);
+  const [inspectingRowId, setInspectingRowId] = useState<string | null>(null);
 
   // Stored participants registry (DB)
   const [registry, setRegistry] = useState<MfmParticipantRecord[]>([]);
@@ -254,10 +255,17 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
       certificateType: targetCertType,
     });
     const checked = applyDuplicateCheck(parsed);
-    if (checked.length === 0) {
+    const reSummary = computeExtractionSummary(checked);
+    const usableCount = reSummary.successfullyExtracted + reSummary.requiringReview;
+    if (checked.length === 0 || usableCount === 0) {
       onNotice({
         type: 'warning',
-        text: 'No participant rows recognized in the edited text. Try formatting each person on one line (e.g. Full Name | email@example.com | phone).',
+        text: 'Document text extracted, but participant records require manual review.',
+      });
+    } else if (reSummary.invalidIncomplete > 0) {
+      onNotice({
+        type: 'warning',
+        text: `Re-parsed ${checked.length} record${checked.length === 1 ? '' : 's'} (${usableCount} usable, ${reSummary.invalidIncomplete} invalid). Review highlighted fields below.`,
       });
     } else {
       onNotice({
@@ -317,6 +325,10 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
       let archiveBatchId: string | null = null;
 
       // 2. Multiple Images (JPG / JPEG / PNG / WEBP) -> Browser Tesseract.js OCR
+      let detectedMatrixFromDoc: string[][] | undefined;
+      let detectedHeaderIdxFromDoc: number | undefined;
+      let detectedMappingsFromDoc: MfmColumnMappingItem[] | undefined;
+
       const imageFiles = files.filter((f) => {
         const e = (f.name.split('.').pop() || '').toLowerCase();
         return ['jpg', 'jpeg', 'png', 'webp'].includes(e) || f.type.startsWith('image/');
@@ -329,6 +341,9 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
         collected.push(...imgRes.participants);
         if (imgRes.rawText) rawBlocks.push(imgRes.rawText);
         allWarnings.push(...imgRes.warnings);
+        detectedMatrixFromDoc = imgRes.detectedMatrix;
+        detectedHeaderIdxFromDoc = imgRes.detectedHeaderRowIndex;
+        detectedMappingsFromDoc = imgRes.detectedColumnMappings;
         lastSource = 'image';
         methodLabel = 'Tesseract.js OCR (English)';
 
@@ -342,7 +357,7 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
           if (arch?.importBatchId) setCurrentImportBatchId(arch.importBatchId);
         });
       } else if (ext === 'pdf' || first.type === 'application/pdf') {
-        // 3. PDF (text-based via PDF.js, scanned pages automatically rendered + Tesseract.js OCR)
+        // 3. PDF (text-based via PDF.js coordinates, scanned pages automatically rendered + Tesseract.js OCR)
         const pdfRes = await extractPdfWithPdfJsAndOcr(first, { ...defaults, source: 'pdf' }, {
           forceOcr: forcePdfOcr,
           preprocessMode,
@@ -351,10 +366,15 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
         collected.push(...pdfRes.participants);
         if (pdfRes.rawText) rawBlocks.push(pdfRes.rawText);
         allWarnings.push(...pdfRes.warnings);
+        detectedMatrixFromDoc = pdfRes.detectedMatrix;
+        detectedHeaderIdxFromDoc = pdfRes.detectedHeaderRowIndex;
+        detectedMappingsFromDoc = pdfRes.detectedColumnMappings;
         lastSource = 'pdf';
         methodLabel =
           pdfRes.ocrPagesCount > 0
             ? `PDF.js + Tesseract.js OCR (${pdfRes.ocrPagesCount}/${pdfRes.pagesProcessed} OCR page${pdfRes.ocrPagesCount === 1 ? '' : 's'})`
+            : pdfRes.extractionMethod === 'pdfjs_coordinate_table_parser'
+            ? `PDF.js Table Extraction (${pdfRes.pagesProcessed} page${pdfRes.pagesProcessed === 1 ? '' : 's'})`
             : `PDF.js Direct Text (${pdfRes.pagesProcessed} page${pdfRes.pagesProcessed === 1 ? '' : 's'})`;
 
         // Optional background archival to private Cloudflare R2 (never blocks extraction)
@@ -378,6 +398,9 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
         collected.push(...docxRes.participants);
         if (docxRes.rawText) rawBlocks.push(docxRes.rawText);
         allWarnings.push(...docxRes.warnings);
+        detectedMatrixFromDoc = docxRes.detectedMatrix;
+        detectedHeaderIdxFromDoc = docxRes.detectedHeaderRowIndex;
+        detectedMappingsFromDoc = docxRes.detectedColumnMappings;
         lastSource = 'docx';
         methodLabel = docxRes.extractionMethod === 'mammoth_table_parser'
           ? 'Mammoth.js (Table Parser)'
@@ -398,6 +421,15 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
         );
       }
 
+      if (detectedMatrixFromDoc && detectedMatrixFromDoc.length > 0) {
+        setRawSpreadsheetMatrix(detectedMatrixFromDoc);
+        setHeaderRowIndex(detectedHeaderIdxFromDoc ?? 0);
+        setColumnMappings(detectedMappingsFromDoc || []);
+      } else {
+        setRawSpreadsheetMatrix([]);
+        setColumnMappings([]);
+      }
+
       setShowMappingStep(false);
       setCurrentImportBatchId(archiveBatchId);
       setCurrentImportSource(lastSource);
@@ -407,14 +439,22 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
         files.length === 1 ? files[0].name : `${files.length} files (${files[0].name}...)`
       );
       const checked = applyDuplicateCheck(collected);
-      if (checked.length === 0) {
-        setShowRawTextEditor(Boolean(rawBlocks.join('').trim()));
+      const checkSummary = computeExtractionSummary(checked);
+      const usableRecords = checkSummary.successfullyExtracted + checkSummary.requiringReview;
+      const hasExtractedText = rawBlocks.join('').trim().length > 0;
+
+      if (checked.length === 0 || usableRecords === 0) {
+        setShowRawTextEditor(hasExtractedText);
         onNotice({
           type: 'warning',
-          text:
-            rawBlocks.join('').trim().length > 0
-              ? `Text was extracted via ${methodLabel}, but no structured participant rows were auto-detected. Edit the extracted text below and click "Re-parse Text".`
-              : `No readable text or participant records were detected in "${first.name}". Try enabling High-Contrast Binarized preprocessing or uploading a clearer scan.`,
+          text: hasExtractedText
+            ? 'Document text extracted, but participant records require manual review.'
+            : `No readable text or participant records were detected in "${first.name}". Try enabling High-Contrast Binarized preprocessing or uploading a clearer scan.`,
+        });
+      } else if (checkSummary.invalidIncomplete > 0) {
+        onNotice({
+          type: 'warning',
+          text: `Extracted ${checked.length} record${checked.length === 1 ? '' : 's'} using ${methodLabel}: ${usableRecords} usable, ${checkSummary.invalidIncomplete} requiring correction. Please review highlighted fields below.`,
         });
       } else {
         onNotice({
@@ -449,10 +489,7 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
   };
 
   const handleApplyColumnMapping = () => {
-    const src =
-      currentImportSource === 'csv' || currentImportSource === 'xls'
-        ? currentImportSource
-        : 'xlsx';
+    const src = currentImportSource || 'xlsx';
     const extracted = extractParticipantsFromMatrix(rawSpreadsheetMatrix, columnMappings, headerRowIndex, {
       source: src,
       sourceFileName: currentSourceFileName,
@@ -461,11 +498,25 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
       certificateType: targetCertType,
     });
     const checked = applyDuplicateCheck(extracted);
+    const mapSummary = computeExtractionSummary(checked);
+    const usable = mapSummary.successfullyExtracted + mapSummary.requiringReview;
     setShowMappingStep(false);
-    onNotice({
-      type: 'success',
-      text: `Applied column mapping — ${checked.length} participant row${checked.length === 1 ? '' : 's'} ready for review.`,
-    });
+    if (checked.length === 0 || usable === 0) {
+      onNotice({
+        type: 'warning',
+        text: 'Document text extracted, but participant records require manual review.',
+      });
+    } else if (mapSummary.invalidIncomplete > 0) {
+      onNotice({
+        type: 'warning',
+        text: `Applied column mapping — ${usable} usable, ${mapSummary.invalidIncomplete} invalid. Review highlighted fields.`,
+      });
+    } else {
+      onNotice({
+        type: 'success',
+        text: `Applied column mapping — ${checked.length} participant row${checked.length === 1 ? '' : 's'} ready for review.`,
+      });
+    }
   };
 
   const handleLoadFormsList = async () => {
@@ -998,14 +1049,14 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
         )}
       </div>
 
-      {/* SECTION 2: MANUAL COLUMN MAPPING (EXCEL / CSV) */}
+      {/* SECTION 2: MANUAL COLUMN MAPPING (EXCEL / CSV / PDF / DOCX / OCR TABLES) */}
       {showMappingStep && rawSpreadsheetMatrix.length > 0 && (
         <div className="bg-[#0B162C] border border-[#B88D18]/60 rounded-2xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h4 className="text-sm font-bold text-[#E8CE80]">Map Spreadsheet Columns — {currentSourceFileName}</h4>
+              <h4 className="text-sm font-bold text-[#E8CE80]">Map Detected Columns — {currentSourceFileName}</h4>
               <p className="text-xs text-slate-300">
-                Verify which spreadsheet column maps to each participant field. Extra columns can be kept as custom fields or ignored.
+                Verify which column maps to each participant field. Dietary, allergy, and emergency contact details are preserved separately from Email and Name.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -1111,10 +1162,10 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
             {[
               { label: 'Total Detected', val: summary.totalDetected, cls: 'text-white border-[#243B6B]' },
-              { label: 'Clean Extracted', val: summary.successfullyExtracted, cls: 'text-emerald-300 border-emerald-800/60' },
-              { label: 'Duplicates', val: summary.duplicateRecords, cls: 'text-amber-300 border-amber-700/60' },
-              { label: 'Needs Review', val: summary.requiringReview, cls: 'text-sky-300 border-sky-800/60' },
+              { label: 'Valid Records', val: summary.successfullyExtracted, cls: 'text-emerald-300 border-emerald-800/60' },
               { label: 'Invalid', val: summary.invalidIncomplete, cls: 'text-rose-300 border-rose-800/60' },
+              { label: 'Potential Duplicates', val: summary.duplicateRecords, cls: 'text-amber-300 border-amber-700/60' },
+              { label: 'Needs Review', val: summary.requiringReview, cls: 'text-sky-300 border-sky-800/60' },
             ].map((k) => (
               <div key={k.label} className={`bg-[#081122] border ${k.cls} rounded-xl p-3`}>
                 <div className="text-[11px] text-slate-400">{k.label}</div>
@@ -1214,24 +1265,44 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
                       <input
                         type="text"
                         value={row.fullName}
+                        placeholder="Required for certificate"
                         onChange={(e) => handleUpdatePreviewCell(row.id, 'fullName', e.target.value)}
-                        className="w-full bg-[#081122] border border-[#243B6B] rounded px-2 py-1 text-white"
+                        title={row.fieldWarnings?.fullName || ''}
+                        className={`w-full bg-[#081122] border rounded px-2 py-1 text-white ${
+                          !row.fullName?.trim()
+                            ? 'border-rose-500/80 ring-1 ring-rose-500/30'
+                            : row.fieldWarnings?.fullName
+                            ? 'border-amber-500/80'
+                            : 'border-[#243B6B]'
+                        }`}
                       />
                     </td>
                     <td className="p-2">
                       <input
                         type="email"
                         value={row.email}
+                        placeholder="Optional"
                         onChange={(e) => handleUpdatePreviewCell(row.id, 'email', e.target.value)}
-                        className="w-full bg-[#081122] border border-[#243B6B] rounded px-2 py-1 text-white"
+                        title={row.fieldWarnings?.email || ''}
+                        className={`w-full bg-[#081122] border rounded px-2 py-1 text-white ${
+                          row.fieldWarnings?.email
+                            ? 'border-rose-500/80 ring-1 ring-rose-500/30'
+                            : 'border-[#243B6B]'
+                        }`}
                       />
                     </td>
                     <td className="p-2">
                       <input
                         type="text"
                         value={row.phone}
+                        placeholder="Optional"
                         onChange={(e) => handleUpdatePreviewCell(row.id, 'phone', e.target.value)}
-                        className="w-full bg-[#081122] border border-[#243B6B] rounded px-2 py-1 text-white"
+                        title={row.fieldWarnings?.phone || ''}
+                        className={`w-full bg-[#081122] border rounded px-2 py-1 text-white ${
+                          row.fieldWarnings?.phone
+                            ? 'border-amber-500/80'
+                            : 'border-[#243B6B]'
+                        }`}
                       />
                     </td>
                     <td className="p-2">
@@ -1249,33 +1320,67 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
                         onChange={(e) => handleUpdatePreviewCell(row.id, 'department', e.target.value)}
                         className="w-full bg-[#081122] border border-[#243B6B] rounded px-2 py-1 text-slate-300 text-[11px]"
                       />
+                      {(row.dietaryRequirements || row.allergies || row.emergencyContact) && (
+                        <div className="mt-1 space-y-0.5 text-[10px] text-sky-300">
+                          {row.dietaryRequirements && (
+                            <div className="truncate" title={row.dietaryRequirements}>
+                              Dietary: {row.dietaryRequirements}
+                            </div>
+                          )}
+                          {row.allergies && (
+                            <div className="truncate text-amber-200" title={row.allergies}>
+                              Allergies: {row.allergies}
+                            </div>
+                          )}
+                          {row.emergencyContact && (
+                            <div className="truncate text-slate-300" title={row.emergencyContact}>
+                              Emergency: {row.emergencyContact}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="p-2">
                       <input
                         type="text"
                         value={row.registrationNumber}
+                        placeholder="Reg No."
                         onChange={(e) => handleUpdatePreviewCell(row.id, 'registrationNumber', e.target.value)}
-                        className="w-24 bg-[#081122] border border-[#243B6B] rounded px-2 py-1 text-white"
+                        title={row.fieldWarnings?.registrationNumber || ''}
+                        className={`w-28 bg-[#081122] border rounded px-2 py-1 text-white ${
+                          row.fieldWarnings?.registrationNumber
+                            ? 'border-amber-500/80'
+                            : 'border-[#243B6B]'
+                        }`}
                       />
                     </td>
-                    <td className="p-2 max-w-[200px]">
-                      <span
-                        className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                          row.status === 'invalid'
-                            ? 'bg-rose-950 text-rose-300 border border-rose-700/50'
-                            : row.duplicateType && row.duplicateType !== 'none'
-                            ? 'bg-amber-950 text-amber-300 border border-amber-700/50'
-                            : row.status === 'needs_review'
-                            ? 'bg-sky-950 text-sky-300 border border-sky-700/50'
-                            : 'bg-emerald-950 text-emerald-300 border border-emerald-700/50'
-                        }`}
-                      >
-                        {row.duplicateType && row.duplicateType !== 'none'
-                          ? row.duplicateType === 'similar_name'
-                            ? 'Similar Name'
-                            : 'Duplicate'
-                          : row.status.replace('_', ' ')}
-                      </span>
+                    <td className="p-2 max-w-[220px]">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                            row.status === 'invalid'
+                              ? 'bg-rose-950 text-rose-300 border border-rose-700/50'
+                              : row.duplicateType && row.duplicateType !== 'none'
+                              ? 'bg-amber-950 text-amber-300 border border-amber-700/50'
+                              : row.status === 'needs_review'
+                              ? 'bg-sky-950 text-sky-300 border border-sky-700/50'
+                              : 'bg-emerald-950 text-emerald-300 border border-emerald-700/50'
+                          }`}
+                        >
+                          {row.duplicateType && row.duplicateType !== 'none'
+                            ? row.duplicateType === 'similar_name'
+                              ? 'Similar Name'
+                              : 'Duplicate'
+                            : row.status.replace('_', ' ')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setInspectingRowId(row.id)}
+                          className="text-[10px] font-semibold text-[#E8CE80] hover:underline cursor-pointer"
+                        >
+                          Inspect / Edit
+                        </button>
+                      </div>
                       {(row.extractionErrors || []).map((err, i) => (
                         <div key={i} className="text-[10px] text-rose-300 mt-0.5 flex items-start gap-1">
                           <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" /> {err}
@@ -1293,6 +1398,7 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
                           const next = new Set(selectedPreviewIds);
                           next.delete(row.id);
                           setSelectedPreviewIds(next);
+                          if (inspectingRowId === row.id) setInspectingRowId(null);
                         }}
                         className="text-slate-400 hover:text-rose-400 p-1 cursor-pointer"
                         title="Remove row"
@@ -1669,6 +1775,129 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
           </div>
         )}
       </div>
+
+      {/* FULL-FIELD PARTICIPANT INSPECTOR / EDITOR MODAL */}
+      {(() => {
+        const inspected = inspectingRowId
+          ? previewRows.find((r) => r.id === inspectingRowId) || null
+          : null;
+        if (!inspected) return null;
+        const fields: Array<{ key: keyof MfmParticipantRecord; label: string; placeholder?: string; span2?: boolean }> = [
+          { key: 'fullName', label: 'Full Name *', placeholder: 'e.g. John Michael', span2: true },
+          { key: 'firstName', label: 'First Name' },
+          { key: 'middleName', label: 'Middle Name' },
+          { key: 'lastName', label: 'Last Name / Surname' },
+          { key: 'email', label: 'Email Address (Optional)', placeholder: 'name@example.com' },
+          { key: 'phone', label: 'Phone Number', placeholder: '08012345678' },
+          { key: 'registrationNumber', label: 'Registration Number', placeholder: 'DPR-2026121' },
+          { key: 'gender', label: 'Gender' },
+          { key: 'organisation', label: 'Organisation / Institution' },
+          { key: 'department', label: 'Department / Unit' },
+          { key: 'position', label: 'Designation / Role' },
+          { key: 'state', label: 'State / Region' },
+          { key: 'country', label: 'Country' },
+          { key: 'trainingTitle', label: 'Programme / Event Name', span2: true },
+          { key: 'dietaryRequirements', label: 'Dietary Requirements', placeholder: 'e.g. Vegetarian, No allergies' },
+          { key: 'allergies', label: 'Allergies', placeholder: 'e.g. Dairy, soy, peanuts' },
+          { key: 'emergencyContact', label: 'Emergency Contact', placeholder: 'Name & phone number', span2: true },
+        ];
+        const extraCustom = Object.entries(inspected.customFields || {}).filter(
+          ([k]) => !['Dietary Requirements', 'Allergies', 'Emergency Contact'].includes(k)
+        );
+        return (
+          <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+            <div className="bg-[#0B162C] border border-[#2A467D] rounded-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h4 className="text-base font-bold text-white">Inspect & Edit Participant Record</h4>
+                  <p className="text-xs text-slate-400">
+                    Review every extracted field and correct any uncertain values before importing. Only Full Name is required for certificates.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectingRowId(null)}
+                  className="text-slate-400 hover:text-white p-1 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {((inspected.extractionErrors || []).length > 0 || (inspected.extractionWarnings || []).length > 0) && (
+                <div className="rounded-xl border border-amber-700/50 bg-[#081122] p-3 space-y-1 text-xs">
+                  {(inspected.extractionErrors || []).map((e, idx) => (
+                    <div key={`err-${idx}`} className="text-rose-300 flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" /> {e}
+                    </div>
+                  ))}
+                  {(inspected.extractionWarnings || []).map((w, idx) => (
+                    <div key={`warn-${idx}`} className="text-amber-200 flex items-start gap-1.5">
+                      <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" /> {w}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {fields.map((f) => {
+                  const warn = inspected.fieldWarnings?.[f.key as string];
+                  const val = String((inspected as any)[f.key] ?? '');
+                  const isMissingName = f.key === 'fullName' && !val.trim();
+                  return (
+                    <div key={String(f.key)} className={f.span2 ? 'sm:col-span-2' : ''}>
+                      <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                        {f.label}
+                      </label>
+                      <input
+                        type={f.key === 'email' ? 'email' : 'text'}
+                        value={val}
+                        placeholder={f.placeholder || ''}
+                        onChange={(e) => handleUpdatePreviewCell(inspected.id, f.key, e.target.value)}
+                        className={`w-full bg-[#081122] border rounded-lg px-3 py-2 text-xs text-white ${
+                          isMissingName || (f.key === 'email' && warn)
+                            ? 'border-rose-500/80'
+                            : warn
+                            ? 'border-amber-500/80'
+                            : 'border-[#243B6B]'
+                        }`}
+                      />
+                      {warn && (
+                        <p className="text-[10px] text-amber-300 mt-0.5">{warn}</p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {extraCustom.length > 0 && (
+                <div className="bg-[#081122] border border-[#1E335C] rounded-xl p-3 space-y-2">
+                  <div className="text-[11px] font-bold uppercase tracking-wide text-[#E8CE80]">
+                    Additional Preserved Fields
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                    {extraCustom.map(([k, v]) => (
+                      <div key={k} className="bg-[#0F1E3D] border border-[#243B6B] rounded-lg px-2.5 py-1.5">
+                        <div className="text-[10px] text-slate-400">{k}</div>
+                        <div className="text-slate-100 break-words">{v}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setInspectingRowId(null)}
+                  className="px-4 py-2 rounded-lg bg-[#B88D18] hover:bg-[#cca022] text-[#081122] text-xs font-bold cursor-pointer"
+                >
+                  Done Reviewing
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

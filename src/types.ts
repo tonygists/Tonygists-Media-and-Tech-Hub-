@@ -2408,6 +2408,9 @@ export interface MfmParticipantRecord {
   state: string;
   country: string;
   registrationNumber: string;
+  dietaryRequirements?: string;
+  allergies?: string;
+  emergencyContact?: string;
   trainingId?: string | null;
   trainingTitle: string;
   certificateType: MfmCertificateType | '';
@@ -2421,6 +2424,7 @@ export interface MfmParticipantRecord {
   confidenceScore?: number;
   extractionWarnings?: string[];
   extractionErrors?: string[];
+  fieldWarnings?: Record<string, string>;
   duplicateType?: MfmParticipantDuplicateType;
   duplicateMatchedId?: string | null;
   duplicateMatchedLabel?: string | null;
@@ -2483,6 +2487,9 @@ export type MfmMappableField =
   | 'state'
   | 'country'
   | 'registrationNumber'
+  | 'dietaryRequirements'
+  | 'allergies'
+  | 'emergencyContact'
   | 'trainingTitle'
   | 'certificateType'
   | 'custom';

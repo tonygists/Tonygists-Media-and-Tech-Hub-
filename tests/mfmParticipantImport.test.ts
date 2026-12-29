@@ -696,5 +696,328 @@ test('PDF.js extracts real participant text from a generated PDF without Gemini'
   assert.equal(parsed[1].department, 'Technical');
 });
 
+test('strict email, phone, registration number, dietary, and name validators reject misclassifications', async () => {
+  const {
+    isValidMfmEmail,
+    isValidMfmPhone,
+    isLikelyRegistrationNumber,
+    isLikelyDietaryOrAllergyText,
+    isLikelyPersonNameValue,
+  } = await import('../src/lib/mfmCertificateHelpers');
+
+  // Valid emails
+  for (const good of [
+    'tony@gmail.com',
+    'john.doe@yahoo.com',
+    'participant@organisation.org',
+    'name123@example.com.ng',
+  ]) {
+    assert.equal(isValidMfmEmail(good), true, `Expected valid email: ${good}`);
+  }
+
+  // Invalid emails (never ordinary text, dietary info, names, or phones)
+  for (const bad of [
+    'harvesters alimosho dinner party',
+    'no allergies',
+    'dairy, soy',
+    'John Michael',
+    '08012345678',
+    'a@b',
+    'foo..bar@gmail.com',
+    'foo@-bar.com',
+    'not an email@gmail.com',
+  ]) {
+    assert.equal(isValidMfmEmail(bad), false, `Expected invalid email: ${bad}`);
+  }
+
+  // Valid Nigerian & international phones
+  for (const good of [
+    '08012345678',
+    '07012345678',
+    '09012345678',
+    '+2348012345678',
+    '2348012345678',
+    '07059959782',
+    '07058016223',
+    '+44 7911 123456',
+  ]) {
+    assert.equal(isValidMfmPhone(good), true, `Expected valid phone: ${good}`);
+  }
+
+  // Registration numbers & dates must NEVER classify as phones
+  for (const bad of ['DPR-2026121', 'DPR-2026120', 'MFM/2026/001', '2026-12-29', '12/29/2026', '12345']) {
+    assert.equal(isValidMfmPhone(bad), false, `Expected non-phone: ${bad}`);
+  }
+
+  // Registration numbers detected accurately
+  assert.equal(isLikelyRegistrationNumber('DPR-2026121'), true);
+  assert.equal(isLikelyRegistrationNumber('DPR-2026120'), true);
+  assert.equal(isLikelyRegistrationNumber('MFM/2026/001'), true);
+  assert.equal(isLikelyRegistrationNumber('07059959782'), false);
+  assert.equal(isLikelyRegistrationNumber('+2348012345678'), false);
+
+  // Dietary / allergy detection
+  assert.equal(isLikelyDietaryOrAllergyText('no allergies'), true);
+  assert.equal(isLikelyDietaryOrAllergyText('dairy, soy'), true);
+  assert.equal(isLikelyDietaryOrAllergyText('Vegetarian'), true);
+  assert.equal(isLikelyPersonNameValue('John Michael'), true);
+  assert.equal(isLikelyPersonNameValue('harvesters alimosho dinner party'), false);
+  assert.equal(isLikelyPersonNameValue('no allergies'), false);
+  assert.equal(isLikelyPersonNameValue('DPR-2026121'), false);
+});
+
+test('semantic cross-field guards reroute misplaced dietary, phone, and reg number values', () => {
+  const row = normalizeExtractedParticipant(
+    {
+      fullName: 'Adaeze Okonkwo',
+      email: 'no allergies',
+      phone: 'DPR-2026121',
+      registrationNumber: '07059959782',
+    },
+    { source: 'pdf' }
+  );
+  assert.equal(row.fullName, 'Adaeze Okonkwo');
+  assert.equal(row.email, '');
+  assert.equal(row.phone, '07059959782');
+  assert.equal(row.registrationNumber, 'DPR-2026121');
+  assert.equal(row.dietaryRequirements, 'no allergies');
+  assert.notEqual(row.status, 'invalid');
+
+  const row2 = normalizeExtractedParticipant(
+    {
+      fullName: 'Bola Ade',
+      email: 'dairy, soy',
+    },
+    { source: 'pdf' }
+  );
+  assert.equal(row2.email, '');
+  assert.equal(row2.allergies, 'dairy, soy');
+  assert.notEqual(row2.status, 'invalid');
+});
+
+test('coordinate-based PDF table parser groups wrapped 3-participant rows without splitting or shifting columns', async () => {
+  const { extractParticipantsFromPositionedItems } = await import(
+    '../src/lib/mfmClientDocumentExtractor'
+  );
+  type Item = { str: string; x: number; y: number; width: number; height: number; page: number };
+
+  // Simulated 2-line wrapped header + 3 vertically-centered wrapped participant rows
+  // Column X positions:
+  // Reg No (40), Participant Name (125), Email Address (250), Phone Number (375), Programme Name (465), Dietary Requirements (585)
+  const items: Item[] = [
+    // Title
+    { str: 'Harvesters Alimosho Registration Report', x: 40, y: 30, width: 220, height: 14, page: 1 },
+    // 2-line wrapped header
+    { str: 'Reg.', x: 40, y: 65, width: 24, height: 10, page: 1 },
+    { str: 'Participant', x: 125, y: 65, width: 55, height: 10, page: 1 },
+    { str: 'Email', x: 250, y: 65, width: 28, height: 10, page: 1 },
+    { str: 'Phone', x: 375, y: 65, width: 32, height: 10, page: 1 },
+    { str: 'Programme', x: 465, y: 65, width: 58, height: 10, page: 1 },
+    { str: 'Dietary', x: 585, y: 65, width: 38, height: 10, page: 1 },
+
+    { str: 'Number', x: 40, y: 77, width: 38, height: 10, page: 1 },
+    { str: 'Name', x: 125, y: 77, width: 30, height: 10, page: 1 },
+    { str: 'Address', x: 250, y: 77, width: 40, height: 10, page: 1 },
+    { str: 'Number', x: 375, y: 77, width: 38, height: 10, page: 1 },
+    { str: 'Name', x: 465, y: 77, width: 30, height: 10, page: 1 },
+    { str: 'Requirements', x: 585, y: 77, width: 65, height: 10, page: 1 },
+
+    // Participant 1 (Programme wraps top/bottom around vertically centered anchor)
+    { str: 'Harvesters Alimosho', x: 465, y: 102, width: 95, height: 9, page: 1 },
+    { str: 'DPR-2026121', x: 40, y: 112, width: 65, height: 9, page: 1 },
+    { str: 'John Michael', x: 125, y: 112, width: 65, height: 9, page: 1 },
+    { str: 'john@gmail.com', x: 250, y: 112, width: 78, height: 9, page: 1 },
+    { str: '08012345678', x: 375, y: 112, width: 65, height: 9, page: 1 },
+    { str: 'No allergies', x: 585, y: 112, width: 58, height: 9, page: 1 },
+    { str: 'Dinner Party', x: 465, y: 122, width: 58, height: 9, page: 1 },
+
+    // Participant 2 (MISSING email cell — dietary MUST NOT shift left into Email!)
+    { str: 'DPR-2026120', x: 40, y: 155, width: 65, height: 9, page: 1 },
+    { str: 'Mary James', x: 125, y: 155, width: 60, height: 9, page: 1 },
+    { str: '07059959782', x: 375, y: 155, width: 65, height: 9, page: 1 },
+    { str: 'Harvesters Alimosho', x: 465, y: 150, width: 95, height: 9, page: 1 },
+    { str: 'Dinner Party', x: 465, y: 162, width: 58, height: 9, page: 1 },
+    { str: 'No allergies', x: 585, y: 155, width: 58, height: 9, page: 1 },
+
+    // Participant 3 (MISSING email cell + wrapped allergy "Dairy, soy")
+    { str: 'DPR-2026119', x: 40, y: 198, width: 65, height: 9, page: 1 },
+    { str: 'Peter David', x: 125, y: 198, width: 60, height: 9, page: 1 },
+    { str: '07058016223', x: 375, y: 198, width: 65, height: 9, page: 1 },
+    { str: 'Harvesters Alimosho', x: 465, y: 192, width: 95, height: 9, page: 1 },
+    { str: 'Dinner Party', x: 465, y: 204, width: 58, height: 9, page: 1 },
+    { str: 'Dairy, soy', x: 585, y: 198, width: 48, height: 9, page: 1 },
+
+    // Footer
+    { str: 'Page 1 of 1', x: 300, y: 260, width: 55, height: 9, page: 1 },
+  ];
+
+  const res = extractParticipantsFromPositionedItems(items, {
+    source: 'pdf',
+    sourceFileName: 'dinner-party.pdf',
+  });
+
+  assert.equal(res.usedCoordinateTable, true);
+  assert.equal(res.participants.length, 3, 'Must extract EXACTLY 3 participants, never 5');
+
+  const [p1, p2, p3] = res.participants;
+  assert.equal(p1.fullName, 'John Michael');
+  assert.equal(p1.email, 'john@gmail.com');
+  assert.equal(p1.phone, '08012345678');
+  assert.equal(p1.registrationNumber, 'DPR-2026121');
+  assert.equal(p1.dietaryRequirements, 'No allergies');
+  assert.notEqual(p1.status, 'invalid');
+
+  assert.equal(p2.fullName, 'Mary James');
+  assert.equal(p2.email, '');
+  assert.equal(p2.phone, '07059959782');
+  assert.equal(p2.registrationNumber, 'DPR-2026120');
+  assert.equal(p2.dietaryRequirements, 'No allergies');
+  assert.notEqual(p2.status, 'invalid');
+
+  assert.equal(p3.fullName, 'Peter David');
+  assert.equal(p3.email, '');
+  assert.equal(p3.phone, '07058016223');
+  assert.equal(p3.registrationNumber, 'DPR-2026119');
+  assert.equal(p3.dietaryRequirements, 'Dairy, soy');
+  assert.notEqual(p3.status, 'invalid');
+});
+
+test('real PDF.js coordinate extraction parses 3-participant PDF table and multi-page dedupe accurately', async () => {
+  const { jsPDF } = await import('jspdf');
+  const pdfjsLib: any = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const { extractParticipantsFromPositionedItems } = await import(
+    '../src/lib/mfmClientDocumentExtractor'
+  );
+
+  const doc = new jsPDF({ orientation: 'landscape' });
+  doc.setFontSize(10);
+  // Page 1 header
+  doc.text('Participant Name', 15, 25);
+  doc.text('Email', 75, 25);
+  doc.text('Mobile', 145, 25);
+  doc.text('Reg Number', 195, 25);
+  doc.text('Dietary Requirements', 235, 25);
+
+  // Page 1 rows (3 participants, Mary has no email)
+  doc.text('John Michael', 15, 38);
+  doc.text('john@gmail.com', 75, 38);
+  doc.text('08012345678', 145, 38);
+  doc.text('DPR-001', 195, 38);
+  doc.text('No allergies', 235, 38);
+
+  doc.text('Mary James', 15, 50);
+  doc.text('07012345678', 145, 50);
+  doc.text('DPR-002', 195, 50);
+  doc.text('Dairy, soy', 235, 50);
+
+  doc.text('Peter David', 15, 62);
+  doc.text('peter@gmail.com', 75, 62);
+  doc.text('09012345678', 145, 62);
+  doc.text('DPR-003', 195, 62);
+  doc.text('Vegetarian', 235, 62);
+
+  // Page 2 repeats header and repeats Peter David (duplicate across pages!)
+  doc.addPage();
+  doc.text('Participant Name', 15, 25);
+  doc.text('Email', 75, 25);
+  doc.text('Mobile', 145, 25);
+  doc.text('Reg Number', 195, 25);
+  doc.text('Dietary Requirements', 235, 25);
+
+  doc.text('Peter David', 15, 38);
+  doc.text('peter@gmail.com', 75, 38);
+  doc.text('09012345678', 145, 38);
+  doc.text('DPR-003', 195, 38);
+  doc.text('Vegetarian', 235, 38);
+
+  const pdfBytes = new Uint8Array(doc.output('arraybuffer'));
+  const pdf = await pdfjsLib.getDocument({ data: pdfBytes, useSystemFonts: true }).promise;
+  assert.equal(pdf.numPages, 2);
+
+  const positioned: Array<{ str: string; x: number; y: number; width: number; height: number; page: number }> = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const vp = page.getViewport({ scale: 1 });
+    const content = await page.getTextContent();
+    for (const it of content.items || []) {
+      const s = String((it as any).str || '').trim();
+      if (!s) continue;
+      const tx = (it as any).transform;
+      positioned.push({
+        str: s,
+        x: Number(tx[4] || 0),
+        y: vp.height - Number(tx[5] || 0),
+        width: Number((it as any).width || s.length * 5),
+        height: Number((it as any).height || 10),
+        page: p,
+      });
+    }
+  }
+
+  const res = extractParticipantsFromPositionedItems(positioned, {
+    source: 'pdf',
+    sourceFileName: 'three-participants-multipage.pdf',
+  });
+
+  assert.equal(res.participants.length, 3, 'Cross-page duplicate must not inflate count past 3');
+  assert.equal(res.participants[0].fullName, 'John Michael');
+  assert.equal(res.participants[0].email, 'john@gmail.com');
+  assert.equal(res.participants[0].phone, '08012345678');
+  assert.equal(res.participants[0].registrationNumber, 'DPR-001');
+  assert.equal(res.participants[1].fullName, 'Mary James');
+  assert.equal(res.participants[1].email, '');
+  assert.equal(res.participants[1].phone, '07012345678');
+  assert.equal(res.participants[1].registrationNumber, 'DPR-002');
+  assert.equal(res.participants[1].dietaryRequirements, 'Dairy, soy');
+  assert.equal(res.participants[2].fullName, 'Peter David');
+  assert.equal(res.participants[2].email, 'peter@gmail.com');
+  assert.equal(res.participants[2].phone, '09012345678');
+  assert.equal(res.participants[2].registrationNumber, 'DPR-003');
+  assert.ok(res.participants.every((p) => p.status !== 'invalid'));
+});
+
+test('key-value registration blocks map dietary, allergies, and emergency contact separately and prose returns empty', async () => {
+  const { parseParticipantsFromExtractedText } = await import(
+    '../src/lib/mfmClientDocumentExtractor'
+  );
+
+  const kvText = [
+    'Full Name: Samuel Adeyemi',
+    'Email: samuel.adeyemi@example.org',
+    'Phone Number: +2348099887766',
+    'Registration Number: DPR-2026201',
+    'Dietary Requirements: No allergies',
+    'Emergency Contact: Grace Adeyemi 08033445566',
+    '',
+    'Full Name: Esther Ogunleye',
+    'Phone: 07055443322',
+    'Reg No: DPR-2026202',
+    'Allergies: Dairy, soy',
+  ].join('\n');
+
+  const kvRes = parseParticipantsFromExtractedText(kvText, { source: 'pdf' });
+  assert.equal(kvRes.length, 2);
+  assert.equal(kvRes[0].fullName, 'Samuel Adeyemi');
+  assert.equal(kvRes[0].email, 'samuel.adeyemi@example.org');
+  assert.equal(kvRes[0].phone, '+2348099887766');
+  assert.equal(kvRes[0].registrationNumber, 'DPR-2026201');
+  assert.equal(kvRes[0].dietaryRequirements, 'No allergies');
+  assert.equal(kvRes[0].emergencyContact, 'Grace Adeyemi 08033445566');
+  assert.equal(kvRes[1].fullName, 'Esther Ogunleye');
+  assert.equal(kvRes[1].email, '');
+  assert.equal(kvRes[1].allergies, 'Dairy, soy');
+  assert.equal(kvRes[1].registrationNumber, 'DPR-2026202');
+
+  // Unstructured prose / event flyer must return 0 bogus participants
+  const proseText = [
+    'Harvesters Alimosho Dinner Party',
+    'No allergies noted for general catering service.',
+    'Dairy, soy free options are prepared upon arrival.',
+  ].join('\n');
+  const proseRes = parseParticipantsFromExtractedText(proseText, { source: 'pdf' });
+  assert.equal(proseRes.length, 0);
+});
+
+
 
 

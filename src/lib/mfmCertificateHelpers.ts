@@ -21,7 +21,8 @@ export const MFM_OFFICIAL_BRANDING = {
   senderDisplayName: 'MFM International Headquarters — Digital Innovation Department',
 } as const;
 
-const STRICT_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const STRICT_EMAIL_REGEX =
+  /^[a-z0-9](?:[a-z0-9._%+-]*[a-z0-9])?@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}$/i;
 const TOKEN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_';
 
 export function formatMfmCertificateTypeLabel(
@@ -169,7 +170,178 @@ export function sanitizeMultilineCleanText(raw: unknown, maxLen: number = 1000):
 
 export function isValidMfmEmail(raw: unknown): boolean {
   const email = String(raw ?? '').trim().toLowerCase();
-  return email.length >= 5 && email.length <= 160 && STRICT_EMAIL_REGEX.test(email);
+  if (email.length < 6 || email.length > 160) return false;
+  if (/\s/.test(email)) return false;
+  if (email.includes('..')) return false;
+  const atParts = email.split('@');
+  if (atParts.length !== 2) return false;
+  const [local, domain] = atParts;
+  if (!local || local.length > 64 || !domain || domain.length > 120) return false;
+  if (local.startsWith('.') || local.endsWith('.')) return false;
+  if (domain.startsWith('.') || domain.endsWith('.') || !domain.includes('.')) return false;
+  return STRICT_EMAIL_REGEX.test(email);
+}
+
+/**
+ * Extracts a single strictly valid email address embedded inside a text cell/line.
+ * Returns empty string if no valid email exists.
+ */
+export function extractStrictEmailFromText(raw: unknown): string {
+  const text = String(raw ?? '').trim();
+  if (!text) return '';
+  // Normalize only explicit OCR spacing immediately around @ or dot in known email tokens
+  const candidates = text
+    .replace(/\s*@\s*/g, '@')
+    .replace(/@([A-Za-z0-9-]+)\s*\.\s*(com|org|net|ng|edu|gov|io|co|uk|info|biz|me|name)\b/gi, '@$1.$2')
+    .replace(/@([A-Za-z0-9-]+\.(?:com|org|gov|edu|net))\s*\.\s*(ng|uk|gh|ke|za)\b/gi, '@$1.$2')
+    .match(/[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}/g);
+  if (!candidates) return '';
+  for (const cand of candidates) {
+    const clean = cand.replace(/[.,;:!?)\]]+$/, '').toLowerCase();
+    if (isValidMfmEmail(clean)) return clean;
+  }
+  return '';
+}
+
+/**
+ * Preserves leading zeros and international '+' prefix while cleaning excess spacing.
+ */
+export function normalizeMfmPhone(raw: unknown): string {
+  const s = String(raw ?? '')
+    .replace(/\u00a0/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return '';
+  // Keep original formatting if it already looks clean
+  const compact = s.replace(/[^\d+()\-\s.]/g, '').trim();
+  return compact;
+}
+
+/**
+ * Returns true if the value is a legitimate Nigerian or international phone number.
+ * Explicitly rejects registration numbers (e.g. DPR-2026121), dates, and short serials.
+ */
+export function isValidMfmPhone(raw: unknown): boolean {
+  const s = String(raw ?? '').trim();
+  if (!s) return false;
+  // Never allow letters (e.g. DPR-2026121, REG-001, tel codes with alpha)
+  if (/[A-Za-z@]/.test(s)) return false;
+  // Reject ISO dates (2026-12-29), slash dates (29/12/2026), or dot dates
+  if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(s)) return false;
+  if (/^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}$/.test(s)) return false;
+  // Reject disallowed characters
+  if (!/^\+?[\d\s\-().]+$/.test(s)) return false;
+  // Reject too many hyphen-separated short chunks that look like dates or code IDs
+  const digits = s.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return false;
+
+  const hasPlus = s.startsWith('+');
+  // Nigerian mobile: 080, 081, 070, 071, 090, 091 (11 digits)
+  if (/^0[789][01]\d{8}$/.test(digits)) return true;
+  // Nigerian mobile with 234 country code (13 digits)
+  if (/^234[789][01]\d{8}$/.test(digits)) return true;
+  // Nigerian mobile missing leading 0 (10 digits starting with 7/8/9)
+  if (!hasPlus && /^[789][01]\d{8}$/.test(digits)) return true;
+  // Nigerian landline (e.g. 01xxxxxxx or 2341xxxxxxx)
+  if (/^0[1-6]\d{7,8}$/.test(digits)) return true;
+  if (/^234[1-6]\d{7,8}$/.test(digits)) return true;
+  // Explicit international format (+CC...)
+  if (hasPlus && digits.length >= 8 && digits.length <= 15) return true;
+  // General formatted phone (10–15 digits) without alpha or leading year pattern like 2026...
+  if (digits.length >= 10 && digits.length <= 15 && !/^(19|20)\d{2}0?\d{3,6}$/.test(digits)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts a strict phone number from a line of text while avoiding registration numbers and dates.
+ */
+export function extractStrictPhoneFromText(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const matches = s.match(/(?<![A-Za-z0-9/-])(?:\+?\d[\d\s\-().]{6,18}\d)(?![A-Za-z0-9-])/g);
+  if (!matches) return '';
+  for (const m of matches) {
+    const clean = m.trim();
+    if (isValidMfmPhone(clean)) return normalizeMfmPhone(clean);
+  }
+  return '';
+}
+
+/**
+ * Detects structured registration/reference numbers (e.g. DPR-2026121, MFM/2026/001, REG-004).
+ * Explicitly rejects valid phone numbers and email addresses.
+ */
+export function isLikelyRegistrationNumber(raw: unknown): boolean {
+  const s = String(raw ?? '').trim();
+  if (!s || s.length < 3 || s.length > 36) return false;
+  if (s.includes('@') || /\s{2,}/.test(s)) return false;
+  if (isValidMfmPhone(s)) return false;
+  // Too many words => ordinary sentence, not an ID
+  if (s.split(/\s+/).length > 2) return false;
+  // Must contain at least one digit
+  if (!/\d/.test(s)) return false;
+  // Pattern 1: Alpha prefix + separator + digits/alnum (e.g. DPR-2026121, MFM/2026/001, REG_004)
+  if (/^[A-Za-z]{2,10}(?:[-/_][A-Za-z0-9]+){1,4}$/.test(s) && /\d{2,}/.test(s)) return true;
+  // Pattern 2: Numeric prefix/year + separator + alnum (e.g. 2026-001, 2026/DPR/01)
+  if (/^(?:19|20)\d{2}[-/_][A-Za-z0-9]+(?:[-/_][A-Za-z0-9]+)*$/.test(s)) return true;
+  // Pattern 3: Alphanumeric compact code with letters + >= 3 digits (e.g. DPR2026121, REG0042)
+  if (/^[A-Za-z]{2,8}\d{3,10}$/.test(s)) return true;
+  // Pattern 4: Digit + hyphen/slash + digits/letters (e.g. 001-2026, 26-0001)
+  if (/^\d{2,6}[-/_][A-Za-z0-9]{2,8}$/.test(s)) return true;
+  return false;
+}
+
+const DIETARY_ALLERGY_KEYWORDS_RX =
+  /\b(no\s+allerg(y|ies)|none\s*\(?\s*allerg|no\s+dietary|allerg(y|ies|ic)|lactose|gluten|celiac|coeliac|dairy|soy|soya|peanut|tree\s*nut|nuts?|shellfish|seafood|fish\s*allergy|egg\s*allergy|wheat|sesame|vegetarian|vegan|pescatarian|halal|kosher|diabetic|low\s*sodium|low\s*sugar|sugar[\s-]*free|pork[\s-]*free|beef[\s-]*free|no\s+pork|no\s+beef|no\s+meat|no\s+dairy|no\s+gluten|no\s+nuts|dietary|intoleran(t|ce))\b/i;
+
+const DIETARY_EXACT_NONE_RX = /^(no\s+allerg(y|ies)|none\s+known|nil|n\/a|none)$/i;
+
+/**
+ * Identifies dietary requirements and allergy descriptions (e.g. "no allergies", "dairy, soy", "vegetarian").
+ * Prevents them from ever being mistaken for email addresses, names, or registration numbers.
+ */
+export function isLikelyDietaryOrAllergyText(raw: unknown): boolean {
+  const s = String(raw ?? '').trim();
+  if (!s || s.length < 3 || s.length > 160) return false;
+  if (isValidMfmEmail(s) || isValidMfmPhone(s)) return false;
+  if (DIETARY_ALLERGY_KEYWORDS_RX.test(s)) return true;
+  // Short comma-separated food restriction tokens (only if it has recognized food terms)
+  if (/^[A-Za-z\s,&/-]+$/.test(s) && DIETARY_EXACT_NONE_RX.test(s)) return true;
+  return false;
+}
+
+/**
+ * Distinguishes allergy notes specifically from general dietary preferences.
+ */
+export function isSpecificallyAllergyText(raw: unknown): boolean {
+  const s = String(raw ?? '').trim();
+  if (!s) return false;
+  if (/^\s*(no\s+allerg(y|ies)|none(\s+known)?|n\/a|nil)\s*$/i.test(s)) return false;
+  return /\b(allerg(y|ies|ic)|peanut|tree\s*nut|nuts?|dairy|soy|soya|shellfish|seafood|wheat|sesame|egg\s*allergy|intoleran(t|ce)|lactose)\b/i.test(s);
+}
+
+const EVENT_OR_NON_NAME_RX =
+  /\b(dinner\s*party|breakfast|luncheon|gala|conference|summit|workshop|bootcamp|seminar|training|programme|program|symposium|retreat|convention|banquet|festival|celebration|anniversary|concert|hangout|party|event|session|cohort|ministry|ministries|headquarters|international|department|foundation|organisation|organization|church|academy|institute|university|college|school|limited|ltd\.?|inc\.?|plc|street|avenue|road|close|yaba|lagos|abuja|nigeria|alimosho|ikeja|lekki|page\s+\d|attendance|register|total|signature|approved|copyright|allerg(y|ies)|dietary|dairy|soy|vegetarian|vegan|halal|kosher|gluten|emergency\s*contact|next\s*of\s*kin|registration|email\s*address|phone\s*number|mobile\s*number|full\s*name|first\s*name|last\s*name|surname|gender|male|female|n\/a|none|nil|confirmed|pending|paid|unpaid|verified|vip|regular|ticket)\b/i;
+
+/**
+ * Checks whether a value plausibly represents an individual person's name.
+ * Rejects emails, phone numbers, registration numbers, dietary notes, event titles, and headers.
+ */
+export function isLikelyPersonNameValue(raw: unknown): boolean {
+  const s = String(raw ?? '').trim();
+  if (s.length < 3 || s.length > 75) return false;
+  if (/[@\d:/\\?=;|#*]/.test(s)) return false;
+  if (isValidMfmEmail(s) || isValidMfmPhone(s) || isLikelyRegistrationNumber(s)) return false;
+  if (isLikelyDietaryOrAllergyText(s)) return false;
+  if (EVENT_OR_NON_NAME_RX.test(s)) return false;
+
+  // Allow "Surname, Firstname" or space-separated words
+  const normalized = s.replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
+  const words = normalized.split(' ').filter(Boolean);
+  if (words.length < 2 || words.length > 5) return false;
+  return words.every((w) => /^[A-Za-z][A-Za-z'.-]{0,24}$/.test(w));
 }
 
 export interface ParsedBulkEmailResult {

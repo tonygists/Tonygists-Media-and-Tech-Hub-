@@ -12,7 +12,18 @@ import type {
   MfmParticipantRecord,
   MfmParticipantStatus,
 } from '../types';
-import { isValidMfmEmail, sanitizeCleanText } from './mfmCertificateHelpers';
+import {
+  extractStrictEmailFromText,
+  extractStrictPhoneFromText,
+  isLikelyDietaryOrAllergyText,
+  isLikelyPersonNameValue,
+  isLikelyRegistrationNumber,
+  isSpecificallyAllergyText,
+  isValidMfmEmail,
+  isValidMfmPhone,
+  normalizeMfmPhone,
+  sanitizeCleanText,
+} from './mfmCertificateHelpers';
 
 export const MAPPABLE_FIELD_OPTIONS: Array<{ value: MfmMappableField; label: string }> = [
   { value: 'ignore', label: 'Ignore Column' },
@@ -22,34 +33,72 @@ export const MAPPABLE_FIELD_OPTIONS: Array<{ value: MfmMappableField; label: str
   { value: 'lastName', label: 'Last Name / Surname' },
   { value: 'email', label: 'Email Address' },
   { value: 'phone', label: 'Phone Number' },
+  { value: 'registrationNumber', label: 'Registration No / ID' },
   { value: 'gender', label: 'Gender / Sex' },
   { value: 'organisation', label: 'Organisation / Institution' },
   { value: 'department', label: 'Department / Unit' },
   { value: 'position', label: 'Position / Designation' },
   { value: 'state', label: 'State / Region' },
   { value: 'country', label: 'Country' },
-  { value: 'registrationNumber', label: 'Registration No / Student ID' },
-  { value: 'trainingTitle', label: 'Training Programme' },
+  { value: 'trainingTitle', label: 'Programme / Event Name' },
+  { value: 'dietaryRequirements', label: 'Dietary Requirements' },
+  { value: 'allergies', label: 'Allergies' },
+  { value: 'emergencyContact', label: 'Emergency Contact' },
   { value: 'certificateType', label: 'Certificate Type' },
   { value: 'custom', label: 'Extra / Custom Field' },
 ];
 
-const HEADER_RULES: Array<{ field: MfmMappableField; patterns: RegExp[]; score: number }> = [
+export const HEADER_RULES: Array<{ field: MfmMappableField; patterns: RegExp[]; score: number }> = [
+  {
+    field: 'emergencyContact',
+    patterns: [
+      /^emergency[\s_-]*(contact|phone|number|no\.?|name|info)?$/i,
+      /^next[\s_-]*of[\s_-]*kin(\s*(name|phone|contact|number))?$/i,
+      /\bemergency\s*contact\b/i,
+      /\bnext\s*of\s*kin\b/i,
+    ],
+    score: 0.96,
+  },
+  {
+    field: 'allergies',
+    patterns: [
+      /^allerg(y|ies)(\s*(info|notes?|details?|requirements?))?$/i,
+      /^food[\s_-]*allerg(y|ies)$/i,
+      /\ballerg(y|ies)\b/i,
+    ],
+    score: 0.95,
+  },
+  {
+    field: 'dietaryRequirements',
+    patterns: [
+      /^dietary(\s*(requirements?|restrictions?|needs?|preferences?|notes?|info))?$/i,
+      /^meal[\s_-]*(preference|requirement|choice|option)s?$/i,
+      /^food[\s_-]*(preference|requirement|restriction)s?$/i,
+      /^diet(\s*type)?$/i,
+      /\bdietary\b/i,
+    ],
+    score: 0.95,
+  },
   {
     field: 'email',
-    patterns: [/^e[\s_-]*mail(\s+address)?$/i, /email/i, /e-mail/i, /mail\s*id/i],
+    patterns: [
+      /^e[\s_-]*mail(\s*(address|id))?$/i,
+      /^electronic[\s_-]*mail$/i,
+      /\be[\s-]*mail(\s*address)?\b/i,
+    ],
     score: 0.98,
   },
   {
     field: 'phone',
     patterns: [
-      /^phone(\s+number|\s+no\.?)?$/i,
-      /mobile/i,
-      /telephone/i,
-      /tel(\s*no\.?)?/i,
-      /whatsapp/i,
-      /contact\s*(number|no\.?)/i,
-      /gsm/i,
+      /^phone(\s*(number|no\.?|num\.?))?$/i,
+      /^mobile(\s*(number|no\.?|phone))?$/i,
+      /^telephone(\s*(number|no\.?))?$/i,
+      /^tel(\.|\s*(no\.?|number))?$/i,
+      /^whatsapp(\s*(number|no\.?))?$/i,
+      /^contact[\s_-]*(number|no\.?|phone)$/i,
+      /^cell(\s*(phone|number|no\.?))?$/i,
+      /^gsm(\s*(number|no\.?))?$/i,
     ],
     score: 0.95,
   },
@@ -72,38 +121,46 @@ const HEADER_RULES: Array<{ field: MfmMappableField; patterns: RegExp[]; score: 
     field: 'fullName',
     patterns: [
       /^full[\s_-]*name$/i,
-      /^participant(\s+full)?[\s_-]*name$/i,
+      /^name[\s_-]*of[\s_-]*(participant|attendee|student|delegate|guest|recipient)$/i,
+      /^participant(\s*'?s?\s*full)?[\s_-]*name$/i,
       /^student(\s+full)?[\s_-]*name$/i,
-      /^attendee[\s_-]*name$/i,
-      /^delegate[\s_-]*name$/i,
-      /^candidate[\s_-]*name$/i,
-      /^recipient[\s_-]*name$/i,
+      /^attendee(\s+full)?[\s_-]*name$/i,
+      /^delegate(\s+full)?[\s_-]*name$/i,
+      /^candidate(\s+full)?[\s_-]*name$/i,
+      /^recipient(\s+full)?[\s_-]*name$/i,
+      /^guest(\s+full)?[\s_-]*name$/i,
+      /^full\s*names?$/i,
       /^names?$/i,
       /^participant$/i,
+      /^attendee$/i,
+      /^guest$/i,
     ],
-    score: 0.95,
-  },
-  {
-    field: 'gender',
-    patterns: [/^gender$/i, /^sex$/i, /^m\/f$/i],
-    score: 0.94,
+    score: 0.96,
   },
   {
     field: 'registrationNumber',
     patterns: [
-      /^reg(\.|istration)?[\s_-]*(no\.?|number|id)?$/i,
-      /^student[\s_-]*id$/i,
-      /^participant[\s_-]*id$/i,
-      /^matric(\s*no\.?)?$/i,
-      /^serial(\s*no\.?)?$/i,
-      /^ref(\.|erence)?[\s_-]*(no\.?|number|id)?$/i,
-      /^id[\s_-]*number$/i,
+      /^reg(\.|istration)?[\s_-]*(no\.?|number|num\.?|id|code)?$/i,
+      /^student[\s_-]*id(\s*(no\.?|number))?$/i,
+      /^participant[\s_-]*id(\s*(no\.?|number))?$/i,
+      /^attendee[\s_-]*id(\s*(no\.?|number))?$/i,
+      /^matric(\s*(no\.?|number))?$/i,
+      /^ref(\.|erence)?[\s_-]*(no\.?|number|id|code)?$/i,
+      /^id[\s_-]*(no\.?|number|code)$/i,
+      /^ticket[\s_-]*(no\.?|number|id|code)$/i,
+      /^confirmation[\s_-]*(no\.?|number|id|code)$/i,
+      /^reg\.?$/i,
     ],
-    score: 0.9,
+    score: 0.94,
+  },
+  {
+    field: 'gender',
+    patterns: [/^gender$/i, /^sex$/i, /^m\s*\/\s*f$/i],
+    score: 0.94,
   },
   {
     field: 'department',
-    patterns: [/^department$/i, /^dept\.?$/i, /^unit$/i, /^faculty$/i, /^branch$/i, /^ministry\s*unit$/i],
+    patterns: [/^department$/i, /^dept\.?$/i, /^unit$/i, /^faculty$/i, /^branch$/i, /^ministry[\s_-]*unit$/i],
     score: 0.92,
   },
   {
@@ -113,11 +170,12 @@ const HEADER_RULES: Array<{ field: MfmMappableField; patterns: RegExp[]; score: 
       /^org\.?$/i,
       /^institution$/i,
       /^company$/i,
-      /^church(\s*branch|\s*name)?$/i,
+      /^church(\s*(branch|name|unit))?$/i,
       /^affiliation$/i,
       /^employer$/i,
       /^school$/i,
       /^agency$/i,
+      /^group$/i,
     ],
     score: 0.9,
   },
@@ -128,15 +186,14 @@ const HEADER_RULES: Array<{ field: MfmMappableField; patterns: RegExp[]; score: 
       /^designation$/i,
       /^role$/i,
       /^job[\s_-]*title$/i,
-      /^title$/i,
       /^rank$/i,
       /^occupation$/i,
     ],
-    score: 0.88,
+    score: 0.89,
   },
   {
     field: 'state',
-    patterns: [/^state$/i, /^province$/i, /^region$/i, /^lga$/i, /^city\s*\/\s*state$/i],
+    patterns: [/^state$/i, /^province$/i, /^region$/i, /^lga$/i, /^city[\s_-]*\/[\s_-]*state$/i, /^city$/i],
     score: 0.86,
   },
   {
@@ -147,15 +204,16 @@ const HEADER_RULES: Array<{ field: MfmMappableField; patterns: RegExp[]; score: 
   {
     field: 'trainingTitle',
     patterns: [
-      /^training(\s+programme|\s+program|\s+title|\s+name)?$/i,
-      /^programme(\s+name|\s+title)?$/i,
-      /^program(\s+name|\s+title)?$/i,
-      /^course(\s+name|\s+title)?$/i,
-      /^workshop$/i,
+      /^training(\s+(programme|program|title|name))?$/i,
+      /^programme(\s+(name|title))?$/i,
+      /^program(\s+(name|title))?$/i,
+      /^event(\s+(name|title))?$/i,
+      /^course(\s+(name|title))?$/i,
+      /^workshop(\s+(name|title))?$/i,
       /^cohort$/i,
       /^batch$/i,
     ],
-    score: 0.88,
+    score: 0.9,
   },
   {
     field: 'certificateType',
@@ -266,13 +324,28 @@ function guessFieldFromSamples(samples: string[]): { field: MfmMappableField; co
   if (nonEmpty.length === 0) return { field: 'ignore', confidence: 0 };
 
   const emailHits = nonEmpty.filter((s) => isValidMfmEmail(s)).length;
-  if (emailHits / nonEmpty.length >= 0.6) return { field: 'email', confidence: 0.9 };
+  if (emailHits / nonEmpty.length >= 0.6) return { field: 'email', confidence: 0.92 };
 
-  const phoneHits = nonEmpty.filter((s) => /^\+?[\d\s\-().]{7,20}$/.test(s)).length;
-  if (phoneHits / nonEmpty.length >= 0.6) return { field: 'phone', confidence: 0.72 };
+  const regHits = nonEmpty.filter((s) => isLikelyRegistrationNumber(s)).length;
+  if (regHits / nonEmpty.length >= 0.6) return { field: 'registrationNumber', confidence: 0.86 };
+
+  const phoneHits = nonEmpty.filter((s) => isValidMfmPhone(s)).length;
+  if (phoneHits / nonEmpty.length >= 0.6) return { field: 'phone', confidence: 0.84 };
 
   const genderHits = nonEmpty.filter((s) => /^(male|female|m|f|other)$/i.test(s)).length;
-  if (genderHits / nonEmpty.length >= 0.7) return { field: 'gender', confidence: 0.75 };
+  if (genderHits / nonEmpty.length >= 0.7) return { field: 'gender', confidence: 0.78 };
+
+  const dietaryHits = nonEmpty.filter((s) => isLikelyDietaryOrAllergyText(s)).length;
+  if (dietaryHits / nonEmpty.length >= 0.6) {
+    const allergySpecific = nonEmpty.filter((s) => isSpecificallyAllergyText(s)).length;
+    return {
+      field: allergySpecific / nonEmpty.length >= 0.5 ? 'allergies' : 'dietaryRequirements',
+      confidence: 0.74,
+    };
+  }
+
+  const nameHits = nonEmpty.filter((s) => isLikelyPersonNameValue(s)).length;
+  if (nameHits / nonEmpty.length >= 0.65) return { field: 'fullName', confidence: 0.68 };
 
   return { field: 'custom', confidence: 0.2 };
 }
@@ -282,19 +355,26 @@ function guessFieldFromSamples(samples: string[]): { field: MfmMappableField; co
  */
 export function detectHeaderRowIndex(matrix: string[][]): number {
   if (!matrix.length) return -1;
-  const maxCheck = Math.min(matrix.length, 5);
-  let bestIdx = 0;
-  let bestScore = -1;
+  const maxCheck = Math.min(matrix.length, 8);
+  let bestIdx = -1;
+  let bestScore = 0;
 
   for (let i = 0; i < maxCheck; i++) {
     const row = matrix[i];
     if (!row || row.length === 0) continue;
     let matches = 0;
-    let emailValues = 0;
-    for (const cell of row) {
+    let dataValues = 0;
+    let nonEmpty = 0;
+    for (const rawCell of row) {
+      const cell = cleanCell(rawCell);
       if (!cell) continue;
-      if (isValidMfmEmail(cell)) {
-        emailValues += 1;
+      nonEmpty += 1;
+      if (isValidMfmEmail(cell) || isValidMfmPhone(cell) || isLikelyRegistrationNumber(cell)) {
+        dataValues += 1;
+        continue;
+      }
+      if (isLikelyDietaryOrAllergyText(cell) && !/\b(dietary|allerg(y|ies))\b/i.test(cell)) {
+        dataValues += 1;
         continue;
       }
       if (
@@ -304,14 +384,16 @@ export function detectHeaderRowIndex(matrix: string[][]): number {
         matches += 1;
       }
     }
-    const score = matches * 2 - emailValues * 3;
-    if (score > bestScore && matches > 0) {
+    const score = matches * 2.5 - dataValues * 3;
+    // Require either 2+ header matches, or 1 exact match in a single-column sheet
+    const isViable = matches >= 2 || (matches === 1 && nonEmpty === 1 && dataValues === 0);
+    if (isViable && score > bestScore) {
       bestScore = score;
       bestIdx = i;
     }
   }
 
-  return bestScore > 0 ? bestIdx : -1;
+  return bestIdx;
 }
 
 export function detectColumnMappings(matrix: string[][]): {
@@ -366,10 +448,14 @@ export function detectColumnMappings(matrix: string[][]): {
         mappedField = guess.field;
         confidence = guess.confidence;
         usedSingleFields.add(guess.field);
-      } else if (sampleValues.length > 0 && !hasHeaderRow && col === 0 && !usedSingleFields.has('fullName')) {
-        mappedField = 'fullName';
-        confidence = 0.45;
-        usedSingleFields.add('fullName');
+      } else if (!hasHeaderRow && col === 0 && !usedSingleFields.has('fullName')) {
+        // Only assume column 0 is fullName if values actually look like person names
+        const looksLikeNames = sampleValues.some((v) => isLikelyPersonNameValue(v));
+        if (looksLikeNames) {
+          mappedField = 'fullName';
+          confidence = 0.5;
+          usedSingleFields.add('fullName');
+        }
       }
     }
 
@@ -403,56 +489,21 @@ export interface NormalizeParticipantDefaults {
   createdBy?: string;
 }
 
+function mergeFieldNote(existing: string, incoming: string): string {
+  const a = sanitizeCleanText(existing, 260);
+  const b = sanitizeCleanText(incoming, 260);
+  if (!a) return b;
+  if (!b) return a;
+  if (a.toLowerCase().includes(b.toLowerCase())) return a;
+  if (b.toLowerCase().includes(a.toLowerCase())) return b;
+  return `${a}; ${b}`.slice(0, 300);
+}
+
 export function normalizeExtractedParticipant(
-  raw: Partial<MfmParticipantRecord> & { rawCertificateType?: string },
+  raw: Partial<MfmParticipantRecord> & { rawCertificateType?: string; strictEmailGuard?: boolean },
   defaults: NormalizeParticipantDefaults
 ): MfmParticipantRecord {
   const nowIso = new Date().toISOString();
-  const firstName = sanitizeCleanText(raw.firstName || '', 100);
-  const middleName = sanitizeCleanText(raw.middleName || '', 100);
-  const lastName = sanitizeCleanText(raw.lastName || '', 100);
-  let fullName = sanitizeCleanText(raw.fullName || '', 180);
-
-  if (!fullName && (firstName || middleName || lastName)) {
-    fullName = [firstName, middleName, lastName].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
-  }
-
-  const emailRaw = String(raw.email || '').trim().toLowerCase();
-  const phone = sanitizeCleanText(raw.phone || '', 60);
-  const gender = sanitizeCleanText(raw.gender || '', 30);
-  const organisation = sanitizeCleanText(raw.organisation || '', 180);
-  const department = sanitizeCleanText(raw.department || '', 160);
-  const position = sanitizeCleanText(raw.position || '', 140);
-  const state = sanitizeCleanText(raw.state || '', 100);
-  const country = sanitizeCleanText(raw.country || '', 100);
-  const registrationNumber = sanitizeCleanText(raw.registrationNumber || '', 80);
-  const trainingTitle = sanitizeCleanText(raw.trainingTitle || defaults.trainingTitle || '', 220);
-
-  const resolvedType: MfmCertificateType | '' =
-    raw.certificateType === 'attendance' || raw.certificateType === 'completion'
-      ? raw.certificateType
-      : normalizeCertificateTypeValue(raw.rawCertificateType || '') || defaults.certificateType || '';
-
-  const errors: string[] = [];
-  const warnings: string[] = [];
-
-  if (!fullName || fullName.length < 2) {
-    errors.push('Participant full name is missing.');
-  }
-  if (emailRaw && !isValidMfmEmail(emailRaw)) {
-    errors.push(`Invalid email format: "${emailRaw}".`);
-  }
-  if (!emailRaw) {
-    warnings.push('No email address found (required only if emailing certificate).');
-  }
-  if (raw.confidenceScore !== undefined && raw.confidenceScore < 0.75) {
-    warnings.push('Low extraction confidence — please double-check spelling against source.');
-  }
-
-  let status: MfmParticipantStatus = 'extracted';
-  if (errors.length > 0) status = 'invalid';
-  else if (warnings.length > 0) status = 'needs_review';
-
   const customFields: Record<string, string> = {};
   if (raw.customFields && typeof raw.customFields === 'object') {
     for (const [k, v] of Object.entries(raw.customFields)) {
@@ -461,6 +512,205 @@ export function normalizeExtractedParticipant(
       if (ck && cv) customFields[ck] = cv;
     }
   }
+
+  let firstName = sanitizeCleanText(raw.firstName || '', 100);
+  let middleName = sanitizeCleanText(raw.middleName || '', 100);
+  let lastName = sanitizeCleanText(raw.lastName || '', 100);
+  let fullName = sanitizeCleanText(raw.fullName || '', 180);
+  let emailRaw = String(raw.email || '').trim().toLowerCase();
+  const rawPhoneInput = sanitizeCleanText(raw.phone || '', 60);
+  let phone = isValidMfmPhone(rawPhoneInput) ? normalizeMfmPhone(rawPhoneInput) : rawPhoneInput;
+  let registrationNumber = sanitizeCleanText(raw.registrationNumber || '', 80);
+  let dietaryRequirements = sanitizeCleanText(
+    raw.dietaryRequirements || customFields['Dietary Requirements'] || '',
+    260
+  );
+  let allergies = sanitizeCleanText(raw.allergies || customFields['Allergies'] || '', 260);
+  let emergencyContact = sanitizeCleanText(
+    raw.emergencyContact || customFields['Emergency Contact'] || '',
+    220
+  );
+  const gender = sanitizeCleanText(raw.gender || '', 30);
+  const organisation = sanitizeCleanText(raw.organisation || '', 180);
+  const department = sanitizeCleanText(raw.department || '', 160);
+  const position = sanitizeCleanText(raw.position || '', 140);
+  const state = sanitizeCleanText(raw.state || '', 100);
+  const country = sanitizeCleanText(raw.country || '', 100);
+  let trainingTitle = sanitizeCleanText(raw.trainingTitle || defaults.trainingTitle || '', 220);
+
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const fieldWarnings: Record<string, string> = { ...(raw.fieldWarnings || {}) };
+
+  // ------------------------------------------------------------------
+  // Semantic Cross-Field Guards (never pollute Email / Phone / Name!)
+  // ------------------------------------------------------------------
+  const strictGuard = raw.strictEmailGuard !== false;
+
+  // Guard 1: Strict Email field guard
+  if (emailRaw && !isValidMfmEmail(emailRaw)) {
+    const embeddedEmail = extractStrictEmailFromText(emailRaw);
+    if (embeddedEmail) {
+      emailRaw = embeddedEmail;
+    } else if (strictGuard) {
+      const displaced = String(raw.email || '').trim();
+      if (isLikelyDietaryOrAllergyText(displaced)) {
+        if (isSpecificallyAllergyText(displaced)) {
+          allergies = mergeFieldNote(allergies, displaced);
+        } else {
+          dietaryRequirements = mergeFieldNote(dietaryRequirements, displaced);
+        }
+        warnings.push(`Moved dietary/allergy text ("${displaced}") out of Email field.`);
+      } else if (isValidMfmPhone(displaced) && !phone) {
+        phone = normalizeMfmPhone(displaced);
+        warnings.push(`Moved phone number ("${displaced}") out of Email field.`);
+      } else if (isLikelyRegistrationNumber(displaced) && !registrationNumber) {
+        registrationNumber = displaced;
+        warnings.push(`Moved registration number ("${displaced}") out of Email field.`);
+      } else if (displaced) {
+        customFields['Unmapped Note'] = mergeFieldNote(customFields['Unmapped Note'] || '', displaced);
+        warnings.push(`Ignored non-email value ("${displaced}") in Email field — saved to notes.`);
+        fieldWarnings.email = 'Non-email text was removed from Email and kept in Notes.';
+      }
+      emailRaw = '';
+    }
+  }
+
+  // Guard 2: Registration Number vs Phone Number separation (including clean swap!)
+  if (
+    phone &&
+    registrationNumber &&
+    isLikelyRegistrationNumber(phone) &&
+    isValidMfmPhone(registrationNumber)
+  ) {
+    const realPhone = normalizeMfmPhone(registrationNumber);
+    const realReg = phone;
+    phone = realPhone;
+    registrationNumber = realReg;
+    warnings.push('Corrected swapped Phone and Registration Number values.');
+  }
+
+  if (registrationNumber && isValidMfmPhone(registrationNumber)) {
+    const movedPhone = normalizeMfmPhone(registrationNumber);
+    if (!phone) {
+      phone = movedPhone;
+      warnings.push(`Moved phone number ("${movedPhone}") from Registration Number to Phone.`);
+      registrationNumber = '';
+    } else {
+      fieldWarnings.registrationNumber = 'Value looks like a phone number — please verify.';
+      warnings.push(`Registration number "${registrationNumber}" looks like a phone number.`);
+    }
+  }
+
+  if (phone && !isValidMfmPhone(phone)) {
+    const embeddedPhone = extractStrictPhoneFromText(phone);
+    if (embeddedPhone) {
+      phone = embeddedPhone;
+    } else if (isLikelyRegistrationNumber(phone)) {
+      const movedReg = phone;
+      if (!registrationNumber) {
+        registrationNumber = movedReg;
+        warnings.push(`Moved registration number ("${movedReg}") from Phone to Registration Number.`);
+        phone = '';
+      } else {
+        fieldWarnings.phone = 'Value looks like a registration number — please verify.';
+      }
+    } else if (isLikelyDietaryOrAllergyText(phone)) {
+      if (isSpecificallyAllergyText(phone)) allergies = mergeFieldNote(allergies, phone);
+      else dietaryRequirements = mergeFieldNote(dietaryRequirements, phone);
+      phone = '';
+    } else if (strictGuard) {
+      customFields['Unmapped Phone Note'] = mergeFieldNote(customFields['Unmapped Phone Note'] || '', phone);
+      fieldWarnings.phone = `Unrecognized phone format ("${phone}") — moved to Notes.`;
+      warnings.push(`Phone value "${phone}" did not match a valid phone format.`);
+      phone = '';
+    }
+  }
+
+  // Guard 3: Assemble Full Name from parts if missing, and reject non-name junk
+  if (!fullName && (firstName || middleName || lastName)) {
+    fullName = [firstName, middleName, lastName].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  if (fullName) {
+    if (isValidMfmEmail(fullName)) {
+      if (!emailRaw) emailRaw = fullName.toLowerCase();
+      fullName = '';
+      fieldWarnings.fullName = 'Email address was found in Name column — please verify Full Name.';
+    } else if (isValidMfmPhone(fullName)) {
+      if (!phone) phone = normalizeMfmPhone(fullName);
+      fullName = '';
+      fieldWarnings.fullName = 'Phone number was found in Name column — please verify Full Name.';
+    } else if (isLikelyRegistrationNumber(fullName)) {
+      if (!registrationNumber) registrationNumber = fullName;
+      fullName = '';
+      fieldWarnings.fullName = 'Registration number was found in Name column — please verify Full Name.';
+    } else if (isLikelyDietaryOrAllergyText(fullName)) {
+      if (isSpecificallyAllergyText(fullName)) allergies = mergeFieldNote(allergies, fullName);
+      else dietaryRequirements = mergeFieldNote(dietaryRequirements, fullName);
+      fullName = '';
+      fieldWarnings.fullName = 'Dietary/allergy note was found in Name column — please verify Full Name.';
+    } else if (!isLikelyPersonNameValue(fullName) && /\b(dinner\s*party|conference|workshop|bootcamp|seminar|summit|ministry|ministries|headquarters|department|attendance|register)\b/i.test(fullName)) {
+      if (!trainingTitle) trainingTitle = fullName;
+      else customFields['Unmapped Title'] = mergeFieldNote(customFields['Unmapped Title'] || '', fullName);
+      fullName = '';
+      fieldWarnings.fullName = 'Programme/event text was found instead of a person name.';
+    }
+  }
+
+  // Split fullName into firstName / lastName if those are completely empty and name looks clean
+  if (fullName && !firstName && !lastName && isLikelyPersonNameValue(fullName)) {
+    if (fullName.includes(',')) {
+      const [ln, rest] = fullName.split(',').map((p) => p.trim());
+      const restParts = (rest || '').split(/\s+/).filter(Boolean);
+      lastName = ln || '';
+      firstName = restParts[0] || '';
+      if (restParts.length > 1) middleName = restParts.slice(1).join(' ');
+    } else {
+      const parts = fullName.split(/\s+/).filter(Boolean);
+      if (parts.length === 2) {
+        firstName = parts[0];
+        lastName = parts[1];
+      } else if (parts.length >= 3) {
+        firstName = parts[0];
+        middleName = parts.slice(1, -1).join(' ');
+        lastName = parts[parts.length - 1];
+      }
+    }
+  }
+
+  // Mirror structured dietary/allergy/emergency fields into customFields for D1/Firestore & exports
+  if (dietaryRequirements) customFields['Dietary Requirements'] = dietaryRequirements;
+  if (allergies) customFields['Allergies'] = allergies;
+  if (emergencyContact) customFields['Emergency Contact'] = emergencyContact;
+
+  const resolvedType: MfmCertificateType | '' =
+    raw.certificateType === 'attendance' || raw.certificateType === 'completion'
+      ? raw.certificateType
+      : normalizeCertificateTypeValue(raw.rawCertificateType || '') || defaults.certificateType || '';
+
+  if (!fullName || fullName.length < 2) {
+    errors.push('Participant full name is missing.');
+    if (!fieldWarnings.fullName) fieldWarnings.fullName = 'Full name is required for certificate generation.';
+  } else if (!isLikelyPersonNameValue(fullName) && !/^[A-Za-z][A-Za-z'.\s-]{1,70}$/.test(fullName)) {
+    warnings.push(`Please verify participant name "${fullName}".`);
+    if (!fieldWarnings.fullName) fieldWarnings.fullName = 'Unusual characters in name — review manually.';
+  }
+
+  if (emailRaw && !isValidMfmEmail(emailRaw)) {
+    errors.push(`Invalid email format: "${emailRaw}".`);
+    fieldWarnings.email = 'Invalid email address format.';
+  }
+  if (!emailRaw) {
+    warnings.push('No email address found (optional — required only if emailing certificate).');
+  }
+  if (raw.confidenceScore !== undefined && raw.confidenceScore < 0.75) {
+    warnings.push('Low extraction confidence — please double-check spelling against source.');
+  }
+
+  let status: MfmParticipantStatus = 'extracted';
+  if (errors.length > 0) status = 'invalid';
+  else if (warnings.length > 0 || Object.keys(fieldWarnings).length > 0) status = 'needs_review';
 
   return {
     id: raw.id && String(raw.id).trim() ? String(raw.id).trim() : makeParticipantId('mfm_ptc'),
@@ -477,6 +727,9 @@ export function normalizeExtractedParticipant(
     state,
     country,
     registrationNumber,
+    dietaryRequirements: dietaryRequirements || undefined,
+    allergies: allergies || undefined,
+    emergencyContact: emergencyContact || undefined,
     trainingId: raw.trainingId ?? defaults.trainingId ?? null,
     trainingTitle,
     certificateType: resolvedType,
@@ -490,6 +743,7 @@ export function normalizeExtractedParticipant(
     confidenceScore: raw.confidenceScore,
     extractionWarnings: warnings,
     extractionErrors: errors,
+    fieldWarnings: Object.keys(fieldWarnings).length > 0 ? fieldWarnings : undefined,
     duplicateType: 'none',
     duplicateMatchedId: null,
     duplicateMatchedLabel: null,
@@ -503,6 +757,21 @@ export function normalizeExtractedParticipant(
   };
 }
 
+function isRepeatedHeaderOrFooterRow(row: string[], headerRow?: string[]): boolean {
+  const cells = row.map(cleanCell).filter(Boolean);
+  if (cells.length === 0) return true;
+  const joined = cells.join(' ').trim();
+  if (/^page\s+\d+(\s+of\s+\d+)?$/i.test(joined)) return true;
+  if (/^total\s*(participants|attendees|records|count)?\s*[:\-]?\s*\d*$/i.test(joined)) return true;
+  if (/^[-=_*#~\s]{3,}$/.test(joined)) return true;
+  if (headerRow && headerRow.length >= 2) {
+    const normH = headerRow.map((h) => cleanCell(h).toLowerCase()).filter(Boolean);
+    const matches = cells.filter((c) => normH.includes(c.toLowerCase())).length;
+    if (matches >= 2 && matches / cells.length >= 0.6) return true;
+  }
+  return false;
+}
+
 export function extractParticipantsFromMatrix(
   matrix: string[][],
   mappings: MfmColumnMappingItem[],
@@ -510,14 +779,17 @@ export function extractParticipantsFromMatrix(
   defaults: NormalizeParticipantDefaults
 ): MfmParticipantRecord[] {
   const startRow = headerRowIndex >= 0 ? headerRowIndex + 1 : 0;
+  const headerRow = headerRowIndex >= 0 ? matrix[headerRowIndex] : undefined;
   const results: MfmParticipantRecord[] = [];
 
   for (let r = startRow; r < matrix.length; r++) {
     const row = matrix[r];
     if (!row || row.every((c) => !cleanCell(c))) continue;
+    if (isRepeatedHeaderOrFooterRow(row, headerRow)) continue;
 
-    const draft: Partial<MfmParticipantRecord> & { rawCertificateType?: string } = {
+    const draft: Partial<MfmParticipantRecord> & { rawCertificateType?: string; strictEmailGuard?: boolean } = {
       customFields: {},
+      strictEmailGuard: true,
     };
     let hasAnyMappedValue = false;
 
@@ -529,7 +801,7 @@ export function extractParticipantsFromMatrix(
 
       switch (m.mappedField) {
         case 'fullName':
-          draft.fullName = val;
+          draft.fullName = draft.fullName ? `${draft.fullName} ${val}`.trim() : val;
           break;
         case 'firstName':
           draft.firstName = val;
@@ -567,20 +839,41 @@ export function extractParticipantsFromMatrix(
         case 'registrationNumber':
           draft.registrationNumber = val;
           break;
+        case 'dietaryRequirements':
+          draft.dietaryRequirements = mergeFieldNote(draft.dietaryRequirements || '', val);
+          break;
+        case 'allergies':
+          draft.allergies = mergeFieldNote(draft.allergies || '', val);
+          break;
+        case 'emergencyContact':
+          draft.emergencyContact = mergeFieldNote(draft.emergencyContact || '', val);
+          break;
         case 'trainingTitle':
           draft.trainingTitle = val;
           break;
         case 'certificateType':
           draft.rawCertificateType = val;
           break;
-        case 'custom':
-          draft.customFields![m.header || `Field ${m.columnIndex + 1}`] = val;
+        case 'custom': {
+          const headerKey = m.header || `Field ${m.columnIndex + 1}`;
+          draft.customFields![headerKey] = val;
           break;
+        }
       }
     }
 
     if (!hasAnyMappedValue) continue;
-    results.push(normalizeExtractedParticipant(draft, defaults));
+    const normalized = normalizeExtractedParticipant(draft, defaults);
+    // Drop pure noise rows that have no name, no valid email, no phone, and no reg number
+    if (
+      !normalized.fullName &&
+      !normalized.email &&
+      !normalized.phone &&
+      !normalized.registrationNumber
+    ) {
+      continue;
+    }
+    results.push(normalized);
   }
 
   return results;
@@ -668,40 +961,46 @@ function parseDelimitedTextLine(
   const clean = line.replace(/^\d+[.)]\s*/, '').replace(/^[-•*]\s*/, '').trim();
   if (!clean || clean.length < 3) return null;
 
-  // Delimited format: Name | Email | Phone | Dept
+  // Delimited format: Name | Email | Phone | Reg No | Dept
   if (clean.includes('|') || clean.includes('\t') || clean.includes(';')) {
     const sep = clean.includes('|') ? '|' : clean.includes('\t') ? '\t' : ';';
     const parts = clean.split(sep).map((p) => p.trim()).filter(Boolean);
     if (parts.length >= 2) {
       const draft: Partial<MfmParticipantRecord> = {};
       for (const p of parts) {
-        if (!draft.email && isValidMfmEmail(p)) draft.email = p;
-        else if (!draft.phone && /^\+?[\d\s\-().]{7,20}$/.test(p)) draft.phone = p;
-        else if (!draft.fullName) draft.fullName = p;
+        if (/^\d{1,4}$/.test(p)) continue;
+        if (!draft.email && isValidMfmEmail(p)) draft.email = p.toLowerCase();
+        else if (!draft.registrationNumber && isLikelyRegistrationNumber(p)) draft.registrationNumber = p;
+        else if (!draft.phone && isValidMfmPhone(p)) draft.phone = normalizeMfmPhone(p);
+        else if (isLikelyDietaryOrAllergyText(p)) {
+          if (isSpecificallyAllergyText(p)) draft.allergies = mergeFieldNote(draft.allergies || '', p);
+          else draft.dietaryRequirements = mergeFieldNote(draft.dietaryRequirements || '', p);
+        } else if (!draft.gender && /^(male|female|m|f)$/i.test(p)) draft.gender = p;
+        else if (!draft.fullName && isLikelyPersonNameValue(p)) draft.fullName = p;
         else if (!draft.department) draft.department = p;
         else if (!draft.organisation) draft.organisation = p;
       }
-      if (draft.fullName || draft.email) {
+      if (draft.fullName || draft.email || draft.registrationNumber) {
         return normalizeExtractedParticipant(draft, defaults);
       }
     }
   }
 
   // Inline email in line: e.g. "Jane Doe <jane@example.com>" or "Jane Doe jane@example.com"
-  const emailMatch = clean.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
-  const phoneMatch = clean.match(/(?:\+?\d[\d\s\-().]{6,18}\d)/);
-  if (emailMatch) {
+  const email = extractStrictEmailFromText(clean);
+  if (email) {
+    const phone = extractStrictPhoneFromText(clean);
     const namePart = clean
-      .replace(emailMatch[0], '')
-      .replace(phoneMatch ? phoneMatch[0] : '', '')
+      .replace(new RegExp(email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), '')
+      .replace(phone ? phone : '', '')
       .replace(/[<>(),\-–|]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     return normalizeExtractedParticipant(
       {
         fullName: namePart,
-        email: emailMatch[0],
-        phone: phoneMatch ? phoneMatch[0].trim() : '',
+        email,
+        phone,
       },
       defaults
     );
@@ -970,6 +1269,7 @@ export function computeExtractionSummary(rows: MfmParticipantRecord[]): MfmExtra
 
 export function revalidateParticipantRow(row: MfmParticipantRecord): MfmParticipantRecord {
   const errors: string[] = [];
+  const fieldWarnings: Record<string, string> = {};
   const warnings: string[] = (row.extractionWarnings || []).filter(
     (w) =>
       !w.startsWith('No email address found') &&
@@ -978,20 +1278,54 @@ export function revalidateParticipantRow(row: MfmParticipantRecord): MfmParticip
 
   const cleanName = sanitizeCleanText(row.fullName, 180);
   const cleanEmail = String(row.email || '').trim().toLowerCase();
+  const rawPhoneVal = sanitizeCleanText(row.phone || '', 60);
+  const cleanPhone = isValidMfmPhone(rawPhoneVal) ? normalizeMfmPhone(rawPhoneVal) : rawPhoneVal;
+  const cleanReg = sanitizeCleanText(row.registrationNumber || '', 80);
 
   if (!cleanName || cleanName.length < 2) {
     errors.push('Participant full name is missing.');
+    fieldWarnings.fullName = 'Full name is required for certificate generation.';
   }
   if (cleanEmail && !isValidMfmEmail(cleanEmail)) {
     errors.push(`Invalid email format: "${cleanEmail}".`);
+    fieldWarnings.email = 'Enter a valid email address or leave blank.';
   }
   if (!cleanEmail) {
-    warnings.push('No email address found (required only if emailing certificate).');
+    warnings.push('No email address found (optional — required only if emailing certificate).');
+  }
+  if (cleanPhone && isLikelyRegistrationNumber(cleanPhone)) {
+    warnings.push(`Phone "${cleanPhone}" looks like a registration number.`);
+    fieldWarnings.phone = 'Value resembles a registration number.';
+  } else if (cleanPhone && !isValidMfmPhone(cleanPhone)) {
+    warnings.push(`Please verify phone format "${cleanPhone}".`);
+    fieldWarnings.phone = 'Unusual phone number format.';
+  }
+  if (cleanReg && isValidMfmPhone(cleanReg)) {
+    warnings.push(`Registration number "${cleanReg}" looks like a phone number.`);
+    fieldWarnings.registrationNumber = 'Value resembles a phone number.';
+  }
+
+  // Keep customFields synchronized with structured dietary/allergy/emergency fields
+  const customFields: Record<string, string> = { ...(row.customFields || {}) };
+  if (row.dietaryRequirements !== undefined) {
+    const val = sanitizeCleanText(row.dietaryRequirements, 260);
+    if (val) customFields['Dietary Requirements'] = val;
+    else delete customFields['Dietary Requirements'];
+  }
+  if (row.allergies !== undefined) {
+    const val = sanitizeCleanText(row.allergies, 260);
+    if (val) customFields['Allergies'] = val;
+    else delete customFields['Allergies'];
+  }
+  if (row.emergencyContact !== undefined) {
+    const val = sanitizeCleanText(row.emergencyContact, 220);
+    if (val) customFields['Emergency Contact'] = val;
+    else delete customFields['Emergency Contact'];
   }
 
   let status: MfmParticipantStatus = row.status;
   if (errors.length > 0) status = 'invalid';
-  else if (warnings.length > 0 || (row.duplicateType && row.duplicateType !== 'none')) {
+  else if (warnings.length > 0 || Object.keys(fieldWarnings).length > 0 || (row.duplicateType && row.duplicateType !== 'none')) {
     status = row.status === 'certified' ? 'certified' : 'needs_review';
   } else if (row.status === 'invalid' || row.status === 'needs_review') {
     status = 'extracted';
@@ -1001,8 +1335,12 @@ export function revalidateParticipantRow(row: MfmParticipantRecord): MfmParticip
     ...row,
     fullName: cleanName,
     email: cleanEmail,
+    phone: cleanPhone,
+    registrationNumber: cleanReg,
+    customFields: Object.keys(customFields).length > 0 ? customFields : undefined,
     extractionErrors: errors,
     extractionWarnings: warnings,
+    fieldWarnings: Object.keys(fieldWarnings).length > 0 ? fieldWarnings : undefined,
     status,
     updatedAt: new Date().toISOString(),
   };
@@ -1046,6 +1384,9 @@ export function hydrateMfmParticipantFromRow(row: any): MfmParticipantRecord {
     state: String(row?.state ?? ''),
     country: String(row?.country ?? ''),
     registrationNumber: String(row?.registrationNumber ?? row?.registration_number ?? ''),
+    dietaryRequirements: String(row?.dietaryRequirements ?? customFields?.['Dietary Requirements'] ?? '') || undefined,
+    allergies: String(row?.allergies ?? customFields?.['Allergies'] ?? '') || undefined,
+    emergencyContact: String(row?.emergencyContact ?? customFields?.['Emergency Contact'] ?? '') || undefined,
     trainingId: row?.trainingId ?? row?.training_id ?? null,
     trainingTitle: String(row?.trainingTitle ?? row?.training_title ?? ''),
     certificateType: (row?.certificateType ?? row?.certificate_type ?? '') as MfmCertificateType | '',
