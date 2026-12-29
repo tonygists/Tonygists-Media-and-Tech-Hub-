@@ -2870,13 +2870,17 @@ export async function fetchApiWithWorkerFallback(path: string, init?: RequestIni
 
   // If primary same-origin already returned structured JSON 503 with D1_BINDING_MISSING, avoid hitting an undeployed workers.dev CORS error unless primary was 404/network failure
   let primaryIsBindingError = false;
-  if (primaryRes && primaryRes.status === 503 && isJsonApiResponse(primaryRes)) {
-    try {
-      const cloned = await primaryRes.clone().json().catch(() => null);
-      if (cloned?.code === 'D1_BINDING_MISSING') {
-        primaryIsBindingError = true;
-      }
-    } catch {}
+  if (primaryRes && isJsonApiResponse(primaryRes)) {
+    if (primaryRes.status === 503) {
+      try {
+        const cloned = await primaryRes.clone().json().catch(() => null);
+        if (cloned?.code === 'D1_BINDING_MISSING') {
+          primaryIsBindingError = true;
+        }
+      } catch {}
+    } else if (primaryRes.status === 404 && path.startsWith('/api/mfm-certificates')) {
+      return primaryRes;
+    }
   }
 
   if (!isWorkersDev && !isLocalHost && !isPreviewHost && !primaryIsBindingError) {

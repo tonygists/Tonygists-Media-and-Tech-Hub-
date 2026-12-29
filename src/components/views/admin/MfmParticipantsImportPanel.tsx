@@ -56,8 +56,8 @@ import {
   deleteMfmParticipantAdmin,
   downloadPrivateImportSourceFile,
   extractDocumentOnServer,
-  fetchMfmImportBatchesAdmin,
-  fetchMfmParticipantsAdmin,
+  fetchMfmImportBatchesWithFallback,
+  fetchMfmParticipantsWithFallback,
   fetchTonyGistsFormSubmissions,
   fetchTonyGistsFormsList,
   updateMfmParticipantAdmin,
@@ -71,7 +71,8 @@ const DEFAULT_FORMS_URL =
 interface MfmParticipantsImportPanelProps {
   trainings: MfmTrainingProgramme[];
   existingCertificates: MfmCertificateRecord[];
-  onNotice: (notice: { type: 'success' | 'error'; text: string }) => void;
+  refreshSignal?: number;
+  onNotice: (notice: { type: 'success' | 'error' | 'warning'; text: string }) => void;
   onSendToCertificateGenerator: (participants: MfmParticipantRecord[], meta: {
     trainingId?: string | null;
     trainingTitle?: string;
@@ -82,6 +83,7 @@ interface MfmParticipantsImportPanelProps {
 export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProps> = ({
   trainings,
   existingCertificates,
+  refreshSignal = 0,
   onNotice,
   onSendToCertificateGenerator,
 }) => {
@@ -121,6 +123,7 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
   const [registry, setRegistry] = useState<MfmParticipantRecord[]>([]);
   const [importBatches, setImportBatches] = useState<MfmParticipantImportBatch[]>([]);
   const [loadingRegistry, setLoadingRegistry] = useState(false);
+  const [fallbackWarning, setFallbackWarning] = useState<string | null>(null);
   const [regSearch, setRegSearch] = useState('');
   const [regProgrammeFilter, setRegProgrammeFilter] = useState('all');
   const [regBatchFilter, setRegBatchFilter] = useState('all');
@@ -148,12 +151,14 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
   const loadRegistry = async () => {
     setLoadingRegistry(true);
     try {
-      const [pts, batches] = await Promise.all([
-        fetchMfmParticipantsAdmin(),
-        fetchMfmImportBatchesAdmin(),
+      const [ptsRes, batchesRes] = await Promise.all([
+        fetchMfmParticipantsWithFallback(),
+        fetchMfmImportBatchesWithFallback(),
       ]);
-      setRegistry(pts);
-      setImportBatches(batches);
+      setRegistry(ptsRes.items);
+      setImportBatches(batchesRes.items);
+      const warn = ptsRes.warning || batchesRes.warning || null;
+      setFallbackWarning(warn);
     } catch (err: any) {
       onNotice({ type: 'error', text: err?.message || 'Failed to load participant registry.' });
     } finally {
@@ -163,7 +168,7 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
 
   useEffect(() => {
     void loadRegistry();
-  }, []);
+  }, [refreshSignal]);
 
   const handleSelectTraining = (id: string) => {
     setTargetTrainingId(id);
@@ -577,6 +582,13 @@ export const MfmParticipantsImportPanel: React.FC<MfmParticipantsImportPanelProp
             <span>{registry.length} Registered Participant{registry.length === 1 ? '' : 's'}</span>
           </div>
         </div>
+
+        {fallbackWarning && (
+          <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-950/30 text-amber-200 text-xs flex items-start gap-2.5">
+            <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>{fallbackWarning}</span>
+          </div>
+        )}
 
         {/* Target Training Association */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-[#081122] border border-[#1C2F52] rounded-xl p-3.5">

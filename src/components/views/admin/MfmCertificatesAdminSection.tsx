@@ -58,6 +58,7 @@ import {
 import {
   bulkDeleteMfmCertificatesAdmin,
   bulkGenerateMfmCertificatesAdmin,
+  checkMfmBackendHealth,
   deleteMfmCertificateAdmin,
   downloadBulkMfmCertificatesCombinedZip,
   downloadBulkMfmCertificatesDocxZip,
@@ -77,6 +78,7 @@ import {
   fetchMfmOverview,
   fetchMfmTrainingsAdmin,
   generateMfmCertificateAdmin,
+  type MfmBackendHealth,
   parseSpreadsheetFileToPreview,
   reissueMfmCertificateAdmin,
   retryMfmCertificateEmailAdmin,
@@ -119,7 +121,10 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
 }) => {
   const [subTab, setSubTab] = useState<SubTab>('overview');
   const [loading, setLoading] = useState(true);
-  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [refreshSignal, setRefreshSignal] = useState(0);
+  const [backendHealth, setBackendHealth] = useState<MfmBackendHealth | null>(null);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error' | 'warning'; text: string } | null>(null);
 
   const [overview, setOverview] = useState<MfmDashboardOverview | null>(null);
   const [resendConfigured, setResendConfigured] = useState(false);
@@ -227,33 +232,89 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   const [emailStatusFilter, setEmailStatusFilter] = useState<'all' | 'sent' | 'failed' | 'pending'>('all');
   const [retryingEmailId, setRetryingEmailId] = useState<string | null>(null);
 
-  const loadAllData = async () => {
-    setLoading(true);
+  const loadAllData = async (isManualRefresh: boolean = false) => {
+    if (isManualRefresh) {
+      setIsRefreshing(true);
+      setNotice(null);
+    } else {
+      setLoading(true);
+    }
     try {
-      const [ov, certs, trns, ems, auds, batchList] = await Promise.all([
+      const [healthRes, ovRes, certsRes, trnsRes, emsRes, audsRes, batchRes] = await Promise.allSettled([
+        checkMfmBackendHealth(),
         fetchMfmOverview(),
         fetchMfmCertificatesList(),
         fetchMfmTrainingsAdmin(),
         fetchMfmEmailLogsAdmin(),
         fetchMfmAuditLogsAdmin(),
-        fetchMfmBatchesAdmin().catch(() => [] as MfmBulkGenerationBatch[]),
+        fetchMfmBatchesAdmin(),
       ]);
-      setOverview(ov.overview);
-      setResendConfigured(ov.resendConfigured);
-      setCertificates(certs);
-      setTrainings(trns);
-      setEmailLogs(ems.emails);
-      setAuditLogs(auds);
-      setBatches(batchList);
+
+      const health = healthRes.status === 'fulfilled' ? healthRes.value : null;
+      if (health) setBackendHealth(health);
+
+      const errors: string[] = [];
+      if (ovRes.status === 'fulfilled') {
+        setOverview(ovRes.value.overview);
+        setResendConfigured(ovRes.value.resendConfigured);
+      } else {
+        errors.push(ovRes.reason?.message || 'Failed to load overview metrics.');
+      }
+
+      if (certsRes.status === 'fulfilled') {
+        setCertificates(certsRes.value);
+      } else {
+        errors.push(certsRes.reason?.message || 'Failed to load certificates.');
+      }
+
+      if (trnsRes.status === 'fulfilled') {
+        setTrainings(trnsRes.value);
+      } else {
+        errors.push(trnsRes.reason?.message || 'Failed to load trainings.');
+      }
+
+      if (emsRes.status === 'fulfilled') {
+        setEmailLogs(emsRes.value.emails);
+      } else {
+        errors.push(emsRes.reason?.message || 'Failed to load email logs.');
+      }
+
+      if (audsRes.status === 'fulfilled') {
+        setAuditLogs(audsRes.value);
+      }
+
+      if (batchRes.status === 'fulfilled') {
+        setBatches(batchRes.value);
+      }
+
+      // Trigger child participant registry refresh too without reloading the page
+      setRefreshSignal((prev) => prev + 1);
+
+      if (errors.length > 0) {
+        setNotice({ type: 'error', text: errors[0] });
+      } else if (isManualRefresh) {
+        if (health && !health.ok) {
+          setNotice({
+            type: 'warning',
+            text: health.message || 'Certificate data reloaded, but backend health reported a warning.',
+          });
+        } else {
+          setNotice({
+            type: 'success',
+            text: 'Certificate dashboard, statistics, and participant registry refreshed.',
+          });
+        }
+      }
     } catch (err: any) {
-      setNotice({ type: 'error', text: err?.message || 'Failed to load certificate workspace.' });
+      setNotice({ type: 'error', text: err?.message || 'Failed to refresh certificate workspace.' });
     } finally {
       setLoading(false);
+      setIsRefreshing(false);
     }
   };
 
   useEffect(() => {
-    loadAllData();
+    void loadAllData(false);
   }, []);
 
   const filteredCertificates = useMemo(() => {
@@ -770,15 +831,33 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
           </a>
           <button
             type="button"
-            onClick={loadAllData}
-            disabled={loading}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            onClick={() => void loadAllData(true)}
+            disabled={loading || isRefreshing}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
+            <RefreshCw className={`w-3.5 h-3.5 ${(loading || isRefreshing) ? 'animate-spin' : ''}`} />
+            <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
           </button>
         </div>
       </div>
+
+      {/* Backend Health Warning Banner (Outdated Deployment / Degraded / Unreachable) */}
+      {backendHealth && !backendHealth.ok && !loading && (
+        <div
+          className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
+            backendHealth.status === 'outdated_deployment'
+              ? 'border-amber-500/40 bg-amber-950/30 text-amber-200'
+              : 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+          }`}
+        >
+          <AlertTriangle
+            className={`w-4 h-4 shrink-0 mt-0.5 ${
+              backendHealth.status === 'outdated_deployment' ? 'text-amber-400' : 'text-rose-400'
+            }`}
+          />
+          <span>{backendHealth.message}</span>
+        </div>
+      )}
 
       {/* Resend Status Notice if Missing */}
       {!resendConfigured && !loading && (
@@ -795,7 +874,9 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
           className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
             notice.type === 'success'
               ? 'bg-emerald-950/40 border-emerald-600/50 text-emerald-200'
-              : 'bg-rose-950/40 border-rose-600/50 text-rose-200'
+              : notice.type === 'warning'
+                ? 'bg-amber-950/40 border-amber-600/50 text-amber-200'
+                : 'bg-rose-950/40 border-rose-600/50 text-rose-200'
           }`}
         >
           <span>{notice.text}</span>
@@ -1555,6 +1636,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
         <MfmParticipantsImportPanel
           trainings={trainings}
           existingCertificates={certificates}
+          refreshSignal={refreshSignal}
           onNotice={(n) => setNotice(n)}
           onSendToCertificateGenerator={(participants: MfmParticipantRecord[], meta) => {
             setPreloadedBulkPayload({

@@ -376,3 +376,178 @@ test('participant API enforces 401 auth gate and handles bulk-save duplicate str
   assert.equal(d3.updatedCount, 1);
   assert.equal(d3.updated[0].department, 'Media');
 });
+
+test('health endpoint enforces auth and returns live counts and route flags', async () => {
+  const store = createInMemoryStore();
+  const unauthRes = await handleMfmCertificateRequestCore({
+    method: 'GET',
+    path: '/api/mfm-certificates/health',
+    searchParams: new URLSearchParams(),
+    body: null,
+    origin: 'http://localhost:3000',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: async () => ({
+      isAdmin: false,
+      isSuperAdmin: false,
+      actor: 'anon',
+      role: 'anonymous' as const,
+      code: 'AUTH_MISSING_TOKEN',
+    }),
+    store,
+    resendConfigured: false,
+    runtime: 'cloudflare',
+    sendEmail: async () => ({ success: false, provider: 'none' }),
+  });
+  assert.equal(unauthRes?.status, 401);
+
+  const authRes = await handleMfmCertificateRequestCore({
+    method: 'GET',
+    path: '/api/mfm-certificates/health',
+    searchParams: new URLSearchParams(),
+    body: null,
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: async () => ({
+      isAdmin: true,
+      isSuperAdmin: true,
+      actor: 'tonygists@gmail.com',
+      role: 'super_admin' as const,
+    }),
+    store,
+    resendConfigured: false,
+    runtime: 'cloudflare',
+    env: {},
+    sendEmail: async () => ({ success: false, provider: 'none' }),
+  });
+  assert.equal(authRes?.status, 200);
+  const body: any = await authRes?.json();
+  assert.equal(body.success, true);
+  assert.equal(body.status, 'healthy');
+  assert.equal(body.runtime, 'cloudflare');
+  assert.equal(body.database.connected, true);
+  assert.equal(body.routes.participants, true);
+  assert.equal(body.routes.importBatches, true);
+  assert.equal(body.routes.extractDocument, true);
+  assert.equal(body.routes.formsSync, true);
+  assert.equal(body.services.emailConfigured, false);
+  assert.equal(body.services.geminiOcrConfigured, false);
+  assert.equal(body.services.tonyGistsFormsConfigured, false);
+});
+
+test('worker-native extract-document, forms proxy, and 404 routes respond honestly', async () => {
+  const store = createInMemoryStore();
+  const authAdmin = async () => ({
+    isAdmin: true,
+    isSuperAdmin: true,
+    actor: 'tonygists@gmail.com',
+    role: 'super_admin' as const,
+  });
+
+  // Unauthenticated extract-document -> 401
+  const unauthExtract = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/extract-document',
+    searchParams: new URLSearchParams(),
+    body: { fileName: 'test.exe', base64Data: 'AAAA' },
+    origin: 'http://localhost:3000',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: async () => ({
+      isAdmin: false,
+      isSuperAdmin: false,
+      actor: 'anon',
+      role: 'anonymous' as const,
+    }),
+    store,
+    resendConfigured: false,
+    sendEmail: async () => ({ success: false, provider: 'none' }),
+  });
+  assert.equal(unauthExtract?.status, 401);
+
+  // Authenticated unsupported file -> 400
+  const badExtract = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/extract-document',
+    searchParams: new URLSearchParams(),
+    body: { fileName: 'notes.exe', mimeType: 'application/octet-stream', base64Data: 'AAAA' },
+    origin: 'http://localhost:3000',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: authAdmin,
+    store,
+    resendConfigured: false,
+    runtime: 'cloudflare',
+    env: {},
+    sendEmail: async () => ({ success: false, provider: 'none' }),
+  });
+  assert.equal(badExtract?.status, 400);
+
+  // Forms list without API key -> honest setupRequired: true, zero fake forms
+  const formsList = await handleMfmCertificateRequestCore({
+    method: 'GET',
+    path: '/api/mfm-certificates/forms/list',
+    searchParams: new URLSearchParams(),
+    body: null,
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: authAdmin,
+    store,
+    resendConfigured: false,
+    runtime: 'cloudflare',
+    env: {},
+    sendEmail: async () => ({ success: false, provider: 'none' }),
+  });
+  assert.equal(formsList?.status, 200);
+  const formsBody: any = await formsList?.json();
+  assert.equal(formsBody.configured, false);
+  assert.equal(formsBody.setupRequired, true);
+  assert.deepEqual(formsBody.forms, []);
+
+  // Forms submissions without API key -> honest setupRequired: true, zero fake rows
+  const formsSubs = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/forms/submissions',
+    searchParams: new URLSearchParams(),
+    body: { formUrlOrSlug: 'https://forms.tonygists.name.ng/f/training-bootcamp-registration' },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: authAdmin,
+    store,
+    resendConfigured: false,
+    runtime: 'cloudflare',
+    env: {},
+    sendEmail: async () => ({ success: false, provider: 'none' }),
+  });
+  assert.equal(formsSubs?.status, 200);
+  const subsBody: any = await formsSubs?.json();
+  assert.equal(subsBody.configured, false);
+  assert.equal(subsBody.setupRequired, true);
+  assert.deepEqual(subsBody.participants, []);
+
+  // Unknown route -> structured 404 with code, path, method, runtime
+  const missingRes = await handleMfmCertificateRequestCore({
+    method: 'GET',
+    path: '/api/mfm-certificates/does-not-exist',
+    searchParams: new URLSearchParams(),
+    body: null,
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: authAdmin,
+    store,
+    resendConfigured: false,
+    runtime: 'cloudflare',
+    sendEmail: async () => ({ success: false, provider: 'none' }),
+  });
+  assert.equal(missingRes?.status, 404);
+  const missingBody: any = await missingRes?.json();
+  assert.equal(missingBody.code, 'ENDPOINT_NOT_FOUND');
+  assert.equal(missingBody.path, '/api/mfm-certificates/does-not-exist');
+  assert.equal(missingBody.method, 'GET');
+  assert.equal(missingBody.runtime, 'cloudflare');
+});
+

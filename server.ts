@@ -13972,6 +13972,13 @@ app.all(['/api/mfm-certificates', '/api/mfm-certificates/*'], async (req, res) =
       authorizeAdmin: () => getExpressAdminCheck(req),
       store: expressMfmStore,
       resendConfigured: Boolean(getResendApiKey()),
+      env: process.env,
+      runtime: 'express',
+      capabilities: {
+        geminiConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
+        formsConfigured: Boolean(String(process.env.TONYGISTS_FORMS_API_KEY || '').trim()),
+        r2Configured: isR2ConfiguredForPrivateUploads(),
+      },
       sendEmail: async (mail) => {
         const result = await sendEmailViaProvider({
           to: mail.to,

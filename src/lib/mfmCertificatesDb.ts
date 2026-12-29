@@ -58,16 +58,172 @@ export async function verifyMfmCertificatePublic(
 }
 
 // ------------------------------------------------------------------
+// Shared Error Formatting & Backend Health Diagnostics
+// ------------------------------------------------------------------
+export interface MfmBackendHealth {
+  ok: boolean;
+  status: 'healthy' | 'degraded' | 'outdated_deployment' | 'unreachable';
+  runtime?: string;
+  checkedAt: string;
+  httpStatus?: number;
+  message?: string;
+  database?: {
+    connected: boolean;
+    certificatesCount: number;
+    trainingsCount: number;
+    participantsCount: number;
+    importBatchesCount: number;
+  };
+  services?: {
+    emailConfigured: boolean;
+    geminiOcrConfigured: boolean;
+    tonyGistsFormsConfigured: boolean;
+    privateStorageConfigured: boolean;
+  };
+  routes?: {
+    overview: boolean;
+    participants: boolean;
+    importBatches: boolean;
+    extractDocument: boolean;
+    formsSync: boolean;
+    verify: boolean;
+    pdfAndDocx: boolean;
+  };
+}
+
+export function formatMfmApiError(
+  res: Response | null,
+  data: any,
+  fallback: string,
+  endpoint: string
+): string {
+  const serverMsg = typeof data?.error === 'string' ? data.error.trim() : '';
+  const serverCode = typeof data?.code === 'string' ? data.code.trim() : '';
+
+  if (!res) {
+    return `${fallback} Could not reach the certificate backend (${endpoint}). Check your internet connection and retry.`;
+  }
+
+  if (res.status === 401) {
+    return serverCode === 'AUTH_MISSING_TOKEN'
+      ? 'Your admin session has expired or is missing. Please sign in again and click Refresh.'
+      : 'Admin authentication failed (HTTP 401). Please sign out, sign back in, and retry.';
+  }
+
+  if (res.status === 403) {
+    return serverMsg || 'Access denied (HTTP 403). This account does not have administrator permissions for the certificate suite.';
+  }
+
+  if (res.status === 404) {
+    return `API route ${endpoint} is missing on the currently deployed backend (HTTP 404). Redeploy the latest Cloudflare Pages build to activate the newest certificate endpoints.`;
+  }
+
+  if (res.status === 429) {
+    return serverMsg || 'Too many requests (HTTP 429). Please wait a moment and click Refresh.';
+  }
+
+  if (res.status === 503) {
+    return serverMsg || 'Certificate database or backend service is temporarily unavailable (HTTP 503). Please try again shortly.';
+  }
+
+  if (res.status === 502 || res.status === 504) {
+    return serverMsg || `Upstream certificate service timed out or failed (HTTP ${res.status}).`;
+  }
+
+  if (res.status >= 500) {
+    return serverMsg || `Server error (HTTP ${res.status}) while calling ${endpoint}.`;
+  }
+
+  return serverMsg || `${fallback} (HTTP ${res.status}).`;
+}
+
+export function formatMfmNetworkError(err: any, fallback: string, endpoint: string): string {
+  const raw = String(err?.message || '').trim();
+  if (err?.name === 'AbortError' || /timeout|aborted/i.test(raw)) {
+    return `Request to ${endpoint} timed out. Check your connection and click Refresh.`;
+  }
+  if (/failed to fetch|networkerror|load failed|connection refused/i.test(raw)) {
+    return `Unable to reach the certificate backend (${endpoint}). Check your network connection or server availability.`;
+  }
+  return raw || fallback;
+}
+
+export async function safeFetchMfmAdmin(
+  endpoint: string,
+  init?: RequestInit,
+  fallbackError: string = 'Certificate API request failed.'
+): Promise<{ res: Response; data: any }> {
+  let res: Response;
+  try {
+    res = await fetchAdminApi(endpoint, init);
+  } catch (err: any) {
+    throw new Error(formatMfmNetworkError(err, fallbackError, endpoint));
+  }
+  const data = await res.json().catch(() => ({}));
+  return { res, data };
+}
+
+export async function checkMfmBackendHealth(): Promise<MfmBackendHealth> {
+  const checkedAt = new Date().toISOString();
+  const endpoint = '/api/mfm-certificates/health';
+  let res: Response;
+  try {
+    res = await fetchAdminApi(endpoint, { method: 'GET' }, 10000);
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 'unreachable',
+      checkedAt,
+      message: formatMfmNetworkError(err, 'Unable to reach certificate backend.', endpoint),
+    };
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (res.ok && data?.success) {
+    return {
+      ok: true,
+      status: 'healthy',
+      runtime: data.runtime,
+      checkedAt: data.checkedAt || checkedAt,
+      httpStatus: res.status,
+      database: data.database,
+      services: data.services,
+      routes: data.routes,
+    };
+  }
+
+  if (res.status === 404) {
+    return {
+      ok: false,
+      status: 'outdated_deployment',
+      checkedAt,
+      httpStatus: 404,
+      message:
+        'The live website is running an older backend deployment without the latest Participant Import & Health Check routes. Deploy the latest Cloudflare Pages build to sync all endpoints.',
+    };
+  }
+
+  return {
+    ok: false,
+    status: 'degraded',
+    runtime: data?.runtime,
+    checkedAt,
+    httpStatus: res.status,
+    message: formatMfmApiError(res, data, 'Backend health check failed.', endpoint),
+  };
+}
+
+// ------------------------------------------------------------------
 // Admin Overview & Management APIs
 // ------------------------------------------------------------------
 export async function fetchMfmOverview(): Promise<{
   overview: MfmDashboardOverview;
   resendConfigured: boolean;
 }> {
-  const res = await fetchAdminApi('/api/mfm-certificates/overview');
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/overview';
+  const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to load certificate overview.');
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to load certificate overview.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to load certificate overview.', endpoint));
   }
   return {
     overview: data.overview,
@@ -91,10 +247,10 @@ export async function fetchMfmCertificatesList(filters?: {
   if (filters?.dateFrom) qs.set('dateFrom', filters.dateFrom);
   if (filters?.dateTo) qs.set('dateTo', filters.dateTo);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  const res = await fetchAdminApi(`/api/mfm-certificates${suffix}`);
-  const data = await res.json().catch(() => ({}));
+  const endpoint = `/api/mfm-certificates${suffix}`;
+  const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to load certificates.');
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to load certificates.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to load certificates.', endpoint));
   }
   return Array.isArray(data.certificates) ? data.certificates : [];
 }
@@ -116,14 +272,18 @@ export async function generateMfmCertificateAdmin(payload: {
   verificationUrl: string;
   emailResult?: { sent: boolean; error?: string | null } | null;
 }> {
-  const res = await fetchAdminApi('/api/mfm-certificates/generate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/generate';
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Failed to generate certificate.'
+  );
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to generate certificate.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to generate certificate.', endpoint));
   }
   return {
     certificate: data.certificate,
@@ -142,14 +302,18 @@ export async function lookupMfmRecipientsAdmin(payload: {
   missingCount: number;
   duplicateCount: number;
 }> {
-  const res = await fetchAdminApi('/api/mfm-certificates/lookup-recipients', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/lookup-recipients';
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Failed to look up recipient details.'
+  );
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to look up recipient details.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to look up recipient details.', endpoint));
   }
   return {
     matches: Array.isArray(data.matches) ? data.matches : [],
@@ -160,10 +324,10 @@ export async function lookupMfmRecipientsAdmin(payload: {
 }
 
 export async function fetchMfmBatchesAdmin(): Promise<MfmBulkGenerationBatch[]> {
-  const res = await fetchAdminApi('/api/mfm-certificates/batches');
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/batches';
+  const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to load bulk batch history.');
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to load bulk batch history.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to load bulk batch history.', endpoint));
   }
   return Array.isArray(data.batches) ? data.batches : [];
 }
@@ -236,14 +400,18 @@ export async function bulkGenerateMfmCertificatesAdmin(payload: {
   failedRows: Array<{ index: number; studentName: string; studentEmail: string; error: string }>;
   emailFailures: Array<{ certificateNumber: string; email: string; error: string }>;
 }> {
-  const res = await fetchAdminApi('/api/mfm-certificates/bulk-generate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/bulk-generate';
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Failed to process bulk certificate generation.'
+  );
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to process bulk certificate generation.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to process bulk certificate generation.', endpoint));
   }
   return {
     generated: Array.isArray(data.generated) ? data.generated : [],
@@ -273,17 +441,18 @@ export async function reissueMfmCertificateAdmin(
   supersededCertificate: MfmCertificateRecord;
   emailResult?: { sent: boolean; error?: string | null } | null;
 }> {
-  const res = await fetchAdminApi(
-    `/api/mfm-certificates/${encodeURIComponent(certificateId)}/reissue`,
+  const endpoint = `/api/mfm-certificates/${encodeURIComponent(certificateId)}/reissue`;
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }
+    },
+    'Failed to reissue certificate.'
   );
-  const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to reissue certificate.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to reissue certificate.', endpoint));
   }
   return {
     certificate: data.certificate,
@@ -296,17 +465,18 @@ export async function revokeMfmCertificateAdmin(
   certificateId: string,
   reason: string
 ): Promise<MfmCertificateRecord> {
-  const res = await fetchAdminApi(
-    `/api/mfm-certificates/${encodeURIComponent(certificateId)}/revoke`,
+  const endpoint = `/api/mfm-certificates/${encodeURIComponent(certificateId)}/revoke`;
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason }),
-    }
+    },
+    'Failed to revoke certificate.'
   );
-  const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to revoke certificate.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to revoke certificate.', endpoint));
   }
   return data.certificate;
 }
@@ -315,17 +485,18 @@ export async function deleteMfmCertificateAdmin(
   certificateId: string,
   reason?: string
 ): Promise<{ deletedId: string; certificateNumber: string }> {
-  const res = await fetchAdminApi(
-    `/api/mfm-certificates/${encodeURIComponent(certificateId)}`,
+  const endpoint = `/api/mfm-certificates/${encodeURIComponent(certificateId)}`;
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
     {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason: reason || '' }),
-    }
+    },
+    'Failed to delete certificate.'
   );
-  const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to delete certificate.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to delete certificate.', endpoint));
   }
   return {
     deletedId: data.deletedId || certificateId,
@@ -337,14 +508,18 @@ export async function bulkDeleteMfmCertificatesAdmin(
   certificateIds: string[],
   reason?: string
 ): Promise<{ deletedCount: number; deletedIds: string[]; failedCount: number }> {
-  const res = await fetchAdminApi('/api/mfm-certificates/bulk-delete', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ certificateIds, reason: reason || '' }),
-  });
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/bulk-delete';
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ certificateIds, reason: reason || '' }),
+    },
+    'Failed to delete selected certificates.'
+  );
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to delete selected certificates.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to delete selected certificates.', endpoint));
   }
   return {
     deletedCount: Number(data.deletedCount || 0),
@@ -357,13 +532,14 @@ export async function sendMfmCertificateEmailAdmin(certificateId: string): Promi
   certificate: MfmCertificateRecord;
   emailLog: MfmCertificateEmailLog;
 }> {
-  const res = await fetchAdminApi(
-    `/api/mfm-certificates/${encodeURIComponent(certificateId)}/send-email`,
-    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }
+  const endpoint = `/api/mfm-certificates/${encodeURIComponent(certificateId)}/send-email`;
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+    'Failed to send certificate email.'
   );
-  const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to send certificate email.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to send certificate email.', endpoint));
   }
   return { certificate: data.certificate, emailLog: data.emailLog };
 }
@@ -373,14 +549,18 @@ export async function sendBulkMfmCertificateEmailsAdmin(certificateIds: string[]
   failedCount: number;
   failed: Array<{ certificateId: string; certificateNumber: string; error: string }>;
 }> {
-  const res = await fetchAdminApi('/api/mfm-certificates/send-bulk-email', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ certificateIds }),
-  });
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/send-bulk-email';
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ certificateIds }),
+    },
+    'Bulk email delivery failed.'
+  );
   if (!res.ok && !data?.sentCount) {
-    throw new Error(data?.error || 'Bulk email delivery failed.');
+    throw new Error(formatMfmApiError(res, data, 'Bulk email delivery failed.', endpoint));
   }
   return {
     sentCount: Number(data?.sentCount || 0),
@@ -392,11 +572,10 @@ export async function sendBulkMfmCertificateEmailsAdmin(certificateIds: string[]
 export async function fetchMfmEmailLogsAdmin(
   status?: string
 ): Promise<{ emails: MfmCertificateEmailLog[]; resendConfigured: boolean }> {
-  const qs = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
-  const res = await fetchAdminApi(`/api/mfm-certificates/emails${qs}`);
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/emails' + (status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '');
+  const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to fetch email delivery logs.');
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to fetch email delivery logs.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to fetch email delivery logs.', endpoint));
   }
   return {
     emails: Array.isArray(data.emails) ? data.emails : [],
@@ -408,22 +587,23 @@ export async function retryMfmCertificateEmailAdmin(emailId: string): Promise<{
   emailLog: MfmCertificateEmailLog;
   certificate: MfmCertificateRecord;
 }> {
-  const res = await fetchAdminApi(
-    `/api/mfm-certificates/emails/${encodeURIComponent(emailId)}/retry`,
-    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }
+  const endpoint = `/api/mfm-certificates/emails/${encodeURIComponent(emailId)}/retry`;
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+    'Retry delivery failed.'
   );
-  const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Retry delivery failed.');
+    throw new Error(formatMfmApiError(res, data, 'Retry delivery failed.', endpoint));
   }
   return { emailLog: data.emailLog, certificate: data.certificate };
 }
 
 export async function fetchMfmTrainingsAdmin(): Promise<MfmTrainingProgramme[]> {
-  const res = await fetchAdminApi('/api/mfm-certificates/trainings');
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/trainings';
+  const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to fetch training programmes.');
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to fetch training programmes.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to fetch training programmes.', endpoint));
   }
   return Array.isArray(data.trainings) ? data.trainings : [];
 }
@@ -432,26 +612,29 @@ export async function saveMfmTrainingAdmin(
   payload: Partial<MfmTrainingProgramme>,
   existingId?: string
 ): Promise<MfmTrainingProgramme> {
-  const url = existingId
+  const endpoint = existingId
     ? `/api/mfm-certificates/trainings/${encodeURIComponent(existingId)}`
     : '/api/mfm-certificates/trainings';
-  const res = await fetchAdminApi(url, {
-    method: existingId ? 'PUT' : 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
+  const { res, data } = await safeFetchMfmAdmin(
+    endpoint,
+    {
+      method: existingId ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Failed to save training programme.'
+  );
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to save training programme.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to save training programme.', endpoint));
   }
   return data.training;
 }
 
 export async function fetchMfmAuditLogsAdmin(): Promise<MfmCertificateAuditLog[]> {
-  const res = await fetchAdminApi('/api/mfm-certificates/audit-logs');
-  const data = await res.json().catch(() => ({}));
+  const endpoint = '/api/mfm-certificates/audit-logs';
+  const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to load audit logs.');
   if (!res.ok || !data?.success) {
-    throw new Error(data?.error || 'Failed to load audit logs.');
+    throw new Error(formatMfmApiError(res, data, 'Failed to load audit logs.', endpoint));
   }
   return Array.isArray(data.logs) ? data.logs : [];
 }
