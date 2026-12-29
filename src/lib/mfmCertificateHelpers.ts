@@ -1,4 +1,5 @@
 import type {
+  MfmBulkGenerationBatch,
   MfmBulkImportPreviewRow,
   MfmCertificateAuditLog,
   MfmCertificateEmailLog,
@@ -23,7 +24,12 @@ export const MFM_OFFICIAL_BRANDING = {
 const STRICT_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const TOKEN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_';
 
-export function formatMfmCertificateTypeLabel(type: MfmCertificateType | string): string {
+export function formatMfmCertificateTypeLabel(
+  type: MfmCertificateType | string,
+  customLabel?: string
+): string {
+  const custom = sanitizeCleanText(customLabel, 80);
+  if (custom) return custom;
   return String(type || '').toLowerCase() === 'attendance'
     ? 'Certificate of Attendance'
     : 'Certificate of Completion';
@@ -166,15 +172,106 @@ export function isValidMfmEmail(raw: unknown): boolean {
   return email.length >= 5 && email.length <= 160 && STRICT_EMAIL_REGEX.test(email);
 }
 
+export interface ParsedBulkEmailResult {
+  validEmails: string[];
+  entries: Array<{ email: string; nameHint: string; raw: string }>;
+  invalidEntries: string[];
+  duplicateCount: number;
+  totalTokens: number;
+}
+
+/**
+ * Parses pasted email lists from Gmail, Excel, Google Sheets, or plain text.
+ * Supports commas, spaces, semicolons, tabs, newlines, and "Full Name <email>" entries.
+ * Automatically lowercases, validates, and removes duplicates while keeping order.
+ */
+export function parseBulkEmailList(rawText: string): ParsedBulkEmailResult {
+  const text = String(rawText || '').replace(/^\uFEFF/, '');
+  if (!text.trim()) {
+    return {
+      validEmails: [],
+      entries: [],
+      invalidEntries: [],
+      duplicateCount: 0,
+      totalTokens: 0,
+    };
+  }
+
+  const validEmails: string[] = [];
+  const entries: Array<{ email: string; nameHint: string; raw: string }> = [];
+  const invalidEntries: string[] = [];
+  const seen = new Set<string>();
+  let duplicateCount = 0;
+  let totalTokens = 0;
+
+  // First extract any '"Display Name" <email@domain>' or 'Display Name <email@domain>' segments cleanly
+  const angleRegex = /(?:"([^"]*)"|'([^']*)'|([^,;|\r\n<>"]*?))\s*<\s*([^<>\s]+)\s*>/g;
+  const remainder = text.replace(
+    angleRegex,
+    (fullMatch, dqName, sqName, plainName, emailPart) => {
+      totalTokens++;
+      const email = String(emailPart || '').trim().toLowerCase();
+      const rawName = dqName ?? sqName ?? plainName ?? '';
+      const nameHint = sanitizeCleanText(rawName, 120);
+      if (!isValidMfmEmail(email)) {
+        invalidEntries.push(fullMatch.trim());
+      } else if (seen.has(email)) {
+        duplicateCount++;
+      } else {
+        seen.add(email);
+        validEmails.push(email);
+        entries.push({ email, nameHint, raw: fullMatch.trim() });
+      }
+      return ' ';
+    }
+  );
+
+  // Split remaining text on commas, semicolons, spaces, tabs, pipes, or newlines
+  const tokens = remainder
+    .split(/[\s,;|]+/)
+    .map((t) => t.trim().replace(/^["'()[\]]+|["'()[\].,;:]+$/g, ''))
+    .filter(Boolean);
+
+  for (const token of tokens) {
+    totalTokens++;
+    const lower = token.toLowerCase();
+    if (!isValidMfmEmail(lower)) {
+      invalidEntries.push(token);
+      continue;
+    }
+    if (seen.has(lower)) {
+      duplicateCount++;
+      continue;
+    }
+    seen.add(lower);
+    validEmails.push(lower);
+    entries.push({ email: lower, nameHint: '', raw: token });
+  }
+
+  return {
+    validEmails,
+    entries,
+    invalidEntries,
+    duplicateCount,
+    totalTokens,
+  };
+}
+
 export function validateMfmCertificatePayload(input: any):
   | {
       ok: true;
       data: {
         studentName: string;
         studentEmail: string;
+        studentId: string;
         trainingId: string | null;
         trainingTitle: string;
         certificateType: MfmCertificateType;
+        categoryLabel: string;
+        signatory: string;
+        institutionName: string;
+        template: string;
+        batchId: string | null;
         commencementDate: string;
         completionDate: string;
         issueDate: string;
@@ -238,15 +335,27 @@ export function validateMfmCertificatePayload(input: any):
 
   const remarks = sanitizeMultilineCleanText(input?.remarks, 500);
   const trainingIdRaw = sanitizeCleanText(input?.trainingId ?? input?.training_id, 100);
+  const studentId = sanitizeCleanText(input?.studentId ?? input?.student_id, 80);
+  const categoryLabel = sanitizeCleanText(input?.categoryLabel ?? input?.category_label, 80);
+  const signatory = sanitizeCleanText(input?.signatory, 120);
+  const institutionName = sanitizeCleanText(input?.institutionName ?? input?.institution_name, 160);
+  const template = sanitizeCleanText(input?.template, 60) || 'official_mfm_v1';
+  const batchIdRaw = sanitizeCleanText(input?.batchId ?? input?.batch_id, 100);
 
   return {
     ok: true,
     data: {
       studentName,
       studentEmail,
+      studentId,
       trainingId: trainingIdRaw || null,
       trainingTitle,
       certificateType,
+      categoryLabel,
+      signatory,
+      institutionName,
+      template,
+      batchId: batchIdRaw || null,
       commencementDate,
       completionDate,
       issueDate,
@@ -337,6 +446,12 @@ export function hydrateMfmCertificateFromRow(row: any): MfmCertificateRecord {
     completionDate: String(row.completion_date || row.completionDate || ''),
     issueDate: String(row.issue_date || row.issueDate || ''),
     remarks: String(row.remarks || ''),
+    studentId: String(row.student_id || row.studentId || ''),
+    signatory: String(row.signatory || ''),
+    institutionName: String(row.institution_name || row.institutionName || ''),
+    template: String(row.template || 'official_mfm_v1'),
+    categoryLabel: String(row.category_label || row.categoryLabel || ''),
+    batchId: row.batch_id ?? row.batchId ?? null,
     status: (String(row.status || 'valid').toLowerCase() as MfmCertificateRecord['status']),
     revocationReason: String(row.revocation_reason || row.revocationReason || ''),
     revokedAt: row.revoked_at ?? row.revokedAt ?? null,
@@ -347,6 +462,42 @@ export function hydrateMfmCertificateFromRow(row: any): MfmCertificateRecord {
       row.email_status || row.emailStatus || 'not_sent'
     ).toLowerCase() as MfmCertificateRecord['emailStatus']),
     lastEmailedAt: row.last_emailed_at ?? row.lastEmailedAt ?? null,
+    createdBy: String(row.created_by || row.createdBy || ''),
+    createdAt: String(row.created_at || row.createdAt || ''),
+    updatedAt: String(row.updated_at || row.updatedAt || ''),
+  };
+}
+
+export function hydrateMfmBatchFromRow(row: any): MfmBulkGenerationBatch {
+  let certificateIds: string[] = [];
+  if (Array.isArray(row.certificateIds)) {
+    certificateIds = row.certificateIds.map((id: unknown) => String(id));
+  } else if (typeof row.certificate_ids_json === 'string' && row.certificate_ids_json.trim()) {
+    try {
+      const parsed = JSON.parse(row.certificate_ids_json);
+      if (Array.isArray(parsed)) certificateIds = parsed.map((id: unknown) => String(id));
+    } catch {}
+  }
+  return {
+    id: String(row.id),
+    source: row.source === 'spreadsheet' ? 'spreadsheet' : 'email_paste',
+    trainingId: row.training_id ?? row.trainingId ?? null,
+    trainingTitle: String(row.training_title || row.trainingTitle || ''),
+    certificateType:
+      normalizeMfmCertificateType(row.certificate_type || row.certificateType) || 'completion',
+    categoryLabel: String(row.category_label || row.categoryLabel || ''),
+    signatory: String(row.signatory || ''),
+    institutionName: String(row.institution_name || row.institutionName || ''),
+    template: String(row.template || 'official_mfm_v1'),
+    totalRecipients: Number(row.total_recipients ?? row.totalRecipients ?? 0),
+    generatedCount: Number(row.generated_count ?? row.generatedCount ?? 0),
+    skippedDuplicateCount: Number(row.skipped_duplicate_count ?? row.skippedDuplicateCount ?? 0),
+    failedCount: Number(row.failed_count ?? row.failedCount ?? 0),
+    emailsSentCount: Number(row.emails_sent_count ?? row.emailsSentCount ?? 0),
+    emailsFailedCount: Number(row.emails_failed_count ?? row.emailsFailedCount ?? 0),
+    certificateIds,
+    downloadCount: Number(row.download_count ?? row.downloadCount ?? 0),
+    lastDownloadedAt: row.last_downloaded_at ?? row.lastDownloadedAt ?? null,
     createdBy: String(row.created_by || row.createdBy || ''),
     createdAt: String(row.created_at || row.createdAt || ''),
     updatedAt: String(row.updated_at || row.updatedAt || ''),
@@ -444,10 +595,11 @@ export function toPublicMfmVerificationPayload(
     verificationToken: cert.verificationToken,
     version: cert.version,
     studentName: cert.studentName,
+    studentId: cert.studentId || undefined,
     trainingTitle: cert.trainingTitle,
     certificateType: cert.certificateType,
-    certificateTypeLabel: formatMfmCertificateTypeLabel(cert.certificateType),
-    institution: MFM_OFFICIAL_BRANDING.institution,
+    certificateTypeLabel: formatMfmCertificateTypeLabel(cert.certificateType, cert.categoryLabel),
+    institution: cert.institutionName || MFM_OFFICIAL_BRANDING.institution,
     headquarters: MFM_OFFICIAL_BRANDING.headquarters,
     address: MFM_OFFICIAL_BRANDING.address,
     department: MFM_OFFICIAL_BRANDING.department,
@@ -720,6 +872,16 @@ const COLUMN_ALIASES = {
     'recipient_name',
   ],
   studentEmail: ['email', 'email_address', 'student_email', 'recipient_email', 'e_mail'],
+  studentId: [
+    'student_id',
+    'reg_id',
+    'registration_id',
+    'registration_number',
+    'id_number',
+    'matric_no',
+    'member_id',
+    'participant_id',
+  ],
   trainingTitle: [
     'training_programme',
     'training_program',
@@ -730,7 +892,7 @@ const COLUMN_ALIASES = {
     'training_title',
     'programme_title',
   ],
-  certificateType: ['certificate_type', 'type', 'category', 'cert_type'],
+  certificateType: ['certificate_type', 'type', 'category', 'cert_type', 'certificate_category'],
   commencementDate: ['commencement_date', 'start_date', 'training_start_date', 'commencement'],
   completionDate: ['completion_date', 'end_date', 'training_completion_date', 'completion'],
   issueDate: ['issue_date', 'date_issued', 'certificate_issue_date', 'issued_date'],
@@ -768,6 +930,7 @@ export function buildBulkPreviewFromMatrix(
   const colMap = {
     studentName: findColIdx(COLUMN_ALIASES.studentName),
     studentEmail: findColIdx(COLUMN_ALIASES.studentEmail),
+    studentId: findColIdx(COLUMN_ALIASES.studentId),
     trainingTitle: findColIdx(COLUMN_ALIASES.trainingTitle),
     certificateType: findColIdx(COLUMN_ALIASES.certificateType),
     commencementDate: findColIdx(COLUMN_ALIASES.commencementDate),
@@ -802,6 +965,7 @@ export function buildBulkPreviewFromMatrix(
     const cell = (idx: number) => (idx >= 0 && idx < rawRow.length ? rawRow[idx] : '');
     const studentName = sanitizeCleanText(cell(colMap.studentName), 140);
     const studentEmail = String(cell(colMap.studentEmail) ?? '').trim().toLowerCase();
+    const studentId = sanitizeCleanText(cell(colMap.studentId), 80);
     const trainingTitle = sanitizeCleanText(
       cell(colMap.trainingTitle) || options.defaults?.trainingTitle || '',
       200
@@ -824,6 +988,7 @@ export function buildBulkPreviewFromMatrix(
         rowIndex: i + 1,
         studentName,
         studentEmail,
+        studentId,
         trainingTitle,
         certificateType,
         rawCertificateType: rawCertType,
@@ -831,6 +996,7 @@ export function buildBulkPreviewFromMatrix(
         completionDate,
         issueDate,
         remarks,
+        source: 'spreadsheet',
       },
       { seenInFile, existingKeys }
     );
@@ -911,6 +1077,7 @@ export function revalidateBulkPreviewRow(
 export function buildMfmCertificatesCsv(records: MfmCertificateRecord[]): string {
   const headers = [
     'Certificate ID',
+    'Student ID',
     'Version',
     'Student Full Name',
     'Student Email',
@@ -919,6 +1086,7 @@ export function buildMfmCertificatesCsv(records: MfmCertificateRecord[]): string
     'Commencement Date',
     'Completion Date',
     'Issue Date',
+    'Signatory',
     'Status',
     'Verification Count',
     'Email Status',
@@ -942,14 +1110,16 @@ export function buildMfmCertificatesCsv(records: MfmCertificateRecord[]): string
     lines.push(
       [
         r.certificateNumber,
+        r.studentId || '',
         r.version,
         r.studentName,
         r.studentEmail,
         r.trainingTitle,
-        formatMfmCertificateTypeLabel(r.certificateType),
+        formatMfmCertificateTypeLabel(r.certificateType, r.categoryLabel),
         r.commencementDate,
         r.completionDate,
         r.issueDate,
+        r.signatory || 'Head of Department',
         r.status.toUpperCase(),
         r.verificationCount,
         r.emailStatus,
@@ -958,6 +1128,53 @@ export function buildMfmCertificatesCsv(records: MfmCertificateRecord[]): string
         r.revocationReason || '',
         r.verificationToken,
         r.createdAt,
+      ]
+        .map(esc)
+        .join(',')
+    );
+  }
+  return lines.join('\r\n');
+}
+
+export function buildMfmDeliveryReportCsv(
+  logs: MfmCertificateEmailLog[],
+  filter: 'sent' | 'failed' | 'all' = 'all'
+): string {
+  const filtered =
+    filter === 'all' ? logs : logs.filter((l) => l.status === filter);
+  const headers = [
+    'Certificate ID',
+    'Recipient Name',
+    'Recipient Email',
+    'Delivery Status',
+    'Attempts',
+    'Provider',
+    'Message ID',
+    'Error Message',
+    'Sent By',
+    'Last Updated At',
+  ];
+  const esc = (val: unknown) => {
+    const s = String(val ?? '');
+    if (/[",\r\n]/.test(s)) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  const lines = [headers.map(esc).join(',')];
+  for (const l of filtered) {
+    lines.push(
+      [
+        l.certificateNumber,
+        l.recipientName,
+        l.recipientEmail,
+        l.status.toUpperCase(),
+        l.attemptCount,
+        l.provider,
+        l.providerMessageId || '',
+        l.errorMessage || '',
+        l.sentBy || '',
+        l.updatedAt || l.createdAt,
       ]
         .map(esc)
         .join(',')

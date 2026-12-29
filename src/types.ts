@@ -2182,6 +2182,12 @@ export interface MfmCertificateRecord {
   completionDate: string; // YYYY-MM-DD
   issueDate: string; // YYYY-MM-DD
   remarks?: string;
+  studentId?: string;
+  signatory?: string;
+  institutionName?: string;
+  template?: string;
+  categoryLabel?: string;
+  batchId?: string | null;
   status: MfmCertificateStatus;
   revocationReason?: string;
   revokedAt?: string | null;
@@ -2200,6 +2206,7 @@ export interface MfmPublicVerificationCertificate {
   verificationToken: string;
   version: number;
   studentName: string;
+  studentId?: string;
   trainingTitle: string;
   certificateType: MfmCertificateType;
   certificateTypeLabel: string;
@@ -2250,12 +2257,15 @@ export interface MfmCertificateAuditLog {
     | 'generated'
     | 'reissued'
     | 'revoked'
+    | 'deleted'
     | 'emailed'
     | 'email_retried'
     | 'email_failed'
     | 'verified'
     | 'downloaded'
     | 'bulk_imported'
+    | 'bulk_batch_created'
+    | 'bulk_downloaded'
     | 'training_created'
     | 'training_updated'
     | string;
@@ -2289,6 +2299,7 @@ export interface MfmBulkImportPreviewRow {
   rowIndex: number;
   studentName: string;
   studentEmail: string;
+  studentId?: string;
   trainingTitle: string;
   certificateType: MfmCertificateType | '';
   rawCertificateType?: string;
@@ -2296,11 +2307,49 @@ export interface MfmBulkImportPreviewRow {
   completionDate: string;
   issueDate: string;
   remarks: string;
+  source?: 'email_paste' | 'spreadsheet' | 'database';
+  allowReplacement?: boolean;
   errors: string[];
   warnings: string[];
   isDuplicateInFile: boolean;
   isDuplicateInDb: boolean;
   isValid: boolean;
+}
+
+export interface MfmBulkGenerationBatch {
+  id: string;
+  source: 'email_paste' | 'spreadsheet';
+  trainingId?: string | null;
+  trainingTitle: string;
+  certificateType: MfmCertificateType;
+  categoryLabel?: string;
+  signatory?: string;
+  institutionName?: string;
+  template?: string;
+  totalRecipients: number;
+  generatedCount: number;
+  skippedDuplicateCount: number;
+  failedCount: number;
+  emailsSentCount: number;
+  emailsFailedCount: number;
+  certificateIds: string[];
+  downloadCount: number;
+  lastDownloadedAt?: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MfmRecipientLookupMatch {
+  email: string;
+  found: boolean;
+  fullName: string;
+  studentId: string;
+  certificateType: MfmCertificateType | '';
+  trainingTitle: string;
+  source: string;
+  existingDuplicate: boolean;
+  existingCertificateNumber?: string | null;
 }
 
 

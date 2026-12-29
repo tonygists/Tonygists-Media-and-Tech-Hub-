@@ -13,6 +13,7 @@ import {
   FileSpreadsheet,
   FileText,
   History,
+  Layers,
   Loader2,
   Mail,
   Plus,
@@ -36,6 +37,7 @@ import {
   YAxis,
 } from 'recharts';
 import type {
+  MfmBulkGenerationBatch,
   MfmBulkImportPreviewRow,
   MfmCertificateAuditLog,
   MfmCertificateEmailLog,
@@ -60,7 +62,10 @@ import {
   downloadSingleMfmCertificatePdf,
   exportMfmCertificatesToCsvDownload,
   exportMfmCertificatesToExcel,
+  exportMfmDeliveryReportCsv,
+  exportMfmDeliveryReportExcel,
   fetchMfmAuditLogsAdmin,
+  fetchMfmBatchesAdmin,
   fetchMfmCertificatesList,
   fetchMfmEmailLogsAdmin,
   fetchMfmOverview,
@@ -70,17 +75,21 @@ import {
   reissueMfmCertificateAdmin,
   retryMfmCertificateEmailAdmin,
   revokeMfmCertificateAdmin,
+  saveMfmBatchAdmin,
   saveMfmTrainingAdmin,
   sendBulkMfmCertificateEmailsAdmin,
   sendMfmCertificateEmailAdmin,
+  trackMfmBatchDownloadAdmin,
 } from '../../../lib/mfmCertificatesDb';
 import { MfmCertificatePreview } from '../../mfm/MfmCertificatePreview';
 import { CenteredViewportModal } from '../../common/CenteredViewportModal';
+import { MfmBulkEmailGeneratorPanel } from './MfmBulkEmailGeneratorPanel';
 
 type SubTab =
   | 'overview'
   | 'certificates'
   | 'generate'
+  | 'bulk_email'
   | 'bulk'
   | 'trainings'
   | 'emails'
@@ -107,6 +116,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   const [trainings, setTrainings] = useState<MfmTrainingProgramme[]>([]);
   const [emailLogs, setEmailLogs] = useState<MfmCertificateEmailLog[]>([]);
   const [auditLogs, setAuditLogs] = useState<MfmCertificateAuditLog[]>([]);
+  const [batches, setBatches] = useState<MfmBulkGenerationBatch[]>([]);
 
   // Certificate filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -165,9 +175,16 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   const [bulkSendEmails, setBulkSendEmails] = useState(false);
   const [isParsingBulk, setIsParsingBulk] = useState(false);
   const [isRunningBulk, setIsRunningBulk] = useState(false);
+  const [bulkSheetProgress, setBulkSheetProgress] = useState<{ done: number; total: number } | null>(null);
   const [bulkZipProgress, setBulkZipProgress] = useState<{ done: number; total: number } | null>(null);
   const [bulkOutcome, setBulkOutcome] = useState<{
     generated: MfmCertificateRecord[];
+    skippedDuplicates?: Array<{
+      index: number;
+      studentName: string;
+      studentEmail: string;
+      existingCertificateNumber: string;
+    }>;
     failedRows: Array<{ index: number; studentName: string; studentEmail: string; error: string }>;
     emailFailures: Array<{ certificateNumber: string; email: string; error: string }>;
   } | null>(null);
@@ -195,12 +212,13 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   const loadAllData = async () => {
     setLoading(true);
     try {
-      const [ov, certs, trns, ems, auds] = await Promise.all([
+      const [ov, certs, trns, ems, auds, batchList] = await Promise.all([
         fetchMfmOverview(),
         fetchMfmCertificatesList(),
         fetchMfmTrainingsAdmin(),
         fetchMfmEmailLogsAdmin(),
         fetchMfmAuditLogsAdmin(),
+        fetchMfmBatchesAdmin().catch(() => [] as MfmBulkGenerationBatch[]),
       ]);
       setOverview(ov.overview);
       setResendConfigured(ov.resendConfigured);
@@ -208,6 +226,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
       setTrainings(trns);
       setEmailLogs(ems.emails);
       setAuditLogs(auds);
+      setBatches(batchList);
     } catch (err: any) {
       setNotice({ type: 'error', text: err?.message || 'Failed to load certificate workspace.' });
     } finally {
@@ -545,33 +564,96 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
       return;
     }
     setIsRunningBulk(true);
+    setBulkSheetProgress({ done: 0, total: validRows.length });
     setNotice(null);
+
+    const chunkSize = 25;
+    const allGenerated: MfmCertificateRecord[] = [];
+    const allSkipped: Array<{
+      index: number;
+      studentName: string;
+      studentEmail: string;
+      existingCertificateNumber: string;
+    }> = [];
+    const allFailed: Array<{ index: number; studentName: string; studentEmail: string; error: string }> = [];
+    const allEmailFailures: Array<{ certificateNumber: string; email: string; error: string }> = [];
+
+    let batchRecord: MfmBulkGenerationBatch | null = null;
     try {
-      const outcome = await bulkGenerateMfmCertificatesAdmin({
-        rows: validRows.map((r) => ({
-          studentName: r.studentName,
-          studentEmail: r.studentEmail,
-          trainingId: bulkDefaultTrainingId || null,
-          trainingTitle: r.trainingTitle,
-          certificateType: r.certificateType,
-          commencementDate: r.commencementDate,
-          completionDate: r.completionDate,
-          issueDate: r.issueDate,
-          remarks: r.remarks,
-        })),
+      batchRecord = await saveMfmBatchAdmin({
+        source: 'spreadsheet',
         trainingId: bulkDefaultTrainingId || null,
-        sendEmails: bulkSendEmails,
+        trainingTitle: validRows[0]?.trainingTitle || 'Spreadsheet Bulk Batch',
+        certificateType: bulkDefaultType,
+        totalRecipients: validRows.length,
+        generatedCount: 0,
+        skippedDuplicateCount: 0,
+        failedCount: 0,
+        emailsSentCount: 0,
+        emailsFailedCount: 0,
+        certificateIds: [],
+      }).catch(() => null);
+
+      for (let i = 0; i < validRows.length; i += chunkSize) {
+        const chunk = validRows.slice(i, i + chunkSize);
+        const outcome = await bulkGenerateMfmCertificatesAdmin({
+          rows: chunk.map((r) => ({
+            studentName: r.studentName,
+            studentEmail: r.studentEmail,
+            studentId: r.studentId || '',
+            trainingId: bulkDefaultTrainingId || null,
+            trainingTitle: r.trainingTitle,
+            certificateType: r.certificateType,
+            commencementDate: r.commencementDate,
+            completionDate: r.completionDate,
+            issueDate: r.issueDate,
+            remarks: r.remarks,
+          })),
+          trainingId: bulkDefaultTrainingId || null,
+          batchId: batchRecord?.id || null,
+          sendEmails: bulkSendEmails,
+        });
+        allGenerated.push(...outcome.generated);
+        allSkipped.push(...(outcome.skippedDuplicates || []));
+        allFailed.push(...outcome.failedRows);
+        allEmailFailures.push(...outcome.emailFailures);
+        setBulkSheetProgress({
+          done: Math.min(validRows.length, i + chunk.length),
+          total: validRows.length,
+        });
+      }
+
+      if (batchRecord) {
+        await saveMfmBatchAdmin({
+          id: batchRecord.id,
+          totalRecipients: validRows.length,
+          generatedCount: allGenerated.length,
+          skippedDuplicateCount: allSkipped.length,
+          failedCount: allFailed.length,
+          emailsSentCount: bulkSendEmails
+            ? allGenerated.filter((c) => c.emailStatus === 'sent').length
+            : 0,
+          emailsFailedCount: allEmailFailures.length,
+          certificateIds: allGenerated.map((c) => c.id),
+        }).catch(() => null);
+      }
+
+      setBulkOutcome({
+        generated: allGenerated,
+        skippedDuplicates: allSkipped,
+        failedRows: allFailed,
+        emailFailures: allEmailFailures,
       });
-      setBulkOutcome(outcome);
       setNotice({
-        type: outcome.failedRows.length > 0 || outcome.emailFailures.length > 0 ? 'error' : 'success',
-        text: `Generated ${outcome.generated.length} certificates. ${outcome.failedRows.length} row errors, ${outcome.emailFailures.length} email errors.`,
+        type: allFailed.length > 0 || allEmailFailures.length > 0 ? 'error' : 'success',
+        text: `Generated ${allGenerated.length} certificates. ${allSkipped.length} duplicate(s) skipped, ${allFailed.length} row errors, ${allEmailFailures.length} email errors.`,
       });
       await loadAllData();
     } catch (err: any) {
       setNotice({ type: 'error', text: err?.message || 'Bulk generation failed.' });
     } finally {
       setIsRunningBulk(false);
+      setBulkSheetProgress(null);
     }
   };
 
@@ -624,6 +706,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
     { id: 'overview', label: 'Overview', icon: BarChart3 },
     { id: 'certificates', label: 'Certificates', icon: Award },
     { id: 'generate', label: 'Generate Single', icon: Plus },
+    { id: 'bulk_email', label: 'Bulk Generate', icon: Layers },
     { id: 'bulk', label: 'Bulk Excel / CSV', icon: FileSpreadsheet },
     { id: 'trainings', label: 'Trainings', icon: BookOpen },
     { id: 'emails', label: 'Email Delivery', icon: Mail },
@@ -1119,7 +1202,32 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
           SUB-TAB 3: GENERATE SINGLE CERTIFICATE + LIVE PREVIEW
           ================================================================ */}
       {subTab === 'generate' && (
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setSubTab('generate')}
+              className="flex items-center justify-between px-4 py-3 rounded-xl bg-[#0F1E3D] border-2 border-[#B88D18] text-white text-xs sm:text-sm font-bold cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Plus className="w-4 h-4 text-[#E8CE80]" />
+                <span>Generate Single Certificate</span>
+              </span>
+              <span className="text-[10px] font-mono uppercase text-[#E8CE80]">Active</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('bulk_email')}
+              className="flex items-center justify-between px-4 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-[#B88D18]/60 text-slate-200 text-xs sm:text-sm font-bold cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Layers className="w-4 h-4 text-amber-400" />
+                <span>Bulk Generate Certificates</span>
+              </span>
+              <span className="text-[10px] font-mono uppercase text-slate-400">100s–1,000s</span>
+            </button>
+          </div>
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
           <form
             onSubmit={handleGenerateSingle}
             className="xl:col-span-5 rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-4"
@@ -1311,6 +1419,47 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
             />
           </div>
         </div>
+        </div>
+      )}
+
+      {/* ================================================================
+          SUB-TAB 3B: BULK GENERATE CERTIFICATES BY EMAIL (CHUNKED ENGINE)
+          ================================================================ */}
+      {subTab === 'bulk_email' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setSubTab('generate')}
+              className="flex items-center justify-between px-4 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-[#B88D18]/60 text-slate-200 text-xs sm:text-sm font-bold cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Plus className="w-4 h-4 text-amber-400" />
+                <span>Generate Single Certificate</span>
+              </span>
+              <span className="text-[10px] font-mono uppercase text-slate-400">Individual</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('bulk_email')}
+              className="flex items-center justify-between px-4 py-3 rounded-xl bg-[#0F1E3D] border-2 border-[#B88D18] text-white text-xs sm:text-sm font-bold cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[#E8CE80]" />
+                <span>Bulk Generate Certificates</span>
+              </span>
+              <span className="text-[10px] font-mono uppercase text-[#E8CE80]">Active</span>
+            </button>
+          </div>
+          <MfmBulkEmailGeneratorPanel
+            trainings={trainings}
+            existingCertificates={certificates}
+            resendConfigured={resendConfigured}
+            onBatchCompleted={loadAllData}
+            onPreviewCertificate={(cert) => setPreviewCert(cert)}
+            onNotice={(n) => setNotice(n)}
+          />
+        </div>
       )}
 
       {/* ================================================================
@@ -1413,7 +1562,11 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                     {isRunningBulk ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Processing Batch…</span>
+                        <span>
+                          {bulkSheetProgress
+                            ? `Processing ${bulkSheetProgress.done}/${bulkSheetProgress.total}…`
+                            : 'Processing Batch…'}
+                        </span>
                       </>
                     ) : (
                       <>
@@ -1427,6 +1580,17 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                 </div>
               </div>
 
+              {bulkSheetProgress && (
+                <div className="w-full h-2 rounded-full bg-slate-950 overflow-hidden border border-slate-800">
+                  <div
+                    className="h-full bg-gradient-to-r from-[#B88D18] to-emerald-500 transition-all duration-300"
+                    style={{
+                      width: `${Math.round((bulkSheetProgress.done / Math.max(1, bulkSheetProgress.total)) * 100)}%`,
+                    }}
+                  />
+                </div>
+              )}
+
               <div className="overflow-x-auto max-h-[420px] border border-slate-800 rounded-xl">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="sticky top-0 bg-slate-950 border-b border-slate-800 text-slate-400 font-mono text-[10px] uppercase">
@@ -1434,6 +1598,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                       <th className="p-2.5">Row</th>
                       <th className="p-2.5">Student Name</th>
                       <th className="p-2.5">Email</th>
+                      <th className="p-2.5">Student ID</th>
                       <th className="p-2.5">Training Programme</th>
                       <th className="p-2.5">Type</th>
                       <th className="p-2.5">Dates (Start / End / Issue)</th>
@@ -1466,6 +1631,17 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                               updateBulkRowField(idx, { studentEmail: e.target.value })
                             }
                             className="w-44 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-xs text-white"
+                          />
+                        </td>
+                        <td className="p-2">
+                          <input
+                            type="text"
+                            value={row.studentId || ''}
+                            onChange={(e) =>
+                              updateBulkRowField(idx, { studentId: e.target.value })
+                            }
+                            placeholder="Optional"
+                            className="w-28 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-xs font-mono text-white"
                           />
                         </td>
                         <td className="p-2">
@@ -1823,6 +1999,24 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                 </button>
               ))}
             </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => exportMfmDeliveryReportCsv(emailLogs, 'sent')}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-emerald-700/50 text-emerald-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Sent Report (CSV)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => exportMfmDeliveryReportExcel(emailLogs, 'failed')}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-rose-700/50 text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Failed Report (Excel)</span>
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900">
@@ -1967,6 +2161,104 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
               </tbody>
             </table>
           </div>
+
+          {/* Bulk Generation Activity & Batch History Table */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
+            <div className="p-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-bold text-white">Bulk Generation Batch History</h4>
+                <p className="text-xs text-slate-400">
+                  Tracks every bulk batch including responsible administrator, delivery counts, and download activity.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => exportMfmDeliveryReportCsv(emailLogs, 'sent')}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 text-[11px] font-semibold cursor-pointer"
+                >
+                  Successful Emails (CSV)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => exportMfmDeliveryReportExcel(emailLogs, 'failed')}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-300 text-[11px] font-semibold cursor-pointer"
+                >
+                  Failed Emails (Excel)
+                </button>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400 font-mono text-[10px] uppercase">
+                    <th className="p-3">Date</th>
+                    <th className="p-3">Programme / Source</th>
+                    <th className="p-3">Administrator</th>
+                    <th className="p-3">Generated</th>
+                    <th className="p-3">Emails Sent / Failed</th>
+                    <th className="p-3">Downloads</th>
+                    <th className="p-3 text-right">Quick Export</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {batches.map((b) => {
+                    const batchCerts = certificates.filter((c) => b.certificateIds?.includes(c.id));
+                    return (
+                      <tr key={b.id} className="hover:bg-slate-800/40">
+                        <td className="p-3 font-mono text-slate-400 tabular-nums whitespace-nowrap">
+                          {b.createdAt.slice(0, 16).replace('T', ' ')}
+                        </td>
+                        <td className="p-3">
+                          <p className="font-semibold text-white">{b.trainingTitle}</p>
+                          <p className="text-[10px] font-mono text-amber-300 uppercase">
+                            {b.source === 'spreadsheet' ? 'Excel / CSV' : 'Email Paste'} &middot; {b.id}
+                          </p>
+                        </td>
+                        <td className="p-3 text-slate-300">{b.createdBy || '—'}</td>
+                        <td className="p-3 font-mono tabular-nums text-white">
+                          {b.generatedCount}/{b.totalRecipients}
+                          {b.skippedDuplicateCount > 0 && (
+                            <span className="block text-[10px] text-amber-400">
+                              {b.skippedDuplicateCount} skipped
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-3 font-mono tabular-nums">
+                          <span className="text-emerald-400">{b.emailsSentCount}</span> /{' '}
+                          <span className="text-rose-400">{b.emailsFailedCount}</span>
+                        </td>
+                        <td className="p-3 font-mono tabular-nums text-slate-300">
+                          {b.downloadCount || 0}
+                        </td>
+                        <td className="p-3 text-right">
+                          <button
+                            type="button"
+                            disabled={batchCerts.length === 0}
+                            onClick={async () => {
+                              await downloadBulkMfmCertificatesZip(batchCerts, window.location.origin);
+                              await trackMfmBatchDownloadAdmin(b.id, 'zip');
+                              await loadAllData();
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-[#B88D18] hover:text-[#0F1E3D] disabled:opacity-40 text-slate-200 text-[11px] font-semibold cursor-pointer"
+                          >
+                            ZIP ({batchCerts.length})
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {batches.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="p-8 text-center text-slate-500">
+                        No bulk generation batches recorded yet.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
 
@@ -2034,6 +2326,10 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
               completionDate={previewCert.completionDate}
               issueDate={previewCert.issueDate}
               remarks={previewCert.remarks}
+              studentId={previewCert.studentId}
+              signatory={previewCert.signatory}
+              categoryLabel={previewCert.categoryLabel}
+              institutionName={previewCert.institutionName}
               status={previewCert.status}
               showRemarks={true}
             />

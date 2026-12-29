@@ -1,6 +1,7 @@
 import { readSheet } from 'read-excel-file/universal-single-thread';
 import writeXlsxFile from 'write-excel-file/browser';
 import type {
+  MfmBulkGenerationBatch,
   MfmBulkImportPreviewRow,
   MfmCertificateAuditLog,
   MfmCertificateEmailLog,
@@ -8,12 +9,14 @@ import type {
   MfmCertificateType,
   MfmDashboardOverview,
   MfmPublicVerificationResponse,
+  MfmRecipientLookupMatch,
   MfmTrainingProgramme,
 } from '../types';
 import { fetchAdminApi, fetchApiWithWorkerFallback, getAdminAuthHeaders } from './db';
 import {
   buildBulkPreviewFromMatrix,
   buildMfmCertificatesCsv,
+  buildMfmDeliveryReportCsv,
   formatMfmCertificateTypeLabel,
   parseCsvMatrix,
 } from './mfmCertificateHelpers';
@@ -121,22 +124,107 @@ export async function generateMfmCertificateAdmin(payload: {
   };
 }
 
+export async function lookupMfmRecipientsAdmin(payload: {
+  emails: string[];
+  trainingTitle?: string;
+  certificateType?: MfmCertificateType | '';
+}): Promise<{
+  matches: MfmRecipientLookupMatch[];
+  foundCount: number;
+  missingCount: number;
+  duplicateCount: number;
+}> {
+  const res = await fetchAdminApi('/api/mfm-certificates/lookup-recipients', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to look up recipient details.');
+  }
+  return {
+    matches: Array.isArray(data.matches) ? data.matches : [],
+    foundCount: Number(data.foundCount || 0),
+    missingCount: Number(data.missingCount || 0),
+    duplicateCount: Number(data.duplicateCount || 0),
+  };
+}
+
+export async function fetchMfmBatchesAdmin(): Promise<MfmBulkGenerationBatch[]> {
+  const res = await fetchAdminApi('/api/mfm-certificates/batches');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to load bulk batch history.');
+  }
+  return Array.isArray(data.batches) ? data.batches : [];
+}
+
+export async function saveMfmBatchAdmin(
+  payload: Partial<MfmBulkGenerationBatch>
+): Promise<MfmBulkGenerationBatch> {
+  const res = await fetchAdminApi('/api/mfm-certificates/batches', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Failed to record bulk generation batch.');
+  }
+  return data.batch;
+}
+
+export async function trackMfmBatchDownloadAdmin(
+  batchId: string,
+  format: string = 'zip'
+): Promise<void> {
+  try {
+    await fetchAdminApi(
+      `/api/mfm-certificates/batches/${encodeURIComponent(batchId)}/track-download`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ format }),
+      }
+    );
+  } catch {}
+}
+
 export async function bulkGenerateMfmCertificatesAdmin(payload: {
   rows: Array<{
     studentName: string;
     studentEmail: string;
+    studentId?: string;
     trainingId?: string | null;
     trainingTitle: string;
     certificateType: MfmCertificateType | '';
+    categoryLabel?: string;
+    signatory?: string;
+    institutionName?: string;
+    template?: string;
     commencementDate: string;
     completionDate: string;
     issueDate: string;
     remarks?: string;
+    allowReplacement?: boolean;
   }>;
   trainingId?: string | null;
+  batchId?: string | null;
+  categoryLabel?: string;
+  signatory?: string;
+  institutionName?: string;
+  template?: string;
+  allowReplacement?: boolean;
   sendEmails?: boolean;
 }): Promise<{
   generated: MfmCertificateRecord[];
+  skippedDuplicates: Array<{
+    index: number;
+    studentName: string;
+    studentEmail: string;
+    existingCertificateNumber: string;
+  }>;
   failedRows: Array<{ index: number; studentName: string; studentEmail: string; error: string }>;
   emailFailures: Array<{ certificateNumber: string; email: string; error: string }>;
 }> {
@@ -151,6 +239,7 @@ export async function bulkGenerateMfmCertificatesAdmin(payload: {
   }
   return {
     generated: Array.isArray(data.generated) ? data.generated : [],
+    skippedDuplicates: Array.isArray(data.skippedDuplicates) ? data.skippedDuplicates : [],
     failedRows: Array.isArray(data.failedRows) ? data.failedRows : [],
     emailFailures: Array.isArray(data.emailFailures) ? data.emailFailures : [],
   };
@@ -406,8 +495,9 @@ export async function downloadSampleBulkSpreadsheet(): Promise<void> {
   const headers = [
     { value: 'Full Name', fontWeight: 'bold' as const },
     { value: 'Email Address', fontWeight: 'bold' as const },
+    { value: 'Student ID', fontWeight: 'bold' as const },
     { value: 'Training Programme', fontWeight: 'bold' as const },
-    { value: 'Certificate Type', fontWeight: 'bold' as const },
+    { value: 'Certificate Category', fontWeight: 'bold' as const },
     { value: 'Commencement Date', fontWeight: 'bold' as const },
     { value: 'Completion Date', fontWeight: 'bold' as const },
     { value: 'Issue Date', fontWeight: 'bold' as const },
@@ -416,6 +506,7 @@ export async function downloadSampleBulkSpreadsheet(): Promise<void> {
   const sampleRow = [
     { value: 'Adeola Oluwaseun Balogun', type: String },
     { value: 'adeola.balogun@example.org', type: String },
+    { value: 'MFM-REG-2026-001', type: String },
     { value: 'Digital Innovation & Ministry Systems Bootcamp', type: String },
     { value: 'Certificate of Completion', type: String },
     { value: '2026-04-06', type: String },
@@ -434,6 +525,7 @@ export async function exportMfmCertificatesToExcel(
 ): Promise<void> {
   const headerRow = [
     { value: 'Certificate ID', fontWeight: 'bold' as const },
+    { value: 'Student ID', fontWeight: 'bold' as const },
     { value: 'Version', fontWeight: 'bold' as const },
     { value: 'Student Full Name', fontWeight: 'bold' as const },
     { value: 'Student Email', fontWeight: 'bold' as const },
@@ -442,6 +534,7 @@ export async function exportMfmCertificatesToExcel(
     { value: 'Commencement Date', fontWeight: 'bold' as const },
     { value: 'Completion Date', fontWeight: 'bold' as const },
     { value: 'Issue Date', fontWeight: 'bold' as const },
+    { value: 'Signatory', fontWeight: 'bold' as const },
     { value: 'Status', fontWeight: 'bold' as const },
     { value: 'Verifications', fontWeight: 'bold' as const },
     { value: 'Email Status', fontWeight: 'bold' as const },
@@ -451,14 +544,16 @@ export async function exportMfmCertificatesToExcel(
 
   const dataRows = records.map((r) => [
     { value: r.certificateNumber, type: String },
+    { value: r.studentId || '', type: String },
     { value: r.version, type: Number },
     { value: r.studentName, type: String },
     { value: r.studentEmail, type: String },
     { value: r.trainingTitle, type: String },
-    { value: formatMfmCertificateTypeLabel(r.certificateType), type: String },
+    { value: formatMfmCertificateTypeLabel(r.certificateType, r.categoryLabel), type: String },
     { value: r.commencementDate, type: String },
     { value: r.completionDate, type: String },
     { value: r.issueDate, type: String },
+    { value: r.signatory || 'Head of Department', type: String },
     { value: r.status.toUpperCase(), type: String },
     { value: Number(r.verificationCount || 0), type: Number },
     { value: r.emailStatus, type: String },
@@ -473,12 +568,65 @@ export async function exportMfmCertificatesToExcel(
   );
 }
 
-export function exportMfmCertificatesToCsvDownload(records: MfmCertificateRecord[]): void {
+export function exportMfmCertificatesToCsvDownload(
+  records: MfmCertificateRecord[],
+  fileName?: string
+): void {
   const csv = buildMfmCertificatesCsv(records);
   const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
   triggerBrowserBlobDownload(
     blob,
-    `MFM_Certificates_Report_${new Date().toISOString().slice(0, 10)}.csv`
+    fileName || `MFM_Certificates_Report_${new Date().toISOString().slice(0, 10)}.csv`
+  );
+}
+
+export function exportMfmDeliveryReportCsv(
+  logs: MfmCertificateEmailLog[],
+  filter: 'sent' | 'failed' | 'all',
+  fileName?: string
+): void {
+  const csv = buildMfmDeliveryReportCsv(logs, filter);
+  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+  const label = filter === 'sent' ? 'Successful_Deliveries' : filter === 'failed' ? 'Failed_Deliveries' : 'All_Deliveries';
+  triggerBrowserBlobDownload(
+    blob,
+    fileName || `MFM_${label}_${new Date().toISOString().slice(0, 10)}.csv`
+  );
+}
+
+export async function exportMfmDeliveryReportExcel(
+  logs: MfmCertificateEmailLog[],
+  filter: 'sent' | 'failed' | 'all',
+  fileName?: string
+): Promise<void> {
+  const filtered = filter === 'all' ? logs : logs.filter((l) => l.status === filter);
+  const headerRow = [
+    { value: 'Certificate ID', fontWeight: 'bold' as const },
+    { value: 'Recipient Name', fontWeight: 'bold' as const },
+    { value: 'Recipient Email', fontWeight: 'bold' as const },
+    { value: 'Delivery Status', fontWeight: 'bold' as const },
+    { value: 'Attempts', fontWeight: 'bold' as const },
+    { value: 'Provider', fontWeight: 'bold' as const },
+    { value: 'Message ID', fontWeight: 'bold' as const },
+    { value: 'Error Message', fontWeight: 'bold' as const },
+    { value: 'Last Updated At', fontWeight: 'bold' as const },
+  ];
+  const dataRows = filtered.map((l) => [
+    { value: l.certificateNumber, type: String },
+    { value: l.recipientName, type: String },
+    { value: l.recipientEmail, type: String },
+    { value: l.status.toUpperCase(), type: String },
+    { value: Number(l.attemptCount || 1), type: Number },
+    { value: l.provider, type: String },
+    { value: l.providerMessageId || '', type: String },
+    { value: l.errorMessage || '', type: String },
+    { value: l.updatedAt || l.createdAt, type: String },
+  ]);
+  const label = filter === 'sent' ? 'Successful_Deliveries' : filter === 'failed' ? 'Failed_Deliveries' : 'All_Deliveries';
+  await writeXlsxFile([headerRow, ...dataRows] as any, {
+    sheet: 'Delivery Report',
+  }).toFile(
+    fileName || `MFM_${label}_${new Date().toISOString().slice(0, 10)}.xlsx`
   );
 }
 

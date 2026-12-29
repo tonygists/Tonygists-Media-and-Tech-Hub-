@@ -171,10 +171,11 @@ export function buildMfmCertificatePdfDocument(
   doc.addImage(MFM_OFFICIAL_LOGO_DATA_URI, 'PNG', logoX, logoY, logoW, logoH);
 
   // Official Institutional 4-Line Heading (prominent & exact per requirements)
+  const institutionHeading = (cert.institutionName || '').trim() || MFM_OFFICIAL_BRANDING.institution;
   doc.setTextColor(255, 255, 255);
   doc.setFont('times', 'bold');
-  doc.setFontSize(14.5);
-  doc.text(MFM_OFFICIAL_BRANDING.institution, centerX + 5, 24.5, { align: 'center' });
+  doc.setFontSize(institutionHeading.length > 44 ? 12.2 : 14.5);
+  doc.text(institutionHeading.toUpperCase(), centerX + 5, 24.5, { align: 'center' });
 
   doc.setTextColor(...GOLD_LIGHT);
   doc.setFont('helvetica', 'bold');
@@ -192,10 +193,13 @@ export function buildMfmCertificatePdfDocument(
   doc.text(MFM_OFFICIAL_BRANDING.department, centerX + 5, 44.2, { align: 'center' });
 
   // 4. Certificate Category Title
-  const certTypeLabel = formatMfmCertificateTypeLabel(cert.certificateType).toUpperCase();
+  const certTypeLabel = formatMfmCertificateTypeLabel(
+    cert.certificateType,
+    cert.categoryLabel
+  ).toUpperCase();
   doc.setTextColor(...NAVY_DARK);
   doc.setFont('times', 'bold');
-  doc.setFontSize(22);
+  doc.setFontSize(certTypeLabel.length > 30 ? 18.5 : 22);
   doc.text(certTypeLabel, centerX, 62.5, { align: 'center' });
 
   // Gold horizontal divider beneath title
@@ -280,12 +284,14 @@ export function buildMfmCertificatePdfDocument(
   doc.setTextColor(...TEXT_DARK);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.8);
-  doc.text(
-    `Training Period: ${startText}  to  ${endText}     |     Date Issued: ${issueText}`,
-    centerX,
-    trainingBottomY,
-    { align: 'center' }
-  );
+  const dateMetaParts = [
+    `Training Period: ${startText}  to  ${endText}`,
+    `Date Issued: ${issueText}`,
+  ];
+  if (cert.studentId && cert.studentId.trim()) {
+    dateMetaParts.push(`Reg ID: ${cert.studentId.trim()}`);
+  }
+  doc.text(dateMetaParts.join('     |     '), centerX, trainingBottomY, { align: 'center' });
 
   // Optional Remarks (truncated safely into at most 2 lines above signatures)
   if (cert.remarks && cert.remarks.trim()) {
@@ -316,7 +322,9 @@ export function buildMfmCertificatePdfDocument(
   doc.setTextColor(...NAVY_DARK);
   doc.setFont('times', 'bold');
   doc.setFontSize(9.5);
-  doc.text('Head of Department', sigLeftX, sigY + 4.8, { align: 'center' });
+  doc.text((cert.signatory || '').trim() || 'Head of Department', sigLeftX, sigY + 4.8, {
+    align: 'center',
+  });
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.setTextColor(...TEXT_MUTED);

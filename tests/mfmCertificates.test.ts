@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import JSZip from 'jszip';
 
 import type {
+  MfmBulkGenerationBatch,
   MfmCertificateAuditLog,
   MfmCertificateEmailLog,
   MfmCertificateRecord,
@@ -15,7 +16,9 @@ import {
   MFM_OFFICIAL_BRANDING,
   buildBulkPreviewFromMatrix,
   buildMfmCertificatesCsv,
+  buildMfmDeliveryReportCsv,
   checkMfmVerifyRateLimit,
+  parseBulkEmailList,
   parseCsvMatrix,
 } from '../src/lib/mfmCertificateHelpers';
 import {
@@ -29,17 +32,20 @@ import {
 } from '../src/lib/workerMfmCertificateRoutes';
 import { MfmCertificatePreview } from '../src/components/mfm/MfmCertificatePreview';
 import { MfmCertificatesPortalView } from '../src/components/views/MfmCertificatesPortalView';
+import { MfmBulkEmailGeneratorPanel } from '../src/components/views/admin/MfmBulkEmailGeneratorPanel';
 
 function createMemoryMfmStore(): {
   store: MfmStoreAdapter;
   certificates: Map<string, MfmCertificateRecord>;
   trainings: Map<string, MfmTrainingProgramme>;
   emails: Map<string, MfmCertificateEmailLog>;
+  batches: Map<string, MfmBulkGenerationBatch>;
   auditLogs: MfmCertificateAuditLog[];
 } {
   const certificates = new Map<string, MfmCertificateRecord>();
   const trainings = new Map<string, MfmTrainingProgramme>();
   const emails = new Map<string, MfmCertificateEmailLog>();
+  const batches = new Map<string, MfmBulkGenerationBatch>();
   const auditLogs: MfmCertificateAuditLog[] = [];
 
   const store: MfmStoreAdapter = {
@@ -99,9 +105,27 @@ function createMemoryMfmStore(): {
     async appendAuditLog(log: MfmCertificateAuditLog) {
       auditLogs.unshift(log);
     },
+    async listBatches() {
+      return Array.from(batches.values()).sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt)
+      );
+    },
+    async getBatchById(id: string) {
+      return batches.get(id) || null;
+    },
+    async saveBatch(batch: MfmBulkGenerationBatch) {
+      batches.set(batch.id, batch);
+    },
+    async lookupDirectoryByEmails(list: string[]) {
+      const wanted = new Set(list.map((e) => e.toLowerCase()));
+      const sample = [
+        { email: 'directory.user@example.org', fullName: 'Chinedu Okonkwo', studentId: 'DIR-009', source: 'registered_user' },
+      ];
+      return sample.filter((s) => wanted.has(s.email));
+    },
   };
 
-  return { store, certificates, trainings, emails, auditLogs };
+  return { store, certificates, trainings, emails, batches, auditLogs };
 }
 
 const adminAuthOk = async (): Promise<AdminAuthorizationResult> => ({
@@ -732,4 +756,283 @@ test('Authorized admins can delete single or bulk certificates while unauthentic
   assert.equal(bulkDelJson.deletedCount, 1);
   assert.equal(certificates.size, 0);
   assert.ok(auditLogs.some((a) => a.action === 'deleted'));
+});
+
+test('parseBulkEmailList handles mixed delimiters, duplicates, invalid tokens, and Name <email> hints', () => {
+  const pasted = [
+    'alice@example.com',
+    'BOB@example.com, alice@example.com; "Clara Osei" <clara@example.org>',
+    'david@example.net   bad-email@@oops',
+    'notanemail, bob@example.com',
+  ].join('\n');
+
+  const parsed = parseBulkEmailList(pasted);
+  assert.deepEqual(parsed.validEmails, [
+    'clara@example.org',
+    'alice@example.com',
+    'bob@example.com',
+    'david@example.net',
+  ]);
+  assert.equal(parsed.duplicateCount, 2);
+  assert.equal(parsed.invalidEntries.length, 2);
+  assert.equal(parsed.entries[0].nameHint, 'Clara Osei');
+});
+
+test('Bulk recipient lookup, duplicate protection vs replacement, batch history, delivery reports, and 50+ chunked certificates', async () => {
+  const { store, certificates, batches, emails, auditLogs } = createMemoryMfmStore();
+
+  // Seed one prior certificate for auto-lookup & duplicate test
+  await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/generate',
+    searchParams: new URLSearchParams(),
+    body: {
+      studentName: 'Adaeze Nwankwo',
+      studentEmail: 'adaeze@example.org',
+      studentId: 'MFM-REG-101',
+      trainingTitle: 'Digital Leadership 2026',
+      certificateType: 'completion',
+      commencementDate: '2026-07-01',
+      completionDate: '2026-07-10',
+      issueDate: '2026-07-12',
+      sendEmail: false,
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+
+  // Unauthenticated lookup & batches must return 401
+  const unauthLookup = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/lookup-recipients',
+    searchParams: new URLSearchParams(),
+    body: { emails: ['adaeze@example.org'] },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: unauthRejected,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(unauthLookup.status, 401);
+
+  const unauthBatches = await handleMfmCertificateRequestCore({
+    method: 'GET',
+    path: '/api/mfm-certificates/batches',
+    searchParams: new URLSearchParams(),
+    body: null,
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: unauthRejected,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(unauthBatches.status, 401);
+
+  // Authenticated lookup retrieves prior cert + directory hit + duplicate warning
+  const lookupRes = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/lookup-recipients',
+    searchParams: new URLSearchParams(),
+    body: {
+      emails: ['adaeze@example.org', 'directory.user@example.org', 'new.person@example.org'],
+      trainingTitle: 'Digital Leadership 2026',
+      certificateType: 'completion',
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(lookupRes.status, 200);
+  const lookupJson: any = await lookupRes.json();
+  assert.equal(lookupJson.foundCount, 2);
+  assert.equal(lookupJson.missingCount, 1);
+  assert.equal(lookupJson.duplicateCount, 1);
+  assert.equal(lookupJson.matches[0].fullName, 'Adaeze Nwankwo');
+  assert.equal(lookupJson.matches[0].studentId, 'MFM-REG-101');
+  assert.equal(lookupJson.matches[0].existingDuplicate, true);
+  assert.equal(lookupJson.matches[1].fullName, 'Chinedu Okonkwo');
+  assert.equal(lookupJson.matches[1].source, 'registered_user');
+
+  // Create batch record
+  const createBatchRes = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/batches',
+    searchParams: new URLSearchParams(),
+    body: {
+      source: 'email_paste',
+      trainingTitle: 'Digital Leadership 2026',
+      certificateType: 'completion',
+      totalRecipients: 51,
+      signatory: 'Director of Digital Innovation',
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(createBatchRes.status, 201);
+  const batchId = ((await createBatchRes.json()) as any).batch.id;
+
+  // Bulk generate skips duplicate by default
+  const skipRes = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/bulk-generate',
+    searchParams: new URLSearchParams(),
+    body: {
+      batchId,
+      allowReplacement: false,
+      rows: [
+        {
+          studentName: 'Adaeze Nwankwo',
+          studentEmail: 'adaeze@example.org',
+          trainingTitle: 'Digital Leadership 2026',
+          certificateType: 'completion',
+          commencementDate: '2026-07-01',
+          completionDate: '2026-07-10',
+          issueDate: '2026-07-12',
+        },
+        ...Array.from({ length: 50 }, (_, idx) => ({
+          studentName: `Participant ${idx + 1}`,
+          studentEmail: `p${idx + 1}@example.org`,
+          studentId: `STU-${idx + 1}`,
+          trainingTitle: 'Digital Leadership 2026',
+          certificateType: 'completion',
+          commencementDate: '2026-07-01',
+          completionDate: '2026-07-10',
+          issueDate: '2026-07-12',
+        })),
+      ],
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(skipRes.status, 201);
+  const skipJson: any = await skipRes.json();
+  assert.equal(skipJson.generated.length, 50);
+  assert.equal(skipJson.skippedDuplicates.length, 1);
+
+  // Verify uniqueness across all 51 certificates (1 seeded + 50 newly generated)
+  const uniqueNums = new Set(Array.from(certificates.values()).map((c) => c.certificateNumber));
+  const uniqueTokens = new Set(Array.from(certificates.values()).map((c) => c.verificationToken));
+  assert.equal(uniqueNums.size, 51);
+  assert.equal(uniqueTokens.size, 51);
+
+  // Approved replacement supersedes previous cert and issues v2
+  const replaceRes = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/bulk-generate',
+    searchParams: new URLSearchParams(),
+    body: {
+      batchId,
+      allowReplacement: true,
+      rows: [
+        {
+          studentName: 'Adaeze Nwankwo',
+          studentEmail: 'adaeze@example.org',
+          trainingTitle: 'Digital Leadership 2026',
+          certificateType: 'completion',
+          commencementDate: '2026-07-01',
+          completionDate: '2026-07-10',
+          issueDate: '2026-07-15',
+        },
+      ],
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(replaceRes.status, 201);
+  const replaceJson: any = await replaceRes.json();
+  assert.equal(replaceJson.generated.length, 1);
+  assert.equal(replaceJson.generated[0].version, 2);
+
+  // Track batch download & verify audit log
+  const trackRes = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: `/api/mfm-certificates/batches/${batchId}/track-download`,
+    searchParams: new URLSearchParams(),
+    body: { format: 'zip' },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(trackRes.status, 200);
+  assert.equal(batches.get(batchId)?.downloadCount, 1);
+  assert.ok(auditLogs.some((a) => a.action === 'bulk_downloaded'));
+
+  // Delivery CSV filtering test
+  emails.set('em_1', {
+    id: 'em_1',
+    certificateId: 'c1',
+    certificateNumber: 'MFM-DID-2026-000001',
+    recipientEmail: 'ok@example.org',
+    recipientName: 'OK User',
+    subject: 'Cert',
+    status: 'sent',
+    provider: 'resend',
+    attemptCount: 1,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  emails.set('em_2', {
+    id: 'em_2',
+    certificateId: 'c2',
+    certificateNumber: 'MFM-DID-2026-000002',
+    recipientEmail: 'fail@example.org',
+    recipientName: 'Fail User',
+    subject: 'Cert',
+    status: 'failed',
+    provider: 'resend',
+    errorMessage: 'Mailbox full',
+    attemptCount: 1,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  const sentCsv = buildMfmDeliveryReportCsv(Array.from(emails.values()), 'sent');
+  const failedCsv = buildMfmDeliveryReportCsv(Array.from(emails.values()), 'failed');
+  assert.ok(sentCsv.includes('ok@example.org') && !sentCsv.includes('fail@example.org'));
+  assert.ok(failedCsv.includes('fail@example.org') && failedCsv.includes('Mailbox full'));
+
+  // Verify Bulk Email Generator Panel SSR renders cleanly
+  const bulkPanelHtml = renderToStaticMarkup(
+    React.createElement(MfmBulkEmailGeneratorPanel, {
+      trainings: [],
+      existingCertificates: [],
+      resendConfigured: true,
+      onBatchCompleted: () => {},
+      onPreviewCertificate: () => {},
+      onNotice: () => {},
+    })
+  );
+  assert.ok(bulkPanelHtml.includes('Bulk Certificate Generation by Email'));
+  assert.ok(bulkPanelHtml.includes('Bulk Certificate Configuration'));
 });

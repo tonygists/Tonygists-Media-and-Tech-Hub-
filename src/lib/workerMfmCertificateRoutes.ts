@@ -1,7 +1,9 @@
 import type {
+  MfmBulkGenerationBatch,
   MfmCertificateAuditLog,
   MfmCertificateEmailLog,
   MfmCertificateRecord,
+  MfmRecipientLookupMatch,
   MfmTrainingProgramme,
 } from '../types';
 import type { AdminAuthorizationResult } from './firebaseTokenVerifier';
@@ -15,9 +17,11 @@ import {
   generateCryptographicVerificationToken,
   generateUniqueCertificateNumber,
   hydrateMfmAuditLogFromRow,
+  hydrateMfmBatchFromRow,
   hydrateMfmCertificateFromRow,
   hydrateMfmEmailLogFromRow,
   hydrateMfmTrainingFromRow,
+  isValidMfmEmail,
   sanitizeCleanText,
   toPublicMfmVerificationPayload,
   validateMfmCertificatePayload,
@@ -28,6 +32,13 @@ import {
   generateMfmCertificatePdfBase64,
   generateMfmCertificatePdfBytes,
 } from './mfmCertificatePdf';
+
+export interface MfmDirectoryLookupHit {
+  email: string;
+  fullName: string;
+  studentId?: string;
+  source: string;
+}
 
 export interface MfmStoreAdapter {
   listCertificates(): Promise<MfmCertificateRecord[]>;
@@ -43,6 +54,10 @@ export interface MfmStoreAdapter {
   saveEmail(log: MfmCertificateEmailLog): Promise<void>;
   listAuditLogs(limit?: number): Promise<MfmCertificateAuditLog[]>;
   appendAuditLog(log: MfmCertificateAuditLog): Promise<void>;
+  listBatches?(): Promise<MfmBulkGenerationBatch[]>;
+  getBatchById?(id: string): Promise<MfmBulkGenerationBatch | null>;
+  saveBatch?(batch: MfmBulkGenerationBatch): Promise<void>;
+  lookupDirectoryByEmails?(emails: string[]): Promise<MfmDirectoryLookupHit[]>;
 }
 
 export interface MfmEmailSendResult {
@@ -188,6 +203,55 @@ export async function ensureMfmCertificatesD1Tables(db: any): Promise<void> {
     .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_cert_audit_created ON mfm_certificate_audit_logs(created_at DESC)`)
     .run();
 
+  await db
+    .prepare(`
+      CREATE TABLE IF NOT EXISTS mfm_certificate_batches (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL DEFAULT 'email_paste',
+        training_id TEXT,
+        training_title TEXT NOT NULL,
+        certificate_type TEXT NOT NULL DEFAULT 'completion',
+        category_label TEXT DEFAULT '',
+        signatory TEXT DEFAULT '',
+        institution_name TEXT DEFAULT '',
+        template TEXT DEFAULT 'official_mfm_v1',
+        total_recipients INTEGER NOT NULL DEFAULT 0,
+        generated_count INTEGER NOT NULL DEFAULT 0,
+        skipped_duplicate_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        emails_sent_count INTEGER NOT NULL DEFAULT 0,
+        emails_failed_count INTEGER NOT NULL DEFAULT 0,
+        certificate_ids_json TEXT NOT NULL DEFAULT '[]',
+        download_count INTEGER NOT NULL DEFAULT 0,
+        last_downloaded_at TEXT,
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `)
+    .run();
+
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_batches_created ON mfm_certificate_batches(created_at DESC)`)
+    .run();
+
+  // Safely add optional columns on existing 0008 databases without failing if already present
+  const alterStatements = [
+    `ALTER TABLE mfm_certificates ADD COLUMN student_id TEXT DEFAULT ''`,
+    `ALTER TABLE mfm_certificates ADD COLUMN signatory TEXT DEFAULT ''`,
+    `ALTER TABLE mfm_certificates ADD COLUMN institution_name TEXT DEFAULT ''`,
+    `ALTER TABLE mfm_certificates ADD COLUMN template TEXT DEFAULT 'official_mfm_v1'`,
+    `ALTER TABLE mfm_certificates ADD COLUMN category_label TEXT DEFAULT ''`,
+    `ALTER TABLE mfm_certificates ADD COLUMN batch_id TEXT`,
+  ];
+  for (const stmt of alterStatements) {
+    try {
+      await db.prepare(stmt).run();
+    } catch {
+      // Column likely already exists
+    }
+  }
+
   mfmD1TablesEnsured = true;
 }
 
@@ -236,6 +300,7 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
             parent_certificate_id, supersedes_certificate_number, superseded_by_certificate_id,
             training_id, training_title, certificate_type, student_name, student_email,
             commencement_date, completion_date, issue_date, remarks,
+            student_id, signatory, institution_name, template, category_label, batch_id,
             status, revocation_reason, revoked_at, revoked_by,
             verification_count, last_verified_at, email_status, last_emailed_at,
             created_by, created_at, updated_at
@@ -244,6 +309,7 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
             ?, ?, ?,
             ?, ?, ?, ?, ?,
             ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?,
             ?, ?, ?, ?,
             ?, ?, ?
@@ -277,6 +343,12 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           cert.completionDate,
           cert.issueDate,
           cert.remarks || '',
+          cert.studentId || '',
+          cert.signatory || '',
+          cert.institutionName || '',
+          cert.template || 'official_mfm_v1',
+          cert.categoryLabel || '',
+          cert.batchId ?? null,
           cert.status,
           cert.revocationReason || '',
           cert.revokedAt ?? null,
@@ -458,6 +530,108 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           log.createdAt
         )
         .run();
+    },
+
+    async listBatches() {
+      await ensureMfmCertificatesD1Tables(db);
+      const res = await db
+        .prepare('SELECT * FROM mfm_certificate_batches ORDER BY created_at DESC LIMIT 200')
+        .all();
+      const rows = Array.isArray(res?.results) ? res.results : [];
+      return rows.map(hydrateMfmBatchFromRow);
+    },
+
+    async getBatchById(id: string) {
+      await ensureMfmCertificatesD1Tables(db);
+      const row = await db
+        .prepare('SELECT * FROM mfm_certificate_batches WHERE id = ? LIMIT 1')
+        .bind(id)
+        .first();
+      return row ? hydrateMfmBatchFromRow(row) : null;
+    },
+
+    async saveBatch(batch: MfmBulkGenerationBatch) {
+      await ensureMfmCertificatesD1Tables(db);
+      await db
+        .prepare(`
+          INSERT INTO mfm_certificate_batches (
+            id, source, training_id, training_title, certificate_type,
+            category_label, signatory, institution_name, template,
+            total_recipients, generated_count, skipped_duplicate_count, failed_count,
+            emails_sent_count, emails_failed_count, certificate_ids_json,
+            download_count, last_downloaded_at, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            generated_count = excluded.generated_count,
+            skipped_duplicate_count = excluded.skipped_duplicate_count,
+            failed_count = excluded.failed_count,
+            emails_sent_count = excluded.emails_sent_count,
+            emails_failed_count = excluded.emails_failed_count,
+            certificate_ids_json = excluded.certificate_ids_json,
+            download_count = excluded.download_count,
+            last_downloaded_at = excluded.last_downloaded_at,
+            updated_at = excluded.updated_at
+        `)
+        .bind(
+          batch.id,
+          batch.source,
+          batch.trainingId ?? null,
+          batch.trainingTitle,
+          batch.certificateType,
+          batch.categoryLabel || '',
+          batch.signatory || '',
+          batch.institutionName || '',
+          batch.template || 'official_mfm_v1',
+          batch.totalRecipients,
+          batch.generatedCount,
+          batch.skippedDuplicateCount,
+          batch.failedCount,
+          batch.emailsSentCount,
+          batch.emailsFailedCount,
+          JSON.stringify(batch.certificateIds || []),
+          batch.downloadCount,
+          batch.lastDownloadedAt ?? null,
+          batch.createdBy || '',
+          batch.createdAt,
+          batch.updatedAt
+        )
+        .run();
+    },
+
+    async lookupDirectoryByEmails(emails: string[]) {
+      const hits: MfmDirectoryLookupHit[] = [];
+      const wanted = new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean));
+      if (wanted.size === 0) return hits;
+
+      // Best-effort lookup against users table in D1 (if present)
+      try {
+        const res = await db
+          .prepare('SELECT email, display_name, name, full_name FROM users LIMIT 2000')
+          .all();
+        for (const r of Array.isArray(res?.results) ? res.results : []) {
+          const email = String(r.email || '').trim().toLowerCase();
+          const fullName = String(r.full_name || r.display_name || r.name || '').trim();
+          if (email && wanted.has(email) && fullName) {
+            hits.push({ email, fullName, source: 'registered_user' });
+          }
+        }
+      } catch {}
+
+      // Best-effort lookup against subscribers table in D1 (if present)
+      try {
+        const res = await db
+          .prepare('SELECT email, name, full_name FROM subscribers LIMIT 2000')
+          .all();
+        for (const r of Array.isArray(res?.results) ? res.results : []) {
+          const email = String(r.email || '').trim().toLowerCase();
+          const fullName = String(r.full_name || r.name || '').trim();
+          if (email && wanted.has(email) && fullName) {
+            hits.push({ email, fullName, source: 'subscriber' });
+          }
+        }
+      } catch {}
+
+      return hits;
     },
   };
 }
@@ -980,6 +1154,270 @@ export async function handleMfmCertificateRequestCore(params: {
   }
 
   // ------------------------------------------------------------------
+  // 5B. RECIPIENT LOOKUP & BULK GENERATION BATCH HISTORY
+  // ------------------------------------------------------------------
+  if (path === '/api/mfm-certificates/lookup-recipients' && method === 'POST') {
+    const rawEmails = Array.isArray(body?.emails) ? body.emails : [];
+    const cleanedEmails: string[] = Array.from(
+      new Set<string>(
+        rawEmails
+          .map((e: unknown) => String(e || '').trim().toLowerCase())
+          .filter((e: string) => isValidMfmEmail(e))
+      )
+    ).slice(0, 2000);
+
+    if (cleanedEmails.length === 0) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Provide at least one valid email address to look up.' }),
+        { status: 400, headers: jsonHeaders }
+      );
+    }
+
+    const filterTrainingTitle = sanitizeCleanText(body?.trainingTitle, 200).toLowerCase();
+    const filterCertType = String(body?.certificateType || '').trim().toLowerCase();
+
+    const [certs, directoryHits] = await Promise.all([
+      store.listCertificates(),
+      store.lookupDirectoryByEmails ? store.lookupDirectoryByEmails(cleanedEmails) : Promise.resolve([]),
+    ]);
+
+    const certByEmail = new Map<string, MfmCertificateRecord>();
+    const activeDuplicateByEmail = new Map<string, MfmCertificateRecord>();
+
+    for (const c of certs) {
+      const em = String(c.studentEmail || '').trim().toLowerCase();
+      if (!em) continue;
+      if (!certByEmail.has(em)) {
+        certByEmail.set(em, c);
+      }
+      if (
+        c.status === 'valid' &&
+        filterTrainingTitle &&
+        c.trainingTitle.trim().toLowerCase() === filterTrainingTitle &&
+        (!filterCertType || c.certificateType === filterCertType)
+      ) {
+        if (!activeDuplicateByEmail.has(em)) {
+          activeDuplicateByEmail.set(em, c);
+        }
+      }
+    }
+
+    const dirByEmail = new Map<string, MfmDirectoryLookupHit>();
+    for (const hit of directoryHits) {
+      const em = String(hit.email || '').trim().toLowerCase();
+      if (em && hit.fullName && !dirByEmail.has(em)) {
+        dirByEmail.set(em, hit);
+      }
+    }
+
+    const matches: MfmRecipientLookupMatch[] = cleanedEmails.map((email) => {
+      const priorCert = certByEmail.get(email);
+      const dirHit = dirByEmail.get(email);
+      const dupCert = activeDuplicateByEmail.get(email);
+
+      if (priorCert) {
+        return {
+          email,
+          found: true,
+          fullName: priorCert.studentName,
+          studentId: priorCert.studentId || dirHit?.studentId || '',
+          certificateType: priorCert.certificateType,
+          trainingTitle: priorCert.trainingTitle,
+          source: 'previous_certificate',
+          existingDuplicate: Boolean(dupCert),
+          existingCertificateNumber: dupCert?.certificateNumber || null,
+        };
+      }
+
+      if (dirHit) {
+        return {
+          email,
+          found: true,
+          fullName: dirHit.fullName,
+          studentId: dirHit.studentId || '',
+          certificateType: '',
+          trainingTitle: '',
+          source: dirHit.source,
+          existingDuplicate: Boolean(dupCert),
+          existingCertificateNumber: dupCert?.certificateNumber || null,
+        };
+      }
+
+      return {
+        email,
+        found: false,
+        fullName: '',
+        studentId: '',
+        certificateType: '',
+        trainingTitle: '',
+        source: 'manual',
+        existingDuplicate: Boolean(dupCert),
+        existingCertificateNumber: dupCert?.certificateNumber || null,
+      };
+    });
+
+    const foundCount = matches.filter((m) => m.found).length;
+    const duplicateCount = matches.filter((m) => m.existingDuplicate).length;
+
+    return new Response(
+      JSON.stringify({
+        success: true,
+        matches,
+        foundCount,
+        missingCount: matches.length - foundCount,
+        duplicateCount,
+      }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  if (path === '/api/mfm-certificates/batches' && method === 'GET') {
+    const batches = store.listBatches ? await store.listBatches() : [];
+    const certs = await store.listCertificates();
+    const certMap = new Map(certs.map((c) => [c.id, c]));
+
+    // Recompute live email stats from actual certificate records for accuracy
+    const enriched = batches.map((b) => {
+      if (!b.certificateIds || b.certificateIds.length === 0) return b;
+      let sent = 0;
+      let failed = 0;
+      for (const cid of b.certificateIds) {
+        const c = certMap.get(cid);
+        if (!c) continue;
+        if (c.emailStatus === 'sent') sent++;
+        else if (c.emailStatus === 'failed') failed++;
+      }
+      return {
+        ...b,
+        emailsSentCount: Math.max(b.emailsSentCount, sent),
+        emailsFailedCount: failed,
+      };
+    });
+
+    return new Response(
+      JSON.stringify({ success: true, batches: enriched }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  if (path === '/api/mfm-certificates/batches' && method === 'POST') {
+    if (!store.saveBatch) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Batch storage unavailable.' }),
+        { status: 501, headers: jsonHeaders }
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const existingId = sanitizeCleanText(body?.id, 100);
+    const existingBatch =
+      existingId && store.getBatchById ? await store.getBatchById(existingId) : null;
+
+    const batch: MfmBulkGenerationBatch = existingBatch
+      ? {
+          ...existingBatch,
+          totalRecipients: Number(body?.totalRecipients ?? existingBatch.totalRecipients),
+          generatedCount: Number(body?.generatedCount ?? existingBatch.generatedCount),
+          skippedDuplicateCount: Number(
+            body?.skippedDuplicateCount ?? existingBatch.skippedDuplicateCount
+          ),
+          failedCount: Number(body?.failedCount ?? existingBatch.failedCount),
+          emailsSentCount: Number(body?.emailsSentCount ?? existingBatch.emailsSentCount),
+          emailsFailedCount: Number(body?.emailsFailedCount ?? existingBatch.emailsFailedCount),
+          certificateIds: Array.isArray(body?.certificateIds)
+            ? body.certificateIds.map((x: unknown) => String(x)).filter(Boolean)
+            : existingBatch.certificateIds,
+          updatedAt: nowIso,
+        }
+      : {
+          id: existingId || makeShortId('mfm_batch'),
+          source: body?.source === 'spreadsheet' ? 'spreadsheet' : 'email_paste',
+          trainingId: sanitizeCleanText(body?.trainingId, 100) || null,
+          trainingTitle: sanitizeCleanText(body?.trainingTitle, 200) || 'Bulk Training Batch',
+          certificateType:
+            String(body?.certificateType || '').toLowerCase() === 'attendance'
+              ? 'attendance'
+              : 'completion',
+          categoryLabel: sanitizeCleanText(body?.categoryLabel, 80),
+          signatory: sanitizeCleanText(body?.signatory, 120),
+          institutionName: sanitizeCleanText(body?.institutionName, 160),
+          template: sanitizeCleanText(body?.template, 60) || 'official_mfm_v1',
+          totalRecipients: Number(body?.totalRecipients || 0),
+          generatedCount: Number(body?.generatedCount || 0),
+          skippedDuplicateCount: Number(body?.skippedDuplicateCount || 0),
+          failedCount: Number(body?.failedCount || 0),
+          emailsSentCount: Number(body?.emailsSentCount || 0),
+          emailsFailedCount: Number(body?.emailsFailedCount || 0),
+          certificateIds: Array.isArray(body?.certificateIds)
+            ? body.certificateIds.map((x: unknown) => String(x)).filter(Boolean)
+            : [],
+          downloadCount: 0,
+          lastDownloadedAt: null,
+          createdBy: auth.actor,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+    await store.saveBatch(batch);
+
+    if (!existingBatch) {
+      await store.appendAuditLog({
+        id: makeShortId('mfm_aud'),
+        trainingId: batch.trainingId || null,
+        action: 'bulk_batch_created',
+        actor: auth.actor,
+        actorRole: auth.role,
+        details: `Created bulk generation batch ${batch.id} (${batch.totalRecipients} recipients) for "${batch.trainingTitle}"`,
+        metadata: { batchId: batch.id, source: batch.source, totalRecipients: batch.totalRecipients },
+        createdAt: nowIso,
+      });
+    }
+
+    return new Response(
+      JSON.stringify({ success: true, batch }),
+      { status: existingBatch ? 200 : 201, headers: jsonHeaders }
+    );
+  }
+
+  if (
+    path.startsWith('/api/mfm-certificates/batches/') &&
+    path.endsWith('/track-download') &&
+    method === 'POST'
+  ) {
+    const batchId = decodeURIComponent(
+      path.replace('/api/mfm-certificates/batches/', '').replace(/\/track-download$/, '')
+    );
+    const existingBatch = store.getBatchById ? await store.getBatchById(batchId) : null;
+    if (!existingBatch || !store.saveBatch) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Batch record not found.' }),
+        { status: 404, headers: jsonHeaders }
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const updated: MfmBulkGenerationBatch = {
+      ...existingBatch,
+      downloadCount: Number(existingBatch.downloadCount || 0) + 1,
+      lastDownloadedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    await store.saveBatch(updated);
+    await store.appendAuditLog({
+      id: makeShortId('mfm_aud'),
+      trainingId: updated.trainingId || null,
+      action: 'bulk_downloaded',
+      actor: auth.actor,
+      actorRole: auth.role,
+      details: `Downloaded ${sanitizeCleanText(body?.format, 30) || 'ZIP'} archive for bulk batch ${updated.id} (${updated.generatedCount} certificates)`,
+      metadata: { batchId: updated.id, format: body?.format || 'zip', downloadCount: updated.downloadCount },
+      createdAt: nowIso,
+    });
+    return new Response(
+      JSON.stringify({ success: true, batch: updated }),
+      { status: 200, headers: jsonHeaders }
+    );
+  }
+
+  // ------------------------------------------------------------------
   // 6. CERTIFICATE LISTING & GENERATION
   // ------------------------------------------------------------------
   if (path === '/api/mfm-certificates' && method === 'GET') {
@@ -1031,6 +1469,12 @@ export async function handleMfmCertificateRequestCore(params: {
       completionDate: validated.data.completionDate,
       issueDate: validated.data.issueDate,
       remarks: validated.data.remarks,
+      studentId: validated.data.studentId,
+      signatory: validated.data.signatory,
+      institutionName: validated.data.institutionName,
+      template: validated.data.template,
+      categoryLabel: validated.data.categoryLabel,
+      batchId: validated.data.batchId,
       status: 'valid',
       revocationReason: '',
       revokedAt: null,
@@ -1104,9 +1548,25 @@ export async function handleMfmCertificateRequestCore(params: {
 
     const existingAll = await store.listCertificates();
     const usedNumbers = new Set(existingAll.map((c) => c.certificateNumber.toUpperCase()));
+    const activeByKey = new Map<string, MfmCertificateRecord>();
+    for (const c of existingAll) {
+      if (c.status === 'valid') {
+        const key = `${c.studentEmail.trim().toLowerCase()}|${c.trainingTitle.trim().toLowerCase()}|${c.certificateType}`;
+        if (!activeByKey.has(key)) activeByKey.set(key, c);
+      }
+    }
+
     const sendEmails = body?.sendEmails === true;
+    const allowReplacementGlobal = body?.allowReplacement === true;
+    const batchId = sanitizeCleanText(body?.batchId, 100) || null;
 
     const generated: MfmCertificateRecord[] = [];
+    const skippedDuplicates: Array<{
+      index: number;
+      studentName: string;
+      studentEmail: string;
+      existingCertificateNumber: string;
+    }> = [];
     const failedRows: Array<{ index: number; studentName: string; studentEmail: string; error: string }> = [];
     const emailFailures: Array<{ certificateNumber: string; email: string; error: string }> = [];
 
@@ -1115,6 +1575,11 @@ export async function handleMfmCertificateRequestCore(params: {
       const validated = validateMfmCertificatePayload({
         ...item,
         trainingId: item?.trainingId ?? body?.trainingId ?? null,
+        batchId: item?.batchId ?? batchId,
+        signatory: item?.signatory ?? body?.signatory ?? '',
+        institutionName: item?.institutionName ?? body?.institutionName ?? '',
+        categoryLabel: item?.categoryLabel ?? body?.categoryLabel ?? '',
+        template: item?.template ?? body?.template ?? 'official_mfm_v1',
       });
       if (!validated.ok) {
         const fail = validated as { ok: false; error: string };
@@ -1123,6 +1588,20 @@ export async function handleMfmCertificateRequestCore(params: {
           studentName: String(item?.studentName || ''),
           studentEmail: String(item?.studentEmail || ''),
           error: fail.error,
+        });
+        continue;
+      }
+
+      const dedupeKey = `${validated.data.studentEmail}|${validated.data.trainingTitle.toLowerCase()}|${validated.data.certificateType}`;
+      const existingActive = activeByKey.get(dedupeKey);
+      const allowRowReplacement = allowReplacementGlobal || item?.allowReplacement === true;
+
+      if (existingActive && !allowRowReplacement) {
+        skippedDuplicates.push({
+          index: i,
+          studentName: validated.data.studentName,
+          studentEmail: validated.data.studentEmail,
+          existingCertificateNumber: existingActive.certificateNumber,
         });
         continue;
       }
@@ -1139,15 +1618,23 @@ export async function handleMfmCertificateRequestCore(params: {
         id: makeShortId('mfm_cert'),
         certificateNumber,
         verificationToken,
-        version: 1,
-        parentCertificateId: null,
-        supersedesCertificateNumber: null,
+        version: existingActive ? Number(existingActive.version || 1) + 1 : 1,
+        parentCertificateId: existingActive
+          ? existingActive.parentCertificateId || existingActive.id
+          : null,
+        supersedesCertificateNumber: existingActive ? existingActive.certificateNumber : null,
         supersededByCertificateId: null,
         trainingId: validated.data.trainingId,
         trainingTitle: validated.data.trainingTitle,
         certificateType: validated.data.certificateType,
         studentName: validated.data.studentName,
         studentEmail: validated.data.studentEmail,
+        studentId: validated.data.studentId,
+        signatory: validated.data.signatory,
+        institutionName: validated.data.institutionName,
+        template: validated.data.template,
+        categoryLabel: validated.data.categoryLabel,
+        batchId: validated.data.batchId,
         commencementDate: validated.data.commencementDate,
         completionDate: validated.data.completionDate,
         issueDate: validated.data.issueDate,
@@ -1166,15 +1653,32 @@ export async function handleMfmCertificateRequestCore(params: {
       };
 
       await store.saveCertificate(cert);
+      if (existingActive) {
+        const superseded: MfmCertificateRecord = {
+          ...existingActive,
+          status: 'superseded',
+          supersededByCertificateId: cert.id,
+          revocationReason: `Replaced during bulk generation by ${cert.certificateNumber} (v${cert.version})`,
+          revokedAt: nowIso,
+          revokedBy: auth.actor,
+          updatedAt: nowIso,
+        };
+        await store.saveCertificate(superseded);
+      }
+      activeByKey.set(dedupeKey, cert);
+
       await store.appendAuditLog({
         id: makeShortId('mfm_aud'),
         certificateId: cert.id,
         certificateNumber: cert.certificateNumber,
         trainingId: cert.trainingId || null,
-        action: 'generated',
+        action: existingActive ? 'reissued' : 'generated',
         actor: auth.actor,
         actorRole: auth.role,
-        details: `Bulk generated certificate ${cert.certificateNumber} for ${cert.studentName}`,
+        details: existingActive
+          ? `Bulk replacement certificate ${cert.certificateNumber} (v${cert.version}) issued for ${cert.studentName}, superseding ${existingActive.certificateNumber}`
+          : `Bulk generated certificate ${cert.certificateNumber} for ${cert.studentName}`,
+        metadata: batchId ? { batchId } : undefined,
         createdAt: nowIso,
       });
 
@@ -1206,10 +1710,12 @@ export async function handleMfmCertificateRequestCore(params: {
       action: 'bulk_imported',
       actor: auth.actor,
       actorRole: auth.role,
-      details: `Bulk import processed ${rawRows.length} rows: ${generated.length} generated, ${failedRows.length} failed.`,
+      details: `Bulk import processed ${rawRows.length} rows: ${generated.length} generated, ${skippedDuplicates.length} duplicate(s) skipped, ${failedRows.length} failed.`,
       metadata: {
+        batchId,
         totalSubmitted: rawRows.length,
         generatedCount: generated.length,
+        skippedDuplicateCount: skippedDuplicates.length,
         failedCount: failedRows.length,
         emailsAttempted: sendEmails ? generated.length : 0,
         emailFailureCount: emailFailures.length,
@@ -1221,6 +1727,7 @@ export async function handleMfmCertificateRequestCore(params: {
       JSON.stringify({
         success: true,
         generated,
+        skippedDuplicates,
         failedRows,
         emailFailures,
       }),
@@ -1670,7 +2177,7 @@ export async function handleMfmCertificateRequestCore(params: {
     if (
       !rawSegment ||
       rawSegment.includes('/') ||
-      ['overview', 'trainings', 'audit-logs', 'emails', 'export', 'generate', 'bulk-generate', 'bulk-delete', 'send-bulk-email', 'verify'].includes(rawSegment)
+      ['overview', 'trainings', 'audit-logs', 'emails', 'export', 'generate', 'bulk-generate', 'bulk-delete', 'send-bulk-email', 'verify', 'lookup-recipients', 'batches'].includes(rawSegment)
     ) {
       return new Response(
         JSON.stringify({ success: false, error: 'Invalid certificate identifier.' }),

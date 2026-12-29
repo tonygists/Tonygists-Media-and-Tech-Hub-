@@ -13254,6 +13254,50 @@ function createExpressMfmStore(): MfmStoreAdapter {
       writeLocalCollection('mfm_certificate_audit_logs', list.slice(0, 2000));
       saveCloudflareD1Doc('mfm_certificate_audit_logs', log.id, log).catch(() => {});
     },
+    async listBatches() {
+      return getSyncedCollection<any>('mfm_certificate_batches');
+    },
+    async getBatchById(id: string) {
+      const list = await getSyncedCollection<any>('mfm_certificate_batches');
+      return list.find((b) => b.id === id) || null;
+    },
+    async saveBatch(batch: any) {
+      const list = readLocalCollection('mfm_certificate_batches') as any[];
+      const idx = list.findIndex((b) => b.id === batch.id);
+      if (idx >= 0) list[idx] = batch;
+      else list.unshift(batch);
+      writeLocalCollection('mfm_certificate_batches', list.slice(0, 500));
+      saveCloudflareD1Doc('mfm_certificate_batches', batch.id, batch).catch(() => {});
+    },
+    async lookupDirectoryByEmails(emails: string[]) {
+      const wanted = new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean));
+      const hits: Array<{ email: string; fullName: string; studentId?: string; source: string }> = [];
+      if (wanted.size === 0) return hits;
+
+      try {
+        const recipients = readLocalCollection('newsletterCampaignRecipients') as any[];
+        for (const r of recipients) {
+          const email = String(r?.email || r?.recipientEmail || '').trim().toLowerCase();
+          const fullName = String(r?.name || r?.fullName || '').trim();
+          if (email && wanted.has(email) && fullName) {
+            hits.push({ email, fullName, source: 'newsletter_recipient' });
+          }
+        }
+      } catch {}
+
+      try {
+        const members = (await queryCloudflareD1Docs('about_members').catch(() => [])) as any[];
+        for (const m of Array.isArray(members) ? members : []) {
+          const email = String(m?.email || '').trim().toLowerCase();
+          const fullName = String(m?.name || m?.fullName || '').trim();
+          if (email && wanted.has(email) && fullName) {
+            hits.push({ email, fullName, source: 'team_member' });
+          }
+        }
+      } catch {}
+
+      return hits;
+    },
   };
 }
 

@@ -22,6 +22,10 @@ export interface MfmCertificatePreviewProps {
   completionDate: string;
   issueDate: string;
   remarks?: string;
+  studentId?: string;
+  signatory?: string;
+  categoryLabel?: string;
+  institutionName?: string;
   status?: 'valid' | 'revoked' | 'superseded' | 'VALID' | 'REVOKED' | 'INVALID';
   origin?: string;
   showRemarks?: boolean;
@@ -37,6 +41,10 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
   completionDate,
   issueDate,
   remarks,
+  studentId,
+  signatory,
+  categoryLabel,
+  institutionName,
   status = 'valid',
   origin,
   showRemarks = false,
@@ -65,7 +73,8 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
     }
   }, [verificationUrl]);
 
-  const certLabel = formatMfmCertificateTypeLabel(certificateType).toUpperCase();
+  const certLabel = formatMfmCertificateTypeLabel(certificateType, categoryLabel).toUpperCase();
+  const institutionHeading = (institutionName || '').trim() || MFM_OFFICIAL_BRANDING.institution;
   const normalizedStatus = String(status).toUpperCase();
   const isRevoked = normalizedStatus === 'REVOKED' || normalizedStatus === 'SUPERSEDED';
 
@@ -106,7 +115,7 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
               </div>
               <div className="min-w-0">
                 <p className="font-serif font-bold text-sm sm:text-lg md:text-xl tracking-wide text-white leading-tight">
-                  {MFM_OFFICIAL_BRANDING.institution}
+                  {institutionHeading.toUpperCase()}
                 </p>
                 <p className="font-sans font-bold text-[11px] sm:text-xs tracking-[0.2em] text-[#E8CE80] mt-1">
                   {MFM_OFFICIAL_BRANDING.headquarters}
@@ -173,6 +182,14 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
                 Date Issued:{' '}
                 <strong className="font-semibold">{formatDisplayDateLong(issueDate)}</strong>
               </span>
+              {studentId?.trim() && (
+                <>
+                  <span className="mx-2 text-[#B88D18]">|</span>
+                  <span>
+                    Reg ID: <strong className="font-mono font-semibold">{studentId.trim()}</strong>
+                  </span>
+                </>
+              )}
             </p>
 
             {showRemarks && remarks?.trim() && (
@@ -185,7 +202,9 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-3 items-end gap-6 pt-5 pb-2">
               <div className="text-center order-2 sm:order-1">
                 <div className="w-40 mx-auto border-b border-[#183466] mb-1.5" />
-                <p className="font-serif font-bold text-xs text-[#0F1E3D]">Head of Department</p>
+                <p className="font-serif font-bold text-xs text-[#0F1E3D]">
+                  {(signatory || '').trim() || 'Head of Department'}
+                </p>
                 <p className="text-[10px] text-[#4E5C76]">Digital Innovation Department</p>
               </div>
 
