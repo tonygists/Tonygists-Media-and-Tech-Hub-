@@ -260,6 +260,7 @@ export async function generateMfmCertificateAdmin(payload: {
   studentEmail: string;
   trainingId?: string | null;
   trainingTitle: string;
+  trainingTopics?: string[];
   certificateType: MfmCertificateType;
   commencementDate: string;
   completionDate: string;
@@ -370,6 +371,7 @@ export async function bulkGenerateMfmCertificatesAdmin(payload: {
     studentId?: string;
     trainingId?: string | null;
     trainingTitle: string;
+    trainingTopics?: string[];
     certificateType: MfmCertificateType | '';
     categoryLabel?: string;
     signatory?: string;
@@ -428,6 +430,7 @@ export async function reissueMfmCertificateAdmin(
     studentEmail: string;
     trainingId?: string | null;
     trainingTitle: string;
+    trainingTopics?: string[];
     certificateType: MfmCertificateType;
     commencementDate: string;
     completionDate: string;

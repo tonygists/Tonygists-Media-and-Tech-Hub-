@@ -2,9 +2,11 @@ import React, { useMemo } from 'react';
 import QRCode from 'qrcode';
 import {
   MFM_OFFICIAL_BRANDING,
+  MFM_TOPICS_HEADING,
   buildMfmVerificationUrl,
   formatDisplayDateLong,
   formatMfmCertificateTypeLabel,
+  parseMfmTrainingTopics,
 } from '../../lib/mfmCertificateHelpers';
 import {
   MFM_OFFICIAL_LOGO_DATA_URI,
@@ -17,6 +19,7 @@ export interface MfmCertificatePreviewProps {
   verificationToken: string;
   studentName: string;
   trainingTitle: string;
+  trainingTopics?: string[];
   certificateType: MfmCertificateType;
   commencementDate: string;
   completionDate: string;
@@ -37,6 +40,7 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
   verificationToken,
   studentName,
   trainingTitle,
+  trainingTopics,
   certificateType,
   commencementDate,
   completionDate,
@@ -90,11 +94,21 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
       ? 'text-xl sm:text-2xl md:text-[26px]'
       : 'text-2xl sm:text-3xl md:text-[32px]';
 
-  const displayTraining = trainingTitle?.trim() || 'Training Programme Title';
+  const displayTraining = trainingTitle?.trim() || 'Training Programme / Topics Covered';
+  const resolvedTopics = useMemo(
+    () => parseMfmTrainingTopics(trainingTitle, trainingTopics),
+    [trainingTitle, trainingTopics]
+  );
   const trainingFontClass =
-    displayTraining.length > 75
-      ? 'text-sm sm:text-base md:text-lg'
-      : 'text-base sm:text-lg md:text-xl';
+    displayTraining.length > 350
+      ? 'text-[10.5px] sm:text-xs leading-relaxed'
+      : displayTraining.length > 200
+      ? 'text-xs sm:text-[13px] leading-relaxed'
+      : displayTraining.length > 100
+      ? 'text-xs sm:text-sm md:text-[15px] leading-snug'
+      : displayTraining.length > 60
+      ? 'text-sm sm:text-base md:text-lg leading-snug'
+      : 'text-base sm:text-lg md:text-xl leading-snug';
 
   return (
     <div
@@ -161,16 +175,36 @@ export const MfmCertificatePreview: React.FC<MfmCertificatePreviewProps> = ({
 
             <p className="text-xs sm:text-sm text-[#142038] max-w-xl mx-auto leading-relaxed">
               {certificateType === 'attendance'
-                ? 'faithfully attended and participated in the training programme entitled'
-                : 'successfully completed all requirements for the training programme entitled'}
+                ? 'faithfully attended and participated in the training covering'
+                : 'successfully completed all requirements for the training covering'}
             </p>
 
-            <div className="max-w-2xl mx-auto px-2">
-              <p
-                className={`font-serif font-bold text-[#183466] leading-snug break-words ${trainingFontClass}`}
-              >
-                {displayTraining}
+            <div className="max-w-3xl mx-auto px-2 space-y-1.5">
+              <p className="font-sans font-bold text-[10px] sm:text-[11px] uppercase tracking-[0.16em] text-[#B88D18]">
+                {MFM_TOPICS_HEADING}
               </p>
+              {resolvedTopics.length > 1 ? (
+                <div
+                  className={`font-serif font-bold text-[#183466] flex flex-wrap items-center justify-center gap-x-2 gap-y-1 break-words ${trainingFontClass}`}
+                >
+                  {resolvedTopics.map((topic, idx) => (
+                    <React.Fragment key={topic}>
+                      <span>{topic}</span>
+                      {idx < resolvedTopics.length - 1 && (
+                        <span aria-hidden="true" className="text-[#B88D18] text-[0.75em]">
+                          &bull;
+                        </span>
+                      )}
+                    </React.Fragment>
+                  ))}
+                </div>
+              ) : (
+                <p
+                  className={`font-serif font-bold text-[#183466] break-words ${trainingFontClass}`}
+                >
+                  {resolvedTopics[0] || displayTraining}
+                </p>
+              )}
             </div>
 
             <p className="text-[11px] sm:text-xs text-[#142038] pt-1">

@@ -1877,7 +1877,7 @@ export async function handleMfmCertificateRequestCore(params: {
     const sourceFileName = sanitizeCleanText(body?.sourceFileName, 260) || '';
     const source: MfmParticipantImportSource = (body?.source || 'manual') as MfmParticipantImportSource;
     const defaultTrainingId = sanitizeCleanText(body?.trainingId, 120) || null;
-    const defaultTrainingTitle = sanitizeCleanText(body?.trainingTitle, 220) || '';
+    const defaultTrainingTitle = sanitizeCleanText(body?.trainingTitle, 1500) || '';
     const defaultCertType = body?.certificateType === 'attendance' || body?.certificateType === 'completion'
       ? body.certificateType
       : '';
@@ -2234,7 +2234,7 @@ export async function handleMfmCertificateRequestCore(params: {
           id: existingId || makeShortId('mfm_batch'),
           source: body?.source === 'spreadsheet' ? 'spreadsheet' : 'email_paste',
           trainingId: sanitizeCleanText(body?.trainingId, 100) || null,
-          trainingTitle: sanitizeCleanText(body?.trainingTitle, 200) || 'Bulk Training Batch',
+          trainingTitle: sanitizeCleanText(body?.trainingTitle, 1500) || 'Bulk Training Batch',
           certificateType:
             String(body?.certificateType || '').toLowerCase() === 'attendance'
               ? 'attendance'
@@ -2364,6 +2364,7 @@ export async function handleMfmCertificateRequestCore(params: {
       supersededByCertificateId: null,
       trainingId: validated.data.trainingId,
       trainingTitle: validated.data.trainingTitle,
+      trainingTopics: validated.data.trainingTopics,
       certificateType: validated.data.certificateType,
       studentName: validated.data.studentName,
       studentEmail: validated.data.studentEmail,
@@ -2528,6 +2529,7 @@ export async function handleMfmCertificateRequestCore(params: {
         supersededByCertificateId: null,
         trainingId: validated.data.trainingId,
         trainingTitle: validated.data.trainingTitle,
+        trainingTopics: validated.data.trainingTopics,
         certificateType: validated.data.certificateType,
         studentName: validated.data.studentName,
         studentEmail: validated.data.studentEmail,
@@ -2919,6 +2921,7 @@ export async function handleMfmCertificateRequestCore(params: {
       studentEmail: body?.studentEmail ?? prevCert.studentEmail,
       trainingId: body?.trainingId !== undefined ? body.trainingId : prevCert.trainingId,
       trainingTitle: body?.trainingTitle ?? prevCert.trainingTitle,
+      trainingTopics: body?.trainingTopics ?? prevCert.trainingTopics,
       certificateType: body?.certificateType ?? prevCert.certificateType,
       commencementDate: body?.commencementDate ?? prevCert.commencementDate,
       completionDate: body?.completionDate ?? prevCert.completionDate,
@@ -2953,6 +2956,7 @@ export async function handleMfmCertificateRequestCore(params: {
       supersededByCertificateId: null,
       trainingId: validated.data.trainingId,
       trainingTitle: validated.data.trainingTitle,
+      trainingTopics: validated.data.trainingTopics,
       certificateType: validated.data.certificateType,
       studentName: validated.data.studentName,
       studentEmail: validated.data.studentEmail,

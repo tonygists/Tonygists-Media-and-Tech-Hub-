@@ -53,6 +53,8 @@ import {
   buildMfmVerificationUrl,
   formatDisplayDateLong,
   formatMfmCertificateTypeLabel,
+  formatMfmTrainingTopics,
+  parseMfmTrainingTopics,
   revalidateBulkPreviewRow,
 } from '../../../lib/mfmCertificateHelpers';
 import {
@@ -90,6 +92,7 @@ import {
   trackMfmBatchDownloadAdmin,
 } from '../../../lib/mfmCertificatesDb';
 import { MfmCertificatePreview } from '../../mfm/MfmCertificatePreview';
+import { MfmTopicsMultiSelect } from '../../mfm/MfmTopicsMultiSelect';
 import { CenteredViewportModal } from '../../common/CenteredViewportModal';
 import {
   MfmBulkEmailGeneratorPanel,
@@ -162,6 +165,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
     studentEmail: '',
     trainingId: '',
     trainingTitle: '',
+    trainingTopics: [] as string[],
     certificateType: 'completion' as MfmCertificateType,
     commencementDate: todayIso(),
     completionDate: todayIso(),
@@ -170,6 +174,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
     reason: '',
     sendEmail: false,
   });
+  const [reissueTopicsError, setReissueTopicsError] = useState('');
 
   // Single Generate Form
   const [singleForm, setSingleForm] = useState({
@@ -177,6 +182,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
     studentEmail: '',
     trainingId: '',
     trainingTitle: '',
+    trainingTopics: [] as string[],
     certificateType: '' as '' | MfmCertificateType,
     template: 'official_mfm_v1',
     commencementDate: todayIso(),
@@ -185,6 +191,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
     remarks: '',
     sendEmail: true,
   });
+  const [singleTopicsError, setSingleTopicsError] = useState('');
   const [isGeneratingSingle, setIsGeneratingSingle] = useState(false);
   const [lastGeneratedSingleCert, setLastGeneratedSingleCert] =
     useState<MfmCertificateRecord | null>(null);
@@ -351,10 +358,13 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
       setSingleForm((prev) => ({ ...prev, trainingId: '' }));
       return;
     }
+    const parsedTopics = parseMfmTrainingTopics(found.title);
+    setSingleTopicsError('');
     setSingleForm((prev) => ({
       ...prev,
       trainingId: found.id,
-      trainingTitle: found.title,
+      trainingTitle: parsedTopics.length > 0 ? formatMfmTrainingTopics(parsedTopics) : found.title,
+      trainingTopics: parsedTopics,
       certificateType: found.defaultCertificateType,
       commencementDate: found.commencementDate,
       completionDate: found.completionDate,
@@ -372,6 +382,23 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
       });
       return;
     }
+    const resolvedTopics =
+      singleForm.trainingTopics.length > 0
+        ? singleForm.trainingTopics
+        : parseMfmTrainingTopics(singleForm.trainingTitle);
+    const resolvedTitle =
+      resolvedTopics.length > 0
+        ? formatMfmTrainingTopics(resolvedTopics)
+        : singleForm.trainingTitle.trim();
+    if (resolvedTitle.length < 3) {
+      setSingleTopicsError('Please select at least one Training Programme / Topic Covered.');
+      setNotice({
+        type: 'error',
+        text: 'Please select at least one topic under Training Programme / Topics Covered before generating.',
+      });
+      return;
+    }
+    setSingleTopicsError('');
     setIsGeneratingSingle(true);
     setNotice(null);
     try {
@@ -379,7 +406,8 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
         studentName: singleForm.studentName,
         studentEmail: singleForm.studentEmail,
         trainingId: singleForm.trainingId || null,
-        trainingTitle: singleForm.trainingTitle,
+        trainingTitle: resolvedTitle,
+        trainingTopics: resolvedTopics,
         certificateType: singleForm.certificateType,
         template: singleForm.template,
         commencementDate: singleForm.commencementDate,
@@ -548,12 +576,15 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   };
 
   const openReissueModal = (cert: MfmCertificateRecord) => {
+    const parsedTopics = parseMfmTrainingTopics(cert.trainingTitle, cert.trainingTopics);
     setReissueTarget(cert);
+    setReissueTopicsError('');
     setReissueForm({
       studentName: cert.studentName,
       studentEmail: cert.studentEmail,
       trainingId: cert.trainingId || '',
-      trainingTitle: cert.trainingTitle,
+      trainingTitle: parsedTopics.length > 0 ? formatMfmTrainingTopics(parsedTopics) : cert.trainingTitle,
+      trainingTopics: parsedTopics,
       certificateType: cert.certificateType,
       commencementDate: cert.commencementDate,
       completionDate: cert.completionDate,
@@ -567,10 +598,25 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   const handleReissueConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reissueTarget) return;
+    const resolvedTopics =
+      reissueForm.trainingTopics.length > 0
+        ? reissueForm.trainingTopics
+        : parseMfmTrainingTopics(reissueForm.trainingTitle);
+    const resolvedTitle =
+      resolvedTopics.length > 0
+        ? formatMfmTrainingTopics(resolvedTopics)
+        : reissueForm.trainingTitle.trim();
+    if (resolvedTitle.length < 3) {
+      setReissueTopicsError('Please select at least one Training Programme / Topic Covered.');
+      return;
+    }
+    setReissueTopicsError('');
     setBusyCertId(reissueTarget.id);
     try {
       const res = await reissueMfmCertificateAdmin(reissueTarget.id, {
         ...reissueForm,
+        trainingTitle: resolvedTitle,
+        trainingTopics: resolvedTopics,
         trainingId: reissueForm.trainingId || null,
       });
       setNotice({
@@ -1215,7 +1261,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                         <div className="font-semibold text-white">{cert.studentName}</div>
                         <div className="text-[11px] text-slate-400">{cert.studentEmail}</div>
                       </td>
-                      <td className="p-3 max-w-[230px]">
+                      <td className="p-3 max-w-[230px]" title={cert.trainingTitle}>
                         <div className="text-slate-200 line-clamp-2">{cert.trainingTitle}</div>
                       </td>
                       <td className="p-3 whitespace-nowrap text-slate-300">
@@ -1456,17 +1502,25 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
               />
             </div>
 
-            <div className="space-y-1">
-              <label className="text-slate-300 block font-semibold">Training Programme Title *</label>
-              <input
-                type="text"
-                required
-                value={singleForm.trainingTitle}
-                onChange={(e) => setSingleForm((p) => ({ ...p, trainingTitle: e.target.value }))}
-                placeholder="e.g. Digital Media, Web Systems & Cloud Productivity"
-                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-xs text-white"
-              />
-            </div>
+            <MfmTopicsMultiSelect
+              id="single-training-topics-select"
+              value={singleForm.trainingTopics}
+              onChange={(topics) => {
+                setSingleForm((p) => ({
+                  ...p,
+                  trainingTopics: topics,
+                  trainingTitle: formatMfmTrainingTopics(topics),
+                }));
+                if (topics.length > 0) setSingleTopicsError('');
+              }}
+              error={singleTopicsError}
+              helperText="Search and select one or more official topics covered in this training."
+              legacyTitleNotice={
+                singleForm.trainingTopics.length === 0 && singleForm.trainingTitle.trim()
+                  ? singleForm.trainingTitle.trim()
+                  : undefined
+              }
+            />
 
             <div className="grid grid-cols-3 gap-2.5">
               <div className="space-y-1">
@@ -1565,7 +1619,8 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
               certificateNumber="MFM-DID-2026-PREVIEW"
               verificationToken="PREVIEW_TOKEN_QR"
               studentName={singleForm.studentName || 'Participant Full Name'}
-              trainingTitle={singleForm.trainingTitle || 'Digital Innovation Department Training'}
+              trainingTitle={singleForm.trainingTitle || 'Select training topic(s) to display'}
+              trainingTopics={singleForm.trainingTopics}
               certificateType={singleForm.certificateType || 'completion'}
               template={singleForm.template}
               commencementDate={singleForm.commencementDate}
@@ -2706,6 +2761,7 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
               verificationToken={previewCert.verificationToken}
               studentName={previewCert.studentName}
               trainingTitle={previewCert.trainingTitle}
+              trainingTopics={previewCert.trainingTopics}
               certificateType={previewCert.certificateType}
               template={previewCert.template}
               commencementDate={previewCert.commencementDate}
@@ -2842,17 +2898,27 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white"
                 />
               </div>
-              <div className="space-y-1">
-                <label className="text-slate-400 block">Training Programme *</label>
-                <input
-                  type="text"
-                  required
-                  value={reissueForm.trainingTitle}
-                  onChange={(e) => setReissueForm((p) => ({ ...p, trainingTitle: e.target.value }))}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white"
+              <div className="sm:col-span-2">
+                <MfmTopicsMultiSelect
+                  id="reissue-training-topics-select"
+                  value={reissueForm.trainingTopics}
+                  onChange={(topics) => {
+                    setReissueForm((p) => ({
+                      ...p,
+                      trainingTopics: topics,
+                      trainingTitle: formatMfmTrainingTopics(topics),
+                    }));
+                    if (topics.length > 0) setReissueTopicsError('');
+                  }}
+                  error={reissueTopicsError}
+                  legacyTitleNotice={
+                    reissueForm.trainingTopics.length === 0 && reissueForm.trainingTitle.trim()
+                      ? reissueForm.trainingTitle.trim()
+                      : undefined
+                  }
                 />
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1 sm:col-span-2">
                 <label className="text-slate-400 block">Certificate Type *</label>
                 <select
                   value={reissueForm.certificateType}

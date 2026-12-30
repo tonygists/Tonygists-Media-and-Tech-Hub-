@@ -318,9 +318,9 @@ export const MfmCertificatesPortalView: React.FC<MfmCertificatesPortalViewProps>
                     </div>
                     <div>
                       <dt className="text-xs text-slate-500 dark:text-slate-400">
-                        Training Programme
+                        Training Programme / Topics Covered
                       </dt>
-                      <dd className="font-semibold mt-0.5">{cert.trainingTitle}</dd>
+                      <dd className="font-semibold mt-0.5 break-words">{cert.trainingTitle}</dd>
                     </div>
                     <div>
                       <dt className="text-xs text-slate-500 dark:text-slate-400">
@@ -372,6 +372,7 @@ export const MfmCertificatesPortalView: React.FC<MfmCertificatesPortalViewProps>
                     verificationToken={cert.verificationToken}
                     studentName={cert.studentName}
                     trainingTitle={cert.trainingTitle}
+                    trainingTopics={cert.trainingTopics}
                     certificateType={cert.certificateType}
                     commencementDate={cert.commencementDate}
                     completionDate={cert.completionDate}

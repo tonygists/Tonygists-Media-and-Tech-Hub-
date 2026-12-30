@@ -14,12 +14,17 @@ import type {
 import type { AdminAuthorizationResult } from '../src/lib/firebaseTokenVerifier';
 import {
   MFM_OFFICIAL_BRANDING,
+  MFM_TOPICS_HEADING,
+  MFM_TRAINING_TOPICS,
   buildBulkPreviewFromMatrix,
   buildMfmCertificatesCsv,
   buildMfmDeliveryReportCsv,
   checkMfmVerifyRateLimit,
+  formatMfmTrainingTopics,
   parseBulkEmailList,
   parseCsvMatrix,
+  parseMfmTrainingTopics,
+  validateMfmCertificatePayload,
 } from '../src/lib/mfmCertificateHelpers';
 import {
   buildBulkMfmCertificatesZip,
@@ -38,6 +43,7 @@ import {
   type MfmStoreAdapter,
 } from '../src/lib/workerMfmCertificateRoutes';
 import { MfmCertificatePreview } from '../src/components/mfm/MfmCertificatePreview';
+import { MfmTopicsMultiSelect } from '../src/components/mfm/MfmTopicsMultiSelect';
 import { MfmCertificatesPortalView } from '../src/components/views/MfmCertificatesPortalView';
 import { MfmBulkEmailGeneratorPanel } from '../src/components/views/admin/MfmBulkEmailGeneratorPanel';
 
@@ -1172,3 +1178,192 @@ test('Section 14: PDF & genuine editable DOCX formats, A4 Portrait, exact filena
   assert.equal(respBytes[1], 0x4b);
   assert.ok(auditLogs.some((a) => a.action === 'downloaded' && a.details.includes('DOCX')));
 });
+
+test('Training Programme / Topics Covered: exact 18 topics, no truncation, PDF/DOCX/Preview, bulk uniformity & legacy compatibility', async () => {
+  const expected18Topics = [
+    'IT Foundations',
+    'The Evolution Of Computing',
+    'Computer Hardware',
+    'Computer Software',
+    'Operating Digital Devices',
+    'Data And Information Management',
+    'Computer Networks',
+    'Internet And The Web',
+    'Cybersecurity Essentials',
+    'Digital Communication And Collaboration',
+    'Digital Productivity',
+    'IT In Education, Church And Community',
+    'IT Support And Maintenance',
+    'Cloud Computing',
+    'Mobile Technology And Iot',
+    'Emerging Technologies',
+    'IT Careers And Professional Skills',
+    'IT Governance, Ethics And Compliance',
+  ];
+
+  // 1. Exact 18 topics verbatim
+  assert.equal(MFM_TRAINING_TOPICS.length, 18);
+  assert.deepEqual([...MFM_TRAINING_TOPICS], expected18Topics);
+
+  // 2. Deduplication, formatting, and round-trip parsing including comma-containing topics
+  const formattedAll = formatMfmTrainingTopics([
+    ...expected18Topics,
+    'IT Foundations',
+    'cloud computing',
+  ]);
+  assert.ok(formattedAll.length > 400, 'All 18 formatted topics must exceed the legacy 200-char limit');
+  const parsedBack = parseMfmTrainingTopics(formattedAll);
+  assert.deepEqual(parsedBack, expected18Topics);
+
+  // Legacy custom titles remain untouched (return empty topic list)
+  assert.deepEqual(parseMfmTrainingTopics('Introduction to IT'), []);
+  assert.deepEqual(parseMfmTrainingTopics('Digital Leadership Bootcamp 2026'), []);
+
+  // 3. Validation rejects empty selection and accepts all 18 topics without truncation
+  const emptyRes = validateMfmCertificatePayload({
+    studentName: 'Adaeze Okafor',
+    studentEmail: 'adaeze@example.org',
+    trainingTitle: '',
+    trainingTopics: [],
+    certificateType: 'completion',
+    commencementDate: '2026-09-01',
+    completionDate: '2026-09-10',
+    issueDate: '2026-09-12',
+  });
+  assert.equal(emptyRes.ok, false);
+
+  const allRes = validateMfmCertificatePayload({
+    studentName: 'Adaeze Okafor',
+    studentEmail: 'adaeze@example.org',
+    trainingTitle: formattedAll,
+    trainingTopics: expected18Topics,
+    certificateType: 'completion',
+    commencementDate: '2026-09-01',
+    completionDate: '2026-09-10',
+    issueDate: '2026-09-12',
+  });
+  assert.equal(allRes.ok, true);
+  if (allRes.ok) {
+    assert.equal(allRes.data.trainingTitle, formattedAll);
+    assert.deepEqual(allRes.data.trainingTopics, expected18Topics);
+  }
+
+  // 4. Bulk generation applies exact selected topics to every cert in batch & stores without truncation
+  const { store } = createMemoryMfmStore();
+  const bulkRes = await handleMfmCertificateRequestCore({
+    method: 'POST',
+    path: '/api/mfm-certificates/bulk-generate',
+    searchParams: new URLSearchParams(),
+    body: {
+      rows: [
+        {
+          studentName: 'Samuel Adeoye',
+          studentEmail: 'samuel@example.org',
+          trainingTitle: formattedAll,
+          trainingTopics: expected18Topics,
+          certificateType: 'completion',
+          commencementDate: '2026-09-01',
+          completionDate: '2026-09-10',
+          issueDate: '2026-09-12',
+        },
+        {
+          studentName: 'Grace Nwosu',
+          studentEmail: 'grace@example.org',
+          trainingTitle: formattedAll,
+          trainingTopics: expected18Topics,
+          certificateType: 'attendance',
+          commencementDate: '2026-09-01',
+          completionDate: '2026-09-10',
+          issueDate: '2026-09-12',
+        },
+      ],
+      sendEmails: false,
+    },
+    origin: 'https://www.tonygists.name.ng',
+    clientIp: '127.0.0.1',
+    corsHeaders: {},
+    authorizeAdmin: adminAuthOk,
+    store,
+    sendEmail: noopEmailSender,
+    resendConfigured: false,
+  });
+  assert.equal(bulkRes.status, 201);
+  const bulkJson = (await bulkRes.json()) as any;
+  assert.equal(bulkJson.generated.length, 2);
+  for (const cert of bulkJson.generated as MfmCertificateRecord[]) {
+    assert.equal(cert.trainingTitle, formattedAll);
+    assert.deepEqual(cert.trainingTopics, expected18Topics);
+  }
+
+  const [completionCert, attendanceCert] = bulkJson.generated as MfmCertificateRecord[];
+
+  // 5. PDF rendering works for 1 topic and all 18 topics across Landscape & Portrait + both categories
+  for (const template of ['official_mfm_v1', 'official_mfm_portrait']) {
+    const pdfAllComp = generateMfmCertificatePdfBytes(
+      { ...completionCert, template, remarks: 'Outstanding performance across all modules.' },
+      'https://www.tonygists.name.ng'
+    );
+    assert.ok(new TextDecoder().decode(pdfAllComp.slice(0, 8)).startsWith('%PDF-1.'));
+    assert.ok(pdfAllComp.length > 2000);
+
+    const pdfAllAtt = generateMfmCertificatePdfBytes(
+      { ...attendanceCert, template },
+      'https://www.tonygists.name.ng'
+    );
+    assert.ok(new TextDecoder().decode(pdfAllAtt.slice(0, 8)).startsWith('%PDF-1.'));
+
+    const pdfOne = generateMfmCertificatePdfBytes(
+      {
+        ...completionCert,
+        template,
+        trainingTitle: 'IT Foundations',
+        trainingTopics: ['IT Foundations'],
+      },
+      'https://www.tonygists.name.ng'
+    );
+    assert.ok(new TextDecoder().decode(pdfOne.slice(0, 8)).startsWith('%PDF-1.'));
+  }
+
+  // 6. Editable DOCX preserves heading & all 18 topics verbatim inside word/document.xml
+  const docxBytes = await generateMfmCertificateDocxBytes(
+    { ...completionCert, template: 'official_mfm_v1' },
+    'https://www.tonygists.name.ng'
+  );
+  const zip = await JSZip.loadAsync(docxBytes);
+  const xml = await zip.file('word/document.xml')?.async('string');
+  assert.ok(xml, 'DOCX must include word/document.xml');
+  assert.ok(xml.includes(MFM_TOPICS_HEADING.toUpperCase()));
+  for (const topic of expected18Topics) {
+    assert.ok(xml.includes(topic), `Expected DOCX XML to include topic: ${topic}`);
+  }
+
+  // 7. Preview & Multi-select component SSR checks
+  const selectHtml = renderToStaticMarkup(
+    React.createElement(MfmTopicsMultiSelect, {
+      value: ['IT Foundations', 'IT In Education, Church And Community'],
+      onChange: () => {},
+    })
+  );
+  assert.ok(selectHtml.includes(MFM_TOPICS_HEADING));
+  assert.ok(selectHtml.includes('IT Foundations'));
+  assert.ok(selectHtml.includes('IT In Education, Church And Community'));
+
+  const previewHtml = renderToStaticMarkup(
+    React.createElement(MfmCertificatePreview, {
+      certificateNumber: completionCert.certificateNumber,
+      verificationToken: completionCert.verificationToken,
+      studentName: completionCert.studentName,
+      trainingTitle: completionCert.trainingTitle,
+      trainingTopics: completionCert.trainingTopics,
+      certificateType: 'completion',
+      commencementDate: completionCert.commencementDate,
+      completionDate: completionCert.completionDate,
+      issueDate: completionCert.issueDate,
+    })
+  );
+  assert.ok(previewHtml.includes(MFM_TOPICS_HEADING));
+  for (const topic of expected18Topics) {
+    assert.ok(previewHtml.includes(topic), `Expected preview HTML to include topic: ${topic}`);
+  }
+});
+

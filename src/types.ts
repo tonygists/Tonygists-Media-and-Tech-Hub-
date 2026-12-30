@@ -2175,6 +2175,7 @@ export interface MfmCertificateRecord {
   supersededByCertificateId?: string | null;
   trainingId?: string | null;
   trainingTitle: string;
+  trainingTopics?: string[];
   certificateType: MfmCertificateType;
   studentName: string;
   studentEmail: string;
@@ -2208,6 +2209,7 @@ export interface MfmPublicVerificationCertificate {
   studentName: string;
   studentId?: string;
   trainingTitle: string;
+  trainingTopics?: string[];
   certificateType: MfmCertificateType;
   certificateTypeLabel: string;
   institution: string;

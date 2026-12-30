@@ -4,9 +4,12 @@ import JSZip from 'jszip';
 import type { MfmCertificateRecord } from '../types';
 import {
   MFM_OFFICIAL_BRANDING,
+  MFM_TOPICS_HEADING,
   buildMfmVerificationUrl,
   formatDisplayDateLong,
   formatMfmCertificateTypeLabel,
+  formatMfmTrainingTopics,
+  parseMfmTrainingTopics,
 } from './mfmCertificateHelpers';
 import {
   MFM_OFFICIAL_LOGO_DATA_URI,
@@ -248,26 +251,46 @@ export function buildMfmCertificatePdfDocument(
   // 7. Participation / Completion Statement
   const actionPhrase =
     cert.certificateType === 'attendance'
-      ? 'faithfully attended and participated in the training programme entitled'
-      : 'successfully completed all requirements for the training programme entitled';
+      ? 'faithfully attended and participated in the training covering'
+      : 'successfully completed all requirements for the training covering';
 
-  const statementY = nameBottomY + 8.5;
+  const statementY = nameBottomY + (isPortrait ? 8 : 6.8);
   doc.setTextColor(...TEXT_DARK);
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(10.8);
+  doc.setFontSize(isPortrait ? 10.6 : 10.2);
   doc.text(actionPhrase, centerX, statementY, { align: 'center' });
 
-  // 8. Training Programme Title (Auto-fitted cleanly)
-  const fittedTraining = fitTextLines(doc, cert.trainingTitle.trim(), {
+  // 8. Training Programme / Topics Covered Heading + Auto-fitted Topics List
+  const parsedTopics = parseMfmTrainingTopics(cert.trainingTitle, cert.trainingTopics);
+  const displayTrainingText =
+    parsedTopics.length > 0 ? formatMfmTrainingTopics(parsedTopics) : cert.trainingTitle.trim();
+
+  const headingY = statementY + (isPortrait ? 6.2 : 5.2);
+  doc.setTextColor(...GOLD_RICH);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.6);
+  doc.text(MFM_TOPICS_HEADING.toUpperCase(), centerX, headingY, { align: 'center' });
+
+  const charLen = displayTrainingText.length;
+  const startFontSize =
+    charLen > 380
+      ? isPortrait ? 9.8 : 9.4
+      : charLen > 240
+      ? isPortrait ? 11.2 : 10.8
+      : charLen > 120
+      ? isPortrait ? 13 : 12.8
+      : isPortrait ? 16 : 16.8;
+
+  const fittedTraining = fitTextLines(doc, displayTrainingText, {
     fontName: 'times',
     fontStyle: 'bold',
-    maxWidthMm: isPortrait ? 160 : 222,
-    maxLines: isPortrait ? 3 : 2,
-    startFontSize: isPortrait ? 16.5 : 17.5,
-    minFontSize: 12,
+    maxWidthMm: isPortrait ? 172 : 242,
+    maxLines: isPortrait ? 9 : 7,
+    startFontSize,
+    minFontSize: 7.4,
   });
 
-  const trainingStartY = statementY + 9.5;
+  const trainingStartY = headingY + (fittedTraining.lines.length >= 4 ? 4.4 : 5.2);
   doc.setTextColor(...NAVY_MID);
   doc.setFont('times', 'bold');
   doc.setFontSize(fittedTraining.fontSize);
@@ -277,8 +300,11 @@ export function buildMfmCertificatePdfDocument(
     });
   }
 
-  const trainingBottomY =
-    trainingStartY + (fittedTraining.lines.length - 1) * fittedTraining.lineHeightMm + 6.5;
+  const hasRemarks = Boolean(cert.remarks && cert.remarks.trim());
+  const maxDateY = isPortrait ? (hasRemarks ? 204 : 210) : (hasRemarks ? 142.5 : 146.5);
+  const computedTrainingBottom =
+    trainingStartY + (fittedTraining.lines.length - 1) * fittedTraining.lineHeightMm + (fittedTraining.lines.length >= 4 ? 5.2 : 6.4);
+  const trainingBottomY = Math.min(computedTrainingBottom, maxDateY);
 
   // 9. Training Dates & Issue Date Band
   const startText = formatDisplayDateLong(cert.commencementDate);
@@ -287,7 +313,7 @@ export function buildMfmCertificatePdfDocument(
 
   doc.setTextColor(...TEXT_DARK);
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.8);
+  doc.setFontSize(fittedTraining.lines.length >= 5 ? 8.8 : 9.6);
   const dateMetaParts = [
     `Training Period: ${startText}  to  ${endText}`,
     `Date Issued: ${issueText}`,
@@ -297,22 +323,22 @@ export function buildMfmCertificatePdfDocument(
   }
   doc.text(dateMetaParts.join('     |     '), centerX, trainingBottomY, { align: 'center' });
 
-  // Optional Remarks (truncated safely into at most 2 lines above signatures)
-  if (cert.remarks && cert.remarks.trim()) {
-    const fittedRemarks = fitTextLines(doc, `Remarks: ${cert.remarks.trim()}`, {
+  // Optional Remarks (truncated safely above QR/signatures band)
+  if (hasRemarks) {
+    const fittedRemarks = fitTextLines(doc, `Remarks: ${cert.remarks!.trim()}`, {
       fontName: 'times',
       fontStyle: 'italic',
-      maxWidthMm: 205,
+      maxWidthMm: isPortrait ? 168 : 210,
       maxLines: 2,
-      startFontSize: 9.2,
-      minFontSize: 7.8,
+      startFontSize: 8.8,
+      minFontSize: 7.4,
     });
-    const remarksY = Math.min(trainingBottomY + 6.5, isPortrait ? 205 : 149);
+    const remarksY = Math.min(trainingBottomY + 4.8, isPortrait ? 209 : 147);
     doc.setTextColor(...TEXT_MUTED);
     doc.setFont('times', 'italic');
     doc.setFontSize(fittedRemarks.fontSize);
     for (let i = 0; i < fittedRemarks.lines.length; i++) {
-      doc.text(fittedRemarks.lines[i], centerX, remarksY + i * 3.8, { align: 'center' });
+      doc.text(fittedRemarks.lines[i], centerX, remarksY + i * 3.5, { align: 'center' });
     }
   }
 

@@ -19,9 +19,12 @@ import QRCode from 'qrcode';
 import type { MfmCertificateRecord } from '../types';
 import {
   MFM_OFFICIAL_BRANDING,
+  MFM_TOPICS_HEADING,
   buildMfmVerificationUrl,
   formatDisplayDateLong,
   formatMfmCertificateTypeLabel,
+  formatMfmTrainingTopics,
+  parseMfmTrainingTopics,
 } from './mfmCertificateHelpers';
 import {
   MFM_OFFICIAL_LOGO_DATA_URI,
@@ -224,8 +227,23 @@ export function buildMfmCertificateDocxDocument(
   ).toUpperCase();
   const actionPhrase =
     cert.certificateType === 'attendance'
-      ? 'faithfully attended and participated in the training programme entitled'
-      : 'successfully completed all requirements for the training programme entitled';
+      ? 'faithfully attended and participated in the training covering'
+      : 'successfully completed all requirements for the training covering';
+
+  const parsedTopics = parseMfmTrainingTopics(cert.trainingTitle, cert.trainingTopics);
+  const displayTrainingText =
+    parsedTopics.length > 0 ? formatMfmTrainingTopics(parsedTopics) : cert.trainingTitle.trim();
+  const trainingCharLen = displayTrainingText.length;
+  const trainingFontSize =
+    trainingCharLen > 350
+      ? 18
+      : trainingCharLen > 220
+      ? 21
+      : trainingCharLen > 120
+      ? 25
+      : trainingCharLen > 65
+      ? 28
+      : 34;
 
   const startText = formatDisplayDateLong(cert.commencementDate);
   const endText = formatDisplayDateLong(cert.completionDate);
@@ -611,38 +629,72 @@ export function buildMfmCertificateDocxDocument(
     }),
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      spacing: { before: isPortrait ? 260 : 160, after: 80 },
+      spacing: {
+        before: isPortrait ? 200 : trainingCharLen > 220 ? 110 : 140,
+        after: 50,
+      },
       children: [
         new TextRun({
           text: actionPhrase,
           font: 'Calibri',
           color: TEXT_DARK_HEX,
-          size: 21,
+          size: 20,
         }),
       ],
     }),
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      spacing: { before: 60, after: isPortrait ? 260 : 140 },
+      spacing: { before: 40, after: 40 },
       children: [
         new TextRun({
-          text: cert.trainingTitle.trim(),
+          text: MFM_TOPICS_HEADING.toUpperCase(),
+          bold: true,
+          font: 'Calibri',
+          color: GOLD_HEX,
+          size: 16,
+        }),
+      ],
+    }),
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      spacing: {
+        before: 30,
+        after: isPortrait
+          ? trainingCharLen > 220
+            ? 180
+            : 240
+          : trainingCharLen > 220
+          ? 80
+          : 130,
+      },
+      children: [
+        new TextRun({
+          text: displayTrainingText,
           bold: true,
           font: 'Georgia',
           color: NAVY_MID_HEX,
-          size: cert.trainingTitle.length > 65 ? 28 : 34,
+          size: trainingFontSize,
         }),
       ],
     }),
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      spacing: { before: 80, after: cert.remarks?.trim() ? 80 : isPortrait ? 480 : 180 },
+      spacing: {
+        before: 60,
+        after: cert.remarks?.trim()
+          ? 60
+          : isPortrait
+          ? 380
+          : trainingCharLen > 220
+          ? 120
+          : 180,
+      },
       children: [
         new TextRun({
           text: periodParts.join('   |   '),
           font: 'Calibri',
           color: TEXT_DARK_HEX,
-          size: 19,
+          size: trainingCharLen > 350 ? 17 : 19,
         }),
       ],
     })

@@ -536,7 +536,7 @@ export function normalizeExtractedParticipant(
   const position = sanitizeCleanText(raw.position || '', 140);
   const state = sanitizeCleanText(raw.state || '', 100);
   const country = sanitizeCleanText(raw.country || '', 100);
-  let trainingTitle = sanitizeCleanText(raw.trainingTitle || defaults.trainingTitle || '', 220);
+  let trainingTitle = sanitizeCleanText(raw.trainingTitle || defaults.trainingTitle || '', 1500);
 
   const errors: string[] = [];
   const warnings: string[] = [];

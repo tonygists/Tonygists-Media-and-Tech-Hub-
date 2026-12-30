@@ -30,9 +30,12 @@ import type {
 import {
   MFM_OFFICIAL_BRANDING,
   formatMfmCertificateTypeLabel,
+  formatMfmTrainingTopics,
   isValidMfmEmail,
   parseBulkEmailList,
+  parseMfmTrainingTopics,
 } from '../../../lib/mfmCertificateHelpers';
+import { MfmTopicsMultiSelect } from '../../mfm/MfmTopicsMultiSelect';
 import {
   bulkGenerateMfmCertificatesAdmin,
   downloadBulkMfmCertificatesCombinedZip,
@@ -109,6 +112,8 @@ export const MfmBulkEmailGeneratorPanel: React.FC<MfmBulkEmailGeneratorPanelProp
   // Step 2: Bulk certificate configuration
   const [selectedTrainingId, setSelectedTrainingId] = useState('');
   const [trainingTitle, setTrainingTitle] = useState('');
+  const [selectedTopics, setSelectedTopics] = useState<string[]>([]);
+  const [topicsError, setTopicsError] = useState('');
   const [certificateType, setCertificateType] = useState<MfmCertificateType>('completion');
   const [categoryLabel, setCategoryLabel] = useState('');
   const [commencementDate, setCommencementDate] = useState(todayIso());
@@ -171,14 +176,20 @@ export const MfmBulkEmailGeneratorPanel: React.FC<MfmBulkEmailGeneratorPanelProp
       setSelectedTrainingId(preloadedPayload.trainingId);
       const found = trainings.find((t) => t.id === preloadedPayload.trainingId);
       if (found) {
-        setTrainingTitle(found.title);
+        const parsed = parseMfmTrainingTopics(found.title);
+        setSelectedTopics(parsed);
+        setTrainingTitle(parsed.length > 0 ? formatMfmTrainingTopics(parsed) : found.title);
+        setTopicsError('');
         setCertificateType(preloadedPayload.certificateType || found.defaultCertificateType);
         setCommencementDate(found.commencementDate);
         setCompletionDate(found.completionDate);
         setIssueDate(found.defaultIssueDate);
       }
     } else if (preloadedPayload.trainingTitle) {
-      setTrainingTitle(preloadedPayload.trainingTitle);
+      const parsed = parseMfmTrainingTopics(preloadedPayload.trainingTitle);
+      setSelectedTopics(parsed);
+      setTrainingTitle(parsed.length > 0 ? formatMfmTrainingTopics(parsed) : preloadedPayload.trainingTitle);
+      setTopicsError('');
     }
     if (preloadedPayload.certificateType) {
       setCertificateType(preloadedPayload.certificateType);
@@ -212,11 +223,32 @@ export const MfmBulkEmailGeneratorPanel: React.FC<MfmBulkEmailGeneratorPanelProp
     setSelectedTrainingId(id);
     const found = trainings.find((t) => t.id === id);
     if (found) {
-      setTrainingTitle(found.title);
+      const parsed = parseMfmTrainingTopics(found.title);
+      const nextTitle = parsed.length > 0 ? formatMfmTrainingTopics(parsed) : found.title;
+      setSelectedTopics(parsed);
+      setTrainingTitle(nextTitle);
+      setTopicsError('');
       setCertificateType(found.defaultCertificateType);
       setCommencementDate(found.commencementDate);
       setCompletionDate(found.completionDate);
       setIssueDate(found.defaultIssueDate);
+      if (rows.length > 0) {
+        setRows((prev) => applyDuplicateCheckLocally(prev, nextTitle, found.defaultCertificateType));
+      }
+    } else {
+      setSelectedTopics([]);
+      setTrainingTitle('');
+      setTopicsError('');
+    }
+  };
+
+  const handleBulkTopicsChange = (topics: string[]) => {
+    setSelectedTopics(topics);
+    const formatted = formatMfmTrainingTopics(topics);
+    setTrainingTitle(formatted);
+    if (topics.length > 0) setTopicsError('');
+    if (rows.length > 0) {
+      setRows((prev) => applyDuplicateCheckLocally(prev, formatted, certificateType));
     }
   };
 
@@ -448,10 +480,18 @@ export const MfmBulkEmailGeneratorPanel: React.FC<MfmBulkEmailGeneratorPanelProp
       onNotice({ type: 'error', text: 'Paste and load at least one recipient email first.' });
       return;
     }
-    if (trainingTitle.trim().length < 3) {
-      onNotice({ type: 'error', text: 'Enter or select a Training / Programme Name before generating.' });
+    const resolvedTopics = selectedTopics.length > 0 ? selectedTopics : parseMfmTrainingTopics(trainingTitle);
+    const resolvedTitle =
+      resolvedTopics.length > 0 ? formatMfmTrainingTopics(resolvedTopics) : trainingTitle.trim();
+    if (resolvedTitle.length < 3) {
+      setTopicsError('Please select at least one Training Programme / Topic Covered before generating.');
+      onNotice({
+        type: 'error',
+        text: 'Select at least one topic under Training Programme / Topics Covered before generating.',
+      });
       return;
     }
+    setTopicsError('');
     if (!commencementDate || !completionDate || !issueDate) {
       onNotice({ type: 'error', text: 'Commencement, completion, and issue dates are required.' });
       return;
@@ -497,7 +537,7 @@ export const MfmBulkEmailGeneratorPanel: React.FC<MfmBulkEmailGeneratorPanelProp
       batchRecord = await saveMfmBatchAdmin({
         source: 'email_paste',
         trainingId: selectedTrainingId || null,
-        trainingTitle: trainingTitle.trim(),
+        trainingTitle: resolvedTitle,
         certificateType,
         categoryLabel: categoryLabel.trim(),
         signatory: signatory.trim(),
@@ -530,7 +570,8 @@ export const MfmBulkEmailGeneratorPanel: React.FC<MfmBulkEmailGeneratorPanelProp
             studentEmail: r.email.trim().toLowerCase(),
             studentId: r.studentId.trim(),
             trainingId: selectedTrainingId || null,
-            trainingTitle: trainingTitle.trim(),
+            trainingTitle: resolvedTitle,
+            trainingTopics: resolvedTopics,
             certificateType,
             categoryLabel: categoryLabel.trim(),
             signatory: signatory.trim(),
@@ -918,22 +959,16 @@ export const MfmBulkEmailGeneratorPanel: React.FC<MfmBulkEmailGeneratorPanelProp
             </select>
           </div>
 
-          <div className="space-y-1">
-            <label className="text-slate-300 font-semibold block">
-              Programme / Training Name <span className="text-amber-400">*</span>
-            </label>
-            <input
-              type="text"
-              value={trainingTitle}
-              onChange={(e) => {
-                const val = e.target.value;
-                setTrainingTitle(val);
-                if (rows.length > 0) {
-                  setRows((prev) => applyDuplicateCheckLocally(prev, val, certificateType));
-                }
-              }}
-              placeholder="e.g. Digital Innovation & AI Bootcamp 2026"
-              className="w-full rounded-xl bg-slate-950 border border-slate-700 focus:border-[#B88D18] focus:outline-none px-3 py-2.5 text-white"
+          <div className="md:col-span-2 xl:col-span-2">
+            <MfmTopicsMultiSelect
+              id="bulk-training-topics-select"
+              value={selectedTopics}
+              onChange={handleBulkTopicsChange}
+              error={topicsError}
+              helperText="All selected topics will be applied uniformly to every certificate generated in this batch."
+              legacyTitleNotice={
+                selectedTopics.length === 0 && trainingTitle.trim() ? trainingTitle.trim() : undefined
+              }
             />
           </div>
 

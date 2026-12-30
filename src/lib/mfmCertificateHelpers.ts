@@ -21,6 +21,101 @@ export const MFM_OFFICIAL_BRANDING = {
   senderDisplayName: 'MFM International Headquarters — Digital Innovation Department',
 } as const;
 
+export const MFM_TRAINING_TOPICS = [
+  'IT Foundations',
+  'The Evolution Of Computing',
+  'Computer Hardware',
+  'Computer Software',
+  'Operating Digital Devices',
+  'Data And Information Management',
+  'Computer Networks',
+  'Internet And The Web',
+  'Cybersecurity Essentials',
+  'Digital Communication And Collaboration',
+  'Digital Productivity',
+  'IT In Education, Church And Community',
+  'IT Support And Maintenance',
+  'Cloud Computing',
+  'Mobile Technology And Iot',
+  'Emerging Technologies',
+  'IT Careers And Professional Skills',
+  'IT Governance, Ethics And Compliance',
+] as const;
+
+export type MfmTrainingTopic = (typeof MFM_TRAINING_TOPICS)[number];
+
+export const MFM_TRAINING_TITLE_MAX_LENGTH = 1500;
+export const MFM_TOPICS_HEADING = 'Training Programme / Topics Covered';
+
+export function normalizeMfmTrainingTopics(rawTopics: unknown): string[] {
+  if (!Array.isArray(rawTopics)) return [];
+  const canonicalByLower = new Map<string, string>(
+    MFM_TRAINING_TOPICS.map((topic) => [topic.toLowerCase(), topic])
+  );
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawTopics) {
+    const cleaned = sanitizeCleanText(item, 120);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    const normalized = canonicalByLower.get(key) || cleaned;
+    const normKey = normalized.toLowerCase();
+    if (seen.has(normKey)) continue;
+    seen.add(normKey);
+    out.push(normalized);
+  }
+  return out;
+}
+
+export function formatMfmTrainingTopics(topics: string[]): string {
+  const unique = normalizeMfmTrainingTopics(topics);
+  return unique.join(' • ');
+}
+
+/**
+ * Backward-compatible parser that recognizes the 18 official MFM topics inside
+ * stored trainingTitle strings (including topics that contain commas) without
+ * disturbing legacy non-topic certificate titles.
+ */
+export function parseMfmTrainingTopics(rawTitle?: string, explicitTopics?: unknown): string[] {
+  const fromExplicit = normalizeMfmTrainingTopics(explicitTopics);
+  if (fromExplicit.length > 0) return fromExplicit;
+
+  const text = String(rawTitle || '').trim();
+  if (!text) return [];
+
+  const lower = text.toLowerCase();
+  const sortedCanonical = [...MFM_TRAINING_TOPICS].sort((a, b) => b.length - a.length);
+  const matched: Array<{ topic: string; index: number }> = [];
+  let masked = lower;
+
+  for (const topic of sortedCanonical) {
+    const needle = topic.toLowerCase();
+    let searchFrom = 0;
+    while (searchFrom < masked.length) {
+      const idx = masked.indexOf(needle, searchFrom);
+      if (idx === -1) break;
+      const before = idx === 0 ? '' : masked[idx - 1];
+      const after = idx + needle.length >= masked.length ? '' : masked[idx + needle.length];
+      const validBefore = !before || /[\s,;•|/\n\r-]/.test(before);
+      const validAfter = !after || /[\s,;•|/\n\r-]/.test(after);
+      if (validBefore && validAfter) {
+        matched.push({ topic, index: idx });
+        masked =
+          masked.slice(0, idx) + ' '.repeat(needle.length) + masked.slice(idx + needle.length);
+        break;
+      }
+      searchFrom = idx + needle.length;
+    }
+  }
+
+  if (matched.length === 0) return [];
+  const leftover = masked.replace(/[\s,;•|/\n\r&()-]+/g, '').trim();
+  if (leftover.length > 0) return [];
+
+  return matched.sort((a, b) => a.index - b.index).map((m) => m.topic);
+}
+
 const STRICT_EMAIL_REGEX =
   /^[a-z0-9](?:[a-z0-9._%+-]*[a-z0-9])?@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}$/i;
 const TOKEN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_';
@@ -438,6 +533,7 @@ export function validateMfmCertificatePayload(input: any):
         studentId: string;
         trainingId: string | null;
         trainingTitle: string;
+        trainingTopics: string[];
         certificateType: MfmCertificateType;
         categoryLabel: string;
         signatory: string;
@@ -461,10 +557,23 @@ export function validateMfmCertificatePayload(input: any):
     return { ok: false, status: 400, error: 'A valid student email address is required.' };
   }
 
-  const trainingTitle = sanitizeCleanText(input?.trainingTitle ?? input?.training_title, 200);
+  const rawTopics = input?.trainingTopics ?? input?.training_topics;
+  const normalizedTopics = normalizeMfmTrainingTopics(rawTopics);
+  const rawTitleInput = sanitizeCleanText(
+    input?.trainingTitle ?? input?.training_title,
+    MFM_TRAINING_TITLE_MAX_LENGTH
+  );
+  const trainingTitle =
+    rawTitleInput.length >= 3
+      ? rawTitleInput
+      : normalizedTopics.length > 0
+      ? sanitizeCleanText(formatMfmTrainingTopics(normalizedTopics), MFM_TRAINING_TITLE_MAX_LENGTH)
+      : '';
   if (trainingTitle.length < 3) {
-    return { ok: false, status: 400, error: 'Training programme title is required.' };
+    return { ok: false, status: 400, error: 'Please select at least one Training Programme / Topic Covered.' };
   }
+  const resolvedTopics =
+    normalizedTopics.length > 0 ? normalizedTopics : parseMfmTrainingTopics(trainingTitle);
 
   const certificateType = normalizeMfmCertificateType(
     input?.certificateType ?? input?.certificate_type
@@ -522,6 +631,7 @@ export function validateMfmCertificatePayload(input: any):
       studentId,
       trainingId: trainingIdRaw || null,
       trainingTitle,
+      trainingTopics: resolvedTopics,
       certificateType,
       categoryLabel,
       signatory,
@@ -553,7 +663,7 @@ export function validateMfmTrainingPayload(input: any):
       };
     }
   | { ok: false; status: number; error: string } {
-  const title = sanitizeCleanText(input?.title, 200);
+  const title = sanitizeCleanText(input?.title, MFM_TRAINING_TITLE_MAX_LENGTH);
   if (title.length < 3) {
     return { ok: false, status: 400, error: 'Training programme title must be at least 3 characters.' };
   }
@@ -610,6 +720,10 @@ export function hydrateMfmCertificateFromRow(row: any): MfmCertificateRecord {
       row.superseded_by_certificate_id ?? row.supersededByCertificateId ?? null,
     trainingId: row.training_id ?? row.trainingId ?? null,
     trainingTitle: String(row.training_title || row.trainingTitle || ''),
+    trainingTopics: parseMfmTrainingTopics(
+      String(row.training_title || row.trainingTitle || ''),
+      row.training_topics ?? row.trainingTopics
+    ),
     certificateType:
       normalizeMfmCertificateType(row.certificate_type || row.certificateType) || 'completion',
     studentName: String(row.student_name || row.studentName || ''),
@@ -769,6 +883,7 @@ export function toPublicMfmVerificationPayload(
     studentName: cert.studentName,
     studentId: cert.studentId || undefined,
     trainingTitle: cert.trainingTitle,
+    trainingTopics: parseMfmTrainingTopics(cert.trainingTitle, cert.trainingTopics),
     certificateType: cert.certificateType,
     certificateTypeLabel: formatMfmCertificateTypeLabel(cert.certificateType, cert.categoryLabel),
     institution: cert.institutionName || MFM_OFFICIAL_BRANDING.institution,
@@ -1140,7 +1255,7 @@ export function buildBulkPreviewFromMatrix(
     const studentId = sanitizeCleanText(cell(colMap.studentId), 80);
     const trainingTitle = sanitizeCleanText(
       cell(colMap.trainingTitle) || options.defaults?.trainingTitle || '',
-      200
+      MFM_TRAINING_TITLE_MAX_LENGTH
     );
     const rawCertType = String(cell(colMap.certificateType) ?? '').trim();
     const certificateType =
