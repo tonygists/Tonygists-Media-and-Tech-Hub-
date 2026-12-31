@@ -25,6 +25,20 @@ function getMonogram(title: string): string {
   return String(title || 'TG').trim().slice(0, 2).toUpperCase() || 'TG';
 }
 
+function renderInlineBoldText(text: string): React.ReactNode {
+  const parts = String(text || '').split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={idx} className="font-bold">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 function isDismissedByFrequency(
   popup: PublicWebsitePopupPayload,
   dismissedThisMountRef: React.MutableRefObject<Set<string>>
@@ -226,18 +240,18 @@ export const PublicWebsitePopup: React.FC<PublicWebsitePopupProps> = ({ disabled
           handleClose();
         }
       }}
-      className={`fixed inset-0 z-[2147483000] flex items-center justify-center p-4 sm:p-6 transition-opacity duration-200 backdrop-blur-sm ${
+      className={`fixed inset-0 z-[2147483000] flex items-center justify-center p-3 sm:p-4 transition-opacity duration-200 backdrop-blur-sm ${
         isAnimatingIn ? 'opacity-100 bg-slate-950/75' : 'opacity-0 bg-slate-950/0'
       }`}
     >
       <div
-        className={`relative w-full transition-all duration-200 ${
+        className={`relative w-full flex flex-col overflow-hidden transition-all duration-200 ${
           isAnimatingIn ? 'opacity-100 translate-y-0 scale-100' : 'opacity-0 translate-y-3 scale-[0.97]'
         }`}
         style={{
           maxWidth: `${activePopup.popup_width || 540}px`,
           height: activePopup.popup_height && activePopup.popup_height !== 'auto' ? activePopup.popup_height : 'auto',
-          maxHeight: 'calc(100vh - 36px)',
+          maxHeight: 'calc(100dvh - 24px)',
           borderRadius: `${activePopup.border_radius ?? 18}px`,
           backgroundColor: activePopup.background_color || '#FFFFFF',
           color: activePopup.text_color || '#0F172A',
@@ -245,22 +259,9 @@ export const PublicWebsitePopup: React.FC<PublicWebsitePopupProps> = ({ disabled
           boxShadow: '0 28px 70px -12px rgba(2, 6, 23, 0.52), 0 0 0 1px rgba(15, 23, 42, 0.08)',
         }}
       >
-        {/* Top-Right Circular Close (X) Button */}
-        <button
-          type="button"
-          onClick={handleClose}
-          aria-label="Close promotional popup"
-          className="absolute -top-3.5 -right-3.5 z-20 w-10 h-10 sm:w-10 sm:h-10 rounded-full bg-slate-900 hover:bg-slate-800 text-white border-2 border-white/95 flex items-center justify-center shadow-lg transition-transform hover:scale-105 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
-        >
-          <X className="w-4 h-4" />
-        </button>
-
-        <div
-          className="flex flex-col overflow-y-auto overflow-x-hidden h-full"
-          style={{ borderRadius: `${activePopup.border_radius ?? 18}px` }}
-        >
-          {/* Header with Business Logo & Popup Name */}
-          <div className="flex items-center gap-3 px-5 sm:px-6 py-3.5 border-b border-slate-400/20 shrink-0">
+        {/* Header with Business Logo, Popup Name & Close (X) Button */}
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-2.5 border-b border-slate-400/20 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             {activePopup.logo && !logoError ? (
               <img
                 src={activePopup.logo}
@@ -284,69 +285,78 @@ export const PublicWebsitePopup: React.FC<PublicWebsitePopupProps> = ({ disabled
               {activePopup.title}
             </span>
           </div>
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="Close promotional popup"
+            className="w-8 h-8 rounded-full bg-slate-900 hover:bg-slate-800 text-white flex items-center justify-center shrink-0 shadow-sm transition-transform hover:scale-105 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
 
-          {/* 16:9 Promotional Banner Image */}
-          {activePopup.banner_image && (
-            <div className="w-full aspect-video overflow-hidden shrink-0 bg-gradient-to-br from-slate-900 via-red-950 to-slate-900">
-              {!bannerError ? (
-                <img
-                  src={activePopup.banner_image}
-                  alt={activePopup.headline}
-                  referrerPolicy="no-referrer"
-                  onError={() => setBannerError(true)}
-                  className="w-full h-full object-cover block"
-                />
-              ) : (
-                <div className="w-full h-full flex flex-col items-center justify-center gap-2 p-6 text-white/80 text-center">
-                  <ImageIcon className="w-8 h-8 text-amber-300" />
-                  <span className="text-xs font-medium">{activePopup.title}</span>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Headline, Supporting Text & CTA Button */}
-          <div className="px-6 py-6 sm:px-7 sm:py-7 flex flex-col items-center text-center gap-3 flex-1">
-            <h2
-              className="font-extrabold tracking-tight leading-tight text-balance"
-              style={{ fontSize: 'clamp(20px, 2.5vw, 26px)' }}
-            >
-              {activePopup.headline}
-            </h2>
-
-            {activePopup.description && (
-              <p className="text-sm sm:text-[15px] leading-relaxed max-w-[44ch] opacity-85">
-                {activePopup.description}
-              </p>
+        {/* Full Uncropped Promotional Banner Image */}
+        {activePopup.banner_image && (
+          <div className="w-full shrink-0 bg-slate-950 flex items-center justify-center overflow-hidden">
+            {!bannerError ? (
+              <img
+                src={activePopup.banner_image}
+                alt={activePopup.headline}
+                referrerPolicy="no-referrer"
+                onError={() => setBannerError(true)}
+                className="w-full h-auto max-h-[36vh] sm:max-h-[42vh] object-contain object-center block"
+              />
+            ) : (
+              <div className="w-full h-36 flex flex-col items-center justify-center gap-2 p-4 text-white/80 text-center">
+                <ImageIcon className="w-8 h-8 text-amber-300" />
+                <span className="text-xs font-medium">{activePopup.title}</span>
+              </div>
             )}
-
-            <div className="w-full flex flex-col items-center gap-2.5 pt-2">
-              <a
-                href={resolvedCta.href}
-                target={resolvedCta.isExternalWeb && activePopup.open_in_new_tab ? '_blank' : undefined}
-                rel={resolvedCta.isExternalWeb && activePopup.open_in_new_tab ? 'noopener noreferrer' : undefined}
-                onClick={handleClose}
-                className="w-full max-w-[340px] min-h-[46px] px-6 py-3 rounded-xl font-bold text-sm sm:text-[15px] inline-flex items-center justify-center gap-2 shadow-md transition-transform hover:-translate-y-0.5 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
-                style={{
-                  backgroundColor: activePopup.button_color || '#B91C1C',
-                  color: activePopup.button_text_color || '#FFFFFF',
-                }}
-              >
-                {activePopup.button_action_type === 'EMAIL' && <Mail className="w-4 h-4 shrink-0" />}
-                {activePopup.button_action_type === 'PHONE' && <Phone className="w-4 h-4 shrink-0" />}
-                {activePopup.button_action_type === 'WEBSITE' && <ExternalLink className="w-4 h-4 shrink-0" />}
-                <span className="truncate">{activePopup.button_text || 'Learn More'}</span>
-              </a>
-
-              <button
-                type="button"
-                onClick={handleClose}
-                className="text-xs font-medium opacity-65 hover:opacity-100 underline underline-offset-4 py-1 cursor-pointer"
-              >
-                No thanks, continue to website
-              </button>
-            </div>
           </div>
+        )}
+
+        {/* Headline & Supporting Text (scrolls only on ultra-short viewports) */}
+        <div className="px-4 pt-3.5 pb-2 sm:px-6 sm:pt-4 sm:pb-2.5 flex flex-col items-center text-center gap-2 min-h-0 overflow-y-auto flex-1">
+          <h2
+            className="font-extrabold tracking-tight leading-tight text-balance"
+            style={{ fontSize: 'clamp(18px, 2.2vw, 22px)' }}
+          >
+            {activePopup.headline}
+          </h2>
+
+          {activePopup.description && (
+            <p className="text-[13px] sm:text-sm leading-relaxed max-w-[50ch] opacity-90">
+              {renderInlineBoldText(activePopup.description)}
+            </p>
+          )}
+        </div>
+
+        {/* Always-Visible CTA Button & Dismiss Link */}
+        <div className="px-4 pt-2 pb-3.5 sm:px-6 sm:pt-2 sm:pb-4 flex flex-col items-center gap-1.5 shrink-0">
+          <a
+            href={resolvedCta.href}
+            target={resolvedCta.isExternalWeb && activePopup.open_in_new_tab ? '_blank' : undefined}
+            rel={resolvedCta.isExternalWeb && activePopup.open_in_new_tab ? 'noopener noreferrer' : undefined}
+            onClick={handleClose}
+            className="w-full max-w-[340px] min-h-[42px] px-5 py-2.5 rounded-xl font-bold text-sm inline-flex items-center justify-center gap-2 shadow-md transition-transform hover:-translate-y-0.5 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+            style={{
+              backgroundColor: activePopup.button_color || '#B91C1C',
+              color: activePopup.button_text_color || '#FFFFFF',
+            }}
+          >
+            {activePopup.button_action_type === 'EMAIL' && <Mail className="w-4 h-4 shrink-0" />}
+            {activePopup.button_action_type === 'PHONE' && <Phone className="w-4 h-4 shrink-0" />}
+            {activePopup.button_action_type === 'WEBSITE' && <ExternalLink className="w-4 h-4 shrink-0" />}
+            <span className="truncate">{activePopup.button_text || 'Learn More'}</span>
+          </a>
+
+          <button
+            type="button"
+            onClick={handleClose}
+            className="text-xs font-medium opacity-70 hover:opacity-100 underline underline-offset-4 py-0.5 cursor-pointer"
+          >
+            No thanks, continue to website
+          </button>
         </div>
       </div>
     </div>

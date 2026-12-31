@@ -431,9 +431,22 @@ export const PopupManagementSection: React.FC<PopupManagementSectionProps> = () 
     });
     const maxW = previewDevice === 'mobile' ? 350 : Math.min(target.popup_width || 540, 620);
 
+    const renderBold = (text: string) =>
+      String(text || '')
+        .split(/(\*\*[^*]+\*\*)/g)
+        .map((part, idx) =>
+          part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
+            <strong key={idx} className="font-bold">
+              {part.slice(2, -2)}
+            </strong>
+          ) : (
+            <React.Fragment key={idx}>{part}</React.Fragment>
+          )
+        );
+
     return (
       <div
-        className="relative w-full mx-auto transition-all"
+        className="relative w-full mx-auto flex flex-col overflow-hidden transition-all"
         style={{
           maxWidth: `${maxW}px`,
           borderRadius: `${target.border_radius ?? 18}px`,
@@ -441,23 +454,12 @@ export const PopupManagementSection: React.FC<PopupManagementSectionProps> = () 
           color: target.text_color || '#0F172A',
           fontFamily: `"${target.font_family || 'Manrope'}", "Plus Jakarta Sans", system-ui, sans-serif`,
           height: target.popup_height && target.popup_height !== 'auto' ? target.popup_height : 'auto',
+          maxHeight: 'calc(100dvh - 140px)',
           boxShadow: '0 24px 60px rgba(2,6,23,0.5)',
         }}
       >
-        <button
-          type="button"
-          onClick={() => setPreviewTarget(null)}
-          aria-label="Close preview modal"
-          className="absolute -top-3.5 -right-3.5 z-10 w-9 h-9 rounded-full bg-slate-900 text-white border-2 border-white flex items-center justify-center shadow-lg cursor-pointer"
-        >
-          <X className="w-4 h-4" />
-        </button>
-
-        <div
-          className="flex flex-col overflow-hidden"
-          style={{ borderRadius: `${target.border_radius ?? 18}px` }}
-        >
-          <div className="flex items-center gap-3 px-5 py-3 border-b border-slate-400/20">
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-400/20 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             {target.logo ? (
               <img
                 src={target.logo}
@@ -478,56 +480,65 @@ export const PopupManagementSection: React.FC<PopupManagementSectionProps> = () 
             )}
             <span className="text-sm font-bold truncate">{target.title || 'Popup Name'}</span>
           </div>
+          <button
+            type="button"
+            onClick={() => setPreviewTarget(null)}
+            aria-label="Close preview modal"
+            className="w-8 h-8 rounded-full bg-slate-900 text-white flex items-center justify-center shrink-0 shadow-sm cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
 
-          {target.banner_image ? (
-            <div className="w-full aspect-video bg-slate-900 overflow-hidden">
-              <img
-                src={target.banner_image}
-                alt={target.headline}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover block"
-              />
-            </div>
-          ) : (
-            <div className="w-full aspect-video bg-slate-900 flex items-center justify-center text-slate-400 text-xs">
-              <ImageIcon className="w-6 h-6 mr-2" />
-              No promotional banner uploaded
-            </div>
-          )}
-
-          <div className="p-6 text-center space-y-3">
-            <h3
-              className="font-extrabold leading-tight text-balance"
-              style={{ fontSize: previewDevice === 'mobile' ? '19px' : '23px' }}
-            >
-              {target.headline || 'Promotional Headline'}
-            </h3>
-            {target.description && (
-              <p className="text-sm leading-relaxed opacity-85 max-w-[44ch] mx-auto">
-                {target.description}
-              </p>
-            )}
-            <div className="pt-2 flex flex-col items-center gap-2">
-              <a
-                href={cta.href}
-                target={cta.isExternalWeb && target.open_in_new_tab ? '_blank' : undefined}
-                rel={cta.isExternalWeb && target.open_in_new_tab ? 'noopener noreferrer' : undefined}
-                className="w-full max-w-[320px] min-h-[44px] px-5 py-2.5 rounded-xl font-bold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap"
-                style={{
-                  backgroundColor: target.button_color || '#B91C1C',
-                  color: target.button_text_color || '#FFFFFF',
-                }}
-              >
-                {target.button_action_type === 'EMAIL' && <Mail className="w-4 h-4 shrink-0" />}
-                {target.button_action_type === 'PHONE' && <Phone className="w-4 h-4 shrink-0" />}
-                {target.button_action_type === 'WEBSITE' && <ExternalLink className="w-4 h-4 shrink-0" />}
-                <span className="truncate">{target.button_text || 'Claim Offer'}</span>
-              </a>
-              <span className="text-[11px] opacity-60 underline underline-offset-4">
-                No thanks, continue to website
-              </span>
-            </div>
+        {target.banner_image ? (
+          <div className="w-full shrink-0 bg-slate-950 flex items-center justify-center overflow-hidden">
+            <img
+              src={target.banner_image}
+              alt={target.headline}
+              referrerPolicy="no-referrer"
+              className="w-full h-auto max-h-[38vh] object-contain object-center block"
+            />
           </div>
+        ) : (
+          <div className="w-full h-36 shrink-0 bg-slate-900 flex items-center justify-center text-slate-400 text-xs">
+            <ImageIcon className="w-6 h-6 mr-2" />
+            No promotional banner uploaded
+          </div>
+        )}
+
+        <div className="px-4 pt-3.5 pb-2 text-center space-y-2 min-h-0 overflow-y-auto flex-1">
+          <h3
+            className="font-extrabold leading-tight text-balance"
+            style={{ fontSize: previewDevice === 'mobile' ? '18px' : '21px' }}
+          >
+            {target.headline || 'Promotional Headline'}
+          </h3>
+          {target.description && (
+            <p className="text-[13px] sm:text-sm leading-relaxed opacity-90 max-w-[50ch] mx-auto">
+              {renderBold(target.description)}
+            </p>
+          )}
+        </div>
+
+        <div className="px-4 pt-2 pb-3.5 flex flex-col items-center gap-1.5 shrink-0">
+          <a
+            href={cta.href}
+            target={cta.isExternalWeb && target.open_in_new_tab ? '_blank' : undefined}
+            rel={cta.isExternalWeb && target.open_in_new_tab ? 'noopener noreferrer' : undefined}
+            className="w-full max-w-[320px] min-h-[42px] px-5 py-2.5 rounded-xl font-bold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap"
+            style={{
+              backgroundColor: target.button_color || '#B91C1C',
+              color: target.button_text_color || '#FFFFFF',
+            }}
+          >
+            {target.button_action_type === 'EMAIL' && <Mail className="w-4 h-4 shrink-0" />}
+            {target.button_action_type === 'PHONE' && <Phone className="w-4 h-4 shrink-0" />}
+            {target.button_action_type === 'WEBSITE' && <ExternalLink className="w-4 h-4 shrink-0" />}
+            <span className="truncate">{target.button_text || 'Claim Offer'}</span>
+          </a>
+          <span className="text-[11px] opacity-65 underline underline-offset-4">
+            No thanks, continue to website
+          </span>
         </div>
       </div>
     );
