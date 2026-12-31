@@ -15157,15 +15157,19 @@ app.post('/api/blog/save-post', async (req, res) => {
       ? sanitizeSlug(rawSlug, postData.title)
       : generateSeoSlug(postData.title || 'article');
 
+    const isPendingDraftOrScheduled = postData.status === 'draft' || postData.status === 'scheduled' || postData.published === false;
     const rawViews = postData.viewCount !== undefined ? postData.viewCount : postData.views;
-    const viewCount = (rawViews !== undefined && rawViews !== null && Number(rawViews) > 0)
-      ? Math.min(Number(rawViews), 1000000000)
-      : generateInitialPostViewsServer(postId, postData.title || '');
+    const viewCount = isPendingDraftOrScheduled
+      ? (rawViews !== undefined && rawViews !== null && Number(rawViews) >= 0 ? Math.min(Number(rawViews), 1000000000) : 0)
+      : (rawViews !== undefined && rawViews !== null && Number(rawViews) > 0)
+        ? Math.min(Number(rawViews), 1000000000)
+        : generateInitialPostViewsServer(postId, postData.title || '');
 
     const fullPostData = { ...postData, id: postId, slug, viewCount, views: viewCount };
     
-    // Save to Firestore via REST
+    // Save to Firestore via REST and Cloudflare D1 mirror
     const writeSuccess = await saveFirestorePostREST(postId, fullPostData);
+    await d1Database.saveDocument('posts', postId, fullPostData).catch(() => {});
     
     // Also update in-memory cache and disk cache
     if (!cachedBloggerPosts) {
@@ -15903,6 +15907,7 @@ app.post('/api/admin/blog/jobs/:jobId/retry-failed', (req, res) => {
 app.post('/api/admin/blog/generate-single', async (req, res) => {
   try {
     const body = req.body || {};
+    const rawTopic = String(body.topic || body.customTitle || '').trim();
     const settings = {
       count: 1,
       category: body.category || 'auto',
@@ -15911,12 +15916,14 @@ app.post('/api/admin/blog/generate-single', async (req, res) => {
       length: body.length || 'medium',
       wordCountTarget: body.wordCountTarget,
       style: body.style || 'journalistic',
-      targetAudience: body.targetAudience || 'General readers, tech professionals, and business owners',
+      targetAudience: body.targetAudience || 'General readers, families, professionals, and community members',
       seoLevel: body.seoLevel || 'advanced',
       customInstruction: body.customInstruction,
-      saveAsDraft: body.saveAsDraft !== false
+      saveAsDraft: body.saveAsDraft !== false,
+      strictCustomTopic: Boolean(body.strictCustomTopic || rawTopic),
+      scheduledAt: body.scheduledAt || undefined
     };
-    const targetTopic = body.topic || generateTopicPoolForSettings(1, settings)[0];
+    const targetTopic = rawTopic || generateTopicPoolForSettings(1, settings)[0];
     const post = await generateSinglePostSafe(targetTopic, getAiClient(), settings);
     cachedBloggerPosts = loadDiskBloggerCache();
     invalidateFirestorePostsCache();

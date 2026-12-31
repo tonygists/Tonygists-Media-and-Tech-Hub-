@@ -17,6 +17,7 @@ import {
   estimateReadingTime,
   parseAndNormalizeAiArticle
 } from './src/lib/blogAutomation';
+import { suggestFeaturedImageForTopic } from './src/lib/blogDeduplicationCore';
 import { d1Database } from './src/lib/cloudflareD1';
 import { GenerationJobSettings } from './src/types';
 
@@ -304,15 +305,17 @@ async function savePostToD1AndCache(post: any, settings?: Partial<GenerationJobS
   post.id = targetId;
   post.publishedAt = post.publishedAt || nowIso;
 
-  // Enforce Draft by default for all AI-generated articles unless explicitly overridden as false
+  // Enforce Draft by default for all AI-generated articles unless explicitly overridden as false or scheduled
+  const isScheduled = Boolean(post.status === 'scheduled' || settings?.scheduledAt);
   const saveAsDraft = settings?.saveAsDraft !== false;
-  const targetStatus = saveAsDraft ? 'draft' : (post.status || 'draft');
+  const targetStatus = isScheduled ? 'scheduled' : (saveAsDraft ? 'draft' : (post.status || 'draft'));
   const isPublished = targetStatus === 'published';
 
-  // Resolve high-resolution relevant featured image
+  // Resolve high-resolution relevant featured image & concept suggestion
+  const imageHint = suggestFeaturedImageForTopic(post.category, post.title);
   let finalImg = post.featuredImage || post.imageUrl;
   if (!finalImg || finalImg.includes('placeholder') || finalImg.includes('default')) {
-    finalImg = getSmartCategoryFeaturedImage(post.category, post.title);
+    finalImg = imageHint.imageUrl;
   }
 
   const normalizedRecord = {
@@ -324,13 +327,17 @@ async function savePostToD1AndCache(post: any, settings?: Partial<GenerationJobS
     content: post.content || '',
     imageUrl: finalImg,
     featuredImage: finalImg,
-    category: post.category || 'Technology',
-    tags: Array.isArray(post.tags) && post.tags.length > 0 ? post.tags : [post.category || 'Technology', 'TonyGists'],
+    featuredImageSuggestion: post.featuredImageSuggestion || imageHint.description,
+    suggestedImageKeywords: Array.isArray(post.suggestedImageKeywords) && post.suggestedImageKeywords.length > 0
+      ? post.suggestedImageKeywords
+      : imageHint.keywords,
+    category: post.category || 'General News',
+    tags: Array.isArray(post.tags) && post.tags.length > 0 ? post.tags : [post.category || 'General News', 'TonyGists'],
     authorName: post.authorName || 'Tony Odijie',
     authorEmail: post.authorEmail || 'tonygiststv@tonygistsmail.name.ng',
     status: targetStatus,
     published: isPublished,
-    publishedAt: post.publishedAt,
+    publishedAt: settings?.scheduledAt || post.publishedAt,
     createdAt: nowIso,
     updatedAt: nowIso,
     views: 0,
@@ -346,6 +353,7 @@ async function savePostToD1AndCache(post: any, settings?: Partial<GenerationJobS
     seoKeywords: post.seoKeywords || '',
     language: post.language || settings?.language || 'English',
     readingTime: post.readingTime || estimateReadingTime(post.content || ''),
+    customTopic: post.customTopic || undefined,
     aiGenerated: true,
     aiProvider: post.aiProvider || 'gemini-4-hydrogen',
     aiSettingsUsed: settings || undefined
@@ -443,21 +451,25 @@ async function generateArticleWithTimeout(
       }
     }
 
-    // If AI client was missing or response could not parse, use high-quality structured fallback generator
+    // If AI client was missing or response could not parse, use domain-aware structured editorial synthesizer
     if (!generated || !generated.title || !generated.content) {
-      const isGeneralDefaultTopic =
-        (!settings.category || settings.autoDetectCategory || settings.category === 'Technology' || settings.category === 'Business' || settings.category === 'Apps') &&
-        (!settings.language || settings.language === 'English');
-      const legacyFallback = isGeneralDefaultTopic ? generateHighQualityFallbackArticle(topic, Date.now(), attempts) : null;
-      if (legacyFallback && legacyFallback.title && !legacyFallback.title.includes(topic)) {
-        generated = legacyFallback;
-      } else {
+      if (settings.strictCustomTopic) {
         generated = buildStructuredFallbackArticle(topic, settings, Date.now() + attempts);
+      } else {
+        const isGeneralDefaultTopic =
+          (!settings.category || settings.autoDetectCategory || settings.category === 'Technology' || settings.category === 'Business' || settings.category === 'Apps') &&
+          (!settings.language || settings.language === 'English');
+        const legacyFallback = isGeneralDefaultTopic ? generateHighQualityFallbackArticle(topic, Date.now(), attempts) : null;
+        if (legacyFallback && legacyFallback.title && !legacyFallback.title.includes(topic)) {
+          generated = legacyFallback;
+        } else {
+          generated = buildStructuredFallbackArticle(topic, settings, Date.now() + attempts);
+        }
       }
       aiProvider = 'structured-editorial-fallback';
     }
 
-    // Automatically classify / enforce category
+    // Automatically classify / enforce category (honoring admin override when autoDetectCategory is false)
     const classification = classifyArticleCategory(
       generated.title || topic,
       generated.content || '',
@@ -465,31 +477,39 @@ async function generateArticleWithTimeout(
     );
     generated.category = classification.category;
     generated.aiProvider = aiProvider;
+    generated.customTopic = topic;
 
-    // Automatically generate or refine a generic, meaningful title based on actual post content
+    // Automatically generate or refine a meaningful title based on actual post content
     const finalMeaningfulTitle = deriveMeaningfulTitleFromContent(generated.content, generated.title, topic);
     generated.title = finalMeaningfulTitle;
-    generated.slug = generateSeoSlug(finalMeaningfulTitle);
+    generated.slug = generated.slug || generateSeoSlug(finalMeaningfulTitle);
     generated.metaTitle = generated.metaTitle || `${finalMeaningfulTitle} | TonyGists Media & Tech Hub`;
     generated.readingTime = generated.readingTime || estimateReadingTime(generated.content);
     generated.language = settings.language || generated.language || 'English';
 
-    // Assign unique, category-relevant featured image
-    generated.featuredImage = getSmartCategoryFeaturedImage(generated.category, generated.title);
+    // Assign topic-relevant featured image & suggestion
+    const imageHint = suggestFeaturedImageForTopic(generated.category, generated.title);
+    generated.featuredImage = imageHint.imageUrl || getSmartCategoryFeaturedImage(generated.category, generated.title);
     generated.imageUrl = generated.featuredImage;
+    generated.featuredImageSuggestion = generated.featuredImageSuggestion || imageHint.description;
+    generated.suggestedImageKeywords = Array.isArray(generated.suggestedImageKeywords) && generated.suggestedImageKeywords.length > 0
+      ? generated.suggestedImageKeywords
+      : imageHint.keywords;
 
-    // Append post template content if configured
-    try {
-      const template = await fetchPostTemplateFromD1();
-      if (template && template.trim()) {
-        const trimmedTemplate = template.trim();
-        const currentContent = generated.content || '';
-        if (!currentContent.includes(trimmedTemplate)) {
-          generated.content = `${currentContent}\n\n${trimmedTemplate}`;
+    // Append post template content only when not a custom holiday/non-tech greeting
+    if (!settings.strictCustomTopic) {
+      try {
+        const template = await fetchPostTemplateFromD1();
+        if (template && template.trim()) {
+          const trimmedTemplate = template.trim();
+          const currentContent = generated.content || '';
+          if (!currentContent.includes(trimmedTemplate)) {
+            generated.content = `${currentContent}\n\n${trimmedTemplate}`;
+          }
         }
+      } catch (e) {
+        console.warn('[Queue REST] Error appending template:', e);
       }
-    } catch (e) {
-      console.warn('[Queue REST] Error appending template:', e);
     }
 
     return generated;
@@ -860,10 +880,12 @@ export async function generateSinglePostSafe(
     length: settings?.length || 'medium',
     wordCountTarget: settings?.wordCountTarget,
     style: settings?.style || 'journalistic',
-    targetAudience: settings?.targetAudience || 'General readers, tech professionals, and business owners',
+    targetAudience: settings?.targetAudience || 'General readers, families, professionals, and community members',
     seoLevel: settings?.seoLevel || 'advanced',
     customInstruction: settings?.customInstruction,
-    saveAsDraft: settings?.saveAsDraft !== false
+    saveAsDraft: settings?.saveAsDraft !== false,
+    strictCustomTopic: Boolean(settings?.strictCustomTopic || rawTopic),
+    scheduledAt: settings?.scheduledAt
   };
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS_PER_POST; attempt++) {

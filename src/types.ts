@@ -47,6 +47,11 @@ export interface BlogPost {
   aiGenerated?: boolean;
   aiProvider?: string;
   aiSettingsUsed?: Partial<GenerationJobSettings>;
+  customTopic?: string;
+  featuredImage?: string;
+  featuredImageSuggestion?: string;
+  suggestedImageKeywords?: string[];
+  excerpt?: string;
   genuineViews?: number;
   dailyViews?: number;
   weeklyViews?: number;
@@ -1130,12 +1135,14 @@ export interface GenerationJobSettings {
   language?: string;
   length?: 'short' | 'medium' | 'long';
   wordCountTarget?: number;
-  style?: 'journalistic' | 'analytical' | 'conversational' | 'tutorial' | 'executive' | 'breaking-brief';
+  style?: 'journalistic' | 'analytical' | 'conversational' | 'tutorial' | 'newsroom' | 'executive' | 'breaking-brief';
   targetAudience?: string;
   seoLevel?: 'standard' | 'advanced' | 'maximum';
   topics?: string[];
   customInstruction?: string;
   saveAsDraft?: boolean;
+  strictCustomTopic?: boolean;
+  scheduledAt?: string;
 }
 
 export interface GenerationJob {

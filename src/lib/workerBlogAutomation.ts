@@ -39,6 +39,7 @@ import {
   getNormalizedTitleKey,
   getSmartCategoryFeaturedImage,
   makeArticleUniquelyDistinct,
+  suggestFeaturedImageForTopic,
 } from './blogDeduplicationCore';
 import { generateSeoSlug } from './postTitleGenerator';
 import { BlogCategory, Comment, CommentModerationSettings, EditorialPersona, GenerationJob, GenerationJobSettings } from '../types';
@@ -490,11 +491,14 @@ async function generateOneDraftInWorker(
     normKey = getNormalizedTitleKey(article.title);
   }
 
-  const slug = generateSeoSlug(article.title, existingSlugs);
+  const slug = generateSeoSlug(article.slug || article.title, existingSlugs);
   const id = `post_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const nowIso = new Date().toISOString();
+  const isScheduled = Boolean(settings.scheduledAt);
   const isDraft = settings.saveAsDraft !== false;
-  const fallbackImg = article.featuredImage || getSmartCategoryFeaturedImage(article.category, article.title);
+  const targetStatus = isScheduled ? 'scheduled' : (isDraft ? 'draft' : 'published');
+  const imageHint = suggestFeaturedImageForTopic(article.category, article.title);
+  const fallbackImg = article.featuredImage || imageHint.imageUrl || getSmartCategoryFeaturedImage(article.category, article.title);
   const r2Cover = await persistBlogCoverToR2(env, article.category, article.title, slug, fallbackImg);
 
   const fullPost = {
@@ -510,12 +514,17 @@ async function generateOneDraftInWorker(
     authorEmail: 'tonygiststv@tonygistsmail.name.ng',
     imageUrl: r2Cover.imageUrl,
     featuredImage: r2Cover.imageUrl,
+    featuredImageSuggestion: article.featuredImageSuggestion || imageHint.description,
+    suggestedImageKeywords: Array.isArray(article.suggestedImageKeywords) && article.suggestedImageKeywords.length > 0
+      ? article.suggestedImageKeywords
+      : imageHint.keywords,
+    customTopic: settings.strictCustomTopic ? topic : undefined,
     ...(r2Cover.r2ObjectKey ? { r2ObjectKey: r2Cover.r2ObjectKey } : {}),
-    publishedAt: nowIso,
+    publishedAt: settings.scheduledAt || nowIso,
     createdAt: nowIso,
     updatedAt: nowIso,
-    status: isDraft ? 'draft' : 'published',
-    published: !isDraft,
+    status: targetStatus,
+    published: targetStatus === 'published',
     views: 0,
     viewCount: 0,
     genuineViews: 0,
@@ -931,6 +940,7 @@ export async function handleWorkerBlogAutomationRoutes(
   if (path === '/api/admin/blog/generate-single' && method === 'POST') {
     await ensureAutomationTables(env.DB);
     const body: any = await request.json().catch(() => ({}));
+    const rawTopic = String(body.topic || body.customTitle || '').trim();
     const settings: Partial<GenerationJobSettings> = {
       count: 1,
       category: body.category || 'auto',
@@ -939,12 +949,14 @@ export async function handleWorkerBlogAutomationRoutes(
       length: body.length || 'medium',
       wordCountTarget: body.wordCountTarget,
       style: body.style || 'journalistic',
-      targetAudience: body.targetAudience || 'General readers, tech professionals, and business owners',
+      targetAudience: body.targetAudience || 'General readers, families, professionals, and community members',
       seoLevel: body.seoLevel || 'advanced',
       customInstruction: body.customInstruction,
       saveAsDraft: body.saveAsDraft !== false,
+      strictCustomTopic: Boolean(body.strictCustomTopic || rawTopic),
+      scheduledAt: body.scheduledAt || undefined,
     };
-    const topic = body.topic || generateTopicPoolForSettings(1, settings)[0];
+    const topic = rawTopic || generateTopicPoolForSettings(1, settings)[0];
     const posts = await getAllD1Posts(env.DB);
     const categories = await seedDefaultCategoriesIfEmpty(env.DB);
     const post = await generateOneDraftInWorker(topic, settings, env, posts, categories);

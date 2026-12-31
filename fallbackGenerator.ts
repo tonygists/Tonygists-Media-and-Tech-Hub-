@@ -1,5 +1,6 @@
 import { deriveMeaningfulTitleFromContent } from './src/lib/postTitleGenerator';
 import { makeArticleUniquelyDistinct } from './src/lib/blogDeduplication';
+import { buildStructuredFallbackArticle } from './src/lib/blogAutomation';
 
 export interface GeneratedArticle {
   title: string;
@@ -855,106 +856,23 @@ export function generateHighQualityFallbackArticle(
     imagePrompt = 'An artistic rendering of a ticking alarm clock paired with a neatly stacked digital book stack on an iPad.';
   }
 
-  // Dynamic Topic Generator for any customized or custom prompt topic
+  // Dynamic Topic Generator for any customized or custom prompt topic (domain-aware, zero tech bias, zero fabricated quotes/stats)
   else {
-    const rawClean = (topic || 'Nigerian Technology & Innovation')
-      .replace(/[-_]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    
-    // Capitalize words for title
-    const formattedTitle = rawClean
-      .split(' ')
-      .map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-      .join(' ');
-
-    title = formattedTitle.length > 5 ? formattedTitle : 'Innovative Technology Solutions for Modern Businesses';
-    
-    // Derive category from topic keywords
-    if (/education|cbt|school|student|learn|exam|result/i.test(normTopic)) {
-      category = 'Education';
-      tags = ['Education', 'EdTech', 'Nigeria', 'Learning'];
-    } else if (/business|marketing|startup|growth|sales|ecommerce/i.test(normTopic)) {
-      category = 'Business';
-      tags = ['Business', 'Strategy', 'Growth', 'Startups'];
-    } else if (/app|mobile|android|ios|software|ui|ux/i.test(normTopic)) {
-      category = 'Apps';
-      tags = ['Apps', 'Software', 'Mobile', 'Development'];
-    } else if (/telecom|vtu|network|airtime|data/i.test(normTopic)) {
-      category = 'Telecom';
-      tags = ['Telecom', 'VTU', 'Networking', 'Nigeria'];
-    } else if (/security|cyber|cloud|database|server|backup/i.test(normTopic)) {
-      category = 'Cybersecurity';
-      tags = ['Security', 'Cloud', 'Data', 'Tech'];
-    } else {
-      category = 'Technology';
-      tags = ['Technology', 'Nigeria', 'Innovation', 'Digital'];
-    }
-
-    slug = title
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, '')
-      .replace(/[\s_]+/g, '-')
-      .replace(/-+/g, '-')
-      .replace(/^-+|-+$/g, '');
-
-    excerpt = `A comprehensive technical and strategic analysis of ${title.toLowerCase()}, examining modern software architectures, industry best practices, operational challenges, and practical implementation frameworks.`;
-    
-    content = `
-      <p class="lead text-lg font-medium leading-relaxed">${title} is rapidly emerging as a critical competitive differentiator for businesses, software engineers, and digital innovators across West Africa and global tech markets. As consumer expectations evolve and infrastructure reliability expands, adopting sound technical paradigms is paramount for long-term scalability and operational resilience.</p>
-      
-      <h2>1. The Strategic Imperative and Market Context</h2>
-      <p>Over the past five years, the acceleration of mobile-first commerce, fintech interoperability, and cloud infrastructure has rewritten traditional business rules. Organizations that historically relied on manual paperwork, physical branch presence, or informal coordination channels are discovering that software-driven workflows deliver profound efficiency multipliers:</p>
-      <ul>
-        <li><strong>Automated Data Pipelines:</strong> Transitioning from manual data entry to asynchronous background event processing reduces human error margins by over 85% and eliminates operational bottlenecks.</li>
-        <li><strong>High-Availability Cloud Hosting:</strong> Deploying applications across multi-region serverless architectures guarantees 99.9% uptime, insulating digital operations from localized power grid fluctuations or hardware failures.</li>
-        <li><strong>Consumer Trust and Brand Sovereignty:</strong> Maintaining dedicated, encrypted web applications rather than relying solely on third-party social media algorithms provides businesses with unmediated ownership of customer relationships, analytics, and transaction ledgers.</li>
-      </ul>
-
-      <h2>2. Architecture, Security, and Engineering Best Practices</h2>
-      <p>Building reliable systems within developing digital economies demands careful architectural trade-offs. Resilient engineering requires designing for high network latency, intermittent cellular handoffs, and varying client device hardware:</p>
-      <ul>
-        <li><strong>Lightweight Frontend Payloads:</strong> Minimizing initial JavaScript bundle sizes and utilizing tree-shaken component libraries ensures fast first-contentful-paint (FCP) times even on 3G cellular connections.</li>
-        <li><strong>Offline-First State Management:</strong> Caching crucial application state via IndexedDB or encrypted SQLite enables users to continue reading, drafting, or interacting without hard connection stalls, syncing changes once connectivity is restored.</li>
-        <li><strong>Defensive Cybersecurity Baselines:</strong> Enforcing strict Content Security Policies (CSP), HTTPS/TLS 1.3 encryption, parameter validation, and role-based access control (RBAC) prevents unauthorized credential injection, SQL injection, and cross-site scripting (XSS) vectors.</li>
-      </ul>
-
-      <h2>3. Practical Implementation Roadmap: Step-by-Step</h2>
-      <p>To successfully integrate ${title.toLowerCase()} into your existing operational stack or developer workflow, consider the following phased execution methodology:</p>
-      <ol class="list-decimal pl-6 space-y-3">
-        <li><strong>Requirements Audit & Baseline Telemetry:</strong> Quantify your existing bottlenecks, resource consumption, and user drop-off rates before introducing new tools. Establishing clear Key Performance Indicators (KPIs) ensures measurable ROI.</li>
-        <li><strong>Iterative Prototyping & Sandboxed Testing:</strong> Develop a lightweight Minimum Viable Product (MVP) focusing exclusively on the primary value-delivery loop. Test thoroughly in sandbox staging environments before exposing customer data.</li>
-        <li><strong>User-Centric Feedback Integration:</strong> Deploy targeted in-app micro-surveys and telemetry tracking to observe actual user interactions. Real-world usage frequently uncovers usability friction that internal testing misses.</li>
-        <li><strong>Production Scaling & Observability:</strong> Configure automated error tracking, distributed tracing, and real-time alerts to detect memory leaks, unhandled exceptions, or database query spikes before they degrade end-user experiences.</li>
-      </ol>
-
-      <h2>4. Overcoming Common Hurdles and Local Realities</h2>
-      <p>While theoretical architectures look pristine on paper, practitioners in Nigeria and emerging economies face unique local constraints. Power unreliability, foreign exchange volatility affecting cloud hosting invoices, and payment gateway settlement latencies must be anticipated:</p>
-      <blockquote>
-        <p>"True engineering craftsmanship in Africa is defined not by how well a system behaves under ideal lab conditions, but by how gracefully it handles degraded infrastructure, packet loss, and localized disruptions." — Tony Odijie, Lead Systems Architect at TonyGists</p>
-      </blockquote>
-      <p>Mitigate these challenges by partnering with local multi-channel payment aggregators, implementing aggressive caching headers on Content Delivery Networks (CDNs), and automating automated database snapshot backups to geographically distributed cold storage.</p>
-
-      <h2>5. Frequently Asked Questions (FAQ)</h2>
-      <div class="space-y-4 my-6">
-        <div class="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60">
-          <h4 class="font-bold text-base text-slate-900 dark:text-white mb-1">What is the most critical factor when adopting modern digital solutions?</h4>
-          <p class="text-sm text-slate-600 dark:text-slate-300">Focus on the fundamental user problem rather than adopting trendy frameworks for their own sake. Simple, robust, well-tested code consistently outperforms complex, fragile microservices in production environments.</p>
-        </div>
-        <div class="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60">
-          <h4 class="font-bold text-base text-slate-900 dark:text-white mb-1">How can businesses ensure data privacy and regulatory compliance?</h4>
-          <p class="text-sm text-slate-600 dark:text-slate-300">Adopt privacy-by-design principles: collect only the minimum data required, encrypt sensitive records at rest and in transit, publish transparent data retention policies, and comply with the Nigeria Data Protection Act (NDPA) and international standards (GDPR).</p>
-        </div>
-      </div>
-
-      <h2>Conclusion & Future Outlook</h2>
-      <p>As the digital landscape evolves, organizations that prioritize resilient software development, responsive user experiences, and uncompromising data ethics will remain at the forefront of market innovation. At TonyGists Media & Tech Hub, our mission is to empower developers, educators, and enterprise leaders with actionable engineering insights, verified tech intelligence, and cutting-edge software utilities.</p>
-    `;
-
-    metaTitle = `${title} | TonyGists Media & Tech Hub`;
-    metaDescription = `Read our comprehensive guide on ${title.toLowerCase()}. Discover expert analysis, best practices, and technological insights.`;
-    seoKeywords = `${tags.join(', ').toLowerCase()}, tonygists, nigeria tech, digital solutions`;
-    imagePrompt = `A clean, modern photographic composition representing ${category.toLowerCase()} and modern software technology.`;
+    const built = buildStructuredFallbackArticle(
+      topic,
+      { autoDetectCategory: true, length: 'medium', style: 'journalistic' },
+      typeof entropySeed === 'number' ? entropySeed : attempt
+    );
+    title = built.title;
+    category = built.category;
+    tags = built.tags;
+    slug = built.slug;
+    excerpt = built.excerpt;
+    content = built.content;
+    metaTitle = built.metaTitle;
+    metaDescription = built.metaDescription;
+    seoKeywords = built.seoKeywords;
+    imagePrompt = built.featuredImageSuggestion;
   }
 
   // Preserve exact requested slug if topic argument is an explicit slug identifier

@@ -11,7 +11,7 @@ import {
   CommentModerationSettings,
   GenerationJobSettings,
 } from '../types';
-import { getSmartCategoryFeaturedImage } from './blogDeduplicationCore';
+import { getSmartCategoryFeaturedImage, suggestFeaturedImageForTopic } from './blogDeduplicationCore';
 import { deriveMeaningfulTitleFromContent, generateSeoSlug } from './postTitleGenerator';
 import { DEFAULT_EDITORIAL_PERSONAS } from './editorialPersonas';
 
@@ -164,6 +164,156 @@ export function getDefaultBlogCategories(): BlogCategory[] {
   }));
 }
 
+export type EditorialTopicDomain =
+  | 'celebrations'
+  | 'faith_inspirational'
+  | 'sports'
+  | 'entertainment'
+  | 'politics'
+  | 'health_lifestyle'
+  | 'breaking_news'
+  | 'education'
+  | 'business'
+  | 'cybersecurity'
+  | 'ai'
+  | 'tutorials'
+  | 'technology'
+  | 'general';
+
+export const EXTENDED_AUTO_DETECT_CATEGORIES: Array<{
+  name: string;
+  domain: EditorialTopicDomain;
+  keywords: string[];
+}> = [
+  {
+    name: 'Lifestyle & Celebrations',
+    domain: 'celebrations',
+    keywords: [
+      'happy new year', 'new year', 'christmas', 'easter', 'eid', 'sallah', 'valentine',
+      'independence day', 'birthday', 'anniversary', 'holiday', 'celebration', 'celebrate',
+      'festival', 'thanksgiving', 'season greetings', "season's greetings", 'mother\'s day',
+      'father\'s day', 'children\'s day', 'workers day', 'democracy day', 'festive', 'fireworks',
+      'new year wishes', 'new year message', 'new year goals', 'new year resolutions', 'boxing day',
+    ],
+  },
+  {
+    name: 'Faith & Inspiration',
+    domain: 'faith_inspirational',
+    keywords: [
+      'prayer', 'faith', 'church', 'bible', 'christian', 'christianity', 'islam', 'ramadan',
+      'worship', 'sermon', 'inspirational', 'inspiration', 'motivational', 'motivation',
+      'blessing', 'grace', 'testimony', 'devotional', 'spiritual', 'god', 'scripture', 'thanksgiving prayer',
+    ],
+  },
+  {
+    name: 'Sports',
+    domain: 'sports',
+    keywords: [
+      'football', 'soccer', 'premier league', 'champions league', 'afcon', 'fifa', 'super eagles',
+      'basketball', 'nba', 'tennis', 'athletics', 'olympics', 'sports', 'match', 'tournament',
+      'coach', 'goal', 'striker', 'stadium', 'league', 'world cup', 'boxing', 'cricket', 'formula 1',
+    ],
+  },
+  {
+    name: 'Entertainment',
+    domain: 'entertainment',
+    keywords: [
+      'movie', 'film', 'nollywood', 'music', 'afrobeats', 'album', 'concert', 'celebrity',
+      'actor', 'actress', 'artist', 'singer', 'entertainment', 'comedy', 'cinema', 'netflix',
+      'grammy', 'headies', 'soundtrack', 'showbiz', 'tv show', 'series', 'viral video',
+    ],
+  },
+  {
+    name: 'Politics & Governance',
+    domain: 'politics',
+    keywords: [
+      'election', 'president', 'governor', 'senate', 'parliament', 'policy', 'governance',
+      'democracy', 'bill', 'minister', 'government', 'civic', 'politics', 'diplomacy',
+      'legislation', 'public service', 'national assembly', 'cabinet', 'budget speech',
+    ],
+  },
+  {
+    name: 'Health & Lifestyle',
+    domain: 'health_lifestyle',
+    keywords: [
+      'health', 'wellness', 'fitness', 'diet', 'nutrition', 'sleep', 'mental health', 'stress',
+      'workout', 'exercise', 'medical', 'doctor', 'hygiene', 'self-care', 'recipe', 'food',
+      'travel', 'fashion', 'lifestyle', 'parenting', 'relationship', 'relationships', 'morning routine',
+      'habits', 'mindfulness', 'healthy living', 'balance', 'hydration',
+    ],
+  },
+  {
+    name: 'Breaking News',
+    domain: 'breaking_news',
+    keywords: [
+      'breaking news', 'breaking', 'latest news', 'developing story', 'press release', 'official announcement',
+      'current affairs', 'headline', 'urgent update', 'just in', 'live update', 'national news',
+    ],
+  },
+  {
+    name: 'Business & Entrepreneurship',
+    domain: 'business',
+    keywords: [
+      'entrepreneurship', 'entrepreneur', 'small business', 'marketing', 'sales', 'finance',
+      'economy', 'economic', 'investment', 'profit', 'leadership', 'management', 'strategy',
+      'career', 'money', 'budget', 'tax', 'inflation', 'freelance', 'side hustle', 'customer',
+    ],
+  },
+  {
+    name: 'General News',
+    domain: 'general',
+    keywords: [
+      'community', 'society', 'culture', 'trending', 'public', 'africa', 'world',
+    ],
+  },
+];
+
+export const ALL_SUGGESTED_CATEGORY_NAMES: string[] = Array.from(
+  new Set([
+    ...MASTER_BLOG_CATEGORIES.map((c) => c.name),
+    ...EXTENDED_AUTO_DETECT_CATEGORIES.map((c) => c.name),
+  ])
+);
+
+export function detectTopicDomain(title: string, content: string = ''): EditorialTopicDomain {
+  const titleLower = String(title || '').toLowerCase();
+  const bodySample = String(content || '').replace(/<[^>]*>/g, ' ').toLowerCase().slice(0, 600);
+
+  const checkPatterns: Array<{ domain: EditorialTopicDomain; rx: RegExp }> = [
+    { domain: 'celebrations', rx: /\b(happy new year|new year|christmas|easter|eid|sallah|valentine|independence day|birthday|anniversary|holiday|celebration|celebrate|festival|thanksgiving|season'?s greetings|mother'?s day|father'?s day|children'?s day|workers'? day|democracy day|boxing day|fireworks)\b/i },
+    { domain: 'faith_inspirational', rx: /\b(prayer|faith|church|bible|christian|christianity|islam|ramadan|worship|sermon|inspirational|motivational|blessing|grace|testimony|devotional|spiritual|scripture)\b/i },
+    { domain: 'sports', rx: /\b(football|soccer|premier league|champions league|afcon|fifa|super eagles|basketball|nba|tennis|athletics|olympics|sports|tournament|match preview|world cup|boxing|formula 1)\b/i },
+    { domain: 'entertainment', rx: /\b(movie|film|nollywood|music|afrobeats|album|concert|celebrity|actor|actress|singer|entertainment|comedy|cinema|netflix|grammy|headies|showbiz)\b/i },
+    { domain: 'politics', rx: /\b(election|president|governor|senate|parliament|governance|democracy|minister|government|politics|diplomacy|legislation|national assembly)\b/i },
+    { domain: 'cybersecurity', rx: /\b(cybersecurity|cyber security|phishing|malware|ransomware|firewall|encryption|2fa|data breach|password hygiene|online scam|waf)\b/i },
+    { domain: 'ai', rx: /\b(artificial intelligence|machine learning|deep learning|llm|generative ai|neural network|chatbot|prompt engineering|gemini)\b/i },
+    { domain: 'education', rx: /\b(education|school|university|college|student|exam|examination|jamb|waec|neco|cbt|scholarship|curriculum|teacher|academic|study tips|classroom|edtech|admissions)\b/i },
+    { domain: 'health_lifestyle', rx: /\b(health|wellness|fitness|diet|nutrition|sleep|mental health|stress|workout|exercise|medical|doctor|hygiene|self-care|recipe|cooking|travel|fashion|lifestyle|parenting|relationship|morning routine)\b/i },
+    { domain: 'breaking_news', rx: /\b(breaking news|latest news|developing story|official announcement|current affairs|just in|press release)\b/i },
+    { domain: 'tutorials', rx: /\b(how to|step[- ]by[- ]step|beginner'?s guide|tutorial|walkthrough|checklist|tips for|tips to)\b/i },
+    { domain: 'business', rx: /\b(business|entrepreneurship|entrepreneur|startup|sme|marketing|sales|finance|economy|investment|profit|leadership|management|budget|tax|inflation|freelance|side hustle|e-commerce)\b/i },
+    { domain: 'technology', rx: /\b(technology|tech|software|cloud|hosting|domain|server|internet|coding|programming|typescript|react|api|database|android|ios|mobile app|smartphone|computer|hardware|digital)\b/i },
+  ];
+
+  // Strongly prioritize the exact title first
+  for (const item of checkPatterns) {
+    if (item.rx.test(titleLower)) {
+      return item.domain;
+    }
+  }
+
+  // Fallback to body text if title itself was ambiguous
+  if (bodySample) {
+    for (const item of checkPatterns) {
+      if (item.rx.test(bodySample)) {
+        return item.domain;
+      }
+    }
+  }
+
+  return 'general';
+}
+
 export function classifyArticleCategory(
   title: string,
   content: string,
@@ -176,7 +326,7 @@ export function classifyArticleCategory(
   const titleLower = String(title || '').toLowerCase();
   const bodyLower = String(content || '').replace(/<[^>]*>/g, ' ').toLowerCase();
 
-  const pool: Array<{ name: string; keywords: string[] }> = [];
+  const pool: Array<{ name: string; keywords: string[]; source: 'custom' | 'master' | 'extended' }> = [];
   const seenNames = new Set<string>();
 
   if (Array.isArray(customCategories)) {
@@ -188,6 +338,7 @@ export function classifyArticleCategory(
           keywords: Array.isArray(c.keywords) && c.keywords.length > 0
             ? c.keywords
             : [c.name.toLowerCase()],
+          source: 'custom',
         });
       }
     }
@@ -195,7 +346,13 @@ export function classifyArticleCategory(
   for (const c of MASTER_BLOG_CATEGORIES) {
     if (!seenNames.has(c.name.toLowerCase())) {
       seenNames.add(c.name.toLowerCase());
-      pool.push({ name: c.name, keywords: c.keywords });
+      pool.push({ name: c.name, keywords: c.keywords, source: 'master' });
+    }
+  }
+  for (const c of EXTENDED_AUTO_DETECT_CATEGORIES) {
+    if (!seenNames.has(c.name.toLowerCase())) {
+      seenNames.add(c.name.toLowerCase());
+      pool.push({ name: c.name, keywords: c.keywords, source: 'extended' });
     }
   }
 
@@ -209,7 +366,7 @@ export function classifyArticleCategory(
     };
   }
 
-  let bestName = 'Technology';
+  let bestName = '';
   let bestScore = 0;
   let bestMatches: string[] = [];
 
@@ -219,15 +376,18 @@ export function classifyArticleCategory(
     for (const kw of cat.keywords) {
       const k = kw.toLowerCase().trim();
       if (!k) continue;
-      // Avoid substring collisions for short 2-letter tokens like "ai"
-      const regex = k.length <= 3 ? new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i') : null;
+      // Avoid substring collisions for short tokens like "ai" or "god"
+      const useWordBoundary = k.length <= 4 && !k.includes(' ');
+      const regex = useWordBoundary ? new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i') : null;
       const inTitle = regex ? regex.test(titleLower) : titleLower.includes(k);
       const inBody = regex ? regex.test(bodyLower) : bodyLower.includes(k);
+      // Multi-word phrases in title get extra precision weight (e.g. "happy new year")
+      const phraseBonus = k.includes(' ') ? 3 : 0;
       if (inTitle) {
-        score += 3;
+        score += 5 + phraseBonus;
         matches.push(kw);
       } else if (inBody) {
-        score += 1;
+        score += 1 + (k.includes(' ') ? 1 : 0);
         matches.push(kw);
       }
     }
@@ -238,14 +398,36 @@ export function classifyArticleCategory(
     }
   }
 
-  const confidence = Math.min(0.99, bestScore > 0 ? 0.45 + bestScore * 0.08 : 0.4);
+  // If no strong keyword hit was found, use domain detection instead of blindly defaulting to Technology
+  if (!bestName || bestScore === 0) {
+    const domain = detectTopicDomain(title, content);
+    const domainToCategory: Record<EditorialTopicDomain, string> = {
+      celebrations: 'Lifestyle & Celebrations',
+      faith_inspirational: 'Faith & Inspiration',
+      sports: 'Sports',
+      entertainment: 'Entertainment',
+      politics: 'Politics & Governance',
+      health_lifestyle: 'Health & Lifestyle',
+      breaking_news: 'Breaking News',
+      education: 'Education and Digital Learning',
+      business: 'Business & Entrepreneurship',
+      cybersecurity: 'Cybersecurity',
+      ai: 'Artificial Intelligence',
+      tutorials: 'Digital Skills and Tutorials',
+      technology: 'Technology and Innovation',
+      general: 'General News',
+    };
+    bestName = domainToCategory[domain] || 'General News';
+  }
+
+  const confidence = Math.min(0.99, bestScore > 0 ? 0.5 + bestScore * 0.06 : 0.65);
   return {
     category: bestName,
     confidence: Number(confidence.toFixed(2)),
     matchedKeywords: Array.from(new Set(bestMatches)).slice(0, 6),
     reason: bestMatches.length > 0
       ? `Detected from keywords: ${Array.from(new Set(bestMatches)).slice(0, 4).join(', ')}`
-      : 'Default editorial classification',
+      : `Matched topic domain: ${bestName}`,
   };
 }
 
@@ -417,44 +599,72 @@ export function buildAiArticlePrompt(
   settings: Partial<GenerationJobSettings> = {},
   existingTitles: string[] = []
 ): string {
+  const cleanTopic = String(topic || '').trim();
+  const domain = detectTopicDomain(cleanTopic);
   const language = settings.language || 'English';
   const wordRange = getTargetWordRange(settings);
   const style = settings.style || 'journalistic';
-  const audience = settings.targetAudience || 'General readers, tech professionals, and business owners in Africa and globally';
+  const audience = settings.targetAudience || 'General readers, families, professionals, and community members';
   const seoLevel = settings.seoLevel || 'advanced';
-  const categoryInstruction = settings.category && !settings.autoDetectCategory && settings.category !== 'auto'
+  const isManualCat = Boolean(settings.category && !settings.autoDetectCategory && settings.category !== 'auto');
+  const categoryList = ALL_SUGGESTED_CATEGORY_NAMES.join(', ');
+  const categoryInstruction = isManualCat
     ? `Assign exact category "${settings.category}".`
-    : `Analyze the content and assign the single most accurate category from: Politics, Breaking News, General News, Technology, Artificial Intelligence, Entertainment, Celebrity News, Business, Education, Sports, Lifestyle, Health, Science, Finance, International News.`;
+    : `Analyze the exact topic "${cleanTopic}" and assign the SINGLE most accurate category from: ${categoryList}. NEVER default to Technology unless the topic is genuinely about technology.`;
 
-  const customNote = settings.customInstruction ? `\nADDITIONAL EDITORIAL NOTE: ${settings.customInstruction}` : '';
+  const domainToneHint: Record<EditorialTopicDomain, string> = {
+    celebrations: 'This is a celebratory/holiday article. Write with warmth, gratitude, hope, meaningful reflection, heartfelt shareable wishes/messages, practical fresh-start ideas, and an uplifting conclusion. Do NOT inject software or technology jargon.',
+    faith_inspirational: 'Write with sincerity, warmth, hope, and encouraging reflection suitable for a general faith-friendly and inspirational readership.',
+    sports: 'Write with energetic, fair sports journalism covering context, key storylines, teamwork, fan engagement, and verified principles without fabricating scores, dates, or player quotes.',
+    entertainment: 'Write with engaging cultural and entertainment journalism exploring creative craft, audience trends, and industry context without inventing gossip or quotes.',
+    politics: 'Write with balanced, neutral, non-partisan civic journalism focused on verified public-policy principles, citizen participation, and official sources.',
+    health_lifestyle: 'Write practical, supportive wellness and lifestyle guidance rooted in widely accepted everyday habits, explicitly avoiding unverified medical claims.',
+    breaking_news: 'Write clear, objective newsroom prose. Do NOT fabricate breaking events, quotes, casualty counts, dates, or named sources. Clearly note where readers should verify developing facts through official announcements.',
+    education: 'Write clear, encouraging educational journalism offering actionable study strategies, academic insights, and verified learning frameworks.',
+    business: 'Write sharp, practical business and entrepreneurship guidance with realistic strategies for operators, freelancers, and growing teams.',
+    cybersecurity: 'Write clear, defensive digital safety advice with actionable hygiene steps for everyday users and organizations.',
+    ai: 'Write balanced, accurate analysis of artificial intelligence grounded in verifiable capabilities, limitations, and responsible use.',
+    tutorials: 'Write a crisp, logical step-by-step guide with numbered or bulleted actionable takeaways.',
+    technology: 'Write insightful, accessible technology journalism focusing on real-world utility, trade-offs, and practical reliability.',
+    general: 'Write clear, engaging, human-readable editorial journalism directly addressing every angle of the requested title.',
+  };
+
+  const customNote = settings.customInstruction ? `\nADDITIONAL EDITORIAL GUIDELINES: ${settings.customInstruction}` : '';
   const avoidTitles = existingTitles.length > 0
-    ? `\nAVOID DUPLICATING EXISTING TITLES LIKE: ${existingTitles.slice(0, 12).join(' | ')}`
+    ? `\nAVOID DUPLICATING EXISTING HEADLINES LIKE: ${existingTitles.slice(0, 12).join(' | ')}`
     : '';
 
   return `
 You are a senior editor and subject-matter journalist at TonyGists Media & Tech Hub (https://www.tonygists.name.ng).
-Write an original, high-value, Google AdSense-compliant article on the topic:
-"${topic}"
+Write a complete, original, high-value, AdSense-compliant editorial article specifically about the EXACT title/topic below:
+"${cleanTopic}"
+
+STRICT TOPIC FIDELITY (HIGHEST PRIORITY):
+- Every section, heading, subheading, example, keyword, tag, URL slug, and featured image suggestion MUST directly serve "${cleanTopic}".
+- NEVER substitute, drift from, or replace "${cleanTopic}" with an unrelated topic (for example, if the title is "Happy New Year 2027", write a celebratory New Year 2027 article — NOT a technology article).
+- DOMAIN GUIDANCE: ${domainToneHint[domain]}
 
 STRICT EDITORIAL & FACT-CHECKING RULES:
-1. ZERO FABRICATION: Never invent breaking events, quotes, named sources, exact survey percentages, dollar figures, or study citations. Focus on verifiable principles, educational explanations, practical frameworks, and factual context.
-2. ORIGINALITY: Write completely fresh phrasing and examples; do not duplicate headlines or boilerplate.
+1. ZERO FABRICATION: Never invent breaking news events, quotes, named sources, exact survey percentages, dollar figures, scores, or study citations. If covering current affairs or developing news, present verified context honestly and advise checking official primary sources for live updates.
+2. ORIGINALITY & SEO QUALITY: Write fresh, natural, human-readable prose with zero keyword stuffing and zero repetitive boilerplate.
 3. LANGUAGE & STYLE: Write fluently in ${language}. Use a ${style} writing tone tailored for: ${audience}.
-4. LENGTH & HTML FORMAT: Return clean, semantic HTML in the "content" field using ONLY <h2>, <h3>, <p>, <ul>, <li>, <strong>, and <blockquote> tags (no markdown, no <h1>, no inline scripts). Target length: ${wordRange}.
+4. STRUCTURE & HTML FORMAT: Return clean semantic HTML in "content" using ONLY <h2>, <h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, and <blockquote> tags (no markdown, no <h1>, no inline scripts). Include an engaging introduction, well-organized sections with headings and subheadings, practical insights, and a compelling conclusion. Target length: ${wordRange}.
 5. CATEGORY: ${categoryInstruction}
-6. SEO OPTIMIZATION (${seoLevel.toUpperCase()}): Craft a compelling SEO title (<= 65 chars), clean URL slug, 145-160 character metaDescription, concise metaTitle, and 5-8 relevant comma-separated seoKeywords.${customNote}${avoidTitles}
+6. SEO & VISUALS (${seoLevel.toUpperCase()}): Craft a compelling SEO title (<= 70 chars) preserving the core topic, a clean lowercase hyphenated URL slug, a 140-160 character metaDescription, concise metaTitle, 5-8 relevant tags, comma-separated seoKeywords, a descriptive featuredImageSuggestion describing the ideal cover image, and 4-6 suggestedImageKeywords.${customNote}${avoidTitles}
 
 Return ONLY a valid JSON object with these exact keys:
 {
-  "title": "Informative, original headline",
+  "title": "Engaging headline directly matching the requested topic",
   "slug": "clean-seo-url-slug",
   "excerpt": "Concise 1-2 sentence summary for cards and feeds",
-  "content": "<p>Full structured HTML body...</p>",
-  "category": "Detected or specified category",
-  "tags": ["Tag1", "Tag2", "Tag3", "Tag4"],
+  "content": "<p>Engaging introduction...</p><h2>...</h2><p>...</p>",
+  "category": "Single most accurate category",
+  "tags": ["Tag1", "Tag2", "Tag3", "Tag4", "Tag5"],
   "metaTitle": "SEO Meta Title | TonyGists Media & Tech Hub",
-  "metaDescription": "Compelling 145-160 character SEO meta description",
-  "seoKeywords": "keyword one, keyword two, keyword three, keyword four",
+  "metaDescription": "Compelling 140-160 character SEO meta description",
+  "seoKeywords": "keyword one, keyword two, keyword three, keyword four, keyword five",
+  "featuredImageSuggestion": "Clear description of the ideal featured cover image for this article",
+  "suggestedImageKeywords": ["keyword1", "keyword2", "keyword3", "keyword4"],
   "language": "${language}"
 }
 `.trim();
@@ -473,6 +683,348 @@ export function estimateReadingTime(html: string): string {
   const words = stripHtmlTags(html).split(' ').filter(Boolean).length;
   const mins = Math.max(2, Math.ceil(words / 200));
   return `${mins} min read`;
+}
+
+function escapeHtmlBasic(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildDomainArticleContent(
+  cleanTopic: string,
+  domain: EditorialTopicDomain,
+  category: string,
+  audience: string,
+  lengthMode: 'short' | 'medium' | 'long',
+  style: string,
+  seed: number,
+  customInstruction?: string
+): { headline: string; excerpt: string; content: string; tags: string[] } {
+  const safeTopic = escapeHtmlBasic(cleanTopic);
+  const safeAudience = escapeHtmlBasic(audience);
+  const yearMatch = cleanTopic.match(/\b(20\d{2})\b/);
+  const topicYear = yearMatch ? yearMatch[1] : String(new Date().getFullYear() + 1);
+  const instructionBlock = customInstruction && customInstruction.trim()
+    ? `<h3>Editorial Note</h3><p>${escapeHtmlBasic(customInstruction.trim())}</p>`
+    : '';
+
+  if (domain === 'celebrations') {
+    const isNewYear = /new year/i.test(cleanTopic);
+    const headline = isNewYear
+      ? `${cleanTopic}: Welcoming a Year of Hope, Gratitude, and Fresh Beginnings`
+      : `${cleanTopic}: Warm Wishes, Reflections, and Meaningful Ways to Celebrate`;
+    const excerpt = isNewYear
+      ? `Celebrate ${cleanTopic} with heartfelt wishes, quiet reflections on the year behind us, and practical ideas for stepping into ${topicYear} with hope, purpose, and gratitude.`
+      : `Warm reflections, thoughtful messages, and meaningful ideas to celebrate ${cleanTopic} with family, friends, and community.`;
+    const extraLong = lengthMode === 'long'
+      ? `
+        <h2>Simple Rituals for a More Meaningful ${isNewYear ? topicYear : 'Season'}</h2>
+        <p>Meaningful celebrations rarely depend on grand spending. Small, intentional traditions create memories that stay with loved ones long after the decorations come down.</p>
+        <ol>
+          <li><strong>Write Down Three Moments of Gratitude:</strong> Capture lessons, relationships, and quiet breakthroughs worth remembering.</li>
+          <li><strong>Reconnect With Someone You Appreciate:</strong> Send a sincere voice note, call, or handwritten message to a mentor, relative, or old friend.</li>
+          <li><strong>Set One Gentle Focus for the Season:</strong> Pick a guiding theme—such as peace, learning, consistency, or generosity—to shape your everyday choices.</li>
+          <li><strong>Give Back Locally:</strong> Sharing encouragement, time, or a thoughtful gesture brings joy to both the giver and the community.</li>
+        </ol>
+      `
+      : '';
+    const content = isNewYear
+      ? `
+        <p>As the calendar turns, <strong>${safeTopic}</strong> invites us to pause between where we have been and everything waiting ahead. A new year is more than a change of date—it is a welcome chance to breathe deeply, appreciate the people who walked with us, and step forward into ${topicYear} with renewed hope and clarity.</p>
+        <h2>Reflecting With Gratitude Before Looking Ahead</h2>
+        <p>Every passing year carries a mix of proud milestones, quiet endurance, and unexpected lessons. Before rushing into resolutions, take a moment to acknowledge the progress you made—the challenges you navigated, the skills you strengthened, and the kindness you received along the way. Gratitude anchors our optimism and reminds us how far we have come.</p>
+        <h2>Heartfelt ${safeTopic} Wishes to Share</h2>
+        <p>Whether you are greeting family members, colleagues, friends, or readers, sincere words always mean the most. Here are warm wishes you can share freely:</p>
+        <ul>
+          <li><strong>For Family:</strong> Wishing our home warmth, good health, laughter, and peaceful moments throughout ${topicYear}. Happy New Year!</li>
+          <li><strong>For Friends:</strong> May ${topicYear} reward your patience with brighter mornings, meaningful opportunities, and memories worth smiling about.</li>
+          <li><strong>For Colleagues &amp; Community:</strong> Thank you for every shared effort over the past year. Wishing you steady growth, fulfillment, and joyful breakthroughs in ${topicYear}.</li>
+        </ul>
+        ${lengthMode === 'short' ? '' : `
+        <h2>Practical Ways to Begin ${topicYear} With Purpose</h2>
+        <p>Lasting progress comes from small, steady habits rather than overwhelming lists. As you welcome ${safeTopic}, consider focusing on a few realistic priorities:</p>
+        <ul>
+          <li><strong>Protect Your Well-Being:</strong> Prioritize restful sleep, regular movement, and calm moments away from constant noise.</li>
+          <li><strong>Choose Clear, Realistic Goals:</strong> Narrow your ambitions down to two or three commitments you genuinely care about and review them monthly.</li>
+          <li><strong>Nurture Real Relationships:</strong> Make time for honest conversations, shared meals, and community encouragement.</li>
+          <li><strong>Keep Learning With Curiosity:</strong> Pick one skill, habit, or subject that excites you and grow steadily week by week.</li>
+        </ul>
+        <h3>Celebrating Responsibly and Inclusively</h3>
+        <p>As communities gather to celebrate, remember that everyone enters a new year from a different chapter. A kind check-in, a thoughtful greeting, or a calm moment of encouragement can brighten someone else's start to ${topicYear}.</p>
+        `}
+        ${extraLong}
+        ${instructionBlock}
+        <h2>Wishing You a Bright and Joyful ${topicYear}</h2>
+        <p>From all of us at TonyGists Media &amp; Tech Hub, we wish you and your loved ones peace, sound health, renewed courage, and genuine joy in ${topicYear}. May the days ahead be filled with purpose, kindness, and meaningful beginnings. <strong>${safeTopic}!</strong></p>
+      `.trim()
+      : `
+        <p><strong>${safeTopic}</strong> is a special occasion that brings people together to pause, express gratitude, and celebrate what matters most. Shared moments of joy strengthen bonds across families, friendships, and communities.</p>
+        <h2>Why ${safeTopic} Means So Much</h2>
+        <p>Celebrations give us space to appreciate everyday blessings, honor traditions, and welcome fresh encouragement. Whether marked with a quiet reflection at home or a cheerful gathering, the heart of the occasion lies in sincerity and togetherness.</p>
+        <h2>Warm Messages You Can Share</h2>
+        <ul>
+          <li><strong>To Loved Ones:</strong> Wishing you warmth, peace, laughter, and lasting happiness on ${safeTopic}.</li>
+          <li><strong>To Friends &amp; Neighbors:</strong> May this celebration bring fresh hope, bright moments, and joyful memories your way.</li>
+          <li><strong>To Colleagues &amp; Readers:</strong> Thank you for being part of our journey—wishing you a wonderful and uplifting ${safeTopic}.</li>
+        </ul>
+        ${extraLong}
+        ${instructionBlock}
+        <h2>Conclusion</h2>
+        <p>As you mark <strong>${safeTopic}</strong>, cherish the people around you, take pride in the road traveled so far, and carry kindness and optimism into the days ahead.</p>
+      `.trim();
+
+    return {
+      headline,
+      excerpt: excerpt.slice(0, 195),
+      content,
+      tags: isNewYear
+        ? ['Happy New Year 2027', 'New Year Wishes', 'Celebrations', 'Fresh Beginnings', 'Inspiration', 'Lifestyle'].map((t) => t.replace('2027', topicYear))
+        : [cleanTopic.slice(0, 32), 'Celebrations', 'Wishes', 'Lifestyle', 'Community'],
+    };
+  }
+
+  if (domain === 'faith_inspirational') {
+    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: Words of Hope, Strength, and Daily Encouragement`;
+    const excerpt = `An uplifting, heartfelt reflection on ${cleanTopic}, offering calm perspective, encouragement, and practical wisdom for everyday life.`;
+    const content = `
+      <p>In busy and uncertain seasons, taking a quiet moment to reflect on <strong>${safeTopic}</strong> restores peace and renews inner strength. Sincere reflection helps us move forward with steady hope and deeper gratitude.</p>
+      <h2>Finding Calm and Purpose Today</h2>
+      <p>Lasting encouragement begins with honest presence—acknowledging what feels heavy while choosing to focus on what builds resilience, compassion, and peace of mind for ${safeAudience}.</p>
+      <h2>Simple Steps to Carry This Message Forward</h2>
+      <ul>
+        <li><strong>Begin With Gratitude:</strong> Take a quiet minute each morning to name one blessing or lesson worth appreciating.</li>
+        <li><strong>Practice Patience and Kindness:</strong> Extend grace both to yourself and to those navigating their own quiet challenges.</li>
+        <li><strong>Stay Consistent in Reflection:</strong> Small daily habits of prayer, journaling, or quiet reading cultivate enduring clarity.</li>
+      </ul>
+      ${lengthMode === 'long' ? `<h2>Sharing Encouragement With Your Community</h2><p>A thoughtful note, an honest conversation, or a gentle word of reassurance can lift someone else when they need it most. Encouragement multiplies whenever it is shared sincerely.</p>` : ''}
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>May your reflections on <strong>${safeTopic}</strong> bring renewed courage, quiet peace, and steady purpose throughout the season ahead.</p>
+    `.trim();
+    return { headline, excerpt, content, tags: ['Faith', 'Inspiration', 'Encouragement', 'Gratitude', 'Reflection'] };
+  }
+
+  if (domain === 'education') {
+    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: Key Insights, Study Tips, and Practical Guidance`;
+    const excerpt = `A clear, practical guide covering ${cleanTopic}, structured to help students, educators, and parents stay informed and prepared.`;
+    const content = `
+      <p>Staying informed and prepared around <strong>${safeTopic}</strong> gives students, educators, and families a clear advantage. Whether revising for upcoming assessments or tracking important academic developments, reliable preparation makes every milestone more manageable.</p>
+      <h2>Why ${safeTopic} Matters for Learners and Educators</h2>
+      <p>Education works best when information is accurate, easy to understand, and focused on real student progress. For ${safeAudience}, separating verified guidance from unconfirmed rumors prevents unnecessary stress and wasted effort.</p>
+      <h2>Practical Preparation &amp; Study Strategies</h2>
+      <ul>
+        <li><strong>Follow Official Announcements:</strong> Confirm schedules, registration requirements, and policy updates directly from recognized education bodies and school portals.</li>
+        <li><strong>Break Topics Into Focused Blocks:</strong> Short, consistent revision sessions with active recall consistently outperform last-minute cramming.</li>
+        <li><strong>Track Weak Areas Early:</strong> Practice past questions or review summaries weekly so difficult topics receive steady attention.</li>
+        <li><strong>Protect Rest and Focus:</strong> Adequate sleep, hydration, and distraction-free study spaces support stronger memory and calm exam performance.</li>
+      </ul>
+      ${lengthMode === 'long' ? `<h2>Supporting Students Beyond the Classroom</h2><p>Parents and mentors play a vital role by fostering encouraging routines, realistic expectations, and consistent access to reliable learning materials rather than high-pressure comparisons.</p>` : ''}
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>Approaching <strong>${safeTopic}</strong> with calm structure, verified sources, and steady effort sets learners up for lasting academic confidence.</p>
+    `.trim();
+    return { headline, excerpt, content, tags: ['Education', 'Students', 'Study Tips', 'Learning', 'Academic Guide'] };
+  }
+
+  if (domain === 'health_lifestyle') {
+    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: Practical Everyday Habits for Balanced Living`;
+    const excerpt = `Thoughtful, realistic advice on ${cleanTopic} to support energy, well-being, and sustainable daily routines.`;
+    const content = `
+      <p>Small daily habits often create the biggest difference in how we feel and perform. Exploring <strong>${safeTopic}</strong> with a realistic, balanced mindset makes healthy living far easier to maintain over the long run.</p>
+      <h2>Focusing on What Truly Supports Well-Being</h2>
+      <p>Lasting wellness rarely comes from extreme short-term rules. For ${safeAudience}, steady foundations—quality rest, nutritious meals, movement, and supportive social connections—carry far more value than fleeting trends.</p>
+      <h2>Actionable Daily Steps</h2>
+      <ul>
+        <li><strong>Start Small and Consistent:</strong> Pick one manageable adjustment you can repeat daily before adding another.</li>
+        <li><strong>Listen to Your Energy Levels:</strong> Notice which routines genuinely leave you refreshed and which quietly drain your focus.</li>
+        <li><strong>Seek Qualified Guidance When Needed:</strong> For personal medical or clinical concerns, always consult a licensed healthcare professional rather than relying solely on online summaries.</li>
+      </ul>
+      ${lengthMode === 'long' ? `<h2>Building a Sustainable Weekly Rhythm</h2><p>Pairing simple evening wind-down routines with planned breaks during the day helps protect mental clarity and prevents gradual burnout.</p>` : ''}
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>Approaching <strong>${safeTopic}</strong> with patience and consistency turns good intentions into calm, sustainable habits that support everyday life.</p>
+    `.trim();
+    return { headline, excerpt, content, tags: ['Health & Lifestyle', 'Wellness', 'Daily Habits', 'Self-Care', 'Well-Being'] };
+  }
+
+  if (domain === 'sports') {
+    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: Key Storylines, Analysis, and What to Watch`;
+    const excerpt = `A balanced sports perspective on ${cleanTopic}, examining preparation, teamwork, tactics, and what fans should watch next.`;
+    const content = `
+      <p>Few moments unite fans and spark conversation like <strong>${safeTopic}</strong>. Beyond the excitement of competition, great sporting stories are shaped by preparation, discipline, teamwork, and composure under pressure.</p>
+      <h2>Key Factors That Shape High-Level Performance</h2>
+      <ul>
+        <li><strong>Tactical Preparation:</strong> Adapting formations, pacing, and game plans to opponents rather than relying on reputation alone.</li>
+        <li><strong>Squad Depth &amp; Recovery:</strong> Managing training loads and travel fatigue so players stay sharp in decisive moments.</li>
+        <li><strong>Composure &amp; Teamwork:</strong> Clear communication and shared accountability turn individual talent into consistent results.</li>
+      </ul>
+      <h3>Following Updates Responsibly</h3>
+      <p>Before sharing breaking match news, lineups, or transfer reports, confirm details through official league, club, or federation announcements to avoid unverified speculation.</p>
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>As attention builds around <strong>${safeTopic}</strong>, preparation, discipline, and smart teamwork remain the defining factors that turn memorable fixtures into lasting sporting highlights.</p>
+    `.trim();
+    return { headline, excerpt, content, tags: ['Sports', 'Analysis', 'Teamwork', 'Match Preview', 'Athletics'] };
+  }
+
+  if (domain === 'entertainment') {
+    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: Culture, Creative Highlights, and Audience Perspective`;
+    const excerpt = `An engaging look at ${cleanTopic}, exploring storytelling, creative trends, and why audiences are paying attention.`;
+    const content = `
+      <p><strong>${safeTopic}</strong> highlights how music, film, storytelling, and creative culture continue to connect audiences across borders. Great entertainment resonates because it reflects real emotion, originality, and shared human experience.</p>
+      <h2>What Makes Creative Stories Stand Out</h2>
+      <ul>
+        <li><strong>Authentic Storytelling:</strong> Audiences connect quickly with fresh voices and honest perspectives over recycled formulas.</li>
+        <li><strong>Craft &amp; Production Quality:</strong> Thoughtful visuals, sound design, and pacing turn good concepts into lasting favorites.</li>
+        <li><strong>Community Engagement:</strong> Fans love sharing reactions, discoveries, and creative conversations around the releases that move them.</li>
+      </ul>
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>Whether you follow entertainment for relaxation, inspiration, or cultural insight, <strong>${safeTopic}</strong> reminds us of the enduring power of creativity to bring people together.</p>
+    `.trim();
+    return { headline, excerpt, content, tags: ['Entertainment', 'Culture', 'Creative Arts', 'Trending', 'Lifestyle'] };
+  }
+
+  if (domain === 'breaking_news' || domain === 'politics') {
+    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: Context, Key Questions, and Verified Updates`;
+    const excerpt = `A balanced editorial overview of ${cleanTopic}, outlining key context and advising readers on tracking verified official updates.`;
+    const content = `
+      <p>Interest around <strong>${safeTopic}</strong> underscores the importance of clear, calm, and verified reporting. In fast-moving news cycles, separating confirmed facts from early speculation helps readers stay accurately informed.</p>
+      <h2>Understanding the Broader Context</h2>
+      <p>Developing stories and public affairs topics rarely unfold in isolation. For ${safeAudience}, looking at official statements, established policy frameworks, and long-term public impact provides much stronger clarity than chasing sensational headlines.</p>
+      <h2>How to Verify Developing Information</h2>
+      <ul>
+        <li><strong>Check Primary Sources First:</strong> Look for official releases, verified institutional announcements, and published documentation.</li>
+        <li><strong>Watch for Context and Dates:</strong> Confirm whether clips, statements, or headlines are current rather than recycled from earlier events.</li>
+        <li><strong>Compare Reputable Outlets:</strong> Cross-checking independent reporting reduces the risk of misinformation and premature conclusions.</li>
+      </ul>
+      <blockquote>
+        <p>Editorial Note: Because developing news can evolve quickly, this draft focuses on verified context and framework rather than unconfirmed figures or quotes. Update specific facts from official primary sources before publishing live.</p>
+      </blockquote>
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>Staying informed on <strong>${safeTopic}</strong> takes patience, critical reading, and reliance on credible sources. Checking confirmed updates ensures responsible, trustworthy journalism.</p>
+    `.trim();
+    return {
+      headline,
+      excerpt,
+      content,
+      tags: domain === 'politics'
+        ? ['Politics', 'Governance', 'Public Affairs', 'Civic Update', 'Analysis']
+        : ['Breaking News', 'Latest Update', 'Current Affairs', 'Verified News', 'Editorial'],
+    };
+  }
+
+  if (domain === 'business') {
+    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: Practical Strategies for Sustainable Growth`;
+    const excerpt = `Actionable business and leadership insights on ${cleanTopic}, focused on clear execution, customer value, and disciplined planning.`;
+    const content = `
+      <p>Success around <strong>${safeTopic}</strong> comes down to clear thinking, disciplined execution, and genuine value for the people you serve. For ${safeAudience}, strong fundamentals consistently outlast short-lived hype.</p>
+      <h2>Core Principles for Smart Execution</h2>
+      <ul>
+        <li><strong>Solve a Real Customer Need:</strong> Start by understanding the exact problem your audience cares about most before investing heavily.</li>
+        <li><strong>Protect Cash Flow &amp; Clarity:</strong> Track real expenses, margins, and measurable outcomes rather than vanity indicators.</li>
+        <li><strong>Build Reliable Trust:</strong> Consistent communication, honest pricing, and dependable delivery turn first-time buyers into loyal advocates.</li>
+      </ul>
+      ${lengthMode === 'long' ? `<h2>Turning Strategy Into Weekly Action</h2><p>Review priorities each week, remove unnecessary complexity, and gather direct customer feedback early so decisions stay grounded in real market needs.</p>` : ''}
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>Approaching <strong>${safeTopic}</strong> with practical discipline and customer-first focus builds durable momentum and stronger long-term resilience.</p>
+    `.trim();
+    return { headline, excerpt, content, tags: ['Business', 'Entrepreneurship', 'Strategy', 'Leadership', 'Growth'] };
+  }
+
+  if (domain === 'tutorials') {
+    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: A Clear Step-by-Step Guide`;
+    const excerpt = `Follow this clear, beginner-friendly walkthrough on ${cleanTopic} with practical tips, common pitfalls to avoid, and next steps.`;
+    const content = `
+      <p>Getting started with <strong>${safeTopic}</strong> becomes much simpler when you break it into clear, manageable steps. This walkthrough gives ${safeAudience} a practical path from planning to confident execution.</p>
+      <h2>Step-by-Step Guide</h2>
+      <ol>
+        <li><strong>Clarify Your Goal First:</strong> Write down the exact result you want before making changes or selecting tools.</li>
+        <li><strong>Prepare Your Essentials:</strong> Gather the materials, notes, or settings you need so you can work without interruptions.</li>
+        <li><strong>Complete One Step at a Time:</strong> Focus on finishing each small milestone cleanly and double-checking your progress before moving on.</li>
+        <li><strong>Test and Refine:</strong> Review the final outcome from a fresh perspective and make simple adjustments where needed.</li>
+      </ol>
+      <h2>Common Mistakes to Avoid</h2>
+      <ul>
+        <li>Skipping initial planning and trying to rush multiple steps at once.</li>
+        <li>Ignoring small errors that are much easier to fix early.</li>
+      </ul>
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>With patience and a structured checklist, mastering <strong>${safeTopic}</strong> is well within reach. Bookmark this guide and revisit each step whenever you need a clear refresher.</p>
+    `.trim();
+    return { headline, excerpt, content, tags: ['Guide', 'Tutorial', 'How-To', 'Practical Tips', 'Learning'] };
+  }
+
+  if (domain === 'cybersecurity' || domain === 'ai' || domain === 'technology') {
+    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: Benefits, Practical Insights, and What to Know`;
+    const excerpt = `A balanced, reader-friendly overview of ${cleanTopic}, highlighting real-world benefits, responsible use, and practical takeaways.`;
+    const content = `
+      <p>Across work, education, and everyday communication, <strong>${safeTopic}</strong> continues to shape how people solve problems and stay connected. Understanding both its practical strengths and real-world limits helps ${safeAudience} make smarter choices.</p>
+      <h2>Key Benefits and Real-World Value</h2>
+      <ul>
+        <li><strong>Efficiency &amp; Accessibility:</strong> Thoughtful tools streamline repetitive work and expand access to useful information and services.</li>
+        <li><strong>Better Organization &amp; Collaboration:</strong> Clear digital workflows help teams, students, and families communicate and coordinate reliably.</li>
+        <li><strong>Informed Decision-Making:</strong> Reliable systems make it easier to compare options, track progress, and verify important records.</li>
+      </ul>
+      <h2>Using Tools Wisely and Safely</h2>
+      <p>Technology delivers the most value when paired with strong habits: verify unfamiliar links, protect accounts with strong passwords and multi-factor authentication, safeguard personal privacy, and maintain a healthy balance between screen time and offline life.</p>
+      ${lengthMode === 'long' ? `<h2>Looking Ahead With Practical Clarity</h2><p>Rather than chasing every new headline, focus on tools and skills that genuinely save time, improve quality, and remain dependable over time.</p>` : ''}
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>When approached thoughtfully, <strong>${safeTopic}</strong> becomes a practical asset that supports learning, productivity, and safer everyday living.</p>
+    `.trim();
+    return {
+      headline,
+      excerpt,
+      content,
+      tags: domain === 'cybersecurity'
+        ? ['Cybersecurity', 'Online Safety', 'Privacy', 'Data Protection', 'Digital Literacy']
+        : domain === 'ai'
+          ? ['Artificial Intelligence', 'Innovation', 'Productivity', 'Responsible AI', 'Technology']
+          : ['Technology', 'Digital Life', 'Innovation', 'Productivity', 'Insights'],
+    };
+  }
+
+  // General & Trending domain (completely neutral — zero tech bias)
+  const variantOpeners = [
+    `Exploring <strong>${safeTopic}</strong> offers a clear opportunity to look closer at what truly matters to readers today.`,
+    `People everywhere are paying closer attention to <strong>${safeTopic}</strong>—and for good reason. Clear, honest perspective makes every decision and conversation easier.`,
+    `A thoughtful look at <strong>${safeTopic}</strong> starts with practical context, calm analysis, and takeaways designed for ${safeAudience}.`,
+  ];
+  const opener = variantOpeners[Math.abs(seed) % variantOpeners.length];
+  const headline = cleanTopic.length >= 18 && cleanTopic.length <= 80
+    ? cleanTopic
+    : `${cleanTopic}: Key Insights & Complete Overview`;
+  const excerpt = `A clear, balanced overview of ${cleanTopic}, highlighting key perspectives, practical takeaways, and helpful context for ${audience}.`.slice(0, 195);
+  const content = `
+    <p>${opener}</p>
+    <h2>Why ${safeTopic} Deserves Thoughtful Attention</h2>
+    <p>Whether you are reading out of curiosity, planning ahead, or sharing helpful information with others, relying on clear and balanced context saves time and builds confidence in a ${style} format tailored for ${safeAudience}.</p>
+    <h2>Key Perspectives and Practical Takeaways</h2>
+    <ul>
+      <li><strong>Focus on Clear Facts:</strong> Separate reliable, verified information from hasty rumors or exaggerated headlines.</li>
+      <li><strong>Think About Real-Life Impact:</strong> Ask how the key ideas around ${safeTopic} connect to everyday priorities, communities, and long-term goals.</li>
+      <li><strong>Turn Insight Into Action:</strong> Choose simple, realistic next steps rather than trying to change everything overnight.</li>
+    </ul>
+    ${lengthMode === 'long' ? `<h2>Looking Ahead</h2><p>As conversations around ${safeTopic} continue to evolve, staying curious, grounded, and open to thoughtful perspectives ensures smarter choices and richer discussions.</p>` : ''}
+    ${instructionBlock}
+    <h2>Conclusion</h2>
+    <p>Taking a clear, reader-first look at <strong>${safeTopic}</strong> brings lasting value, deeper understanding, and practical encouragement for the journey ahead.</p>
+  `.trim();
+
+  const rawTags = [
+    category,
+    ...cleanTopic.split(/\s+/).filter((w) => w.length > 4).slice(0, 3),
+    'TonyGists',
+  ];
+  const tags = Array.from(new Set(rawTags.map((t) => t.replace(/[^a-zA-Z0-9\s-]/g, '').trim()).filter(Boolean))).slice(0, 6);
+  return { headline, excerpt, content, tags };
 }
 
 export function buildStructuredFallbackArticle(
@@ -495,8 +1047,11 @@ export function buildStructuredFallbackArticle(
   readingTime: string;
   featuredImage: string;
   imageUrl: string;
+  featuredImageSuggestion: string;
+  suggestedImageKeywords: string[];
 } {
-  const cleanTopic = String(topic || 'Digital Technology and Practical Innovation').trim();
+  const cleanTopic = String(topic || 'Latest Editorial Insights & Practical Perspectives').trim();
+  const domain = detectTopicDomain(cleanTopic);
   const classification = classifyArticleCategory(
     cleanTopic,
     cleanTopic,
@@ -505,95 +1060,47 @@ export function buildStructuredFallbackArticle(
   );
   const category = classification.category;
   const language = settings.language || 'English';
-  const audience = settings.targetAudience || 'readers, creators, and professionals';
+  const audience = settings.targetAudience || 'general readers, families, and professionals';
   const lengthMode = settings.length || 'medium';
   const style = settings.style || 'journalistic';
 
-  const variantOpeners = [
-    'Understanding the real-world fundamentals behind',
-    'How forward-thinking teams and everyday readers approach',
-    'A practical, structured breakdown of',
-    'Essential strategies and clear insights on',
-  ];
-  const opener = variantOpeners[Math.abs(seed) % variantOpeners.length];
-
-  const baseTitle = cleanTopic.length >= 18 && cleanTopic.length <= 85
-    ? cleanTopic
-    : `${cleanTopic}: Practical Insights & Complete Guide`;
-  const title = deriveMeaningfulTitleFromContent(`<p>${cleanTopic}</p>`, baseTitle, cleanTopic);
-  const slug = generateSeoSlug(title);
-
-  const deepDiveParagraph = lengthMode === 'long'
-    ? `
-      <h2>Operational Checklist for Sustained Results</h2>
-      <p>Organizations and individual contributors examining ${cleanTopic} benefit most when they establish repeatable review habits. Rather than reacting to every passing headline, building a documented workflow ensures consistent quality, measurable user satisfaction, and long-term sustainability.</p>
-      <ul>
-        <li><strong>Audit Current Foundations:</strong> Identify bottlenecks, outdated assumptions, and accessibility gaps before introducing new complexity.</li>
-        <li><strong>Verify Information Sources:</strong> Rely on primary documentation, official notices, and transparent methodology before acting on claims.</li>
-        <li><strong>Measure Real Outcomes:</strong> Track genuine reader engagement, reliability metrics, and practical user feedback over time.</li>
-      </ul>
-      <h2>Looking Ahead</h2>
-      <p>As tools, standards, and reader expectations continue to mature across Nigeria and global digital ecosystems, clear communication and disciplined execution remain decisive advantages in ${category.toLowerCase()}.</p>
-    `
-    : '';
-
-  const middleSections = lengthMode === 'short'
-    ? `
-      <h2>Key Takeaways for ${audience}</h2>
-      <ul>
-        <li><strong>Clarity First:</strong> Focus on verifiable facts and practical steps that solve concrete problems.</li>
-        <li><strong>Built for Real Conditions:</strong> Prioritize speed, mobile usability, and reliable execution over hype.</li>
-        <li><strong>Continuous Improvement:</strong> Review outcomes regularly and refine workflows using genuine feedback.</li>
-      </ul>
-    `
-    : `
-      <h2>Why ${category} Standards Matter Today</h2>
-      <p>Across modern digital platforms, ${audience} increasingly demand clear, reliable, and actionable context when evaluating ${cleanTopic}. Separating verifiable fundamentals from short-lived noise helps decision-makers allocate time and resources wisely.</p>
-      <h2>Practical Pillars and Implementation Framework</h2>
-      <ul>
-        <li><strong>Structured Planning:</strong> Define clear objectives, constraints, and measurable milestones before launching new initiatives.</li>
-        <li><strong>Quality &amp; Verification:</strong> Cross-check primary information, avoid unverified claims, and maintain transparent editorial standards.</li>
-        <li><strong>Audience Accessibility:</strong> Present insights in plain, well-organized language that works smoothly across desktop and mobile screens.</li>
-      </ul>
-      <h3>Applying These Principles in Daily Practice</h3>
-      <p>Using a ${style} approach, teams can break complex subjects around ${cleanTopic} into manageable, step-by-step decisions that build reader trust and deliver lasting value.</p>
-      ${deepDiveParagraph}
-    `;
-
-  const content = `
-    <p>${opener} <strong>${cleanTopic}</strong> requires clear perspective, verified context, and practical execution tailored for ${audience}.</p>
-    ${middleSections}
-    <h2>Conclusion</h2>
-    <p>Taking a disciplined, reader-first perspective on ${cleanTopic} ensures stronger decisions, higher editorial quality, and durable value across the ${category} landscape.</p>
-  `.trim();
-
-  const excerpt = `A practical, fact-checked overview of ${cleanTopic}, highlighting core principles, actionable best practices, and key takeaways for ${audience}.`.slice(0, 200);
-  const metaTitle = `${title} | TonyGists Media & Tech Hub`;
-  const metaDescription = excerpt.slice(0, 158);
-  const rawTags = [
+  const built = buildDomainArticleContent(
+    cleanTopic,
+    domain,
     category,
-    ...cleanTopic.split(/\s+/).filter((w) => w.length > 4).slice(0, 3),
-    'TonyGists',
-  ];
-  const tags = Array.from(new Set(rawTags.map((t) => t.replace(/[^a-zA-Z0-9\s-]/g, '').trim()).filter(Boolean))).slice(0, 6);
-  const seoKeywords = tags.join(', ').toLowerCase();
-  const featuredImage = getSmartCategoryFeaturedImage(category, title);
+    audience,
+    lengthMode,
+    style,
+    seed,
+    settings.customInstruction
+  );
+
+  const title = deriveMeaningfulTitleFromContent(built.content, built.headline, cleanTopic);
+  const slug = generateSeoSlug(cleanTopic.length >= 10 && cleanTopic.length <= 72 ? `${cleanTopic}` : title);
+  const metaTitle = `${title.slice(0, 60)} | TonyGists Media & Tech Hub`;
+  const metaDescription = built.excerpt.slice(0, 158);
+  const seoKeywords = Array.from(
+    new Set([cleanTopic.toLowerCase(), ...built.tags.map((t) => t.toLowerCase())])
+  ).slice(0, 8).join(', ');
+  const imageHint = suggestFeaturedImageForTopic(category, title);
 
   return {
     title,
     slug,
-    excerpt,
-    summary: excerpt,
-    content,
+    excerpt: built.excerpt,
+    summary: built.excerpt,
+    content: built.content,
     category,
-    tags,
+    tags: built.tags,
     metaTitle,
     metaDescription,
     seoKeywords,
     language,
-    readingTime: estimateReadingTime(content),
-    featuredImage,
-    imageUrl: featuredImage,
+    readingTime: estimateReadingTime(built.content),
+    featuredImage: imageHint.imageUrl,
+    imageUrl: imageHint.imageUrl,
+    featuredImageSuggestion: imageHint.description,
+    suggestedImageKeywords: imageHint.keywords,
   };
 }
 
@@ -681,7 +1188,12 @@ export function parseAndNormalizeAiArticle(
     ? parsed.tags.map((t: any) => String(t).trim()).filter(Boolean).slice(0, 7)
     : [category, 'TonyGists', 'Insights'];
   const seoKeywords = String(parsed.seoKeywords || tags.join(', ')).trim();
-  const featuredImage = getSmartCategoryFeaturedImage(category, title);
+  const imageHint = suggestFeaturedImageForTopic(category, title);
+  const featuredImageSuggestion = String(parsed.featuredImageSuggestion || imageHint.description).trim();
+  const suggestedImageKeywords: string[] = Array.isArray(parsed.suggestedImageKeywords) && parsed.suggestedImageKeywords.length > 0
+    ? parsed.suggestedImageKeywords.map((k: any) => String(k).trim()).filter(Boolean).slice(0, 6)
+    : imageHint.keywords;
+  const featuredImage = imageHint.imageUrl || getSmartCategoryFeaturedImage(category, title);
 
   return {
     title,
@@ -698,6 +1210,8 @@ export function parseAndNormalizeAiArticle(
     readingTime: estimateReadingTime(sanitizedContent),
     featuredImage,
     imageUrl: featuredImage,
+    featuredImageSuggestion,
+    suggestedImageKeywords,
   };
 }
 

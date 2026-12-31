@@ -213,6 +213,10 @@ export function analyzeDuplicatePosts(posts: BlogPost[]): DeduplicationAnalysis 
 
 export function isRestrictedTopic(post: BlogPost): boolean {
   if (!post) return false;
+  // Never suppress admin-created AI drafts, scheduled posts, or custom generated articles
+  if (post.aiGenerated || post.status === 'draft' || post.status === 'scheduled') {
+    return false;
+  }
   const title = (post.title || '').trim();
   const slug = (post.slug || '').trim().toLowerCase();
   const category = (post.category || '').toLowerCase().trim();
@@ -451,43 +455,43 @@ export function makeArticleUniquelyDistinct(
   seedIndex: number = 1
 ): any {
   if (!article) return article;
+  const cleanTopic = String(topic || article.title || 'this topic').trim();
 
   const variantAngles = [
     {
-      intro: `<p>In today's fast-evolving digital landscape, mastering <strong>${topic}</strong> has become an essential differentiator for forward-thinking organizations, engineers, and digital innovators. As software infrastructure and digital ecosystems scale across Nigeria and global tech hubs, establishing resilient architectures and practical workflows is paramount for sustainable success.</p>`,
-      sectionTitle: `Strategic Implementation Architecture for ${topic}`,
-      sectionBody: `<p>Deploying successful solutions requires a pragmatic, constraint-aware engineering mindset. Modern teams are combining modular component hierarchies, localized data-saving protocols, and resilient infrastructure to ensure uninterrupted operations across varying device capacities.</p>
+      intro: `<p>Every meaningful moment and subject deserves thoughtful attention. Taking a fresh look at <strong>${cleanTopic}</strong> invites us to pause, reflect on what genuinely matters, and carry practical encouragement forward.</p>`,
+      sectionTitle: `Thoughtful Takeaways on ${cleanTopic}`,
+      sectionBody: `<p>Whether you are exploring ${cleanTopic} for personal inspiration, shared celebration, or informed decision-making, keeping the focus on clarity, sincerity, and real-life value makes every step more rewarding.</p>
       <ul>
-        <li><strong>Scalable Modular Design:</strong> Ensuring application service layers can be updated independently without disrupting active user sessions.</li>
-        <li><strong>Data-Efficient Pipelines:</strong> Caching strategic records locally to deliver instant response times even across constrained network environments.</li>
-        <li><strong>Security and Compliance Rigor:</strong> Embedding end-to-end data encryption and strict role validation into every core transaction flow.</li>
+        <li><strong>Stay Intentional:</strong> Focus on what brings lasting meaning, growth, and positive energy.</li>
+        <li><strong>Share With Others:</strong> Pass along clear information, kind words, or helpful insights with your community.</li>
+        <li><strong>Keep Moving Forward:</strong> Turn good intentions into simple, realistic actions you can sustain.</li>
       </ul>`
     },
     {
-      intro: `<p>Navigating the operational nuances of <strong>${topic}</strong> requires a balanced approach between modern technological paradigms and practical on-the-ground realities. Over the past several years, digital architects and business leaders in West Africa have fundamentally reshaped how software solutions are designed and delivered.</p>`,
-      sectionTitle: `Key Engineering Principles & Practical Roadmap`,
-      sectionBody: `<p>To achieve reliable long-term outcomes, engineering and product teams prioritize high availability, automated continuous testing, and frictionless user interaction designs. This comprehensive methodology ensures software systems remain robust, maintainable, and aligned with user expectations.</p>
+      intro: `<p>When people search for genuine perspective on <strong>${cleanTopic}</strong>, they want clarity that speaks directly to the moment. Here is a warm, straightforward look at why this topic resonates so strongly right now.</p>`,
+      sectionTitle: `Making ${cleanTopic} Meaningful in Everyday Life`,
+      sectionBody: `<p>Small, deliberate choices often leave the strongest impression. Reflecting on ${cleanTopic} helps readers connect the bigger picture with everyday habits, conversations, and goals.</p>
       <ul>
-        <li><strong>Automated Pipeline Validation:</strong> Catching potential operational bottlenecks early through automated linting and continuous integration tests.</li>
-        <li><strong>User-Centric Responsive UI:</strong> Delivering lightweight, accessible user interfaces that render smoothly across entry-level and flagship devices alike.</li>
-        <li><strong>Real-Time Observability:</strong> Actively monitoring error telemetry and server logs to resolve unexpected operational incidents proactively.</li>
+        <li><strong>Pause and Reflect:</strong> Acknowledge lessons learned and milestones achieved along the way.</li>
+        <li><strong>Choose Practical Focus:</strong> Prioritize a few meaningful commitments rather than trying to do everything at once.</li>
+        <li><strong>Stay Grounded:</strong> Rely on trusted voices, thoughtful planning, and honest encouragement.</li>
       </ul>`
     },
     {
-      intro: `<p>As digital transformation accelerates across modern commercial sectors, <strong>${topic}</strong> stands out as a critical cornerstone of operational excellence. Exploring this subject through actionable frameworks and real-world deployment lessons unlocks tangible competitive advantages for modern teams.</p>`,
-      sectionTitle: `Practical Case Studies and Real-World Application`,
-      sectionBody: `<p>Across diverse sectors—from education and financial services to logistics and enterprise tooling—organizations that embrace modern digital standards consistently achieve superior performance. Focusing on ergonomic user journeys, robust data persistence, and low-latency response times creates dependable digital products.</p>
+      intro: `<p>There is real value in approaching <strong>${cleanTopic}</strong> with an open mind and a clear purpose. This edition highlights the core themes, encouragement, and practical insights that matter most to readers.</p>`,
+      sectionTitle: `Looking Ahead With Purpose`,
+      sectionBody: `<p>No matter where you are starting from, revisiting ${cleanTopic} can spark renewed perspective and positive momentum for the season ahead.</p>
       <ul>
-        <li><strong>Resilient Storage Management:</strong> Combining cloud databases with intelligent local caching for seamless, offline-ready operations.</li>
-        <li><strong>Frictionless Workflows:</strong> Streamlining user journeys to eliminate unnecessary administrative steps and manual bottlenecks.</li>
-        <li><strong>Continuous Performance Tuning:</strong> Benchmarking execution speeds and memory footprints to guarantee responsive, fluid interactions.</li>
+        <li><strong>Celebrate Progress:</strong> Recognize both major breakthroughs and quiet everyday wins.</li>
+        <li><strong>Build Supportive Connections:</strong> Reach out to family, colleagues, and friends who lift your journey.</li>
+        <li><strong>Act With Clarity:</strong> Take steady, honest steps that align with your values and priorities.</li>
       </ul>`
     }
   ];
 
-  const chosen = variantAngles[(seedIndex - 1) % variantAngles.length];
+  const chosen = variantAngles[Math.abs(seedIndex - 1) % variantAngles.length];
 
-  // Strip existing first paragraph if it matches generic fallback pattern, or prepend the distinct intro
   const cleanBody = (article.content || '')
     .replace(/^<p>[\s\S]*?<\/p>/i, '')
     .trim();
@@ -497,7 +501,7 @@ export function makeArticleUniquelyDistinct(
     ${cleanBody}
     <h2>${chosen.sectionTitle}</h2>
     ${chosen.sectionBody}
-  `;
+  `.trim();
 
   return {
     ...article,
