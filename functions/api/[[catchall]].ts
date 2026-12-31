@@ -7,17 +7,6 @@
 import { AUTHORITATIVE_COPYRIGHT_RECORDS } from '../../src/data/authoritativeCopyright';
 import { AUTHORITATIVE_HTML_SNIPPETS } from '../../src/data/authoritativeHtmlSnippets';
 import { BACKUP_SUBSCRIBERS_SNAPSHOT, BACKUP_UNSUBSCRIBED_EMAILS } from '../../src/data/backupSubscribersSnapshot';
-import {
-  buildMissingBackupSubscriberRecords,
-  executeD1StatementsResilient,
-  mergeBackupUnsubscribedIntoSuppressionMap,
-  mergeSubscribersPreferringLive,
-} from '../../src/lib/subscriberSnapshotHydration';
-import {
-  buildD1QuotaExceededResponse,
-  createTtlCache,
-  isD1QuotaExceededError,
-} from '../../src/lib/d1Optimization';
 import { validateAndBuildHtmlSnippetSave } from '../../src/lib/htmlSnippetStore';
 import { sanitizeAndValidateSiteSettingsPayload } from '../../src/lib/siteSettingsValidation';
 import {
@@ -368,26 +357,13 @@ function resolvePagesD1(env: Env): { db: any; source: 'binding' | 'rest' | 'none
 
 const PUBLIC_CACHEABLE_COLLECTIONS = new Set([
   'posts', 'services', 'products', 'portfolio', 'ads', 'advertisements',
-  'certifications', 'testimonials', 'info_pages', 'contact_hubs', 'about_members', 'downloads',
-  'site_pages', 'sidebar_widgets', 'html_snippets'
+  'certifications', 'testimonials', 'info_pages', 'contact_hubs', 'about_members', 'downloads'
 ]);
-
-const d1PublicCollectionCachePages = createTtlCache<any[]>(60_000, { maxEntries: 64, staleGraceMs: 600_000 });
-const d1SuppressionMapCachePages = createTtlCache<Map<string, any>>(15_000, { maxEntries: 4, staleGraceMs: 300_000 });
-
-function invalidateD1CollectionCachePages(collection?: string): void {
-  if (!collection) {
-    d1PublicCollectionCachePages.clear();
-    return;
-  }
-  d1PublicCollectionCachePages.invalidate(collection);
-}
 
 const PAGES_PUBLIC_ORIGIN = 'https://tonygists-media-tech-hub.tonygiststv.workers.dev';
 const PAGES_CHUNK_MAX_EMAILS = 500;
-const PAGES_CHUNK_MAX_MS = 18000;
-const PAGES_STALE_LEASE_MS = 25000;
-const PAGES_INITIAL_STALE_MS = 8000;
+const PAGES_CHUNK_MAX_MS = 22000;
+const PAGES_STALE_LEASE_MS = 45000;
 const PAGES_RESEND_BATCH_SIZE = 50;
 const PAGES_PARALLEL_CONCURRENCY = 5;
 let d1TablesEnsuredPages = false;
@@ -524,9 +500,6 @@ async function ensureD1Tables(db: any) {
     `).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_batches_campaign ON newsletter_campaign_batches(campaign_id, batch_number)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_recipients_lookup ON newsletter_campaign_recipients(campaign_id, status)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_documents_collection_updated ON documents(collection, updated_at DESC)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_subscribers_status_sub ON subscribers(status, subscribed_at DESC)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_newsletter_logs_created ON newsletter_logs(created_at DESC)`).run();
     await ensureWebsitePopupsD1Table(db);
     await ensureMfmCertificatesD1Tables(db);
     d1TablesEnsuredPages = true;
@@ -642,14 +615,10 @@ async function recordCampaignRecipientLedgerPages(db: any, params: {
   } catch {}
 }
 
-// Helper: Fetch all suppression registry rows from D1 (short 15s isolate cache, invalidated on writes)
-async function getD1SuppressionMap(db: any, options?: { bypassCache?: boolean }): Promise<Map<string, any>> {
-  if (!db || !db.prepare) return new Map<string, any>();
-  if (!options?.bypassCache) {
-    const cached = d1SuppressionMapCachePages.get('default');
-    if (cached) return new Map(cached);
-  }
+// Helper: Fetch all suppression registry rows from D1
+async function getD1SuppressionMap(db: any): Promise<Map<string, any>> {
   const map = new Map<string, any>();
+  if (!db || !db.prepare) return map;
   try {
     const res = await db.prepare('SELECT email, reason, source, resubscribe_token, resubscribe_expires_at, created_at, updated_at FROM suppression_registry').all();
     if (res && Array.isArray(res.results)) {
@@ -659,12 +628,7 @@ async function getD1SuppressionMap(db: any, options?: { bypassCache?: boolean })
         }
       }
     }
-    d1SuppressionMapCachePages.set('default', map);
   } catch (err) {
-    if (isD1QuotaExceededError(err)) {
-      const stale = d1SuppressionMapCachePages.getStale('default');
-      if (stale) return new Map(stale);
-    }
     console.warn('[D1 Suppression Registry Fetch Warning]:', err);
   }
   return map;
@@ -692,7 +656,6 @@ async function recordD1Suppression(db: any, email: string, reason: string, sourc
       VALUES (?, ?, ?, ?)
       ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
     `).bind('suppression_registry', id, JSON.stringify(suppRecord), nowIso).run();
-    d1SuppressionMapCachePages.clear();
   } catch (err) {
     console.warn('[D1 Record Suppression Error]:', err);
   }
@@ -706,7 +669,6 @@ async function clearD1Suppression(db: any, email: string): Promise<void> {
   try {
     await db.prepare('DELETE FROM suppression_registry WHERE email = ?').bind(cleanEmail).run();
     await db.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('suppression_registry', id).run();
-    d1SuppressionMapCachePages.clear();
   } catch (err) {
     console.warn('[D1 Clear Suppression Error]:', err);
   }
@@ -721,7 +683,6 @@ async function saveD1Doc(db: any, collection: string, id: string, data: any): Pr
       VALUES (?, ?, ?, ?)
       ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
     `).bind(collection, id, typeof data === 'string' ? data : JSON.stringify(data), nowIso).run();
-    invalidateD1CollectionCachePages(collection);
     return true;
   } catch (err) {
     console.error(`[saveD1Doc error on ${collection}/${id}]:`, err);
@@ -737,7 +698,6 @@ async function batchSaveD1DocsPages(db: any, collection: string, items: Array<{ 
     VALUES (?, ?, ?, ?)
     ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
   `;
-  invalidateD1CollectionCachePages(collection);
   try {
     if (typeof db.batch === 'function') {
       const sliceSize = 40;
@@ -798,10 +758,8 @@ async function getEligibleSubscribersPages(
   blockedUnsubscribedEmails: string[];
 }> {
   const d1Subs = await getAllD1SubscribersUnified(db);
-  const initialSuppMap = await getD1SuppressionMap(db);
-  const hydrated = await hydrateBackupSubscribersInD1Pages(db, d1Subs, initialSuppMap);
-  const suppressionMap = hydrated.suppressionMap;
-  const allReconciled = reconcileSubscribers(hydrated.subs, suppressionMap);
+  const suppressionMap = await getD1SuppressionMap(db);
+  const allReconciled = reconcileSubscribers(d1Subs, suppressionMap);
 
   const seenEmails = new Set<string>();
   const excludedEmails = new Set<string>();
@@ -892,7 +850,7 @@ async function isEligibleNewsletterRecipientPages(
     } else if (!preloaded?.subsByEmail) {
       let sqlSub: any = null;
       try {
-        const row = await db.prepare('SELECT id, email, name, data, status, subscribed_at, updated_at FROM subscribers WHERE LOWER(email) = ? LIMIT 1').bind(cleanEmail).first();
+        const row = await db.prepare('SELECT * FROM subscribers WHERE LOWER(email) = ? LIMIT 1').bind(cleanEmail).first();
         if (row) {
           let parsed: any = null;
           if (row.data) {
@@ -923,21 +881,14 @@ async function isEligibleNewsletterRecipientPages(
   });
 }
 
-// Helper: Paginated D1 collection retrieval to prevent 1,000-row truncate (with isolate TTL cache for public collections)
-async function getAllD1CollectionDocs(db: any, collection: string, options?: { bypassCache?: boolean }): Promise<any[]> {
+// Helper: Paginated D1 collection retrieval to prevent 1,000-row truncate
+async function getAllD1CollectionDocs(db: any, collection: string): Promise<any[]> {
   if (!db || !db.prepare) return [];
-  const isCacheable = PUBLIC_CACHEABLE_COLLECTIONS.has(collection);
-  if (isCacheable && !options?.bypassCache) {
-    const cached = d1PublicCollectionCachePages.get(collection);
-    if (cached) return cached;
-  }
   const results: any[] = [];
   const pageSize = 1000;
   let offset = 0;
   let hasMore = true;
-  let hadError = false;
 
-  let retriedTableEnsure = false;
   while (hasMore) {
     try {
       const res = await db.prepare(
@@ -959,22 +910,9 @@ async function getAllD1CollectionDocs(db: any, collection: string, options?: { b
         hasMore = false;
       }
     } catch (err) {
-      if (!retriedTableEnsure && offset === 0) {
-        retriedTableEnsure = true;
-        d1TablesEnsuredPages = false;
-        try { await ensureD1Tables(db); continue; } catch {}
-      }
-      hadError = true;
-      if (isCacheable && isD1QuotaExceededError(err)) {
-        const stale = d1PublicCollectionCachePages.getStale(collection);
-        if (stale) return stale;
-      }
       console.warn(`[D1 Paginated Query Error on ${collection}]:`, err);
       hasMore = false;
     }
-  }
-  if (isCacheable && !hadError) {
-    d1PublicCollectionCachePages.set(collection, results);
   }
   return results;
 }
@@ -988,7 +926,6 @@ async function getAllD1SubscribersUnified(db: any): Promise<any[]> {
   let offset = 0;
   let hasMore = true;
 
-  let retriedTableEnsure = false;
   while (hasMore) {
     try {
       const res = await db.prepare(
@@ -1016,13 +953,7 @@ async function getAllD1SubscribersUnified(db: any): Promise<any[]> {
       } else {
         hasMore = false;
       }
-    } catch (err) {
-      if (!retriedTableEnsure && offset === 0) {
-        retriedTableEnsure = true;
-        d1TablesEnsuredPages = false;
-        try { await ensureD1Tables(db); continue; } catch {}
-      }
-      console.warn('[Pages D1 SQL subscribers query warning]:', err);
+    } catch {
       hasMore = false;
     }
   }
@@ -1129,95 +1060,96 @@ async function hydrateBackupSubscribersInD1Pages(
   db: any,
   d1Subs: any[],
   suppressionMap: Map<string, any>
-): Promise<{ subs: any[]; suppressionMap: Map<string, any>; hydratedCount: number; usedMemoryFallback?: boolean }> {
-  const nowIso = new Date().toISOString();
-  const baseSuppMap = mergeBackupUnsubscribedIntoSuppressionMap(suppressionMap, BACKUP_UNSUBSCRIBED_EMAILS, nowIso);
-
+): Promise<{ subs: any[]; suppressionMap: Map<string, any>; hydratedCount: number }> {
   if (!db || !db.prepare || !Array.isArray(BACKUP_SUBSCRIBERS_SNAPSHOT) || BACKUP_SUBSCRIBERS_SNAPSHOT.length === 0) {
-    return { subs: d1Subs, suppressionMap: baseSuppMap, hydratedCount: 0 };
+    return { subs: d1Subs, suppressionMap, hydratedCount: 0 };
   }
   if (_pagesBackupHydratedOnce && d1Subs.length >= BACKUP_SUBSCRIBERS_SNAPSHOT.length) {
-    return { subs: d1Subs, suppressionMap: baseSuppMap, hydratedCount: 0 };
+    return { subs: d1Subs, suppressionMap, hydratedCount: 0 };
   }
 
   const suppStatements: any[] = [];
   for (const [unsubEmail, info] of Object.entries(BACKUP_UNSUBSCRIBED_EMAILS)) {
     const cleanEmail = unsubEmail.trim().toLowerCase();
     if (!suppressionMap.has(cleanEmail)) {
-      const ts = info.unsubscribedAt || nowIso;
+      const ts = info.unsubscribedAt || new Date().toISOString();
       suppStatements.push(
         db.prepare(`
           INSERT INTO suppression_registry (id, email, reason, source, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?)
-          ON CONFLICT DO NOTHING
+          ON CONFLICT(email) DO NOTHING
         `).bind(`supp_${cleanEmail.replace(/[^a-z0-9]+/g, '_')}`, cleanEmail, info.reason || 'unsubscribed', 'backup_snapshot', ts, ts)
       );
     }
   }
 
-  let nextSuppMap = baseSuppMap;
+  let nextSuppMap = suppressionMap;
   if (suppStatements.length > 0) {
     try {
-      await executeD1StatementsResilient(db, suppStatements, 80);
-      const freshSupp = await getD1SuppressionMap(db);
-      nextSuppMap = mergeBackupUnsubscribedIntoSuppressionMap(freshSupp, BACKUP_UNSUBSCRIBED_EMAILS, nowIso);
+      await executeD1BatchPages(db, suppStatements, 80);
+      nextSuppMap = await getD1SuppressionMap(db);
     } catch {}
   }
 
-  const missingRecords = buildMissingBackupSubscriberRecords(
-    d1Subs,
-    nextSuppMap,
-    BACKUP_SUBSCRIBERS_SNAPSHOT,
-    nowIso
+  const existingSubscriberEmails = new Set(
+    d1Subs.map((item: any) => String(item?.email || '').trim().toLowerCase()).filter(Boolean)
   );
-
-  if (missingRecords.length === 0) {
-    _pagesBackupHydratedOnce = true;
-    return { subs: d1Subs, suppressionMap: nextSuppMap, hydratedCount: 0 };
-  }
-
+  const nowIso = new Date().toISOString();
   const insertStatements: any[] = [];
-  for (const record of missingRecords) {
-    const serialized = JSON.stringify(record);
+  let hydratedCount = 0;
+
+  for (const subscriber of BACKUP_SUBSCRIBERS_SNAPSHOT) {
+    if (!subscriber || !subscriber.email) continue;
+    const cleanEmail = String(subscriber.email).trim().toLowerCase();
+    if (existingSubscriberEmails.has(cleanEmail)) continue;
+    const suppression = nextSuppMap.get(cleanEmail);
+    if (suppression && (suppression.reason === 'deleted' || suppression.source === 'admin_deletion')) continue;
+
+    const isUnsubscribed = Boolean(suppression) || subscriber.subscribed === false || subscriber.status === 'unsubscribed';
+    const record = {
+      id: subscriber.id || cleanEmail.replace(/[^a-z0-9]+/g, '_'),
+      email: cleanEmail,
+      name: subscriber.name || '',
+      subscribed: !isUnsubscribed,
+      status: isUnsubscribed ? 'unsubscribed' : 'active',
+      subscribedAt: subscriber.subscribedAt || (subscriber as any).createdAt || nowIso,
+      unsubscribedAt: isUnsubscribed ? (subscriber.unsubscribedAt || suppression?.created_at || nowIso) : null,
+      unsubscribeToken: subscriber.unsubscribeToken || `unsub_${Math.random().toString(36).slice(2)}`,
+      updatedAt: subscriber.updatedAt || nowIso
+    };
+
     insertStatements.push(
       db.prepare(`
         INSERT INTO documents (collection, id, data, updated_at)
         VALUES (?, ?, ?, ?)
         ON CONFLICT(collection, id) DO NOTHING
-      `).bind('subscribers', record.id, serialized, record.updatedAt)
+      `).bind('subscribers', record.id, JSON.stringify(record), record.updatedAt)
     );
     insertStatements.push(
       db.prepare(`
         INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT DO NOTHING
-      `).bind(record.id, record.email, record.name, serialized, record.status, record.subscribedAt, record.updatedAt)
+        ON CONFLICT(id) DO NOTHING
+      `).bind(record.id, record.email, record.name, JSON.stringify(record), record.status, record.subscribedAt, record.updatedAt)
     );
+    existingSubscriberEmails.add(cleanEmail);
+    hydratedCount++;
   }
 
-  try {
-    const batchResult = await executeD1StatementsResilient(db, insertStatements, 80);
-    if (batchResult.failed === 0) {
+  if (insertStatements.length > 0) {
+    try {
+      await executeD1BatchPages(db, insertStatements, 80);
       _pagesBackupHydratedOnce = true;
+      const refreshedSubs = await getAllD1SubscribersUnified(db);
+      return { subs: refreshedSubs, suppressionMap: nextSuppMap, hydratedCount };
+    } catch (err) {
+      console.warn('[Pages batched backup hydration warning]', err);
     }
-    const refreshedSubs = await getAllD1SubscribersUnified(db);
-    const mergedSubs = mergeSubscribersPreferringLive(refreshedSubs, d1Subs, missingRecords);
-    const usedMemoryFallback = batchResult.failed > 0 || refreshedSubs.length < mergedSubs.length;
-    return {
-      subs: mergedSubs,
-      suppressionMap: nextSuppMap,
-      hydratedCount: missingRecords.length,
-      usedMemoryFallback,
-    };
-  } catch (err) {
-    console.warn('[Pages resilient backup hydration warning]', err);
-    return {
-      subs: mergeSubscribersPreferringLive([], d1Subs, missingRecords),
-      suppressionMap: nextSuppMap,
-      hydratedCount: missingRecords.length,
-      usedMemoryFallback: true,
-    };
+  } else {
+    _pagesBackupHydratedOnce = true;
   }
+
+  return { subs: d1Subs, suppressionMap: nextSuppMap, hydratedCount: 0 };
 }
 
 async function inspectD1SchemaPages(db: any): Promise<{
@@ -1952,11 +1884,7 @@ async function hydrateEmailImagesPages(
 
     if (!base64Content && rawUrl.startsWith('http')) {
       try {
-        const fetchInit: RequestInit = {};
-        if (typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function') {
-          fetchInit.signal = (AbortSignal as any).timeout(6000);
-        }
-        const res = await fetch(rawUrl, fetchInit);
+        const res = await fetch(rawUrl);
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (res.ok && ct.startsWith('image/')) {
           const buf = await res.arrayBuffer();
@@ -2917,12 +2845,12 @@ async function runPagesIndependentCampaignTask(
 async function runPagesBroadcastTask(
   env: any,
   broadcastId: string,
-  options?: { retryOnlyFailed?: boolean; expectedLeaseId?: string; origin?: string; preloadedJob?: any },
+  options?: { retryOnlyFailed?: boolean; expectedLeaseId?: string; origin?: string },
   waitUntil?: (p: Promise<any>) => void
 ) {
   let job: any = null;
   try {
-    job = options?.preloadedJob || (await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId));
+    job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
     if (!job || !Array.isArray(job.recipients)) return;
     if (job.status === 'Paused' || job.status === 'Completed' || job.status === 'Completed with Errors') return;
     if (options?.expectedLeaseId && job.chunkLeaseId && job.chunkLeaseId !== options.expectedLeaseId) return;
@@ -2930,44 +2858,11 @@ async function runPagesBroadcastTask(
     const leaseId = options?.expectedLeaseId || `bcast_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
     const chunkStartMs = Date.now();
     const startIso = new Date(chunkStartMs).toISOString();
-    const apiKey = (env.RESEND_API_KEY || '').trim();
-    if (!apiKey) {
-      job.status = 'Failed';
-      job.chunkState = 'failed';
-      job.errorMessage = 'Resend API key (RESEND_API_KEY) is not configured in Cloudflare Pages secrets.';
-      job.lastUpdatedAt = startIso;
-      recomputeBroadcastCountersPages(job);
-      await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-      return;
-    }
-
-    // Reclaim any orphaned Processing/Sending rows without a Resend message ID from a previously dropped lease
-    for (const r of job.recipients) {
-      if (r && !r.resendMessageId && (r.status === 'Processing' || r.status === 'Sending')) {
-        r.status = 'Queued';
-        r.updatedAt = startIso;
-      }
-    }
-
-    job.status = 'Sending';
-    job.chunkState = 'running';
-    job.chunkLeaseId = leaseId;
-    job.chunkStartedAt = startIso;
-    job.chunkHeartbeatAt = startIso;
-    job.chunkNumber = Number(job.chunkNumber || 0) + 1;
-    job.lastUpdatedAt = startIso;
-    delete job.errorMessage;
-    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-
-    const rawSuppressionMap = await getD1SuppressionMap(env.DB);
-    let suppressionMap = rawSuppressionMap;
+    const suppressionMap = await getD1SuppressionMap(env.DB);
     const skipBulkSubScan = job.sendToMode === 'specificEmail' || job.recipients.length <= 5;
     let subsByEmail: Map<string, any> | undefined;
     if (!skipBulkSubScan) {
-      const rawSubs = await getAllD1SubscribersUnified(env.DB);
-      const hydratedSubs = await hydrateBackupSubscribersInD1Pages(env.DB, rawSubs, rawSuppressionMap);
-      suppressionMap = hydratedSubs.suppressionMap;
-      const reconciledSubs = reconcileSubscribers(hydratedSubs.subs, suppressionMap);
+      const reconciledSubs = reconcileSubscribers(await getAllD1SubscribersUnified(env.DB), suppressionMap);
       subsByEmail = new Map<string, any>();
       for (const s of reconciledSubs) {
         const em = normalizeNewsletterEmail(s?.email);
@@ -2980,12 +2875,7 @@ async function runPagesBroadcastTask(
     let hydratedImages: any[] = [];
     const emailAttachments: any[] = [];
     try {
-      const hydratedRes = await Promise.race([
-        hydrateEmailImagesPages(env, job.emailImages || [], deliveryMethod),
-        new Promise<{ hydrated: any[]; errors: string[] }>((resolve) =>
-          setTimeout(() => resolve({ hydrated: [], errors: ['Image hydration timed out'] }), 8000)
-        ),
-      ]);
+      const hydratedRes = await hydrateEmailImagesPages(env, job.emailImages || [], deliveryMethod);
       hydratedImages = hydratedRes.hydrated || [];
       emailAttachments.push(...buildEmailAttachmentsPages(hydratedImages, deliveryMethod));
       if (Array.isArray(job.attachments) && job.attachments.length > 0) {
@@ -2997,9 +2887,20 @@ async function runPagesBroadcastTask(
     }
     const normalizedBanner = normalizePublicAssetUrlPages(job.bannerUrl || '', options?.origin);
 
+    job.status = 'Sending';
+    job.chunkState = 'running';
+    job.chunkLeaseId = leaseId;
+    job.chunkStartedAt = startIso;
+    job.chunkHeartbeatAt = startIso;
+    job.chunkNumber = Number(job.chunkNumber || 0) + 1;
+    job.lastUpdatedAt = startIso;
+    delete job.errorMessage;
+    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
     const recs: any[] = job.recipients;
     const fromAddress = resolveSenderAddressPages(env);
     const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
+    const apiKey = (env.RESEND_API_KEY || '').trim();
     const plainTextBody = stripHtmlToPlainText(job.body) || job.subject;
     const canUseBatchApi = emailAttachments.length === 0;
     const batchWaveSize = canUseBatchApi ? PAGES_RESEND_BATCH_SIZE : PAGES_PARALLEL_CONCURRENCY;
@@ -3167,7 +3068,7 @@ async function runPagesBroadcastTask(
           suppressionMap,
           subsByEmail,
           liveCheck: skipBulkSubScan,
-          skipFullScan: true,
+          skipFullScan: skipBulkSubScan,
         });
         if (!liveElig.eligible) {
           const nowIso = new Date().toISOString();
@@ -3221,11 +3122,10 @@ async function runPagesBroadcastTask(
           text: plainTextBody,
           reply_to: replyTo,
         }));
-        const remainingChunkMs = Math.max(5000, PAGES_CHUNK_MAX_MS - (Date.now() - chunkStartMs));
         const batchRes = await sendResendBatchRequest(apiKey, batchItems, {
           idempotencyKey: `bcast-${broadcastId}-w${wave[0].index}-${wave[wave.length - 1].index}`,
-          maxAttempts: 2,
-          timeoutMs: Math.min(10000, remainingChunkMs),
+          maxAttempts: 4,
+          timeoutMs: 14000,
         });
         if (batchRes.rateLimited) {
           job.rateLimitHits = Number(job.rateLimitHits || 0) + 1;
@@ -5561,13 +5461,11 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
 
         return new Response(JSON.stringify({
           success: true,
-          runtime: 'cloudflare-pages',
           totalCount: allReconciled.length,
           filteredCount: totalFiltered,
           activeCount,
           unsubscribedCount,
           pendingCount,
-          ...(hydrated.usedMemoryFallback ? { degradedFallback: true } : {}),
           subscribers: returnedSubscribers
         }), {
           headers: { 
@@ -6075,7 +5973,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
 
       if (env.DB && env.DB.prepare) {
         await ensureD1Tables(env.DB);
-        const suppressionRow = await env.DB.prepare('SELECT id, email, reason, source, resubscribe_token, resubscribe_expires_at, created_at, updated_at FROM suppression_registry WHERE email = ?').bind(cleanEmail).first();
+        const suppressionRow = await env.DB.prepare('SELECT * FROM suppression_registry WHERE email = ?').bind(cleanEmail).first();
 
         if (suppressionRow) {
           const allowAdminRestoreUnsubscribed = isAdminOverride && suppressionRow.reason !== 'deleted';
@@ -8334,8 +8232,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         recomputeBroadcastCountersPages(active);
         if ((active.status === 'Sending' || active.status === 'Queued' || active.status === 'sending') && (active.pendingCount || 0) > 0) {
           const heartbeatAgeMs = Date.now() - new Date(active.chunkHeartbeatAt || active.chunkStartedAt || active.lastUpdatedAt || 0).getTime();
-          const neverStartedStale = Number(active.chunkNumber || 0) === 0 && Number(active.processedCount || 0) === 0 && heartbeatAgeMs > PAGES_INITIAL_STALE_MS;
-          if (active.chunkState === 'awaiting_next_chunk' || !active.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS || neverStartedStale) {
+          if (active.chunkState === 'awaiting_next_chunk' || !active.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS) {
             const newLeaseId = `bcast_poll_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
             const nowIso = new Date().toISOString();
             active.status = 'Sending';
@@ -8346,7 +8243,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
             active.lastUpdatedAt = nowIso;
             await saveD1Doc(env.DB, 'newsletterBroadcasts', active.id, active);
 
-            const task = runPagesBroadcastTask(env, active.id, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: active }, context?.waitUntil);
+            const task = runPagesBroadcastTask(env, active.id, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
             if (context && typeof context.waitUntil === 'function') {
               context.waitUntil(task);
             } else {
@@ -8589,12 +8486,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         });
       }
 
-      const task = runPagesBroadcastTask(
-        env,
-        broadcastId,
-        { expectedLeaseId: initialLeaseId, origin: url.origin, preloadedJob: broadcastRecord },
-        context?.waitUntil
-      );
+      const task = runPagesBroadcastTask(env, broadcastId, { expectedLeaseId: initialLeaseId, origin: url.origin }, context?.waitUntil);
       if (context && typeof context.waitUntil === 'function') {
         context.waitUntil(task);
       } else {
@@ -8749,7 +8641,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       delete job.errorMessage;
       await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
-      const task = runPagesBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: job }, context?.waitUntil);
+      const task = runPagesBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
       if (context && typeof context.waitUntil === 'function') {
         context.waitUntil(task);
       } else {
@@ -8926,8 +8818,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       recomputeBroadcastCountersPages(job);
       if ((job.status === 'Sending' || job.status === 'Queued' || job.status === 'sending') && (job.pendingCount || 0) > 0) {
         const heartbeatAgeMs = Date.now() - new Date(job.chunkHeartbeatAt || job.chunkStartedAt || job.lastUpdatedAt || 0).getTime();
-        const neverStartedStale = Number(job.chunkNumber || 0) === 0 && Number(job.processedCount || 0) === 0 && heartbeatAgeMs > PAGES_INITIAL_STALE_MS;
-        if (job.chunkState === 'awaiting_next_chunk' || !job.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS || neverStartedStale) {
+        if (job.chunkState === 'awaiting_next_chunk' || !job.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS) {
           const newLeaseId = `bcast_get_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
           const nowIso = new Date().toISOString();
           job.status = 'Sending';
@@ -8937,7 +8828,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           job.chunkHeartbeatAt = nowIso;
           job.lastUpdatedAt = nowIso;
           await saveD1Doc(env.DB, 'newsletterBroadcasts', job.id, job);
-          const task = runPagesBroadcastTask(env, job.id, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: job }, context?.waitUntil);
+          const task = runPagesBroadcastTask(env, job.id, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
           if (context && typeof context.waitUntil === 'function') {
             context.waitUntil(task);
           } else {
@@ -10820,11 +10711,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
                 headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
               });
             }
-          } catch (e: any) {
-            if (isD1QuotaExceededError(e)) {
-              return buildD1QuotaExceededResponse(corsHeaders);
-            }
-          }
+          } catch (e) {}
         }
 
         if (collectionName === 'copyright_records') {
@@ -10870,17 +10757,10 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         // List collection
         let items: any[] = [];
         if (env.DB && env.DB.prepare) {
-          try {
-            await ensureD1Tables(env.DB);
-            items = collectionName === 'subscribers'
-              ? await getAllD1SubscribersUnified(env.DB)
-              : await getAllD1CollectionDocs(env.DB, collectionName);
-          } catch (err: any) {
-            if (isD1QuotaExceededError(err)) {
-              return buildD1QuotaExceededResponse(corsHeaders);
-            }
-            throw err;
-          }
+          await ensureD1Tables(env.DB);
+          items = collectionName === 'subscribers'
+            ? await getAllD1SubscribersUnified(env.DB)
+            : await getAllD1CollectionDocs(env.DB, collectionName);
         }
 
         if (collectionName === 'gallery_sections' || collectionName === 'gallery_images') {
@@ -11082,7 +10962,6 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           }
         } else {
           await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind(collectionName, docId).run();
-          invalidateD1CollectionCachePages(collectionName);
         }
         return new Response(JSON.stringify({ success: true }), {
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }

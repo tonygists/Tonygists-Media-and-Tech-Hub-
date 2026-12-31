@@ -8,11 +8,6 @@ import { generateHighQualityFallbackArticle } from './fallbackGenerator';
 import { deriveMeaningfulTitleFromContent, isPlaceholderTitle } from './src/lib/postTitleGenerator';
 import { deduplicateBlogPosts, analyzeDuplicatePosts, getSmartCategoryFeaturedImage, isRestrictedTopic } from './src/lib/blogDeduplication';
 import { EXPANDED_BLOG_POSTS } from './src/data/blogArticles';
-import { BACKUP_SUBSCRIBERS_SNAPSHOT, BACKUP_UNSUBSCRIBED_EMAILS } from './src/data/backupSubscribersSnapshot';
-import {
-  buildMissingBackupSubscriberRecords,
-  mergeBackupUnsubscribedIntoSuppressionMap,
-} from './src/lib/subscriberSnapshotHydration';
 import {
   resolvePageSeoMetadata,
   injectSeoMetadataIntoHtml,
@@ -7089,31 +7084,10 @@ function isSyntheticPlaceholderSubscriberServer(sub: any): boolean {
 }
 
 async function getAllSubscribersReconciled(): Promise<any[]> {
-  let localBackup = readSubscribersFromBackupFile();
+  const localBackup = readSubscribersFromBackupFile();
   const unsubRegistry = readUnsubscribedEmails();
   const subMap = new Map<string, any>();
   let removedOrMerged = false;
-
-  // Recover from authoritative backup snapshot if local backup JSON is missing or empty
-  if (localBackup.length === 0 && Array.isArray(BACKUP_SUBSCRIBERS_SNAPSHOT) && BACKUP_SUBSCRIBERS_SNAPSHOT.length > 0) {
-    const fileSuppMap = new Map<string, any>();
-    for (const [rawEmail, info] of Object.entries(unsubRegistry)) {
-      const cleanEmail = String(rawEmail || '').trim().toLowerCase();
-      if (!cleanEmail) continue;
-      fileSuppMap.set(cleanEmail, {
-        email: cleanEmail,
-        reason: info?.reason || 'unsubscribed',
-        source: 'unsubscribed_emails_file',
-        created_at: info?.unsubscribedAt || new Date().toISOString(),
-        updated_at: info?.unsubscribedAt || new Date().toISOString(),
-      });
-    }
-    const effectiveSuppMap = mergeBackupUnsubscribedIntoSuppressionMap(fileSuppMap, BACKUP_UNSUBSCRIBED_EMAILS);
-    localBackup = buildMissingBackupSubscriberRecords([], effectiveSuppMap, BACKUP_SUBSCRIBERS_SNAPSHOT);
-    if (localBackup.length > 0) {
-      removedOrMerged = true;
-    }
-  }
 
   // 1. Load verified real subscribers from backup file, excluding synthetic placeholders and deduplicating by email
   for (const s of localBackup) {

@@ -427,11 +427,10 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
     if (!hasRunningPlan) return;
     const tickTimer = setInterval(() => setNowTickMs(Date.now()), 1000);
     const pollTimer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
       loadCampaignPlans();
       loadHistory();
       loadState();
-    }, 12000);
+    }, 6000);
     return () => {
       clearInterval(tickTimer);
       clearInterval(pollTimer);
@@ -678,10 +677,7 @@ const NewsletterBatchSectionInner: React.FC<NewsletterBatchSectionProps> = ({
     };
 
     checkOnce();
-    pollIntervalRef.current = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      checkOnce();
-    }, 3000);
+    pollIntervalRef.current = setInterval(checkOnce, 1200);
   };
 
   // 6. Handle retry failed recipients for a specific batch

@@ -14,29 +14,12 @@ import {
   validateAndBuildCountdownEvent,
 } from './countdownHelpers';
 import { renderCountdownWidgetScript } from './countdownWidgetScript';
-import {
-  buildD1QuotaExceededResponse,
-  createTtlCache,
-  isD1QuotaExceededError,
-} from './d1Optimization';
 
 const COLLECTION_EVENTS = 'countdown_events';
 const COLLECTION_SETTINGS = 'countdown_settings';
 
-const countdownEventsCache = createTtlCache<any[]>(60_000, { maxEntries: 4, staleGraceMs: 600_000 });
-const countdownSettingsCache = createTtlCache<CountdownSettings>(60_000, { maxEntries: 4, staleGraceMs: 600_000 });
-
-export function invalidateCountdownCache(): void {
-  countdownEventsCache.clear();
-  countdownSettingsCache.clear();
-}
-
-async function readD1Docs(db: any, collectionName: string, useCache = false): Promise<any[]> {
+async function readD1Docs(db: any, collectionName: string): Promise<any[]> {
   if (!db || !db.prepare) return [];
-  if (useCache && collectionName === COLLECTION_EVENTS) {
-    const cached = countdownEventsCache.get('all');
-    if (cached) return cached;
-  }
   try {
     const res = await db
       .prepare('SELECT data FROM documents WHERE collection = ? LIMIT 1000')
@@ -50,16 +33,9 @@ async function readD1Docs(db: any, collectionName: string, useCache = false): Pr
         if (parsed && typeof parsed === 'object') items.push(parsed);
       } catch {}
     }
-    if (useCache && collectionName === COLLECTION_EVENTS) {
-      countdownEventsCache.set('all', items);
-    }
     return items;
-  } catch (err) {
-    if (useCache && collectionName === COLLECTION_EVENTS && isD1QuotaExceededError(err)) {
-      const stale = countdownEventsCache.getStale('all');
-      if (stale) return stale;
-    }
-    throw err;
+  } catch {
+    return [];
   }
 }
 
@@ -72,8 +48,7 @@ async function readD1DocById(db: any, collectionName: string, id: string): Promi
       .first();
     if (!row?.data) return null;
     return typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
-  } catch (err) {
-    if (isD1QuotaExceededError(err)) throw err;
+  } catch {
     return null;
   }
 }
@@ -88,28 +63,11 @@ async function upsertD1Doc(db: any, collectionName: string, id: string, doc: any
     )
     .bind(collectionName, id, JSON.stringify(doc), nowIso)
     .run();
-  invalidateCountdownCache();
 }
 
-export async function getD1CountdownSettings(db: any, useCache = false): Promise<CountdownSettings> {
-  if (useCache) {
-    const cached = countdownSettingsCache.get('default');
-    if (cached) return cached;
-  }
-  try {
-    const raw = await readD1DocById(db, COLLECTION_SETTINGS, 'default');
-    const normalized = normalizeCountdownSettings(raw || DEFAULT_COUNTDOWN_SETTINGS);
-    if (useCache) {
-      countdownSettingsCache.set('default', normalized);
-    }
-    return normalized;
-  } catch (err) {
-    if (useCache && isD1QuotaExceededError(err)) {
-      const stale = countdownSettingsCache.getStale('default');
-      if (stale) return stale;
-    }
-    return normalizeCountdownSettings(DEFAULT_COUNTDOWN_SETTINGS);
-  }
+export async function getD1CountdownSettings(db: any): Promise<CountdownSettings> {
+  const raw = await readD1DocById(db, COLLECTION_SETTINGS, 'default');
+  return normalizeCountdownSettings(raw || DEFAULT_COUNTDOWN_SETTINGS);
 }
 
 export async function handleWorkerCountdownRoutes(params: {
@@ -175,27 +133,14 @@ export async function handleWorkerCountdownRoutes(params: {
       );
     }
 
-    const forceFresh = url.searchParams.get('fresh') === '1';
-    let events: CountdownEvent[] = [];
-    let settings: CountdownSettings;
-    try {
-      [events, settings] = await Promise.all([
-        readD1Docs(db, COLLECTION_EVENTS, !forceFresh) as Promise<CountdownEvent[]>,
-        getD1CountdownSettings(db, !forceFresh),
-      ]);
-    } catch (err: any) {
-      if (isD1QuotaExceededError(err)) {
-        return buildD1QuotaExceededResponse(getCountdownPublicCorsHeaders({ requestOrigin: reqOrigin }));
-      }
-      events = [];
-      settings = normalizeCountdownSettings(DEFAULT_COUNTDOWN_SETTINGS);
-    }
+    const [events, settings] = await Promise.all([
+      readD1Docs(db, COLLECTION_EVENTS) as Promise<CountdownEvent[]>,
+      getD1CountdownSettings(db),
+    ]);
 
     const eventId = url.searchParams.get('eventId') || url.searchParams.get('id') || 'default';
     const modeAll = url.searchParams.get('mode') === 'all';
-    const cacheControlHeader = forceFresh
-      ? 'no-store, no-cache, must-revalidate'
-      : 'public, max-age=60, s-maxage=180, stale-while-revalidate=600';
+    const hasCacheBust = url.searchParams.has('_t');
 
     if (modeAll) {
       const visibleList = selectAllPublicCountdownEvents({
@@ -213,7 +158,7 @@ export async function handleWorkerCountdownRoutes(params: {
       });
       const publicHeaders: Record<string, string> = {
         'Content-Type': 'application/json',
-        'Cache-Control': cacheControlHeader,
+        'Cache-Control': hasCacheBust ? 'no-store, no-cache, must-revalidate' : 'public, max-age=30, stale-while-revalidate=120',
         ...publicCors,
       };
       return new Response(
@@ -246,7 +191,7 @@ export async function handleWorkerCountdownRoutes(params: {
 
     const publicHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
-      'Cache-Control': cacheControlHeader,
+      'Cache-Control': hasCacheBust ? 'no-store, no-cache, must-revalidate' : 'public, max-age=30, stale-while-revalidate=120',
       ...publicCors,
     };
 
@@ -558,7 +503,6 @@ export async function handleWorkerCountdownRoutes(params: {
       .prepare('DELETE FROM documents WHERE collection = ? AND id = ?')
       .bind(COLLECTION_EVENTS, targetId)
       .run();
-    invalidateCountdownCache();
 
     if (settings.defaultEventId === targetId) {
       await upsertD1Doc(

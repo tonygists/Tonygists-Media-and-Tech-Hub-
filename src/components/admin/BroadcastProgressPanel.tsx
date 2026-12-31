@@ -189,9 +189,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
     if ((broadcast.pendingCount || 0) <= 0) return false;
     if (!broadcast.lastUpdatedAt) return true;
     const ageMs = Date.now() - new Date(broadcast.lastUpdatedAt).getTime();
-    if (Number.isNaN(ageMs)) return true;
-    const neverStarted = (broadcast.processedCount || 0) === 0 && Number((broadcast as any).chunkNumber || 0) === 0;
-    return neverStarted ? ageMs > 10000 : ageMs > 25000;
+    return Number.isNaN(ageMs) || ageMs > 45000;
   }, [broadcast]);
 
   const isServerPaginated = Boolean(broadcast?.recipientsPaginated);
@@ -584,7 +582,7 @@ export const BroadcastProgressPanel: React.FC<BroadcastProgressPanelProps> = ({
             <div className="space-y-0.5">
               <p className="text-xs font-bold text-amber-200 uppercase tracking-wider">Queue Waiting for Worker Continuation</p>
               <p className="text-xs text-amber-100/80">
-                Dispatch progress has not synced recently ({broadcast.pendingCount.toLocaleString()} recipients remaining). Auto-recovery is running, or click Resume Dispatch Now to continue from the last processed recipient without duplicates.
+                Dispatch progress has not synced for over 45s ({broadcast.pendingCount.toLocaleString()} recipients remaining). Click Resume Dispatch Now to continue from the last processed recipient without duplicates.
               </p>
             </div>
           </div>

@@ -374,9 +374,8 @@ export const NewsletterSchedulingSection: React.FC<NewsletterSchedulingSectionPr
     });
     if (!hasActiveOrSoon) return;
     const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
       loadData(true);
-    }, 15000);
+    }, 8000);
     return () => clearInterval(timer);
   }, [campaigns, loadData]);
 
