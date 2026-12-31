@@ -905,24 +905,25 @@ export const BlogView: React.FC<BlogViewProps> = ({
             </div>
           )}
 
-          {/* Hero Banner / Thumbnail */}
-          <div className={`relative rounded-2xl overflow-hidden h-72 sm:h-80 md:h-[460px] border ${
+          {/* Hero Banner / Full Featured Image (uncropped, preserved aspect ratio) */}
+          <div className={`rounded-2xl overflow-hidden border bg-slate-950 ${
             currentPost.category === 'Awards & Recognition' || currentPost.awardOfficialUrl
               ? 'border-amber-500/40 dark:border-amber-400/35'
-              : 'border-slate-800/10'
+              : 'border-slate-800/20 dark:border-white/10'
           }`}>
-            <img 
-              referrerPolicy="no-referrer"
-              src={getUniquePostImage(currentPost.title, currentPost.category, currentPost.imageUrl, currentPost.content)} 
-              alt={currentPost.imageAlt || currentPost.title} 
-              className="w-full h-full object-cover"
-            />
-            <div className={`absolute inset-0 ${
+            <div className="w-full flex items-center justify-center bg-slate-950">
+              <img 
+                referrerPolicy="no-referrer"
+                src={getUniquePostImage(currentPost.title, currentPost.category, currentPost.featuredImage || currentPost.imageUrl, currentPost.content)} 
+                alt={currentPost.imageAlt || currentPost.title} 
+                className="w-full h-auto max-h-[75vh] object-contain object-center block"
+              />
+            </div>
+            <div className={`p-5 sm:p-7 space-y-3 ${
               currentPost.category === 'Awards & Recognition' || currentPost.awardOfficialUrl
-                ? 'bg-gradient-to-t from-[#120721] via-[#120721]/55 to-transparent'
-                : 'bg-gradient-to-t from-slate-950 via-slate-950/20 to-transparent'
-            }`}></div>
-            <div className="absolute bottom-6 inset-x-6 space-y-3">
+                ? 'bg-gradient-to-br from-[#120721] via-[#190c2f] to-slate-950'
+                : 'bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950'
+            }`}>
               <div className="flex flex-wrap items-center gap-2">
                 {currentPost.category === 'Awards & Recognition' || currentPost.awardOfficialUrl ? (
                   <span className="inline-flex items-center space-x-1.5 bg-purple-950/90 text-amber-300 border border-amber-400/45 text-xs font-bold font-mono px-3 py-1 rounded-full uppercase tracking-wider">
@@ -934,20 +935,20 @@ export const BlogView: React.FC<BlogViewProps> = ({
                     {currentPost.category}
                   </span>
                 )}
-                <span className="inline-flex items-center space-x-1.5 bg-slate-950/80 backdrop-blur-sm text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10">
+                <span className="inline-flex items-center space-x-1.5 bg-slate-900/90 text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10">
                   <Calendar className="w-3.5 h-3.5 text-rose-400" />
                   <span>{formatDate(currentPost.publishedAt)}</span>
                 </span>
-                <span className="inline-flex items-center space-x-1.5 bg-slate-950/80 backdrop-blur-sm text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10">
+                <span className="inline-flex items-center space-x-1.5 bg-slate-900/90 text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10">
                   <Clock className="w-3.5 h-3.5 text-rose-400" />
                   <span>{readTimeMinutes} min read</span>
                 </span>
-                <span className="inline-flex items-center space-x-1.5 bg-slate-950/80 backdrop-blur-sm text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10" title={`${formatExactCommentCount(postComments.length)} published ${postComments.length === 1 ? 'comment' : 'comments'}`}>
+                <span className="inline-flex items-center space-x-1.5 bg-slate-900/90 text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10" title={`${formatExactCommentCount(postComments.length)} published ${postComments.length === 1 ? 'comment' : 'comments'}`}>
                   <MessageSquare className="w-3.5 h-3.5 text-rose-400" />
                   <span>{formatExactCommentCount(postComments.length)} {postComments.length === 1 ? 'comment' : 'comments'}</span>
                 </span>
               </div>
-              <h1 className="text-2xl sm:text-3.5xl md:text-4xl font-display font-medium text-white tracking-tight leading-tight max-w-4xl">
+              <h1 className="text-2xl sm:text-3xl md:text-4xl font-display font-medium text-white tracking-tight leading-tight max-w-4xl">
                 {currentPost.title}
               </h1>
               {currentPost.subtitle && (
@@ -2242,12 +2243,12 @@ export const BlogView: React.FC<BlogViewProps> = ({
                             : 'bg-slate-950/20 dark:bg-white/5 border-slate-800/15 dark:border-white/10 hover:border-rose-500/20'
                         }`}
                       >
-                        <div className="relative h-44 overflow-hidden">
+                        <div className="relative h-48 bg-slate-950 flex items-center justify-center overflow-hidden">
                           <img 
                             referrerPolicy="no-referrer"
-                            src={getUniquePostImage(post.title, post.category, post.imageUrl, post.content)} 
+                            src={getUniquePostImage(post.title, post.category, post.featuredImage || post.imageUrl, post.content)} 
                             alt={post.imageAlt || post.title} 
-                            className="w-full h-full object-cover group-hover:scale-102 transition-transform duration-500"
+                            className="w-full h-full object-contain object-center group-hover:scale-102 transition-transform duration-500"
                           />
                           {isAwardPost ? (
                             <span className="absolute bottom-3 left-3 inline-flex items-center space-x-1.5 bg-purple-950/95 text-amber-300 border border-amber-400/45 font-semibold text-[10px] px-2.5 py-1 rounded-md uppercase tracking-wide">

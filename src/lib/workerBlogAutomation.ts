@@ -752,6 +752,7 @@ export async function handleWorkerBlogAutomationRoutes(
   const isProtectedAutomationRoute =
     path.startsWith('/api/admin/') ||
     path === '/api/blog/save-post' ||
+    path === '/api/blog/delete-post' ||
     ((path === '/api/blog/categories' || path.startsWith('/api/blog/categories/')) &&
       method !== 'GET' &&
       method !== 'HEAD');
@@ -1140,6 +1141,116 @@ export async function handleWorkerBlogAutomationRoutes(
     };
     await saveD1Post(env.DB, updated);
     return jsonResp({ success: true, post: updated }, corsHeaders);
+  }
+
+  if (path.match(/^\/api\/admin\/blog\/posts\/[^/]+\/unpublish$/) && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const parts = path.split('/').filter(Boolean);
+    const targetId = decodeURIComponent(parts[4] || '');
+    const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('posts', targetId).first().catch(() => null);
+    if (!row?.data) return jsonResp({ success: false, error: 'Post not found' }, corsHeaders, 404);
+    const existing = safeJsonParse<any>(row.data, {});
+    const nowIso = new Date().toISOString();
+    const updated = {
+      ...existing,
+      id: targetId,
+      status: 'unpublished',
+      published: false,
+      updatedAt: nowIso,
+    };
+    await saveD1Post(env.DB, updated);
+    return jsonResp({ success: true, post: updated }, corsHeaders);
+  }
+
+  if (path.match(/^\/api\/admin\/blog\/posts\/[^/]+\/cancel-schedule$/) && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const parts = path.split('/').filter(Boolean);
+    const targetId = decodeURIComponent(parts[4] || '');
+    const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('posts', targetId).first().catch(() => null);
+    if (!row?.data) return jsonResp({ success: false, error: 'Post not found' }, corsHeaders, 404);
+    const existing = safeJsonParse<any>(row.data, {});
+    const nowIso = new Date().toISOString();
+    const updated = {
+      ...existing,
+      id: targetId,
+      status: 'draft',
+      published: false,
+      scheduledAt: '',
+      updatedAt: nowIso,
+    };
+    await saveD1Post(env.DB, updated);
+    return jsonResp({ success: true, post: updated }, corsHeaders);
+  }
+
+  if (path.match(/^\/api\/admin\/blog\/posts\/[^/]+\/restore$/) && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const parts = path.split('/').filter(Boolean);
+    const targetId = decodeURIComponent(parts[4] || '');
+    const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('posts', targetId).first().catch(() => null);
+    if (!row?.data) return jsonResp({ success: false, error: 'Post not found in trash' }, corsHeaders, 404);
+    const existing = safeJsonParse<any>(row.data, {});
+    const nowIso = new Date().toISOString();
+    const updated = {
+      ...existing,
+      id: targetId,
+      status: existing.previousStatus && existing.previousStatus !== 'deleted' ? existing.previousStatus : 'draft',
+      published: existing.previousStatus === 'published',
+      deletedAt: '',
+      updatedAt: nowIso,
+    };
+    await saveD1Post(env.DB, updated);
+    return jsonResp({ success: true, post: updated }, corsHeaders);
+  }
+
+  if (
+    (path.match(/^\/api\/admin\/blog\/posts\/[^/]+$/) && method === 'DELETE') ||
+    (path === '/api/blog/delete-post' && method === 'POST')
+  ) {
+    await ensureAutomationTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const parts = path.split('/').filter(Boolean);
+    const rawTarget = path === '/api/blog/delete-post'
+      ? String(body?.id || body?.postId || '').trim()
+      : decodeURIComponent(parts[4] || '').trim();
+    if (!rawTarget) {
+      return jsonResp({ success: false, error: 'Post ID is required' }, corsHeaders, 400);
+    }
+    const permanent = body?.permanent === true;
+    const row = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ? AND id = ?').bind('posts', rawTarget).first().catch(() => null);
+    let targetId = rawTarget;
+    let existing: any = row?.data ? safeJsonParse<any>(row.data, {}) : null;
+
+    if (!existing) {
+      // Fallback lookup by exact id/slug field match only (never touch unrelated posts)
+      const allPosts = await getAllD1Posts(env.DB);
+      const exact = allPosts.find((p) => p && (p.id === rawTarget || p.slug === rawTarget));
+      if (exact?.id) {
+        targetId = exact.id;
+        existing = exact;
+      }
+    }
+
+    if (!existing) {
+      return jsonResp({ success: false, error: 'Post not found' }, corsHeaders, 404);
+    }
+
+    if (permanent) {
+      await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('posts', targetId).run();
+      return jsonResp({ success: true, id: targetId, deleted: true, permanent: true }, corsHeaders);
+    }
+
+    const nowIso = new Date().toISOString();
+    const trashed = {
+      ...existing,
+      id: targetId,
+      previousStatus: existing.status && existing.status !== 'deleted' ? existing.status : (existing.published ? 'published' : 'draft'),
+      status: 'deleted',
+      published: false,
+      deletedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    await saveD1Post(env.DB, trashed);
+    return jsonResp({ success: true, id: targetId, deleted: true, softDeleted: true, post: trashed }, corsHeaders);
   }
 
   if (path === '/api/blog/save-post' && method === 'POST') {

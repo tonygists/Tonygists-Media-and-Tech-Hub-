@@ -125,7 +125,7 @@ export const AdminLoginPortal: React.FC<AdminLoginPortalProps> = ({
         } catch (iframeErr: any) {
           console.warn("Iframe sign in warning:", iframeErr);
           setErrorText(
-            "Google OAuth is restricted inside embedded preview iframes (Google Error 403). Please click 'Open Production Site' above or visit https://tonygists.name.ng directly in Chrome."
+            "Sign-in is restricted inside embedded preview frames. Please click 'Open Live Website' above or visit https://tonygists.name.ng directly in your browser."
           );
           setLoading(false);
           return;
@@ -183,27 +183,27 @@ export const AdminLoginPortal: React.FC<AdminLoginPortalProps> = ({
 
       if (code === 'auth/iframe-oauth-restricted') {
         setErrorText(
-          "Google OAuth blocks authentication inside embedded iframes (Google Error 403). Please open the website directly at https://tonygists.name.ng"
+          "Sign-in is restricted inside embedded preview frames. Please open https://tonygists.name.ng directly in your browser."
         );
       } else if (code === 'auth/popup-closed-by-user') {
-        setErrorText("Google sign-in popup was closed before completing. Please try again.");
+        setErrorText("Sign-in window was closed before completing. Please try again.");
       } else if (code === 'auth/popup-blocked') {
         if (!inIframe) {
           try {
-            setErrorText("Popup blocked by browser. Redirecting to Google account chooser...");
+            setErrorText("Popup blocked by browser. Redirecting to account selection...");
             await loginWithGoogleRedirect();
             return;
           } catch (redirectErr: any) {
-            setErrorText("Could not open Google Sign-In. Please allow popups or redirects in your browser.");
+            setErrorText("Could not open sign-in window. Please allow popups or redirects in your browser.");
           }
         } else {
           setErrorText(
-            "Browser blocked popup inside preview iframe. Please open https://tonygists.name.ng directly in Chrome."
+            "Browser blocked popup inside preview frame. Please open https://tonygists.name.ng directly in your browser."
           );
         }
       } else if (code === 'auth/unauthorized-domain') {
         setErrorText(
-          "Current domain is not authorized in Firebase Auth settings. Please verify authorized domains in Firebase Console."
+          "This domain is not currently authorized for sign-in. Please verify your domain configuration."
         );
       } else if (code === 'auth/network-request-failed') {
         setErrorText("Network connection error. Please verify your internet connection and retry.");
@@ -391,7 +391,7 @@ export const AdminLoginPortal: React.FC<AdminLoginPortalProps> = ({
 
         {/* Subtitle / Description */}
         <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mb-6 leading-relaxed px-2">
-          Sign in using your verified Google Administrator account to manage publications, newsletters, and core platform data.
+          Sign in with an authorized administrator account to manage publications, newsletters, and core platform data.
         </p>
 
         {/* Embedded Iframe Notice with Direct Production Link */}
@@ -402,7 +402,7 @@ export const AdminLoginPortal: React.FC<AdminLoginPortalProps> = ({
               <span>Embedded Preview Notice</span>
             </div>
             <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-              Google OAuth blocks authentication inside embedded iframes with <strong>Google Error 403 (access_denied / disallowed_useragent)</strong>. To log in as Administrator, open the production website directly in Chrome or your mobile browser.
+              Account sign-in is restricted inside embedded preview frames. To log in as Administrator, open the production website directly in Chrome or your mobile browser.
             </p>
             <div className="pt-1">
               <a
@@ -478,14 +478,16 @@ export const AdminLoginPortal: React.FC<AdminLoginPortalProps> = ({
         </div>
 
         {/* Security & Info Footnote */}
-        <div className="mt-8 pt-6 border-t border-slate-200/50 dark:border-slate-800/70 text-[11px] text-slate-400 space-y-2">
-          <p className="flex items-center justify-center space-x-1.5 font-medium">
-            <Lock className="w-3 h-3 text-emerald-500" />
-            <span>Protected by Google OAuth & Firebase Authentication</span>
-          </p>
-          <p className="text-[10px] text-slate-500 leading-relaxed">
-            Authorized administrator emails: <span className="font-mono text-slate-400">tonygists@gmail.com</span>, <span className="font-mono text-slate-400">tonygiststv@gmail.com</span>
-          </p>
+        <div className="mt-8 pt-6 border-t border-slate-200/50 dark:border-slate-800/70 text-[11px] text-slate-400 space-y-2.5">
+          <div className="p-3.5 rounded-2xl bg-slate-100/80 dark:bg-slate-800/40 border border-slate-200/70 dark:border-slate-700/60 text-left space-y-1.5">
+            <p className="flex items-center space-x-1.5 font-semibold text-slate-700 dark:text-slate-200">
+              <Lock className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <span>Advanced Security &amp; Account Protection</span>
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Your security and privacy are our priority. Our platform uses secure authentication and access-control measures to protect user accounts, safeguard information, and ensure that access is restricted to authorized individuals.
+            </p>
+          </div>
           <div className="pt-2">
             <button
               onClick={() => {

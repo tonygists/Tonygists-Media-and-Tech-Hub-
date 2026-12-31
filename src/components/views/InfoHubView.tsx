@@ -596,7 +596,7 @@ export const InfoHubView: React.FC<InfoHubViewProps> = ({ isDarkMode, initialSub
                   The personal information that you are asked to provide, and the reasons why you are asked to provide it, will be made clear to you at the point we ask you to provide your personal information.
                 </p>
                 <ul className="list-disc pl-5 space-y-1">
-                  <li><strong>Account Credentials:</strong> If you sign up using Google Authentication OAuth, we collect your basic profile details (Name, email address, profile picture URL) provided securely by Firebase Auth.</li>
+                  <li><strong>Account Credentials:</strong> When you create or sign into an account, we collect basic profile details (name, email address, and profile image URL) protected through secure authentication and access-control measures.</li>
                   <li><strong>Support Tickets & Contact Forms:</strong> When you contact us directly or register support requests, we collect your name, email, phone number, and content of files/messages sent.</li>
                 </ul>
               </div>
@@ -621,7 +621,7 @@ export const InfoHubView: React.FC<InfoHubViewProps> = ({ isDarkMode, initialSub
                   Our applications integrate with reliable third-party APIs. Each of these vendors maintains their own privacy regulations:
                 </p>
                 <ul className="list-disc pl-5 space-y-1">
-                  <li><strong>Firebase:</strong> Used for authenticating client accounts and hosting Firestore databases.</li>
+                  <li><strong>Advanced Security &amp; Account Protection:</strong> Your security and privacy are our priority. Our platform uses secure authentication and access-control measures to protect user accounts, safeguard information, and ensure that access is restricted to authorized individuals.</li>
                   <li><strong>Google AdSense:</strong> We display contextual educational and technology-related advertising. AdSense utilizes DoubleClick cookies to serve ads based on user history.</li>
                   <li><strong>WhatsApp Support Api:</strong> Used to offer direct instant messaging for order checkout.</li>
                 </ul>
@@ -748,7 +748,7 @@ export const InfoHubView: React.FC<InfoHubViewProps> = ({ isDarkMode, initialSub
                 <p>We utilize cookies and HTML5 LocalStorage for the following purposes:</p>
                 <ul className="list-disc pl-5 space-y-1">
                   <li><strong>Theme Preferences:</strong> We store your selected theme (dark mode or light mode) directly inside LocalStorage to maintain eye-safety preferences when navigating pages.</li>
-                  <li><strong>User Session State:</strong> We store authorization tokens securely via Firebase when logging into your registered client order account.</li>
+                  <li><strong>User Session State:</strong> We store authorization tokens securely using protected session controls when logging into your registered account.</li>
                   <li><strong>Smart Test Hub States:</strong> The virtual JAMB and CBT exam practice hub stores temporary answers so that refreshing the page does not wipe out your exam progress.</li>
                 </ul>
               </div>

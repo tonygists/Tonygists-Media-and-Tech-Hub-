@@ -34,6 +34,11 @@ import {
   Link as LinkIcon,
   Code,
   RemoveFormatting,
+  Maximize2,
+  ExternalLink,
+  EyeOff,
+  CalendarOff,
+  Undo2,
 } from 'lucide-react';
 import { BlogCategory, BlogPost, GenerationJob, GenerationJobSettings } from '../../../types';
 import {
@@ -82,7 +87,7 @@ async function readJsonSafe(res: Response): Promise<any> {
 
 function formatStudioErrorMessage(res: Response, data: any, fallback: string): string {
   if (res.status === 401 || res.status === 403) {
-    const base = data?.error || 'Unauthorized administrator access required. Please confirm you are signed in with tonygists@gmail.com.';
+    const base = data?.error || 'Unauthorized administrator access required. Please sign in with an authorized administrator account.';
     return data?.reason ? `${base} (${data.reason})` : base;
   }
   return data?.error || data?.message || fallback;
@@ -136,7 +141,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
   // Draft Review & Edit State
   const [draftSearch, setDraftSearch] = useState<string>('');
   const [draftCategoryFilter, setDraftCategoryFilter] = useState<string>('all');
-  const [draftStatusFilter, setDraftStatusFilter] = useState<'all' | 'draft' | 'scheduled'>('all');
+  const [draftStatusFilter, setDraftStatusFilter] = useState<'all' | 'draft' | 'scheduled' | 'published' | 'deleted'>('all');
   const [selectedDraftIds, setSelectedDraftIds] = useState<Set<string>>(new Set());
   const [editingDraft, setEditingDraft] = useState<BlogPost | null>(null);
   const [editorMode, setEditorMode] = useState<'edit' | 'preview'>('edit');
@@ -145,10 +150,15 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
   const [showLinkInput, setShowLinkInput] = useState<boolean>(false);
   const [linkUrlInput, setLinkUrlInput] = useState<string>('https://');
   const visualEditorRef = useRef<HTMLDivElement | null>(null);
+  const featuredFileInputRef = useRef<HTMLInputElement | null>(null);
   const savedSelectionRef = useRef<Range | null>(null);
   const [scheduleDateTime, setScheduleDateTime] = useState<string>('');
   const [showSchedulePicker, setShowSchedulePicker] = useState<boolean>(false);
   const [isUploadingImage, setIsUploadingImage] = useState<boolean>(false);
+  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
+  const [deleteConfirmPost, setDeleteConfirmPost] = useState<{ post: BlogPost; permanent: boolean } | null>(null);
+  const [isDeletingId, setIsDeletingId] = useState<string | null>(null);
+  const [isActioningId, setIsActioningId] = useState<string | null>(null);
   const [isPublishingId, setIsPublishingId] = useState<string | null>(null);
   const [isBulkPublishing, setIsBulkPublishing] = useState<boolean>(false);
   const [isDetectingCat, setIsDetectingCat] = useState<boolean>(false);
@@ -306,14 +316,47 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
     return classifyArticleCategory(trimmed, '', autoDetectCategory ? 'auto' : selectedCategory, categories);
   }, [customTitle, autoDetectCategory, selectedCategory, categories]);
 
+  const statusCounts = useMemo(() => {
+    let drafts = 0;
+    let scheduled = 0;
+    let published = 0;
+    let deleted = 0;
+    posts.forEach((p) => {
+      if (!p) return;
+      if (p.status === 'deleted') {
+        deleted++;
+      } else if (p.status === 'scheduled') {
+        scheduled++;
+      } else if (p.status === 'draft' || p.published === false) {
+        drafts++;
+      } else {
+        published++;
+      }
+    });
+    return { drafts, scheduled, published, deleted, pendingTotal: drafts + scheduled };
+  }, [posts]);
+
   const draftPosts = useMemo(() => {
     return posts.filter((p) => {
-      if (!p || p.status === 'deleted') return false;
+      if (!p) return false;
+      const isDeleted = p.status === 'deleted';
       const isScheduled = p.status === 'scheduled';
-      const isDraft = p.status === 'draft' || p.published === false;
-      if (!isDraft && !isScheduled) return false;
-      if (draftStatusFilter === 'draft' && isScheduled) return false;
-      if (draftStatusFilter === 'scheduled' && !isScheduled) return false;
+      const isDraft = !isDeleted && !isScheduled && (p.status === 'draft' || p.published === false);
+      const isPublished = !isDeleted && !isScheduled && !isDraft;
+
+      if (draftStatusFilter === 'deleted') {
+        if (!isDeleted) return false;
+      } else if (draftStatusFilter === 'published') {
+        if (!isPublished) return false;
+      } else if (draftStatusFilter === 'scheduled') {
+        if (!isScheduled) return false;
+      } else if (draftStatusFilter === 'draft') {
+        if (!isDraft) return false;
+      } else {
+        // 'all' = Drafts & Scheduled
+        if (!isDraft && !isScheduled) return false;
+      }
+
       if (draftCategoryFilter !== 'all' && String(p.category || '').toLowerCase() !== draftCategoryFilter.toLowerCase()) {
         return false;
       }
@@ -688,6 +731,103 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
     }
   };
 
+  const handleConfirmDeletePost = async () => {
+    if (!deleteConfirmPost) return;
+    const { post, permanent } = deleteConfirmPost;
+    setIsDeletingId(post.id);
+    try {
+      const res = await fetchAdminApi(`/api/admin/blog/posts/${encodeURIComponent(post.id)}`, {
+        method: 'DELETE',
+        body: JSON.stringify({
+          permanent,
+          associatedIds: [post.id, post.slug, post.bloggerId].filter(Boolean),
+        }),
+      });
+      const data = await readJsonSafe(res);
+      if (!res.ok || data?.success === false) {
+        throw new Error(formatStudioErrorMessage(res, data, 'Failed to delete post'));
+      }
+      setSelectedDraftIds((prev) => {
+        const next = new Set(prev);
+        next.delete(post.id);
+        return next;
+      });
+      if (editingDraft?.id === post.id) {
+        setEditingDraft(null);
+      }
+      setDeleteConfirmPost(null);
+      await onPostsChanged();
+      setStatusNotice({
+        type: 'success',
+        message: permanent ? 'Post deleted permanently.' : 'Post deleted successfully.',
+      });
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Could not delete this post. Please try again.' });
+    } finally {
+      setIsDeletingId(null);
+    }
+  };
+
+  const handleUnpublishPost = async (post: BlogPost) => {
+    setIsActioningId(post.id);
+    try {
+      const res = await fetchAdminApi(`/api/admin/blog/posts/${encodeURIComponent(post.id)}/unpublish`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const data = await readJsonSafe(res);
+      if (!res.ok || data?.success === false) {
+        throw new Error(formatStudioErrorMessage(res, data, 'Failed to unpublish post'));
+      }
+      await onPostsChanged();
+      setStatusNotice({ type: 'success', message: `Unpublished "${post.title}". It is now saved as a draft.` });
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Failed to unpublish post' });
+    } finally {
+      setIsActioningId(null);
+    }
+  };
+
+  const handleCancelSchedulePost = async (post: BlogPost) => {
+    setIsActioningId(post.id);
+    try {
+      const res = await fetchAdminApi(`/api/admin/blog/posts/${encodeURIComponent(post.id)}/cancel-schedule`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const data = await readJsonSafe(res);
+      if (!res.ok || data?.success === false) {
+        throw new Error(formatStudioErrorMessage(res, data, 'Failed to cancel scheduled post'));
+      }
+      await onPostsChanged();
+      setStatusNotice({ type: 'success', message: `Cancelled schedule for "${post.title}". Moved back to drafts.` });
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Failed to cancel schedule' });
+    } finally {
+      setIsActioningId(null);
+    }
+  };
+
+  const handleRestorePost = async (post: BlogPost) => {
+    setIsActioningId(post.id);
+    try {
+      const res = await fetchAdminApi(`/api/admin/blog/posts/${encodeURIComponent(post.id)}/restore`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const data = await readJsonSafe(res);
+      if (!res.ok || data?.success === false) {
+        throw new Error(formatStudioErrorMessage(res, data, 'Failed to restore post'));
+      }
+      await onPostsChanged();
+      setStatusNotice({ type: 'success', message: `Restored "${post.title}" from trash.` });
+    } catch (err: any) {
+      setStatusNotice({ type: 'error', message: err?.message || 'Failed to restore post' });
+    } finally {
+      setIsActioningId(null);
+    }
+  };
+
   const handleAutoDetectDraftCategory = async () => {
     if (!editingDraft) return;
     setIsDetectingCat(true);
@@ -876,7 +1016,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
             <FileEdit className="w-3.5 h-3.5" />
             <span>Review &amp; Publish Drafts</span>
             <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-mono text-[10px]">
-              {posts.filter((p) => p && p.status !== 'deleted' && (p.status === 'draft' || p.status === 'scheduled' || p.published === false)).length}
+              {statusCounts.pendingTotal}
             </span>
           </button>
 
@@ -1381,11 +1521,11 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                   {editorMode === 'preview' ? (
                     <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
                       {(editingDraft.featuredImage || editingDraft.imageUrl) && (
-                        <div className="relative w-full h-56 sm:h-72 bg-slate-950 overflow-hidden">
+                        <div className="relative w-full bg-slate-950 flex items-center justify-center">
                           <img
                             src={editingDraft.featuredImage || editingDraft.imageUrl}
                             alt={editingDraft.title}
-                            className="w-full h-full object-cover"
+                            className="w-full h-auto max-h-[460px] object-contain object-center block"
                           />
                         </div>
                       )}
@@ -1531,17 +1671,16 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                         </div>
                       </div>
 
-                      {/* Featured Image Upload & Selection */}
+                      {/* Featured Image Upload & Full Uncropped Preview */}
                       <div className="p-3.5 rounded-2xl bg-slate-900/70 border border-slate-800 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <label className="font-bold text-slate-200 flex items-center gap-1.5">
                             <ImageIcon className="w-4 h-4 text-rose-400" />
                             <span>Featured Image</span>
                           </label>
-                          <label className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1.5 cursor-pointer">
-                            {isUploadingImage ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                            <span>{isUploadingImage ? 'Uploading...' : 'Upload Image'}</span>
+                          <div className="flex flex-wrap items-center gap-2">
                             <input
+                              ref={featuredFileInputRef}
                               type="file"
                               accept="image/*"
                               className="hidden"
@@ -1552,67 +1691,116 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                                 e.target.value = '';
                               }}
                             />
-                          </label>
+                            <button
+                              type="button"
+                              disabled={isUploadingImage}
+                              onClick={() => featuredFileInputRef.current?.click()}
+                              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              {isUploadingImage ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                              <span>
+                                {isUploadingImage
+                                  ? 'Uploading...'
+                                  : (editingDraft.featuredImage || editingDraft.imageUrl)
+                                  ? 'Replace Image'
+                                  : 'Upload Image'}
+                              </span>
+                            </button>
+                            {(editingDraft.featuredImage || editingDraft.imageUrl) && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setLightboxImageUrl(editingDraft.featuredImage || editingDraft.imageUrl || null)}
+                                  className="px-3 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 font-bold flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Maximize2 className="w-3.5 h-3.5" />
+                                  <span>View Full Size</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditingDraft({
+                                      ...editingDraft,
+                                      imageUrl: '',
+                                      featuredImage: '',
+                                    })
+                                  }
+                                  className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 font-bold flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>Remove Image</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
 
-                        <div className="flex flex-col sm:flex-row gap-3">
-                          <div className="w-full sm:w-44 h-28 rounded-xl bg-slate-950 border border-slate-800 overflow-hidden shrink-0">
-                            {(editingDraft.featuredImage || editingDraft.imageUrl) ? (
+                        {/* Full uncropped responsive image container */}
+                        <div className="w-full rounded-xl bg-slate-950 border border-slate-800 overflow-hidden flex items-center justify-center p-2">
+                          {(editingDraft.featuredImage || editingDraft.imageUrl) ? (
+                            <button
+                              type="button"
+                              onClick={() => setLightboxImageUrl(editingDraft.featuredImage || editingDraft.imageUrl || null)}
+                              title="Click to enlarge"
+                              className="w-full flex items-center justify-center cursor-zoom-in"
+                            >
                               <img
                                 src={editingDraft.featuredImage || editingDraft.imageUrl}
                                 alt={editingDraft.title}
-                                className="w-full h-full object-cover"
+                                className="w-full h-auto max-h-[420px] object-contain object-center rounded-lg block"
                               />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-slate-500">
-                                No image
-                              </div>
-                            )}
-                          </div>
-                          <div className="flex-1 space-y-2 min-w-0">
-                            <input
-                              type="text"
-                              value={editingDraft.featuredImage || editingDraft.imageUrl || ''}
-                              onChange={(e) =>
-                                setEditingDraft({
-                                  ...editingDraft,
-                                  imageUrl: e.target.value,
-                                  featuredImage: e.target.value,
-                                })
-                              }
-                              placeholder="Image URL or /api/uploads/..."
-                              className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-slate-200 font-mono text-[11px]"
-                            />
-                            {editingDraft.featuredImageSuggestion && (
-                              <p className="text-[11px] text-indigo-200/90 bg-indigo-950/40 border border-indigo-500/20 rounded-lg px-2.5 py-1.5">
-                                <strong>Suggested Cover Idea:</strong> {editingDraft.featuredImageSuggestion}
-                              </p>
-                            )}
-                            <div className="flex flex-wrap gap-1.5">
-                              {CURATED_EDITORIAL_IMAGES.map((img) => {
-                                const selected = (editingDraft.featuredImage || editingDraft.imageUrl) === img.url;
-                                return (
-                                  <button
-                                    key={img.url}
-                                    type="button"
-                                    onClick={() =>
-                                      setEditingDraft({
-                                        ...editingDraft,
-                                        imageUrl: img.url,
-                                        featuredImage: img.url,
-                                      })
-                                    }
-                                    className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
-                                      selected
-                                        ? 'bg-rose-600/25 border-rose-500 text-rose-200'
-                                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
-                                    }`}
-                                  >
-                                    {img.label}
-                                  </button>
-                                );
-                              })}
+                            </button>
+                          ) : (
+                            <div className="py-10 flex flex-col items-center justify-center gap-1.5 text-slate-500">
+                              <ImageIcon className="w-7 h-7 opacity-60" />
+                              <span>No featured image attached</span>
                             </div>
+                          )}
+                        </div>
+
+                        <div className="space-y-2 min-w-0">
+                          <input
+                            type="text"
+                            value={editingDraft.featuredImage || editingDraft.imageUrl || ''}
+                            onChange={(e) =>
+                              setEditingDraft({
+                                ...editingDraft,
+                                imageUrl: e.target.value,
+                                featuredImage: e.target.value,
+                              })
+                            }
+                            placeholder="Image URL or /api/uploads/..."
+                            className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-slate-200 font-mono text-[11px]"
+                          />
+                          {editingDraft.featuredImageSuggestion && (
+                            <p className="text-[11px] text-indigo-200/90 bg-indigo-950/40 border border-indigo-500/20 rounded-lg px-2.5 py-1.5">
+                              <strong>Suggested Cover Idea:</strong> {editingDraft.featuredImageSuggestion}
+                            </p>
+                          )}
+                          <div className="flex flex-wrap gap-1.5">
+                            {CURATED_EDITORIAL_IMAGES.map((img) => {
+                              const selected = (editingDraft.featuredImage || editingDraft.imageUrl) === img.url;
+                              return (
+                                <button
+                                  key={img.url}
+                                  type="button"
+                                  onClick={() =>
+                                    setEditingDraft({
+                                      ...editingDraft,
+                                      imageUrl: img.url,
+                                      featuredImage: img.url,
+                                    })
+                                  }
+                                  className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
+                                    selected
+                                      ? 'bg-rose-600/25 border-rose-500 text-rose-200'
+                                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                                  }`}
+                                >
+                                  {img.label}
+                                </button>
+                              );
+                            })}
                           </div>
                         </div>
                       </div>
@@ -1917,12 +2105,14 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                       </div>
                       <select
                         value={draftStatusFilter}
-                        onChange={(e) => setDraftStatusFilter(e.target.value as 'all' | 'draft' | 'scheduled')}
+                        onChange={(e) => setDraftStatusFilter(e.target.value as 'all' | 'draft' | 'scheduled' | 'published' | 'deleted')}
                         className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white"
                       >
-                        <option value="all">Drafts &amp; Scheduled</option>
-                        <option value="draft">Drafts Only</option>
-                        <option value="scheduled">Scheduled Only</option>
+                        <option value="all">Drafts &amp; Scheduled ({statusCounts.pendingTotal})</option>
+                        <option value="draft">Drafts Only ({statusCounts.drafts})</option>
+                        <option value="scheduled">Scheduled Only ({statusCounts.scheduled})</option>
+                        <option value="published">Published Posts ({statusCounts.published})</option>
+                        <option value="deleted">Trash / Deleted ({statusCounts.deleted})</option>
                       </select>
                       <select
                         value={draftCategoryFilter}
@@ -1938,7 +2128,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                       </select>
                     </div>
 
-                    {selectedDraftIds.size > 0 && (
+                    {selectedDraftIds.size > 0 && draftStatusFilter !== 'published' && draftStatusFilter !== 'deleted' && (
                       <button
                         type="button"
                         disabled={isBulkPublishing}
@@ -1955,16 +2145,26 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
 
                   {draftPosts.length === 0 ? (
                     <div className="p-10 text-center rounded-2xl bg-slate-950 border border-slate-800 text-slate-400">
-                      No draft articles found. Generate articles in the AI Generator tab to review them here.
+                      {draftStatusFilter === 'deleted'
+                        ? 'Trash is empty. Deleted posts appear here so you can restore them.'
+                        : draftStatusFilter === 'published'
+                        ? 'No published posts match your filters.'
+                        : 'No draft articles found. Generate articles in the AI Generator tab to review them here.'}
                     </div>
                   ) : (
-                    <div className="space-y-2.5">
+                    <div className="space-y-3">
                       {draftPosts.map((post) => {
                         const checked = selectedDraftIds.has(post.id);
+                        const isDeleted = post.status === 'deleted';
+                        const isScheduled = post.status === 'scheduled';
+                        const isDraft = !isDeleted && !isScheduled && (post.status === 'draft' || post.published === false);
+                        const isPublished = !isDeleted && !isScheduled && !isDraft;
+                        const coverImg = post.featuredImage || post.imageUrl || '';
+
                         return (
                           <div
                             key={post.id}
-                            className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            className="p-3.5 sm:p-4 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col gap-3"
                           >
                             <div className="flex items-start gap-3 min-w-0">
                               <input
@@ -1978,16 +2178,38 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                                     return next;
                                   });
                                 }}
-                                className="mt-1 rounded text-rose-600 cursor-pointer"
+                                className="mt-1 rounded text-rose-600 cursor-pointer shrink-0"
                               />
-                              <div className="min-w-0 space-y-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  {post.status === 'scheduled' ? (
+                              {coverImg && (
+                                <button
+                                  type="button"
+                                  onClick={() => setLightboxImageUrl(coverImg)}
+                                  title="View full image"
+                                  className="w-20 h-16 sm:w-24 sm:h-20 rounded-xl bg-slate-900 border border-slate-800 overflow-hidden shrink-0 flex items-center justify-center p-0.5 cursor-zoom-in"
+                                >
+                                  <img
+                                    src={coverImg}
+                                    alt={post.title}
+                                    className="w-full h-full object-contain object-center"
+                                  />
+                                </button>
+                              )}
+                              <div className="min-w-0 flex-1 space-y-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                                  {isDeleted ? (
+                                    <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 font-mono text-[10px] font-bold uppercase">
+                                      DELETED
+                                    </span>
+                                  ) : isScheduled ? (
                                     <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 font-mono text-[10px] font-bold uppercase">
                                       SCHEDULED
                                       {post.publishedAt && !Number.isNaN(new Date(post.publishedAt).getTime())
                                         ? ` · ${new Date(post.publishedAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
                                         : ''}
+                                    </span>
+                                  ) : isPublished ? (
+                                    <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono text-[10px] font-bold uppercase">
+                                      PUBLISHED
                                     </span>
                                   ) : (
                                     <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-mono text-[10px] font-bold uppercase">
@@ -2006,34 +2228,148 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                                     {post.readingTime || '4 min read'}
                                   </span>
                                 </div>
-                                <p className="font-bold text-white text-sm line-clamp-1">{post.title}</p>
-                                <p className="text-[11px] text-slate-400 line-clamp-1">{post.summary}</p>
+                                <p className="font-bold text-white text-sm leading-snug line-clamp-2">{post.title}</p>
+                                {(post.summary || post.excerpt) && (
+                                  <p className="text-[11px] text-slate-400 line-clamp-2">{post.summary || post.excerpt}</p>
+                                )}
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingDraft(post);
-                                  setEditorMode('edit');
-                                  setBodyEditorMode('visual');
-                                  setVisualSyncTick((t) => t + 1);
-                                }}
-                                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1 cursor-pointer"
-                              >
-                                <Eye className="w-3.5 h-3.5" />
-                                <span>Review &amp; Edit</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isPublishingId === post.id}
-                                onClick={() => handlePublishDraft(post)}
-                                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 cursor-pointer"
-                              >
-                                <Send className="w-3.5 h-3.5" />
-                                <span>{isPublishingId === post.id ? 'Publishing...' : 'Publish'}</span>
-                              </button>
+                            {/* Responsive Action Buttons */}
+                            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800/70">
+                              {isDeleted ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isActioningId === post.id}
+                                    onClick={() => handleRestorePost(post)}
+                                    className="px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Undo2 className="w-3.5 h-3.5" />
+                                    <span>{isActioningId === post.id ? 'Restoring...' : 'Restore'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeletingId === post.id}
+                                    onClick={() => setDeleteConfirmPost({ post, permanent: true })}
+                                    className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Delete Permanently</span>
+                                  </button>
+                                </>
+                              ) : isPublished ? (
+                                <>
+                                  <a
+                                    href={`/blog/${encodeURIComponent(post.slug || post.id)}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1.5"
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                    <span>View Post</span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingDraft(post);
+                                      setEditorMode('edit');
+                                      setBodyEditorMode('visual');
+                                      setVisualSyncTick((t) => t + 1);
+                                    }}
+                                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <FileEdit className="w-3.5 h-3.5" />
+                                    <span>Edit Post</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isActioningId === post.id}
+                                    onClick={() => handleUnpublishPost(post)}
+                                    className="px-3 py-1.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                    <span>{isActioningId === post.id ? 'Updating...' : 'Unpublish'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeletingId === post.id}
+                                    onClick={() => setDeleteConfirmPost({ post, permanent: false })}
+                                    className="px-3 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Delete Post</span>
+                                  </button>
+                                </>
+                              ) : isScheduled ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingDraft(post);
+                                      setEditorMode('edit');
+                                      setBodyEditorMode('visual');
+                                      setVisualSyncTick((t) => t + 1);
+                                    }}
+                                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <FileEdit className="w-3.5 h-3.5" />
+                                    <span>Edit Post</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isActioningId === post.id}
+                                    onClick={() => handleCancelSchedulePost(post)}
+                                    className="px-3 py-1.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <CalendarOff className="w-3.5 h-3.5" />
+                                    <span>{isActioningId === post.id ? 'Cancelling...' : 'Cancel Schedule'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeletingId === post.id}
+                                    onClick={() => setDeleteConfirmPost({ post, permanent: false })}
+                                    className="px-3 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Delete Post</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingDraft(post);
+                                      setEditorMode('edit');
+                                      setBodyEditorMode('visual');
+                                      setVisualSyncTick((t) => t + 1);
+                                    }}
+                                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Review &amp; Edit</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isPublishingId === post.id}
+                                    onClick={() => handlePublishDraft(post)}
+                                    className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Send className="w-3.5 h-3.5" />
+                                    <span>{isPublishingId === post.id ? 'Publishing...' : 'Publish'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeletingId === post.id}
+                                    onClick={() => setDeleteConfirmPost({ post, permanent: false })}
+                                    className="px-3 py-1.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-rose-200 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Delete Post</span>
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </div>
                         );
@@ -2226,6 +2562,80 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
           )}
         </div>
       </div>
+
+      {/* Full-Size Featured Image Lightbox */}
+      {lightboxImageUrl && (
+        <div
+          className="fixed inset-0 z-[10001] bg-slate-950/92 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setLightboxImageUrl(null)}
+        >
+          <button
+            type="button"
+            aria-label="Close image preview"
+            onClick={() => setLightboxImageUrl(null)}
+            className="absolute top-4 right-4 p-2.5 rounded-full bg-slate-800 hover:bg-slate-700 text-white cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          <img
+            src={lightboxImageUrl}
+            alt="Full-size featured image"
+            className="max-w-[95vw] max-h-[90vh] w-auto h-auto object-contain rounded-xl shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
+
+      {/* Delete Post Confirmation Dialog */}
+      {deleteConfirmPost && (
+        <div
+          className="fixed inset-0 z-[10002] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !isDeletingId && setDeleteConfirmPost(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-6 space-y-4 shadow-2xl text-left"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5 text-rose-400" />
+              </div>
+              <div className="space-y-1 min-w-0">
+                <h3 className="text-base font-bold text-white">
+                  {deleteConfirmPost.permanent ? 'Delete Post Permanently' : 'Delete Post'}
+                </h3>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  {deleteConfirmPost.permanent
+                    ? 'Are you sure you want to permanently delete this post? This action cannot be undone.'
+                    : 'Are you sure you want to delete this post? This action will remove the post from your blog management system.'}
+                </p>
+                <p className="text-xs font-semibold text-white truncate pt-1">
+                  &ldquo;{deleteConfirmPost.post.title}&rdquo;
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                disabled={Boolean(isDeletingId)}
+                onClick={() => setDeleteConfirmPost(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(isDeletingId)}
+                onClick={handleConfirmDeletePost}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {isDeletingId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                <span>{deleteConfirmPost.permanent ? 'Yes, Delete Permanently' : 'Yes, Delete Post'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

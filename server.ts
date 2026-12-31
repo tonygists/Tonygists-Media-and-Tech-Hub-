@@ -14933,20 +14933,53 @@ app.post('/api/admin/blog/delete-all-blogger', async (req, res) => {
   }
 });
 
-// Route to delete a single blog post
+// Route to delete (soft-delete to trash by default, or permanent when body.permanent === true) a single blog post
 app.delete('/api/admin/blog/posts/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    if (!id) return res.status(400).json({ error: 'Post ID required' });
+    if (!id) return res.status(400).json({ success: false, error: 'Post ID required' });
+    const decodedId = decodeURIComponent(id).trim();
+    const permanent = req.body?.permanent === true;
     const authHeader = req.headers.authorization;
     const bodyAssociated = Array.isArray(req.body?.associatedIds) ? req.body.associatedIds : [];
     const bodyDocIds = Array.isArray(req.body?.firestoreDocIds) ? req.body.firestoreDocIds : [];
 
-    // Pre-resolve and blacklist all associated identifiers (id, slug, bloggerId)
-    const targetIds = [id, decodeURIComponent(id), ...bodyAssociated, ...bodyDocIds];
+    // Soft-delete preserves post in trash for recovery when permanent !== true
+    if (!permanent) {
+      const fbPosts = await getFirestorePostsREST().catch(() => []);
+      const existing = fbPosts.find((p: any) => p && (p.id === decodedId || p.slug === decodedId || p.bloggerId === decodedId));
+      const nowIso = new Date().toISOString();
+      const targetId = existing?.id || decodedId;
+      const prevStatus = existing?.status && existing.status !== 'deleted'
+        ? existing.status
+        : (existing?.published ? 'published' : 'draft');
+      const trashed = {
+        ...(existing || { id: targetId }),
+        id: targetId,
+        previousStatus: prevStatus,
+        status: 'deleted',
+        published: false,
+        deletedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await saveFirestorePostREST(targetId, trashed).catch(() => {});
+      await d1Database.saveDocument('posts', targetId, trashed).catch(() => {});
+      if (cachedBloggerPosts) {
+        const idx = cachedBloggerPosts.findIndex((p: any) => p && (p.id === targetId || p.slug === decodedId));
+        if (idx >= 0) cachedBloggerPosts[idx] = { ...cachedBloggerPosts[idx], ...trashed };
+        try {
+          fs.writeFileSync(BLOGGER_CACHE_FILE, JSON.stringify(cachedBloggerPosts, null, 2), 'utf-8');
+        } catch (e) {}
+      }
+      invalidateFirestorePostsCache();
+      return res.json({ success: true, id: targetId, softDeleted: true, post: trashed });
+    }
+
+    // Permanent delete: pre-resolve and blacklist all associated identifiers (id, slug, bloggerId)
+    const targetIds = [id, decodedId, ...bodyAssociated, ...bodyDocIds];
     const matchingDocIds = new Set<string>(bodyDocIds.filter(Boolean));
     matchingDocIds.add(id);
-    matchingDocIds.add(decodeURIComponent(id));
+    matchingDocIds.add(decodedId);
 
     try {
       const fbPosts = await getFirestorePostsREST();
@@ -14964,11 +14997,11 @@ app.delete('/api/admin/blog/posts/:id', async (req, res) => {
     const uniqueTargetIds = Array.from(new Set(targetIds.filter(Boolean)));
     saveDeletedPostIdsServer(uniqueTargetIds);
 
-    // Delete all resolved document IDs from Firestore
     let anyDeleted = false;
     for (const docId of matchingDocIds) {
       const ok = await deleteFirestorePostREST(docId, authHeader);
       if (ok) anyDeleted = true;
+      await d1Database.deleteDocument('posts', docId).catch(() => {});
     }
 
     lastBloggerFetchTime = 0;
@@ -14989,9 +15022,71 @@ app.delete('/api/admin/blog/posts/:id', async (req, res) => {
     }
 
     invalidateFirestorePostsCache();
-    return res.json({ success: true, id, anyDeleted });
+    return res.json({ success: true, id: decodedId, anyDeleted, permanent: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err?.message || String(err) });
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+// Unpublish a single published blog post
+app.post('/api/admin/blog/posts/:id/unpublish', async (req, res) => {
+  try {
+    const targetId = decodeURIComponent(req.params.id || '').trim();
+    if (!targetId) return res.status(400).json({ success: false, error: 'Post ID required' });
+    const fbPosts = await getFirestorePostsREST().catch(() => []);
+    const existing = fbPosts.find((p: any) => p && (p.id === targetId || p.slug === targetId));
+    if (!existing) return res.status(404).json({ success: false, error: 'Post not found' });
+    const updated = { ...existing, id: existing.id || targetId, status: 'unpublished', published: false, updatedAt: new Date().toISOString() };
+    await saveFirestorePostREST(updated.id, updated).catch(() => {});
+    await d1Database.saveDocument('posts', updated.id, updated).catch(() => {});
+    invalidateFirestorePostsCache();
+    return res.json({ success: true, post: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+// Cancel a scheduled blog post back to draft
+app.post('/api/admin/blog/posts/:id/cancel-schedule', async (req, res) => {
+  try {
+    const targetId = decodeURIComponent(req.params.id || '').trim();
+    if (!targetId) return res.status(400).json({ success: false, error: 'Post ID required' });
+    const fbPosts = await getFirestorePostsREST().catch(() => []);
+    const existing = fbPosts.find((p: any) => p && (p.id === targetId || p.slug === targetId));
+    if (!existing) return res.status(404).json({ success: false, error: 'Post not found' });
+    const updated = { ...existing, id: existing.id || targetId, status: 'draft', published: false, scheduledAt: '', updatedAt: new Date().toISOString() };
+    await saveFirestorePostREST(updated.id, updated).catch(() => {});
+    await d1Database.saveDocument('posts', updated.id, updated).catch(() => {});
+    invalidateFirestorePostsCache();
+    return res.json({ success: true, post: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+// Restore a soft-deleted post from trash
+app.post('/api/admin/blog/posts/:id/restore', async (req, res) => {
+  try {
+    const targetId = decodeURIComponent(req.params.id || '').trim();
+    if (!targetId) return res.status(400).json({ success: false, error: 'Post ID required' });
+    const fbPosts = await getFirestorePostsREST().catch(() => []);
+    const existing = fbPosts.find((p: any) => p && (p.id === targetId || p.slug === targetId));
+    if (!existing) return res.status(404).json({ success: false, error: 'Post not found in trash' });
+    const nextStatus = existing.previousStatus && existing.previousStatus !== 'deleted' ? existing.previousStatus : 'draft';
+    const updated = {
+      ...existing,
+      id: existing.id || targetId,
+      status: nextStatus,
+      published: nextStatus === 'published',
+      deletedAt: '',
+      updatedAt: new Date().toISOString(),
+    };
+    await saveFirestorePostREST(updated.id, updated).catch(() => {});
+    await d1Database.saveDocument('posts', updated.id, updated).catch(() => {});
+    invalidateFirestorePostsCache();
+    return res.json({ success: true, post: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
   }
 });
 
@@ -15226,20 +15321,46 @@ app.post('/api/blog/save-post', async (req, res) => {
   }
 });
 
-// Route to delete a blog post on the server
+// Route to delete a blog post on the server (requires admin authorization)
 app.post('/api/blog/delete-post', async (req, res) => {
   try {
-    const { id } = req.body;
-    if (!id) return res.status(400).json({ error: 'Missing post id' });
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+    }
+    const { id, permanent } = req.body || {};
+    if (!id) return res.status(400).json({ success: false, error: 'Missing post id' });
+    const decodedId = decodeURIComponent(String(id)).trim();
     const authHeader = req.headers.authorization;
 
-    // 1. Delete from Firestore via REST
-    await deleteFirestorePostREST(id, authHeader);
-    saveDeletedPostIdsServer([id, decodeURIComponent(id)]);
+    if (permanent !== true) {
+      const fbPosts = await getFirestorePostsREST().catch(() => []);
+      const existing = fbPosts.find((p: any) => p && (p.id === decodedId || p.slug === decodedId));
+      const targetId = existing?.id || decodedId;
+      const nowIso = new Date().toISOString();
+      const prevStatus = existing?.status && existing.status !== 'deleted'
+        ? existing.status
+        : (existing?.published ? 'published' : 'draft');
+      const trashed = {
+        ...(existing || { id: targetId }),
+        id: targetId,
+        previousStatus: prevStatus,
+        status: 'deleted',
+        published: false,
+        deletedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await saveFirestorePostREST(targetId, trashed).catch(() => {});
+      await d1Database.saveDocument('posts', targetId, trashed).catch(() => {});
+      invalidateFirestorePostsCache();
+      return res.json({ success: true, id: targetId, softDeleted: true, post: trashed });
+    }
 
-    // 2. Remove from in-memory cache and disk cache
+    await deleteFirestorePostREST(decodedId, authHeader);
+    await d1Database.deleteDocument('posts', decodedId).catch(() => {});
+    saveDeletedPostIdsServer([String(id), decodedId]);
+
     if (cachedBloggerPosts) {
-      cachedBloggerPosts = cachedBloggerPosts.filter((p: any) => p.id !== id && p.slug !== id);
+      cachedBloggerPosts = cachedBloggerPosts.filter((p: any) => p.id !== decodedId && p.slug !== decodedId);
       try {
         fs.writeFileSync(BLOGGER_CACHE_FILE, JSON.stringify(cachedBloggerPosts, null, 2), 'utf-8');
       } catch (e) {}
@@ -15248,15 +15369,16 @@ app.post('/api/blog/delete-post', async (req, res) => {
     if (fs.existsSync(IMPORTED_POSTS_FILE)) {
       try {
         const imported = JSON.parse(fs.readFileSync(IMPORTED_POSTS_FILE, 'utf-8'));
-        const filtered = imported.filter((p: any) => p.id !== id && p.slug !== id);
+        const filtered = imported.filter((p: any) => p.id !== decodedId && p.slug !== decodedId);
         fs.writeFileSync(IMPORTED_POSTS_FILE, JSON.stringify(filtered, null, 2), 'utf-8');
       } catch (e) {}
     }
 
     lastBloggerFetchTime = 0;
-    return res.json({ success: true, id });
+    invalidateFirestorePostsCache();
+    return res.json({ success: true, id: decodedId, permanent: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err?.message || String(err) });
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
   }
 });
 

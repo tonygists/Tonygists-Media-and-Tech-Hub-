@@ -52,7 +52,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       }
 
       if (isAdminMode && !isAdmin) {
-        setErrorText(`Access Denied: ${u.email} is not authorized as an administrator. Authorized admin emails: tonygists@gmail.com, tonygiststv@gmail.com`);
+        setErrorText(`Access Denied: ${u.email} is not authorized to access the administrator portal. Please sign in with an authorized account.`);
         setSuccessMsg(`Signed in as Reader: ${u.displayName || u.email}`);
         setTimeout(() => {
           onLoginSuccess(u, false);
@@ -78,17 +78,17 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       const rawMsg = err?.message || String(err);
       
       if (errCode === 'auth/iframe-oauth-restricted') {
-        setErrorText("Google OAuth is blocked inside embedded preview iframes (Google Error 403). Please open the website directly at https://tonygists.name.ng");
+        setErrorText("Sign-in is restricted inside embedded preview frames. Please open the website directly at https://tonygists.name.ng");
       } else if (errCode === 'auth/popup-closed-by-user' || rawMsg.includes('popup-closed-by-user')) {
-        setErrorText("Sign-in popup closed before completion. Please try again.");
+        setErrorText("Sign-in window closed before completion. Please try again.");
       } else if (errCode === 'auth/popup-blocked' || rawMsg.includes('popup-blocked')) {
         if (!isInsideIframe()) {
-          setErrorText("Popup Blocked: Redirecting to Google account selection...");
+          setErrorText("Popup blocked: redirecting to account selection...");
         } else {
-          setErrorText("Popup was blocked inside the preview iframe. Please open https://tonygists.name.ng directly in Chrome.");
+          setErrorText("Popup was blocked inside the preview frame. Please open https://tonygists.name.ng directly in your browser.");
         }
       } else if (errCode === 'auth/unauthorized-domain' || rawMsg.includes('unauthorized-domain')) {
-        setErrorText("This domain URL is not in your Firebase Auth authorized domains list (Firebase Console > Authentication > Settings).");
+        setErrorText("This domain is not currently authorized for sign-in. Please verify your domain configuration.");
       } else if (errCode === 'auth/network-request-failed' || rawMsg.includes('network-request-failed')) {
         setErrorText("Network connection issue. Please verify your internet connection and try again.");
       } else {
@@ -165,8 +165,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             <div className="space-y-5">
               <p className="text-sm text-slate-500 dark:text-slate-400 leading-relaxed text-center px-2">
                 {isAdminMode
-                  ? 'Sign in with your authorized Google administrator account (tonygists@gmail.com) to access the admin portal.'
-                  : 'Sign in with Google to share your thoughts, comment on articles, and participate in discussions.'}
+                  ? 'Sign in with an authorized administrator account to access the admin portal.'
+                  : 'Sign in securely to share your thoughts, comment on articles, and participate in discussions.'}
               </p>
 
               {/* Continue with Google Button */}
@@ -208,6 +208,15 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                   </p>
                 </motion.div>
               )}
+              <div className="pt-4 border-t border-slate-100 dark:border-slate-800/80 space-y-1">
+                <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 flex items-center space-x-1.5">
+                  <Lock className="w-3 h-3 text-emerald-500 shrink-0" />
+                  <span>Advanced Security &amp; Account Protection</span>
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Your security and privacy are our priority. Our platform uses secure authentication and access-control measures to protect user accounts, safeguard information, and ensure that access is restricted to authorized individuals.
+                </p>
+              </div>
             </div>
           </motion.div>
         </div>
