@@ -151,18 +151,29 @@ export const PublicWebsitePopup: React.FC<PublicWebsitePopupProps> = ({ disabled
   useEffect(() => {
     syncFromDatabase();
 
+    let lastFocusSyncAt = Date.now();
     const pollInterval = window.setInterval(() => {
       if (document.visibilityState !== 'hidden') {
+        lastFocusSyncAt = Date.now();
         syncFromDatabase();
       }
-    }, 10000);
+    }, 300000);
 
-    const onCustomSync = () => syncFromDatabase();
+    const onCustomSync = () => {
+      lastFocusSyncAt = Date.now();
+      syncFromDatabase();
+    };
     const onStorageSync = (e: StorageEvent) => {
-      if (e.key === POPUP_UPDATED_STORAGE_KEY) syncFromDatabase();
+      if (e.key === POPUP_UPDATED_STORAGE_KEY) {
+        lastFocusSyncAt = Date.now();
+        syncFromDatabase();
+      }
     };
     const onFocusOrVisibility = () => {
-      if (document.visibilityState === 'visible') syncFromDatabase();
+      if (document.visibilityState === 'visible' && Date.now() - lastFocusSyncAt >= 60000) {
+        lastFocusSyncAt = Date.now();
+        syncFromDatabase();
+      }
     };
 
     window.addEventListener(POPUP_UPDATED_EVENT, onCustomSync);

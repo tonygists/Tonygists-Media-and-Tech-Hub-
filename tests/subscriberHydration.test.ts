@@ -90,7 +90,23 @@ async function runTests() {
   assert.equal(result.failed, 1);
   assert.equal(executedCount, 2);
 
-  console.log(`✅ All subscriber hydration tests passed (${missingAll.length} real subscribers, ${unsubKeys.length} unsubscribed preserved).`);
+  // 6. Range 1-240 on 1365 active eligible subscribers plans 240 recipients in 1 batch
+  const { computeBatchDistributionPlan } = await import('../src/lib/newsletterScheduling');
+  const dist = computeBatchDistributionPlan(1365, 240, 1, 240);
+  assert.equal(dist.startSerial, 1);
+  assert.equal(dist.endSerial, 240);
+  assert.equal(dist.targetRecipientCount, 240);
+  assert.equal(dist.batchSize, 240);
+  assert.equal(dist.totalBatches, 1);
+
+  // 7. Worker & Pages eligibility helpers both invoke backup hydration before reconciling
+  const fs = await import('node:fs');
+  const workerSrc = fs.readFileSync('worker.ts', 'utf8');
+  const pagesSrc = fs.readFileSync('functions/api/[[catchall]].ts', 'utf8');
+  assert.match(workerSrc, /async function getEligibleSubscribersWorker[\s\S]{0,600}hydrateBackupSubscribersInD1\(/);
+  assert.match(pagesSrc, /async function getEligibleSubscribersPages[\s\S]{0,600}hydrateBackupSubscribersInD1Pages\(/);
+
+  console.log(`✅ All subscriber hydration & range scheduling tests passed (${missingAll.length} real subscribers, ${unsubKeys.length} unsubscribed preserved, range 1-240 -> 240 recipients).`);
 }
 
 runTests().catch((err) => {

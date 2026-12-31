@@ -13,6 +13,10 @@ import {
   mergeBackupUnsubscribedIntoSuppressionMap,
   mergeSubscribersPreferringLive,
 } from '../../src/lib/subscriberSnapshotHydration';
+import {
+  createTtlCache,
+  isD1QuotaExceededError,
+} from '../../src/lib/d1Optimization';
 import { validateAndBuildHtmlSnippetSave } from '../../src/lib/htmlSnippetStore';
 import { sanitizeAndValidateSiteSettingsPayload } from '../../src/lib/siteSettingsValidation';
 import {
@@ -363,8 +367,20 @@ function resolvePagesD1(env: Env): { db: any; source: 'binding' | 'rest' | 'none
 
 const PUBLIC_CACHEABLE_COLLECTIONS = new Set([
   'posts', 'services', 'products', 'portfolio', 'ads', 'advertisements',
-  'certifications', 'testimonials', 'info_pages', 'contact_hubs', 'about_members', 'downloads'
+  'certifications', 'testimonials', 'info_pages', 'contact_hubs', 'about_members', 'downloads',
+  'site_pages', 'sidebar_widgets', 'html_snippets'
 ]);
+
+const d1PublicCollectionCachePages = createTtlCache<any[]>(60_000, { maxEntries: 64, staleGraceMs: 600_000 });
+const d1SuppressionMapCachePages = createTtlCache<Map<string, any>>(15_000, { maxEntries: 4, staleGraceMs: 300_000 });
+
+function invalidateD1CollectionCachePages(collection?: string): void {
+  if (!collection) {
+    d1PublicCollectionCachePages.clear();
+    return;
+  }
+  d1PublicCollectionCachePages.invalidate(collection);
+}
 
 const PAGES_PUBLIC_ORIGIN = 'https://tonygists-media-tech-hub.tonygiststv.workers.dev';
 const PAGES_CHUNK_MAX_EMAILS = 500;
@@ -506,6 +522,9 @@ async function ensureD1Tables(db: any) {
     `).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_batches_campaign ON newsletter_campaign_batches(campaign_id, batch_number)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_nl_campaign_recipients_lookup ON newsletter_campaign_recipients(campaign_id, status)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_documents_collection_updated ON documents(collection, updated_at DESC)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_subscribers_status_sub ON subscribers(status, subscribed_at DESC)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_newsletter_logs_created ON newsletter_logs(created_at DESC)`).run();
     await ensureWebsitePopupsD1Table(db);
     await ensureMfmCertificatesD1Tables(db);
     d1TablesEnsuredPages = true;
@@ -621,10 +640,14 @@ async function recordCampaignRecipientLedgerPages(db: any, params: {
   } catch {}
 }
 
-// Helper: Fetch all suppression registry rows from D1
-async function getD1SuppressionMap(db: any): Promise<Map<string, any>> {
+// Helper: Fetch all suppression registry rows from D1 (short 15s isolate cache, invalidated on writes)
+async function getD1SuppressionMap(db: any, options?: { bypassCache?: boolean }): Promise<Map<string, any>> {
+  if (!db || !db.prepare) return new Map<string, any>();
+  if (!options?.bypassCache) {
+    const cached = d1SuppressionMapCachePages.get('default');
+    if (cached) return new Map(cached);
+  }
   const map = new Map<string, any>();
-  if (!db || !db.prepare) return map;
   try {
     const res = await db.prepare('SELECT email, reason, source, resubscribe_token, resubscribe_expires_at, created_at, updated_at FROM suppression_registry').all();
     if (res && Array.isArray(res.results)) {
@@ -634,7 +657,12 @@ async function getD1SuppressionMap(db: any): Promise<Map<string, any>> {
         }
       }
     }
+    d1SuppressionMapCachePages.set('default', map);
   } catch (err) {
+    if (isD1QuotaExceededError(err)) {
+      const stale = d1SuppressionMapCachePages.getStale('default');
+      if (stale) return new Map(stale);
+    }
     console.warn('[D1 Suppression Registry Fetch Warning]:', err);
   }
   return map;
@@ -662,6 +690,7 @@ async function recordD1Suppression(db: any, email: string, reason: string, sourc
       VALUES (?, ?, ?, ?)
       ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
     `).bind('suppression_registry', id, JSON.stringify(suppRecord), nowIso).run();
+    d1SuppressionMapCachePages.clear();
   } catch (err) {
     console.warn('[D1 Record Suppression Error]:', err);
   }
@@ -675,6 +704,7 @@ async function clearD1Suppression(db: any, email: string): Promise<void> {
   try {
     await db.prepare('DELETE FROM suppression_registry WHERE email = ?').bind(cleanEmail).run();
     await db.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('suppression_registry', id).run();
+    d1SuppressionMapCachePages.clear();
   } catch (err) {
     console.warn('[D1 Clear Suppression Error]:', err);
   }
@@ -689,6 +719,7 @@ async function saveD1Doc(db: any, collection: string, id: string, data: any): Pr
       VALUES (?, ?, ?, ?)
       ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
     `).bind(collection, id, typeof data === 'string' ? data : JSON.stringify(data), nowIso).run();
+    invalidateD1CollectionCachePages(collection);
     return true;
   } catch (err) {
     console.error(`[saveD1Doc error on ${collection}/${id}]:`, err);
@@ -704,6 +735,7 @@ async function batchSaveD1DocsPages(db: any, collection: string, items: Array<{ 
     VALUES (?, ?, ?, ?)
     ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
   `;
+  invalidateD1CollectionCachePages(collection);
   try {
     if (typeof db.batch === 'function') {
       const sliceSize = 40;
@@ -856,7 +888,7 @@ async function isEligibleNewsletterRecipientPages(
     } else if (!preloaded?.subsByEmail) {
       let sqlSub: any = null;
       try {
-        const row = await db.prepare('SELECT * FROM subscribers WHERE LOWER(email) = ? LIMIT 1').bind(cleanEmail).first();
+        const row = await db.prepare('SELECT id, email, name, data, status, subscribed_at, updated_at FROM subscribers WHERE LOWER(email) = ? LIMIT 1').bind(cleanEmail).first();
         if (row) {
           let parsed: any = null;
           if (row.data) {
@@ -887,13 +919,19 @@ async function isEligibleNewsletterRecipientPages(
   });
 }
 
-// Helper: Paginated D1 collection retrieval to prevent 1,000-row truncate
-async function getAllD1CollectionDocs(db: any, collection: string): Promise<any[]> {
+// Helper: Paginated D1 collection retrieval to prevent 1,000-row truncate (with isolate TTL cache for public collections)
+async function getAllD1CollectionDocs(db: any, collection: string, options?: { bypassCache?: boolean }): Promise<any[]> {
   if (!db || !db.prepare) return [];
+  const isCacheable = PUBLIC_CACHEABLE_COLLECTIONS.has(collection);
+  if (isCacheable && !options?.bypassCache) {
+    const cached = d1PublicCollectionCachePages.get(collection);
+    if (cached) return cached;
+  }
   const results: any[] = [];
   const pageSize = 1000;
   let offset = 0;
   let hasMore = true;
+  let hadError = false;
 
   let retriedTableEnsure = false;
   while (hasMore) {
@@ -922,9 +960,17 @@ async function getAllD1CollectionDocs(db: any, collection: string): Promise<any[
         d1TablesEnsuredPages = false;
         try { await ensureD1Tables(db); continue; } catch {}
       }
+      hadError = true;
+      if (isCacheable && isD1QuotaExceededError(err)) {
+        const stale = d1PublicCollectionCachePages.getStale(collection);
+        if (stale) return stale;
+      }
       console.warn(`[D1 Paginated Query Error on ${collection}]:`, err);
       hasMore = false;
     }
+  }
+  if (isCacheable && !hadError) {
+    d1PublicCollectionCachePages.set(collection, results);
   }
   return results;
 }
@@ -5993,7 +6039,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
 
       if (env.DB && env.DB.prepare) {
         await ensureD1Tables(env.DB);
-        const suppressionRow = await env.DB.prepare('SELECT * FROM suppression_registry WHERE email = ?').bind(cleanEmail).first();
+        const suppressionRow = await env.DB.prepare('SELECT id, email, reason, source, resubscribe_token, resubscribe_expires_at, created_at, updated_at FROM suppression_registry WHERE email = ?').bind(cleanEmail).first();
 
         if (suppressionRow) {
           const allowAdminRestoreUnsubscribed = isAdminOverride && suppressionRow.reason !== 'deleted';
@@ -10982,6 +11028,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           }
         } else {
           await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind(collectionName, docId).run();
+          invalidateD1CollectionCachePages(collectionName);
         }
         return new Response(JSON.stringify({ success: true }), {
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }

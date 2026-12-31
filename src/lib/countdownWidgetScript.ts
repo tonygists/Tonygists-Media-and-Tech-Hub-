@@ -21,7 +21,7 @@ export function renderCountdownWidgetScript(defaultOrigin?: string): string {
   'use strict';
 
   var DEFAULT_API_BASE = '${safeDefaultOrigin}';
-  var REFRESH_INTERVAL_MS = 60000;
+  var REFRESH_INTERVAL_MS = 300000;
   var HEX_RE = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
 
   function sanitizeColor(val, fallback) {

@@ -2277,6 +2277,7 @@ const AdminDashboard: React.FC<{
     if (activeGenerationJob && (activeGenerationJob.status === 'running' || (activeGenerationJob.status as any) === 'generating')) {
       setIsGeneratingPosts(true);
       pollTimer = setInterval(async () => {
+        if (typeof document !== 'undefined' && document.hidden) return;
         try {
           const res = await fetchAdminApi(`/api/admin/blog/jobs/${activeGenerationJob.jobId}`);
           if (res.ok) {
@@ -2285,18 +2286,26 @@ const AdminDashboard: React.FC<{
               setActiveGenerationJob(data.job);
               if (data.job.completed > prevCompletedCountRef.current) {
                 prevCompletedCountRef.current = data.job.completed;
-                reloadAllAdminData();
+                fetchBlogPosts(undefined, true, true)
+                  .then((fresh) => {
+                    if (Array.isArray(fresh) && fresh.length > 0) setPosts(fresh);
+                  })
+                  .catch(() => {});
               }
               if (data.job.status !== 'running') {
                 setIsGeneratingPosts(false);
-                reloadAllAdminData();
+                fetchBlogPosts(undefined, true, true)
+                  .then((fresh) => {
+                    if (Array.isArray(fresh) && fresh.length > 0) setPosts(fresh);
+                  })
+                  .catch(() => {});
               }
             }
           }
         } catch (err) {
           console.warn('Polling generation job error:', err);
         }
-      }, 1500);
+      }, 4000);
     } else {
       setIsGeneratingPosts(false);
     }

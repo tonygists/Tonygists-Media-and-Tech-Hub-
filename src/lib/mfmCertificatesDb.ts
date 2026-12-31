@@ -119,6 +119,12 @@ export function formatMfmApiError(
   }
 
   if (res.status === 429) {
+    if (serverCode === 'D1_QUOTA_EXCEEDED') {
+      return (
+        serverMsg ||
+        'Daily database read allowance temporarily reached. Cached information is shown where available; please retry after the daily quota resets.'
+      );
+    }
     return serverMsg || 'Too many requests (HTTP 429). Please wait a moment and click Refresh.';
   }
 
@@ -216,19 +222,49 @@ export async function checkMfmBackendHealth(): Promise<MfmBackendHealth> {
 // ------------------------------------------------------------------
 // Admin Overview & Management APIs
 // ------------------------------------------------------------------
-export async function fetchMfmOverview(): Promise<{
+let mfmOverviewClientCache: {
+  data: { overview: MfmDashboardOverview; resendConfigured: boolean };
+  expiresAt: number;
+} | null = null;
+let mfmOverviewInFlight: Promise<{ overview: MfmDashboardOverview; resendConfigured: boolean }> | null = null;
+
+export function invalidateMfmOverviewClientCache(): void {
+  mfmOverviewClientCache = null;
+}
+
+export async function fetchMfmOverview(options?: { forceFresh?: boolean }): Promise<{
   overview: MfmDashboardOverview;
   resendConfigured: boolean;
 }> {
-  const endpoint = '/api/mfm-certificates/overview';
-  const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to load certificate overview.');
-  if (!res.ok || !data?.success) {
-    throw new Error(formatMfmApiError(res, data, 'Failed to load certificate overview.', endpoint));
+  const now = Date.now();
+  if (!options?.forceFresh && mfmOverviewClientCache && now < mfmOverviewClientCache.expiresAt) {
+    return mfmOverviewClientCache.data;
   }
-  return {
-    overview: data.overview,
-    resendConfigured: Boolean(data.resendConfigured),
-  };
+  if (!options?.forceFresh && mfmOverviewInFlight) {
+    return mfmOverviewInFlight;
+  }
+  const endpoint = options?.forceFresh
+    ? '/api/mfm-certificates/overview?fresh=1'
+    : '/api/mfm-certificates/overview';
+  const promise = (async () => {
+    const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to load certificate overview.');
+    if (!res.ok || !data?.success) {
+      throw new Error(formatMfmApiError(res, data, 'Failed to load certificate overview.', endpoint));
+    }
+    const result = {
+      overview: data.overview,
+      resendConfigured: Boolean(data.resendConfigured),
+    };
+    mfmOverviewClientCache = { data: result, expiresAt: Date.now() + 30_000 };
+    return result;
+  })();
+
+  mfmOverviewInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (mfmOverviewInFlight === promise) mfmOverviewInFlight = null;
+  }
 }
 
 export async function fetchMfmCertificatesList(filters?: {
@@ -238,6 +274,9 @@ export async function fetchMfmCertificatesList(filters?: {
   status?: string;
   dateFrom?: string;
   dateTo?: string;
+  limit?: number;
+  offset?: number;
+  page?: number;
 }): Promise<MfmCertificateRecord[]> {
   const qs = new URLSearchParams();
   if (filters?.search) qs.set('search', filters.search);
@@ -246,6 +285,9 @@ export async function fetchMfmCertificatesList(filters?: {
   if (filters?.status && filters.status !== 'all') qs.set('status', filters.status);
   if (filters?.dateFrom) qs.set('dateFrom', filters.dateFrom);
   if (filters?.dateTo) qs.set('dateTo', filters.dateTo);
+  if (typeof filters?.limit === 'number' && filters.limit > 0) qs.set('limit', String(filters.limit));
+  if (typeof filters?.offset === 'number' && filters.offset >= 0) qs.set('offset', String(filters.offset));
+  if (typeof filters?.page === 'number' && filters.page >= 1) qs.set('page', String(filters.page));
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const endpoint = `/api/mfm-certificates${suffix}`;
   const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to load certificates.');

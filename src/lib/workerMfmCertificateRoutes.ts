@@ -3,6 +3,7 @@ import type {
   MfmCertificateAuditLog,
   MfmCertificateEmailLog,
   MfmCertificateRecord,
+  MfmDashboardOverview,
   MfmParticipantDuplicateAction,
   MfmParticipantImportBatch,
   MfmParticipantImportSource,
@@ -10,6 +11,14 @@ import type {
   MfmRecipientLookupMatch,
   MfmTrainingProgramme,
 } from '../types';
+import {
+  buildD1QuotaExceededResponse,
+  chunkArray,
+  createTtlCache,
+  isD1QuotaExceededError,
+  parsePaginationParams,
+  safeSqlCount,
+} from './d1Optimization';
 import {
   extractFromDocxBytes,
   hydrateMfmImportBatchFromRow,
@@ -81,7 +90,140 @@ export interface MfmStoreAdapter {
   getImportBatchById?(id: string): Promise<MfmParticipantImportBatch | null>;
   saveImportBatch?(batch: MfmParticipantImportBatch): Promise<void>;
   lookupDirectoryByEmails?(emails: string[]): Promise<MfmDirectoryLookupHit[]>;
+  getDashboardOverviewStats?(): Promise<MfmDashboardOverview>;
+  getHealthCounts?(): Promise<{
+    certificatesCount: number;
+    trainingsCount: number;
+    participantsCount: number;
+    importBatchesCount: number;
+  }>;
+  listCertificatesByEmails?(emails: string[]): Promise<MfmCertificateRecord[]>;
+  getCertificateEmailStatusesByIds?(ids: string[]): Promise<Map<string, string>>;
+  listCertificatesPaginated?(opts: {
+    limit: number;
+    offset: number;
+    search?: string;
+    programme?: string;
+    type?: string;
+    status?: string;
+    dateFrom?: string;
+    dateTo?: string;
+  }): Promise<{ certificates: MfmCertificateRecord[]; totalCount: number }>;
+  listParticipantsPaginated?(opts: {
+    limit: number;
+    offset: number;
+    search?: string;
+    programme?: string;
+    batchId?: string;
+    source?: string;
+    status?: string;
+  }): Promise<{ participants: MfmParticipantRecord[]; total: number }>;
+  listEmailsPaginated?(opts: {
+    certificateId?: string;
+    status?: string;
+    limit: number;
+    offset: number;
+  }): Promise<{ emails: MfmCertificateEmailLog[]; totalCount: number }>;
+  listAuditLogsPaginated?(opts: {
+    limit: number;
+    offset: number;
+  }): Promise<{ logs: MfmCertificateAuditLog[]; totalCount: number }>;
 }
+
+// Per-isolate caches for read-heavy MFM dashboard & catalog endpoints (invalidated on every write)
+const MFM_OVERVIEW_TTL_MS = 60_000;
+const MFM_HEALTH_TTL_MS = 60_000;
+const MFM_TRAININGS_TTL_MS = 60_000;
+const MFM_BATCHES_TTL_MS = 45_000;
+
+export const mfmOverviewCache = createTtlCache<{ overview: MfmDashboardOverview; resendConfigured: boolean }>(
+  MFM_OVERVIEW_TTL_MS,
+  { maxEntries: 16, staleGraceMs: 600_000 }
+);
+export const mfmHealthCache = createTtlCache<{
+  certificatesCount: number;
+  trainingsCount: number;
+  participantsCount: number;
+  importBatchesCount: number;
+}>(MFM_HEALTH_TTL_MS, { maxEntries: 16, staleGraceMs: 600_000 });
+export const mfmTrainingsCache = createTtlCache<MfmTrainingProgramme[]>(MFM_TRAININGS_TTL_MS, {
+  maxEntries: 16,
+  staleGraceMs: 600_000,
+});
+export const mfmBatchesCache = createTtlCache<MfmBulkGenerationBatch[]>(MFM_BATCHES_TTL_MS, {
+  maxEntries: 16,
+  staleGraceMs: 600_000,
+});
+
+export function invalidateMfmCaches(scope: 'all' | 'overview' | 'trainings' | 'batches' | 'health' = 'all'): void {
+  if (scope === 'all') {
+    mfmOverviewCache.clear();
+    mfmHealthCache.clear();
+    mfmTrainingsCache.clear();
+    mfmBatchesCache.clear();
+    return;
+  }
+  if (scope === 'overview') mfmOverviewCache.clear();
+  if (scope === 'trainings') mfmTrainingsCache.clear();
+  if (scope === 'batches') mfmBatchesCache.clear();
+  if (scope === 'health') mfmHealthCache.clear();
+}
+
+// Explicit SQL column lists (avoid SELECT * overhead)
+const MFM_CERT_COLS = [
+  'id', 'certificate_number', 'verification_token', 'version',
+  'parent_certificate_id', 'supersedes_certificate_number', 'superseded_by_certificate_id',
+  'training_id', 'training_title', 'certificate_type', 'student_name', 'student_email',
+  'commencement_date', 'completion_date', 'issue_date', 'remarks',
+  'student_id', 'signatory', 'institution_name', 'template', 'category_label', 'batch_id',
+  'status', 'revocation_reason', 'revoked_at', 'revoked_by',
+  'verification_count', 'last_verified_at', 'email_status', 'last_emailed_at',
+  'created_by', 'created_at', 'updated_at',
+].join(', ');
+
+const MFM_TRAINING_COLS = [
+  'id', 'title', 'description', 'default_certificate_type',
+  'commencement_date', 'completion_date', 'default_issue_date',
+  'facilitator', 'venue', 'remarks', 'status',
+  'created_by', 'updated_by', 'created_at', 'updated_at',
+].join(', ');
+
+const MFM_EMAIL_COLS = [
+  'id', 'certificate_id', 'certificate_number', 'recipient_email', 'recipient_name',
+  'subject', 'status', 'provider', 'provider_message_id', 'error_message',
+  'attempt_count', 'sent_by', 'created_at', 'updated_at',
+].join(', ');
+
+const MFM_AUDIT_COLS = [
+  'id', 'certificate_id', 'certificate_number', 'training_id',
+  'action', 'actor', 'actor_role', 'details', 'metadata_json',
+  'ip_hash', 'user_agent', 'created_at',
+].join(', ');
+
+const MFM_BATCH_COLS = [
+  'id', 'source', 'training_id', 'training_title', 'certificate_type',
+  'category_label', 'signatory', 'institution_name', 'template',
+  'total_recipients', 'generated_count', 'skipped_duplicate_count', 'failed_count',
+  'emails_sent_count', 'emails_failed_count', 'certificate_ids_json',
+  'download_count', 'last_downloaded_at', 'created_by', 'created_at', 'updated_at',
+].join(', ');
+
+const MFM_PARTICIPANT_COLS = [
+  'id', 'full_name', 'first_name', 'middle_name', 'last_name', 'email', 'phone', 'gender',
+  'organisation', 'department', 'position', 'state', 'country', 'registration_number',
+  'training_id', 'training_title', 'certificate_type', 'custom_fields_json',
+  'source', 'source_file_name', 'import_batch_id', 'forms_submission_id', 'forms_slug',
+  'status', 'confidence_score', 'extraction_warnings_json', 'extraction_errors_json',
+  'certificate_id', 'certificate_number', 'created_by', 'updated_by', 'created_at', 'updated_at',
+].join(', ');
+
+const MFM_IMPORT_BATCH_COLS = [
+  'id', 'source', 'source_file_name', 'source_file_mime', 'source_file_size',
+  'private_storage_key', 'forms_slug', 'forms_title', 'training_id', 'training_title',
+  'total_detected', 'extracted_count', 'saved_count', 'updated_count',
+  'skipped_duplicate_count', 'review_count', 'invalid_count', 'status',
+  'error_message', 'notes', 'created_by', 'created_at', 'updated_at',
+].join(', ');
 
 export interface MfmEmailSendResult {
   success: boolean;
@@ -177,6 +319,22 @@ export async function ensureMfmCertificatesD1Tables(db: any): Promise<void> {
   await db
     .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_certs_status_issue ON mfm_certificates(status, issue_date DESC)`)
     .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_certs_created ON mfm_certificates(created_at DESC)`)
+    .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_certs_training ON mfm_certificates(training_id, created_at DESC)`)
+    .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_certs_email ON mfm_certificates(student_email)`)
+    .run();
+  try {
+    await db
+      .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_certs_email_lower ON mfm_certificates(LOWER(student_email))`)
+      .run();
+  } catch {
+    // Ignore if expression index unsupported in SQLite build
+  }
 
   await db
     .prepare(`
@@ -201,6 +359,12 @@ export async function ensureMfmCertificatesD1Tables(db: any): Promise<void> {
 
   await db
     .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_cert_emails_cert ON mfm_certificate_emails(certificate_id, created_at DESC)`)
+    .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_cert_emails_created ON mfm_certificate_emails(created_at DESC)`)
+    .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_cert_emails_status ON mfm_certificate_emails(status, created_at DESC)`)
     .run();
 
   await db
@@ -274,6 +438,10 @@ export async function ensureMfmCertificatesD1Tables(db: any): Promise<void> {
       // Column likely already exists
     }
   }
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_certs_batch ON mfm_certificates(batch_id)`)
+    .run()
+    .catch(() => {});
 
   await db
     .prepare(`
@@ -355,6 +523,12 @@ export async function ensureMfmCertificatesD1Tables(db: any): Promise<void> {
   await db
     .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_participants_batch ON mfm_participants(import_batch_id)`)
     .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_participants_created ON mfm_participants(created_at DESC)`)
+    .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_mfm_participants_status_created ON mfm_participants(status, created_at DESC)`)
+    .run();
 
   mfmD1TablesEnsured = true;
 }
@@ -364,16 +538,187 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
     async listCertificates() {
       await ensureMfmCertificatesD1Tables(db);
       const res = await db
-        .prepare('SELECT * FROM mfm_certificates ORDER BY created_at DESC LIMIT 2000')
+        .prepare(`SELECT ${MFM_CERT_COLS} FROM mfm_certificates ORDER BY created_at DESC LIMIT 2000`)
         .all();
       const rows = Array.isArray(res?.results) ? res.results : [];
       return rows.map(hydrateMfmCertificateFromRow);
     },
 
+    async listCertificatesPaginated(opts) {
+      await ensureMfmCertificatesD1Tables(db);
+      const conditions: string[] = [];
+      const bindings: any[] = [];
+      if (opts.programme && opts.programme !== 'all') {
+        conditions.push('LOWER(training_title) = LOWER(?)');
+        bindings.push(opts.programme);
+      }
+      if (opts.type && opts.type !== 'all') {
+        conditions.push('LOWER(certificate_type) = LOWER(?)');
+        bindings.push(opts.type);
+      }
+      if (opts.status && opts.status !== 'all') {
+        conditions.push('LOWER(status) = LOWER(?)');
+        bindings.push(opts.status);
+      }
+      if (opts.dateFrom) {
+        conditions.push('issue_date >= ?');
+        bindings.push(opts.dateFrom);
+      }
+      if (opts.dateTo) {
+        conditions.push('issue_date <= ?');
+        bindings.push(opts.dateTo);
+      }
+      if (opts.search && opts.search.trim()) {
+        const like = `%${opts.search.trim().toLowerCase()}%`;
+        conditions.push(
+          '(LOWER(student_name) LIKE ? OR LOWER(certificate_number) LIKE ? OR LOWER(training_title) LIKE ? OR LOWER(student_email) LIKE ? OR LOWER(COALESCE(student_id, \'\')) LIKE ?)'
+        );
+        bindings.push(like, like, like, like, like);
+      }
+      const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const [countRow, rowsRes] = await Promise.all([
+        db
+          .prepare(`SELECT COUNT(*) AS cnt FROM mfm_certificates ${whereSql}`)
+          .bind(...bindings)
+          .first(),
+        db
+          .prepare(
+            `SELECT ${MFM_CERT_COLS} FROM mfm_certificates ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+          )
+          .bind(...bindings, opts.limit, opts.offset)
+          .all(),
+      ]);
+      const rows = Array.isArray(rowsRes?.results) ? rowsRes.results : [];
+      return {
+        certificates: rows.map(hydrateMfmCertificateFromRow),
+        totalCount: safeSqlCount(countRow, 'cnt'),
+      };
+    },
+
+    async listCertificatesByEmails(emails: string[]) {
+      await ensureMfmCertificatesD1Tables(db);
+      const unique = Array.from(
+        new Set(emails.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean))
+      );
+      if (unique.length === 0) return [];
+      const results: MfmCertificateRecord[] = [];
+      for (const batch of chunkArray(unique, 80)) {
+        const placeholders = batch.map(() => '?').join(',');
+        const res = await db
+          .prepare(
+            `SELECT ${MFM_CERT_COLS} FROM mfm_certificates WHERE LOWER(student_email) IN (${placeholders}) ORDER BY created_at DESC`
+          )
+          .bind(...batch)
+          .all();
+        const rows = Array.isArray(res?.results) ? res.results : [];
+        for (const r of rows) results.push(hydrateMfmCertificateFromRow(r));
+      }
+      return results;
+    },
+
+    async getCertificateEmailStatusesByIds(ids: string[]) {
+      await ensureMfmCertificatesD1Tables(db);
+      const map = new Map<string, string>();
+      const unique = Array.from(new Set(ids.map((i) => String(i || '').trim()).filter(Boolean)));
+      if (unique.length === 0) return map;
+      for (const batch of chunkArray(unique, 80)) {
+        const placeholders = batch.map(() => '?').join(',');
+        const res = await db
+          .prepare(`SELECT id, email_status FROM mfm_certificates WHERE id IN (${placeholders})`)
+          .bind(...batch)
+          .all();
+        for (const r of Array.isArray(res?.results) ? res.results : []) {
+          if (r?.id) map.set(String(r.id), String(r.email_status || 'not_sent'));
+        }
+      }
+      return map;
+    },
+
+    async getDashboardOverviewStats(): Promise<MfmDashboardOverview> {
+      await ensureMfmCertificatesD1Tables(db);
+      const [certTotalsRow, progRes, emailStatsRes, trnCountRow, auditRes] = await Promise.all([
+        db
+          .prepare(`
+            SELECT
+              COUNT(*) AS total_generated,
+              COALESCE(SUM(CASE WHEN status = 'valid' THEN 1 ELSE 0 END), 0) AS total_valid,
+              COALESCE(SUM(CASE WHEN status = 'revoked' THEN 1 ELSE 0 END), 0) AS total_revoked,
+              COALESCE(SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END), 0) AS total_superseded,
+              COALESCE(SUM(COALESCE(verification_count, 0)), 0) AS total_verified
+            FROM mfm_certificates
+          `)
+          .first(),
+        db
+          .prepare(`
+            SELECT
+              COALESCE(NULLIF(TRIM(training_title), ''), 'Untitled Training') AS training_title,
+              COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN status = 'valid' THEN 1 ELSE 0 END), 0) AS valid,
+              COALESCE(SUM(CASE WHEN status != 'valid' THEN 1 ELSE 0 END), 0) AS revoked,
+              COALESCE(SUM(COALESCE(verification_count, 0)), 0) AS verified
+            FROM mfm_certificates
+            GROUP BY COALESCE(NULLIF(TRIM(training_title), ''), 'Untitled Training')
+            ORDER BY total DESC
+            LIMIT 100
+          `)
+          .all(),
+        db
+          .prepare(`
+            SELECT
+              COALESCE(SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END), 0) AS emails_sent,
+              COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS emails_failed
+            FROM mfm_certificate_emails
+          `)
+          .first(),
+        db.prepare(`SELECT COUNT(*) AS cnt FROM mfm_trainings`).first(),
+        db
+          .prepare(`SELECT ${MFM_AUDIT_COLS} FROM mfm_certificate_audit_logs ORDER BY created_at DESC LIMIT 25`)
+          .all(),
+      ]);
+
+      const progRows = Array.isArray(progRes?.results) ? progRes.results : [];
+      const auditRows = Array.isArray(auditRes?.results) ? auditRes.results : [];
+
+      return {
+        totalGenerated: safeSqlCount(certTotalsRow, 'total_generated'),
+        totalValid: safeSqlCount(certTotalsRow, 'total_valid'),
+        totalVerified: safeSqlCount(certTotalsRow, 'total_verified'),
+        totalRevoked: safeSqlCount(certTotalsRow, 'total_revoked'),
+        totalSuperseded: safeSqlCount(certTotalsRow, 'total_superseded'),
+        emailsSent: safeSqlCount(emailStatsRes, 'emails_sent'),
+        emailsFailed: safeSqlCount(emailStatsRes, 'emails_failed'),
+        totalTrainings: safeSqlCount(trnCountRow, 'cnt'),
+        programmeBreakdown: progRows.map((r: any) => ({
+          trainingTitle: String(r?.training_title || 'Untitled Training'),
+          total: safeSqlCount(r, 'total'),
+          valid: safeSqlCount(r, 'valid'),
+          revoked: safeSqlCount(r, 'revoked'),
+          verified: safeSqlCount(r, 'verified'),
+        })),
+        recentActivity: auditRows.map(hydrateMfmAuditLogFromRow),
+      };
+    },
+
+    async getHealthCounts() {
+      await ensureMfmCertificatesD1Tables(db);
+      const [cRow, tRow, pRow, bRow] = await Promise.all([
+        db.prepare('SELECT COUNT(*) AS cnt FROM mfm_certificates').first(),
+        db.prepare('SELECT COUNT(*) AS cnt FROM mfm_trainings').first(),
+        db.prepare('SELECT COUNT(*) AS cnt FROM mfm_participants').first(),
+        db.prepare('SELECT COUNT(*) AS cnt FROM mfm_import_batches').first(),
+      ]);
+      return {
+        certificatesCount: safeSqlCount(cRow, 'cnt'),
+        trainingsCount: safeSqlCount(tRow, 'cnt'),
+        participantsCount: safeSqlCount(pRow, 'cnt'),
+        importBatchesCount: safeSqlCount(bRow, 'cnt'),
+      };
+    },
+
     async getCertificateById(id: string) {
       await ensureMfmCertificatesD1Tables(db);
       const row = await db
-        .prepare('SELECT * FROM mfm_certificates WHERE id = ? LIMIT 1')
+        .prepare(`SELECT ${MFM_CERT_COLS} FROM mfm_certificates WHERE id = ? LIMIT 1`)
         .bind(id)
         .first();
       return row ? hydrateMfmCertificateFromRow(row) : null;
@@ -384,12 +729,12 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
       const clean = String(tokenOrNumber || '').trim();
       if (!clean) return null;
       const byToken = await db
-        .prepare('SELECT * FROM mfm_certificates WHERE verification_token = ? LIMIT 1')
+        .prepare(`SELECT ${MFM_CERT_COLS} FROM mfm_certificates WHERE verification_token = ? LIMIT 1`)
         .bind(clean)
         .first();
       if (byToken) return hydrateMfmCertificateFromRow(byToken);
       const byNumber = await db
-        .prepare('SELECT * FROM mfm_certificates WHERE UPPER(certificate_number) = UPPER(?) LIMIT 1')
+        .prepare(`SELECT ${MFM_CERT_COLS} FROM mfm_certificates WHERE UPPER(certificate_number) = UPPER(?) LIMIT 1`)
         .bind(clean)
         .first();
       return byNumber ? hydrateMfmCertificateFromRow(byNumber) : null;
@@ -466,6 +811,9 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           cert.updatedAt
         )
         .run();
+      invalidateMfmCaches('overview');
+      invalidateMfmCaches('batches');
+      invalidateMfmCaches('health');
     },
 
     async deleteCertificate(id: string) {
@@ -479,13 +827,16 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
         .prepare('DELETE FROM mfm_certificates WHERE id = ?')
         .bind(id)
         .run();
+      invalidateMfmCaches('overview');
+      invalidateMfmCaches('batches');
+      invalidateMfmCaches('health');
       return Number(res?.meta?.changes || 0) > 0;
     },
 
     async listTrainings() {
       await ensureMfmCertificatesD1Tables(db);
       const res = await db
-        .prepare('SELECT * FROM mfm_trainings ORDER BY updated_at DESC LIMIT 500')
+        .prepare(`SELECT ${MFM_TRAINING_COLS} FROM mfm_trainings ORDER BY updated_at DESC LIMIT 500`)
         .all();
       const rows = Array.isArray(res?.results) ? res.results : [];
       return rows.map(hydrateMfmTrainingFromRow);
@@ -494,7 +845,7 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
     async getTrainingById(id: string) {
       await ensureMfmCertificatesD1Tables(db);
       const row = await db
-        .prepare('SELECT * FROM mfm_trainings WHERE id = ? LIMIT 1')
+        .prepare(`SELECT ${MFM_TRAINING_COLS} FROM mfm_trainings WHERE id = ? LIMIT 1`)
         .bind(id)
         .first();
       return row ? hydrateMfmTrainingFromRow(row) : null;
@@ -542,26 +893,61 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           training.updatedAt
         )
         .run();
+      invalidateMfmCaches('trainings');
+      invalidateMfmCaches('overview');
+      invalidateMfmCaches('health');
     },
 
     async listEmails(certificateId?: string) {
       await ensureMfmCertificatesD1Tables(db);
       const res = certificateId
         ? await db
-            .prepare('SELECT * FROM mfm_certificate_emails WHERE certificate_id = ? ORDER BY created_at DESC LIMIT 500')
+            .prepare(`SELECT ${MFM_EMAIL_COLS} FROM mfm_certificate_emails WHERE certificate_id = ? ORDER BY created_at DESC LIMIT 500`)
             .bind(certificateId)
             .all()
         : await db
-            .prepare('SELECT * FROM mfm_certificate_emails ORDER BY created_at DESC LIMIT 1000')
+            .prepare(`SELECT ${MFM_EMAIL_COLS} FROM mfm_certificate_emails ORDER BY created_at DESC LIMIT 1000`)
             .all();
       const rows = Array.isArray(res?.results) ? res.results : [];
       return rows.map(hydrateMfmEmailLogFromRow);
     },
 
+    async listEmailsPaginated(opts) {
+      await ensureMfmCertificatesD1Tables(db);
+      const conditions: string[] = [];
+      const bindings: any[] = [];
+      if (opts.certificateId) {
+        conditions.push('certificate_id = ?');
+        bindings.push(opts.certificateId);
+      }
+      if (opts.status && opts.status !== 'all') {
+        conditions.push('LOWER(status) = LOWER(?)');
+        bindings.push(opts.status);
+      }
+      const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const [countRow, rowsRes] = await Promise.all([
+        db
+          .prepare(`SELECT COUNT(*) AS cnt FROM mfm_certificate_emails ${whereSql}`)
+          .bind(...bindings)
+          .first(),
+        db
+          .prepare(
+            `SELECT ${MFM_EMAIL_COLS} FROM mfm_certificate_emails ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+          )
+          .bind(...bindings, opts.limit, opts.offset)
+          .all(),
+      ]);
+      const rows = Array.isArray(rowsRes?.results) ? rowsRes.results : [];
+      return {
+        emails: rows.map(hydrateMfmEmailLogFromRow),
+        totalCount: safeSqlCount(countRow, 'cnt'),
+      };
+    },
+
     async getEmailById(id: string) {
       await ensureMfmCertificatesD1Tables(db);
       const row = await db
-        .prepare('SELECT * FROM mfm_certificate_emails WHERE id = ? LIMIT 1')
+        .prepare(`SELECT ${MFM_EMAIL_COLS} FROM mfm_certificate_emails WHERE id = ? LIMIT 1`)
         .bind(id)
         .first();
       return row ? hydrateMfmEmailLogFromRow(row) : null;
@@ -600,16 +986,33 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           log.updatedAt
         )
         .run();
+      invalidateMfmCaches('overview');
     },
 
     async listAuditLogs(limit: number = 500) {
       await ensureMfmCertificatesD1Tables(db);
       const res = await db
-        .prepare('SELECT * FROM mfm_certificate_audit_logs ORDER BY created_at DESC LIMIT ?')
+        .prepare(`SELECT ${MFM_AUDIT_COLS} FROM mfm_certificate_audit_logs ORDER BY created_at DESC LIMIT ?`)
         .bind(limit)
         .all();
       const rows = Array.isArray(res?.results) ? res.results : [];
       return rows.map(hydrateMfmAuditLogFromRow);
+    },
+
+    async listAuditLogsPaginated(opts) {
+      await ensureMfmCertificatesD1Tables(db);
+      const [countRow, rowsRes] = await Promise.all([
+        db.prepare('SELECT COUNT(*) AS cnt FROM mfm_certificate_audit_logs').first(),
+        db
+          .prepare(`SELECT ${MFM_AUDIT_COLS} FROM mfm_certificate_audit_logs ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+          .bind(opts.limit, opts.offset)
+          .all(),
+      ]);
+      const rows = Array.isArray(rowsRes?.results) ? rowsRes.results : [];
+      return {
+        logs: rows.map(hydrateMfmAuditLogFromRow),
+        totalCount: safeSqlCount(countRow, 'cnt'),
+      };
     },
 
     async appendAuditLog(log: MfmCertificateAuditLog) {
@@ -634,12 +1037,13 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           log.createdAt
         )
         .run();
+      invalidateMfmCaches('overview');
     },
 
     async listBatches() {
       await ensureMfmCertificatesD1Tables(db);
       const res = await db
-        .prepare('SELECT * FROM mfm_certificate_batches ORDER BY created_at DESC LIMIT 200')
+        .prepare(`SELECT ${MFM_BATCH_COLS} FROM mfm_certificate_batches ORDER BY created_at DESC LIMIT 200`)
         .all();
       const rows = Array.isArray(res?.results) ? res.results : [];
       return rows.map(hydrateMfmBatchFromRow);
@@ -648,7 +1052,7 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
     async getBatchById(id: string) {
       await ensureMfmCertificatesD1Tables(db);
       const row = await db
-        .prepare('SELECT * FROM mfm_certificate_batches WHERE id = ? LIMIT 1')
+        .prepare(`SELECT ${MFM_BATCH_COLS} FROM mfm_certificate_batches WHERE id = ? LIMIT 1`)
         .bind(id)
         .first();
       return row ? hydrateMfmBatchFromRow(row) : null;
@@ -700,53 +1104,113 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           batch.updatedAt
         )
         .run();
+      invalidateMfmCaches('batches');
     },
 
     async lookupDirectoryByEmails(emails: string[]) {
       const hits: MfmDirectoryLookupHit[] = [];
-      const wanted = new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean));
-      if (wanted.size === 0) return hits;
+      const wantedList = Array.from(
+        new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean))
+      );
+      if (wantedList.length === 0) return hits;
 
-      // Best-effort lookup against users table in D1 (if present)
-      try {
-        const res = await db
-          .prepare('SELECT email, display_name, name, full_name FROM users LIMIT 2000')
-          .all();
-        for (const r of Array.isArray(res?.results) ? res.results : []) {
-          const email = String(r.email || '').trim().toLowerCase();
-          const fullName = String(r.full_name || r.display_name || r.name || '').trim();
-          if (email && wanted.has(email) && fullName) {
-            hits.push({ email, fullName, source: 'registered_user' });
+      // Indexed chunked lookup against users table in D1 (avoids full 2,000-row scan)
+      for (const batch of chunkArray(wantedList, 80)) {
+        const placeholders = batch.map(() => '?').join(',');
+        try {
+          const res = await db
+            .prepare(
+              `SELECT email, display_name, name, full_name FROM users WHERE LOWER(email) IN (${placeholders})`
+            )
+            .bind(...batch)
+            .all();
+          for (const r of Array.isArray(res?.results) ? res.results : []) {
+            const email = String(r.email || '').trim().toLowerCase();
+            const fullName = String(r.full_name || r.display_name || r.name || '').trim();
+            if (email && fullName) {
+              hits.push({ email, fullName, source: 'registered_user' });
+            }
           }
-        }
-      } catch {}
+        } catch {}
 
-      // Best-effort lookup against subscribers table in D1 (if present)
-      try {
-        const res = await db
-          .prepare('SELECT email, name, full_name FROM subscribers LIMIT 2000')
-          .all();
-        for (const r of Array.isArray(res?.results) ? res.results : []) {
-          const email = String(r.email || '').trim().toLowerCase();
-          const fullName = String(r.full_name || r.name || '').trim();
-          if (email && wanted.has(email) && fullName) {
-            hits.push({ email, fullName, source: 'subscriber' });
+        // Indexed chunked lookup against subscribers table in D1 (avoids full 2,000-row scan)
+        try {
+          const res = await db
+            .prepare(
+              `SELECT email, name, full_name FROM subscribers WHERE LOWER(email) IN (${placeholders})`
+            )
+            .bind(...batch)
+            .all();
+          for (const r of Array.isArray(res?.results) ? res.results : []) {
+            const email = String(r.email || '').trim().toLowerCase();
+            const fullName = String(r.full_name || r.name || '').trim();
+            if (email && fullName) {
+              hits.push({ email, fullName, source: 'subscriber' });
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
 
       return hits;
     },
     async listParticipants() {
       await ensureMfmCertificatesD1Tables(db);
       const res = await db
-        .prepare('SELECT * FROM mfm_participants ORDER BY created_at DESC LIMIT 5000')
+        .prepare(`SELECT ${MFM_PARTICIPANT_COLS} FROM mfm_participants ORDER BY created_at DESC LIMIT 5000`)
         .all();
       return (Array.isArray(res?.results) ? res.results : []).map(hydrateMfmParticipantFromRow);
     },
+    async listParticipantsPaginated(opts) {
+      await ensureMfmCertificatesD1Tables(db);
+      const conditions: string[] = [];
+      const bindings: any[] = [];
+      if (opts.programme && opts.programme !== 'all') {
+        conditions.push('LOWER(training_title) = LOWER(?)');
+        bindings.push(opts.programme);
+      }
+      if (opts.batchId && opts.batchId !== 'all') {
+        conditions.push('import_batch_id = ?');
+        bindings.push(opts.batchId);
+      }
+      if (opts.source && opts.source !== 'all') {
+        conditions.push('LOWER(source) = LOWER(?)');
+        bindings.push(opts.source);
+      }
+      if (opts.status && opts.status !== 'all') {
+        conditions.push('LOWER(status) = LOWER(?)');
+        bindings.push(opts.status);
+      }
+      if (opts.search && opts.search.trim()) {
+        const like = `%${opts.search.trim().toLowerCase()}%`;
+        conditions.push(
+          '(LOWER(full_name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(phone) LIKE ? OR LOWER(organisation) LIKE ? OR LOWER(department) LIKE ? OR LOWER(registration_number) LIKE ? OR LOWER(training_title) LIKE ?)'
+        );
+        bindings.push(like, like, like, like, like, like, like);
+      }
+      const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const [countRow, rowsRes] = await Promise.all([
+        db
+          .prepare(`SELECT COUNT(*) AS cnt FROM mfm_participants ${whereSql}`)
+          .bind(...bindings)
+          .first(),
+        db
+          .prepare(
+            `SELECT ${MFM_PARTICIPANT_COLS} FROM mfm_participants ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+          )
+          .bind(...bindings, opts.limit, opts.offset)
+          .all(),
+      ]);
+      return {
+        participants: (Array.isArray(rowsRes?.results) ? rowsRes.results : []).map(hydrateMfmParticipantFromRow),
+        total: safeSqlCount(countRow, 'cnt'),
+      };
+    },
     async getParticipantById(id: string) {
       await ensureMfmCertificatesD1Tables(db);
-      const row = await db.prepare('SELECT * FROM mfm_participants WHERE id = ? LIMIT 1').bind(id).first();
+      const row = await db
+        .prepare(`SELECT ${MFM_PARTICIPANT_COLS} FROM mfm_participants WHERE id = ? LIMIT 1`)
+        .bind(id)
+        .first();
       return row ? hydrateMfmParticipantFromRow(row) : null;
     },
     async saveParticipant(p: MfmParticipantRecord) {
@@ -782,22 +1246,27 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           p.createdBy || '', p.updatedBy || '', p.createdAt, p.updatedAt
         )
         .run();
+      invalidateMfmCaches('health');
     },
     async deleteParticipant(id: string) {
       await ensureMfmCertificatesD1Tables(db);
       const res = await db.prepare('DELETE FROM mfm_participants WHERE id = ?').bind(id).run();
+      invalidateMfmCaches('health');
       return Boolean(res?.meta?.changes);
     },
     async listImportBatches() {
       await ensureMfmCertificatesD1Tables(db);
       const res = await db
-        .prepare('SELECT * FROM mfm_import_batches ORDER BY created_at DESC LIMIT 500')
+        .prepare(`SELECT ${MFM_IMPORT_BATCH_COLS} FROM mfm_import_batches ORDER BY created_at DESC LIMIT 500`)
         .all();
       return (Array.isArray(res?.results) ? res.results : []).map(hydrateMfmImportBatchFromRow);
     },
     async getImportBatchById(id: string) {
       await ensureMfmCertificatesD1Tables(db);
-      const row = await db.prepare('SELECT * FROM mfm_import_batches WHERE id = ? LIMIT 1').bind(id).first();
+      const row = await db
+        .prepare(`SELECT ${MFM_IMPORT_BATCH_COLS} FROM mfm_import_batches WHERE id = ? LIMIT 1`)
+        .bind(id)
+        .first();
       return row ? hydrateMfmImportBatchFromRow(row) : null;
     },
     async saveImportBatch(b: MfmParticipantImportBatch) {
@@ -826,6 +1295,7 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           b.status, b.errorMessage || '', b.notes || '', b.createdBy || '', b.createdAt, b.updatedAt
         )
         .run();
+      invalidateMfmCaches('health');
     },
   };
 }
@@ -1201,14 +1671,28 @@ export async function handleMfmCertificateRequestCore(params: {
   // ------------------------------------------------------------------
   if (path === '/api/mfm-certificates/health' && method === 'GET') {
     try {
-      const [certificates, trainings, participants, importBatches] = await Promise.all([
-        store.listCertificates(),
-        store.listTrainings(),
-        store.listParticipants ? store.listParticipants() : Promise.resolve([]),
-        store.listImportBatches ? store.listImportBatches() : Promise.resolve([]),
-      ]);
       const r2Configured =
         capabilities?.r2Configured ?? Boolean(env?.R2_BUCKET && typeof env.R2_BUCKET.put === 'function');
+      let counts = mfmHealthCache.get('default');
+      if (!counts) {
+        if (store.getHealthCounts) {
+          counts = await store.getHealthCounts();
+        } else {
+          const [certificates, trainings, participants, importBatches] = await Promise.all([
+            store.listCertificates(),
+            store.listTrainings(),
+            store.listParticipants ? store.listParticipants() : Promise.resolve([]),
+            store.listImportBatches ? store.listImportBatches() : Promise.resolve([]),
+          ]);
+          counts = {
+            certificatesCount: certificates.length,
+            trainingsCount: trainings.length,
+            participantsCount: participants.length,
+            importBatchesCount: importBatches.length,
+          };
+        }
+        mfmHealthCache.set('default', counts);
+      }
 
       return new Response(
         JSON.stringify({
@@ -1219,10 +1703,10 @@ export async function handleMfmCertificateRequestCore(params: {
           actor: auth.actor,
           database: {
             connected: true,
-            certificatesCount: certificates.length,
-            trainingsCount: trainings.length,
-            participantsCount: participants.length,
-            importBatchesCount: importBatches.length,
+            certificatesCount: counts.certificatesCount,
+            trainingsCount: counts.trainingsCount,
+            participantsCount: counts.participantsCount,
+            importBatchesCount: counts.importBatchesCount,
           },
           services: {
             emailConfigured: resendConfigured,
@@ -1240,9 +1724,39 @@ export async function handleMfmCertificateRequestCore(params: {
             pdfAndDocx: true,
           },
         }),
-        { status: 200, headers: jsonHeaders }
+        {
+          status: 200,
+          headers: {
+            ...jsonHeaders,
+            'Cache-Control': 'private, max-age=30, stale-while-revalidate=60',
+          },
+        }
       );
     } catch (err: any) {
+      if (isD1QuotaExceededError(err)) {
+        const stale = mfmHealthCache.getStale('default');
+        if (stale) {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              status: 'degraded',
+              stale: true,
+              quotaWarning: true,
+              runtime,
+              checkedAt: new Date().toISOString(),
+              database: { connected: true, ...stale },
+              services: {
+                emailConfigured: resendConfigured,
+                privateStorageConfigured:
+                  capabilities?.r2Configured ?? Boolean(env?.R2_BUCKET && typeof env.R2_BUCKET.put === 'function'),
+              },
+              message: 'Daily database read limit temporarily reached. Showing cached counts.',
+            }),
+            { status: 200, headers: jsonHeaders }
+          );
+        }
+        return buildD1QuotaExceededResponse(corsHeaders);
+      }
       return new Response(
         JSON.stringify({
           success: false,
@@ -1540,40 +2054,118 @@ export async function handleMfmCertificateRequestCore(params: {
 
 
   // ------------------------------------------------------------------
-  // 3. OVERVIEW & ANALYTICS
+  // 3. OVERVIEW & ANALYTICS (SQL aggregates + per-isolate TTL cache + quota fallback)
   // ------------------------------------------------------------------
   if (path === '/api/mfm-certificates/overview' && method === 'GET') {
-    const [certificates, trainings, emails, auditLogs] = await Promise.all([
-      store.listCertificates(),
-      store.listTrainings(),
-      store.listEmails(),
-      store.listAuditLogs(100),
-    ]);
-    const overview = buildMfmDashboardOverview({
-      certificates,
-      trainings,
-      emails,
-      auditLogs,
-    });
-    return new Response(
-      JSON.stringify({
-        success: true,
-        overview,
-        resendConfigured,
-      }),
-      { status: 200, headers: jsonHeaders }
-    );
+    const forceFresh = searchParams.get('fresh') === '1';
+    const overviewHeaders: Record<string, string> = {
+      ...jsonHeaders,
+      'Cache-Control': 'private, max-age=30, stale-while-revalidate=60',
+    };
+    const cacheKey = 'default';
+    if (!forceFresh) {
+      const cached = mfmOverviewCache.get(cacheKey);
+      if (cached) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            overview: cached.overview,
+            resendConfigured,
+            cached: true,
+          }),
+          { status: 200, headers: overviewHeaders }
+        );
+      }
+    }
+
+    try {
+      let overview: MfmDashboardOverview;
+      if (store.getDashboardOverviewStats) {
+        overview = await store.getDashboardOverviewStats();
+      } else {
+        const [certificates, trainings, emails, auditLogs] = await Promise.all([
+          store.listCertificates(),
+          store.listTrainings(),
+          store.listEmails(),
+          store.listAuditLogs(100),
+        ]);
+        overview = buildMfmDashboardOverview({
+          certificates,
+          trainings,
+          emails,
+          auditLogs,
+        });
+      }
+      mfmOverviewCache.set(cacheKey, { overview, resendConfigured });
+      return new Response(
+        JSON.stringify({
+          success: true,
+          overview,
+          resendConfigured,
+        }),
+        { status: 200, headers: overviewHeaders }
+      );
+    } catch (err: any) {
+      if (isD1QuotaExceededError(err)) {
+        const stale = mfmOverviewCache.getStale(cacheKey);
+        if (stale) {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              overview: stale.overview,
+              resendConfigured,
+              stale: true,
+              quotaWarning: true,
+              message:
+                'Daily database read limit temporarily reached. Showing cached overview statistics.',
+            }),
+            { status: 200, headers: jsonHeaders }
+          );
+        }
+        return buildD1QuotaExceededResponse(corsHeaders);
+      }
+      throw err;
+    }
   }
 
   // ------------------------------------------------------------------
   // 4. TRAININGS MANAGEMENT
   // ------------------------------------------------------------------
   if (path === '/api/mfm-certificates/trainings' && method === 'GET') {
-    const trainings = await store.listTrainings();
-    return new Response(
-      JSON.stringify({ success: true, trainings }),
-      { status: 200, headers: jsonHeaders }
-    );
+    const cacheKey = 'default';
+    const cached = mfmTrainingsCache.get(cacheKey);
+    if (cached) {
+      return new Response(
+        JSON.stringify({ success: true, trainings: cached, cached: true }),
+        {
+          status: 200,
+          headers: { ...jsonHeaders, 'Cache-Control': 'private, max-age=30, stale-while-revalidate=60' },
+        }
+      );
+    }
+    try {
+      const trainings = await store.listTrainings();
+      mfmTrainingsCache.set(cacheKey, trainings);
+      return new Response(
+        JSON.stringify({ success: true, trainings }),
+        {
+          status: 200,
+          headers: { ...jsonHeaders, 'Cache-Control': 'private, max-age=30, stale-while-revalidate=60' },
+        }
+      );
+    } catch (err: any) {
+      if (isD1QuotaExceededError(err)) {
+        const stale = mfmTrainingsCache.getStale(cacheKey);
+        if (stale) {
+          return new Response(
+            JSON.stringify({ success: true, trainings: stale, stale: true, quotaWarning: true }),
+            { status: 200, headers: jsonHeaders }
+          );
+        }
+        return buildD1QuotaExceededResponse(corsHeaders);
+      }
+      throw err;
+    }
   }
 
   if (path === '/api/mfm-certificates/trainings' && method === 'POST') {
@@ -1654,9 +2246,20 @@ export async function handleMfmCertificateRequestCore(params: {
   // 5. AUDIT LOGS & EMAIL LOGS & EXPORT
   // ------------------------------------------------------------------
   if (path === '/api/mfm-certificates/audit-logs' && method === 'GET') {
-    const logs = await store.listAuditLogs(500);
+    const { limit, offset, page, hasExplicitPagination } = parsePaginationParams(searchParams, {
+      defaultLimit: 200,
+      maxLimit: 500,
+    });
+    if (store.listAuditLogsPaginated && hasExplicitPagination) {
+      const { logs, totalCount } = await store.listAuditLogsPaginated({ limit, offset });
+      return new Response(
+        JSON.stringify({ success: true, logs, totalCount, page, limit, offset }),
+        { status: 200, headers: jsonHeaders }
+      );
+    }
+    const logs = await store.listAuditLogs(hasExplicitPagination ? limit : 200);
     return new Response(
-      JSON.stringify({ success: true, logs }),
+      JSON.stringify({ success: true, logs, totalCount: logs.length }),
       { status: 200, headers: jsonHeaders }
     );
   }
@@ -1664,12 +2267,28 @@ export async function handleMfmCertificateRequestCore(params: {
   if (path === '/api/mfm-certificates/emails' && method === 'GET') {
     const certId = searchParams.get('certificateId') || undefined;
     const statusFilter = String(searchParams.get('status') || '').trim().toLowerCase();
+    const { limit, offset, page, hasExplicitPagination } = parsePaginationParams(searchParams, {
+      defaultLimit: 500,
+      maxLimit: 1000,
+    });
+    if (store.listEmailsPaginated && hasExplicitPagination) {
+      const { emails, totalCount } = await store.listEmailsPaginated({
+        certificateId: certId,
+        status: statusFilter && statusFilter !== 'all' ? statusFilter : undefined,
+        limit,
+        offset,
+      });
+      return new Response(
+        JSON.stringify({ success: true, emails, totalCount, page, limit, offset, resendConfigured }),
+        { status: 200, headers: jsonHeaders }
+      );
+    }
     let emails = await store.listEmails(certId);
     if (statusFilter && statusFilter !== 'all') {
       emails = emails.filter((e) => e.status === statusFilter);
     }
     return new Response(
-      JSON.stringify({ success: true, emails, resendConfigured }),
+      JSON.stringify({ success: true, emails, totalCount: emails.length, resendConfigured }),
       { status: 200, headers: jsonHeaders }
     );
   }
@@ -1722,7 +2341,9 @@ export async function handleMfmCertificateRequestCore(params: {
     const filterCertType = String(body?.certificateType || '').trim().toLowerCase();
 
     const [certs, directoryHits] = await Promise.all([
-      store.listCertificates(),
+      store.listCertificatesByEmails
+        ? store.listCertificatesByEmails(cleanedEmails)
+        : store.listCertificates(),
       store.lookupDirectoryByEmails ? store.lookupDirectoryByEmails(cleanedEmails) : Promise.resolve([]),
     ]);
 
@@ -1820,21 +2441,46 @@ export async function handleMfmCertificateRequestCore(params: {
   // 5b. PARTICIPANT REGISTRY & IMPORT BATCH HISTORY (ADMIN-ONLY)
   // ------------------------------------------------------------------
   if (path === '/api/mfm-certificates/participants' && method === 'GET') {
-    const all = store.listParticipants ? await store.listParticipants() : [];
-    const search = (searchParams.get('search') || '').trim().toLowerCase();
-    const programme = (searchParams.get('programme') || '').trim().toLowerCase();
+    const search = (searchParams.get('search') || '').trim();
+    const programme = (searchParams.get('programme') || '').trim();
     const batchId = (searchParams.get('batchId') || '').trim();
-    const source = (searchParams.get('source') || '').trim().toLowerCase();
-    const status = (searchParams.get('status') || '').trim().toLowerCase();
+    const source = (searchParams.get('source') || '').trim();
+    const status = (searchParams.get('status') || '').trim();
+    const { limit, offset, page, hasExplicitPagination } = parsePaginationParams(searchParams, {
+      defaultLimit: 1000,
+      maxLimit: 5000,
+    });
+
+    if (store.listParticipantsPaginated && hasExplicitPagination) {
+      const { participants, total } = await store.listParticipantsPaginated({
+        limit,
+        offset,
+        search,
+        programme,
+        batchId,
+        source,
+        status,
+      });
+      return new Response(
+        JSON.stringify({ success: true, participants, total, page, limit, offset }),
+        { status: 200, headers: jsonHeaders }
+      );
+    }
+
+    const all = store.listParticipants ? await store.listParticipants() : [];
+    const searchLc = search.toLowerCase();
+    const programmeLc = programme.toLowerCase();
+    const sourceLc = source.toLowerCase();
+    const statusLc = status.toLowerCase();
 
     const filtered = all.filter((p) => {
-      if (programme && programme !== 'all' && p.trainingTitle.toLowerCase() !== programme) return false;
+      if (programmeLc && programmeLc !== 'all' && p.trainingTitle.toLowerCase() !== programmeLc) return false;
       if (batchId && batchId !== 'all' && p.importBatchId !== batchId) return false;
-      if (source && source !== 'all' && p.source.toLowerCase() !== source) return false;
-      if (status && status !== 'all' && p.status.toLowerCase() !== status) return false;
-      if (search) {
+      if (sourceLc && sourceLc !== 'all' && p.source.toLowerCase() !== sourceLc) return false;
+      if (statusLc && statusLc !== 'all' && p.status.toLowerCase() !== statusLc) return false;
+      if (searchLc) {
         const hay = `${p.fullName} ${p.email} ${p.phone} ${p.organisation} ${p.department} ${p.registrationNumber} ${p.trainingTitle}`.toLowerCase();
-        if (!hay.includes(search)) return false;
+        if (!hay.includes(searchLc)) return false;
       }
       return true;
     });
@@ -2174,20 +2820,39 @@ export async function handleMfmCertificateRequestCore(params: {
   }
 
   if (path === '/api/mfm-certificates/batches' && method === 'GET') {
+    const cached = mfmBatchesCache.get('default');
+    if (cached) {
+      return new Response(
+        JSON.stringify({ success: true, batches: cached, cached: true }),
+        { status: 200, headers: { ...jsonHeaders, 'Cache-Control': 'private, max-age=20, stale-while-revalidate=60' } }
+      );
+    }
     const batches = store.listBatches ? await store.listBatches() : [];
-    const certs = await store.listCertificates();
-    const certMap = new Map(certs.map((c) => [c.id, c]));
+    const neededCertIds: string[] = [];
+    for (const b of batches) {
+      if (Array.isArray(b.certificateIds)) {
+        for (const cid of b.certificateIds) if (cid) neededCertIds.push(cid);
+      }
+    }
+
+    let statusMap: Map<string, string> | null = null;
+    if (neededCertIds.length > 0 && store.getCertificateEmailStatusesByIds) {
+      statusMap = await store.getCertificateEmailStatusesByIds(neededCertIds);
+    } else if (neededCertIds.length > 0) {
+      const certs = await store.listCertificates();
+      statusMap = new Map(certs.map((c) => [c.id, c.emailStatus]));
+    }
 
     // Recompute live email stats from actual certificate records for accuracy
     const enriched = batches.map((b) => {
-      if (!b.certificateIds || b.certificateIds.length === 0) return b;
+      if (!statusMap || !b.certificateIds || b.certificateIds.length === 0) return b;
       let sent = 0;
       let failed = 0;
       for (const cid of b.certificateIds) {
-        const c = certMap.get(cid);
-        if (!c) continue;
-        if (c.emailStatus === 'sent') sent++;
-        else if (c.emailStatus === 'failed') failed++;
+        const emailStatus = statusMap.get(cid);
+        if (!emailStatus) continue;
+        if (emailStatus === 'sent') sent++;
+        else if (emailStatus === 'failed') failed++;
       }
       return {
         ...b,
@@ -2196,9 +2861,10 @@ export async function handleMfmCertificateRequestCore(params: {
       };
     });
 
+    mfmBatchesCache.set('default', enriched);
     return new Response(
       JSON.stringify({ success: true, batches: enriched }),
-      { status: 200, headers: jsonHeaders }
+      { status: 200, headers: { ...jsonHeaders, 'Cache-Control': 'private, max-age=20, stale-while-revalidate=60' } }
     );
   }
 
@@ -2323,6 +2989,33 @@ export async function handleMfmCertificateRequestCore(params: {
   // 6. CERTIFICATE LISTING & GENERATION
   // ------------------------------------------------------------------
   if (path === '/api/mfm-certificates' && method === 'GET') {
+    const { limit, offset, page, hasExplicitPagination } = parsePaginationParams(searchParams, {
+      defaultLimit: 250,
+      maxLimit: 2000,
+    });
+    if (store.listCertificatesPaginated && hasExplicitPagination) {
+      const { certificates, totalCount } = await store.listCertificatesPaginated({
+        limit,
+        offset,
+        search: searchParams.get('search') || undefined,
+        programme: searchParams.get('programme') || undefined,
+        type: searchParams.get('type') || undefined,
+        status: searchParams.get('status') || undefined,
+        dateFrom: searchParams.get('dateFrom') || undefined,
+        dateTo: searchParams.get('dateTo') || undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          success: true,
+          certificates,
+          totalCount,
+          page,
+          limit,
+          offset,
+        }),
+        { status: 200, headers: jsonHeaders }
+      );
+    }
     const all = await store.listCertificates();
     const certificates = filterCertificatesList(all, searchParams);
     return new Response(
@@ -3232,19 +3925,40 @@ export async function handleWorkerMfmCertificateRoutes(params: {
 
   const resolvedOrigin = params.origin || url.origin || 'https://www.tonygists.name.ng';
 
-  return handleMfmCertificateRequestCore({
-    method,
-    path,
-    searchParams: url.searchParams,
-    body,
-    origin: resolvedOrigin,
-    clientIp,
-    corsHeaders,
-    authorizeAdmin,
-    store: createD1MfmStore(db),
-    sendEmail: createWorkerResendEmailSender(env),
-    resendConfigured: Boolean(String(env?.RESEND_API_KEY || '').trim()),
-    env,
-    runtime: 'cloudflare',
-  });
+  try {
+    return await handleMfmCertificateRequestCore({
+      method,
+      path,
+      searchParams: url.searchParams,
+      body,
+      origin: resolvedOrigin,
+      clientIp,
+      corsHeaders,
+      authorizeAdmin,
+      store: createD1MfmStore(db),
+      sendEmail: createWorkerResendEmailSender(env),
+      resendConfigured: Boolean(String(env?.RESEND_API_KEY || '').trim()),
+      env,
+      runtime: 'cloudflare',
+    });
+  } catch (err: any) {
+    if (isD1QuotaExceededError(err)) {
+      return buildD1QuotaExceededResponse(corsHeaders);
+    }
+    return new Response(
+      JSON.stringify({
+        success: false,
+        code: 'MFM_CERTIFICATE_API_ERROR',
+        error: err?.message || 'Unexpected certificate API error.',
+      }),
+      {
+        status: 500,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+          ...corsHeaders,
+        },
+      }
+    );
+  }
 }

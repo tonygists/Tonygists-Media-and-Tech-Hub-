@@ -3184,8 +3184,10 @@ export function subscribeToSubscribers(
     runFetch();
   }
 
+  let lastFocusFetchAt = Date.now();
   const onFocus = () => {
-    if (!document.hidden) {
+    if (!document.hidden && Date.now() - lastFocusFetchAt >= 60000) {
+      lastFocusFetchAt = Date.now();
       runFetch();
     }
   };
@@ -3194,8 +3196,9 @@ export function subscribeToSubscribers(
 
   const intervalId = setInterval(() => {
     if (typeof document !== 'undefined' && document.hidden) return;
+    lastFocusFetchAt = Date.now();
     runFetch();
-  }, 60000);
+  }, 300000);
 
   return () => {
     clearInterval(intervalId);

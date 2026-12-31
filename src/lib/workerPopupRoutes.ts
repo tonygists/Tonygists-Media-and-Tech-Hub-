@@ -8,6 +8,29 @@ import {
   toPublicWebsitePopupPayload,
   validateAndBuildWebsitePopup,
 } from './popupHelpers';
+import {
+  buildD1QuotaExceededResponse,
+  createTtlCache,
+  isD1QuotaExceededError,
+} from './d1Optimization';
+
+const POPUP_COLS = [
+  'id', 'title', 'headline', 'description', 'banner_image', 'logo',
+  'button_text', 'button_action_type', 'button_destination', 'email_subject', 'open_in_new_tab',
+  'popup_status', 'is_enabled', 'display_delay', 'display_frequency', 'start_date', 'end_date',
+  'background_color', 'button_color', 'button_text_color', 'text_color', 'font_family',
+  'popup_width', 'popup_height', 'border_radius', 'close_on_overlay_click',
+  'created_by', 'updated_by', 'created_at', 'updated_at',
+].join(', ');
+
+const popupPublicCache = createTtlCache<WebsitePopup[]>(60_000, {
+  maxEntries: 8,
+  staleGraceMs: 600_000,
+});
+
+export function invalidateWebsitePopupCache(): void {
+  popupPublicCache.clear();
+}
 
 export async function ensureWebsitePopupsD1Table(db: any): Promise<void> {
   if (!db || !db.prepare) return;
@@ -58,7 +81,18 @@ export async function ensureWebsitePopupsD1Table(db: any): Promise<void> {
 async function listAllPopupsFromD1(db: any): Promise<WebsitePopup[]> {
   await ensureWebsitePopupsD1Table(db);
   const res = await db
-    .prepare('SELECT * FROM website_popups ORDER BY updated_at DESC LIMIT 200')
+    .prepare(`SELECT ${POPUP_COLS} FROM website_popups ORDER BY updated_at DESC LIMIT 200`)
+    .all();
+  const rows = Array.isArray(res?.results) ? res.results : [];
+  return sortWebsitePopupsForAdmin(rows.map(hydrateWebsitePopupFromRow));
+}
+
+async function listPublishedEnabledPopupsFromD1(db: any): Promise<WebsitePopup[]> {
+  await ensureWebsitePopupsD1Table(db);
+  const res = await db
+    .prepare(
+      `SELECT ${POPUP_COLS} FROM website_popups WHERE popup_status = 'published' AND is_enabled = 1 ORDER BY updated_at DESC LIMIT 50`
+    )
     .all();
   const rows = Array.isArray(res?.results) ? res.results : [];
   return sortWebsitePopupsForAdmin(rows.map(hydrateWebsitePopupFromRow));
@@ -67,7 +101,7 @@ async function listAllPopupsFromD1(db: any): Promise<WebsitePopup[]> {
 async function getPopupByIdFromD1(db: any, id: string): Promise<WebsitePopup | null> {
   await ensureWebsitePopupsD1Table(db);
   const row = await db
-    .prepare('SELECT * FROM website_popups WHERE id = ? LIMIT 1')
+    .prepare(`SELECT ${POPUP_COLS} FROM website_popups WHERE id = ? LIMIT 1`)
     .bind(id)
     .first();
   return row ? hydrateWebsitePopupFromRow(row) : null;
@@ -154,6 +188,7 @@ async function upsertPopupInD1(db: any, popup: WebsitePopup): Promise<void> {
       popup.updated_at
     )
     .run();
+  invalidateWebsitePopupCache();
 }
 
 export async function handleWorkerPopupRoutes(params: {
@@ -195,11 +230,20 @@ export async function handleWorkerPopupRoutes(params: {
         { status: 405, headers: noCacheHeaders }
       );
     }
+    const publicCacheHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'public, max-age=60, s-maxage=180, stale-while-revalidate=600',
+      ...corsHeaders,
+    };
     try {
-      const allPopups = await listAllPopupsFromD1(db);
+      let candidatePopups = popupPublicCache.get('active');
+      if (!candidatePopups) {
+        candidatePopups = await listPublishedEnabledPopupsFromD1(db);
+        popupPublicCache.set('active', candidatePopups);
+      }
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
-      const activeList = selectActivePublicPopups(allPopups, nowMs);
+      const activeList = selectActivePublicPopups(candidatePopups, nowMs);
       const payloads = activeList.map((p) => toPublicWebsitePopupPayload(p, nowIso));
       const primary = payloads[0] || null;
 
@@ -213,9 +257,33 @@ export async function handleWorkerPopupRoutes(params: {
               version: primary ? `${primary.id}:${primary.updated_at}` : 'none',
               serverTime: nowIso,
             }),
-        { status: 200, headers: noCacheHeaders }
+        { status: 200, headers: publicCacheHeaders }
       );
     } catch (err: any) {
+      if (isD1QuotaExceededError(err)) {
+        const stale = popupPublicCache.getStale('active');
+        if (stale) {
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const activeList = selectActivePublicPopups(stale, nowMs);
+          const payloads = activeList.map((p) => toPublicWebsitePopupPayload(p, nowIso));
+          const primary = payloads[0] || null;
+          return new Response(
+            method === 'HEAD'
+              ? null
+              : JSON.stringify({
+                  success: true,
+                  popup: primary,
+                  popups: payloads,
+                  version: primary ? `${primary.id}:${primary.updated_at}` : 'none',
+                  serverTime: nowIso,
+                  stale: true,
+                }),
+            { status: 200, headers: publicCacheHeaders }
+          );
+        }
+        return buildD1QuotaExceededResponse(corsHeaders);
+      }
       return new Response(
         JSON.stringify({ success: false, error: err?.message || 'Failed to fetch active popup.' }),
         { status: 500, headers: noCacheHeaders }
@@ -390,6 +458,7 @@ export async function handleWorkerPopupRoutes(params: {
       .prepare('DELETE FROM website_popups WHERE id = ?')
       .bind(targetId)
       .run();
+    invalidateWebsitePopupCache();
 
     return new Response(
       JSON.stringify({

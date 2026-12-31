@@ -65,18 +65,29 @@ export const HomepageCountdownSection: React.FC<HomepageCountdownSectionProps> =
   useEffect(() => {
     loadCountdowns();
     const tickId = window.setInterval(() => setNowMs(Date.now()), 1000);
+    let lastSyncAt = Date.now();
     const pollId = window.setInterval(() => {
       if (document.visibilityState !== 'hidden') {
+        lastSyncAt = Date.now();
         loadCountdowns();
       }
-    }, 45000);
+    }, 300000);
 
     const onFocusOrVisible = () => {
-      if (document.visibilityState === 'visible') loadCountdowns();
+      if (document.visibilityState === 'visible' && Date.now() - lastSyncAt >= 60000) {
+        lastSyncAt = Date.now();
+        loadCountdowns();
+      }
     };
-    const onCustomUpdate = () => loadCountdowns();
+    const onCustomUpdate = () => {
+      lastSyncAt = Date.now();
+      loadCountdowns();
+    };
     const onStorage = (e: StorageEvent) => {
-      if (e.key === 'tonygists_countdown_updated_at') loadCountdowns();
+      if (e.key === 'tonygists_countdown_updated_at') {
+        lastSyncAt = Date.now();
+        loadCountdowns();
+      }
     };
 
     document.addEventListener('visibilitychange', onFocusOrVisible);

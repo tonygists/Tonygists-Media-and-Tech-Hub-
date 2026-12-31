@@ -183,7 +183,7 @@ function jsonResp(payload: any, corsHeaders: Record<string, string>, status = 20
 async function seedDefaultCategoriesIfEmpty(db: any): Promise<BlogCategory[]> {
   if (!db || !db.prepare) return getDefaultBlogCategories();
   try {
-    const existing = await db.prepare('SELECT * FROM blog_categories ORDER BY name ASC').all();
+    const existing = await db.prepare('SELECT id, name, slug, description, keywords, color, is_default, post_count, created_at, updated_at FROM blog_categories ORDER BY name ASC').all();
     const rows = existing?.results || [];
     if (rows.length > 0) {
       return rows.map((r: any) => ({
@@ -1487,9 +1487,9 @@ export async function handleWorkerBlogAutomationRoutes(
     const weekAgoStr = new Date(now.getTime() - 7 * 86400000).toISOString().slice(0, 10);
     const monthAgoStr = new Date(now.getTime() - 30 * 86400000).toISOString().slice(0, 10);
 
-    const dailyRes = await env.DB.prepare('SELECT * FROM post_views_daily WHERE view_date >= ? ORDER BY view_date DESC').bind(monthAgoStr).all().catch(() => ({ results: [] }));
+    const dailyRes = await env.DB.prepare('SELECT post_id, view_date, genuine_views, direct_views, search_views, social_views, referral_views FROM post_views_daily WHERE view_date >= ? ORDER BY view_date DESC').bind(monthAgoStr).all().catch(() => ({ results: [] }));
     const allTimeRows = await env.DB.prepare('SELECT post_id, SUM(genuine_views) as g_sum, SUM(direct_views) as d_sum, SUM(search_views) as s_sum, SUM(social_views) as soc_sum, SUM(referral_views) as r_sum FROM post_views_daily GROUP BY post_id').all().catch(() => ({ results: [] }));
-    const auditRes = await env.DB.prepare('SELECT * FROM view_audit_logs ORDER BY created_at DESC LIMIT 100').all().catch(() => ({ results: [] }));
+    const auditRes = await env.DB.prepare('SELECT id, post_id, action, reason, ip_hash, user_agent, created_at FROM view_audit_logs ORDER BY created_at DESC LIMIT 100').all().catch(() => ({ results: [] }));
 
     const allTimeByPost = new Map<string, any>();
     for (const r of allTimeRows?.results || []) {
@@ -1756,7 +1756,7 @@ export async function handleWorkerBlogAutomationRoutes(
     await env.DB.prepare('ALTER TABLE comment_moderation_rules ADD COLUMN starters_per_post INTEGER NOT NULL DEFAULT 3').run().catch(() => {});
     const personas = await getWorkerEditorialPersonas();
     if (method === 'GET') {
-      const row = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
+      const row = await env.DB.prepare('SELECT id, auto_approve_clean, auto_hide_spam, spam_score_threshold, block_links_threshold, blocked_keywords, require_auth, auto_generate_starters, starters_per_post, updated_at FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
       const settings: CommentModerationSettings = row
         ? {
             id: row.id,

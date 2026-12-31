@@ -239,6 +239,62 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   const [emailStatusFilter, setEmailStatusFilter] = useState<'all' | 'sent' | 'failed' | 'pending'>('all');
   const [retryingEmailId, setRetryingEmailId] = useState<string | null>(null);
 
+  const loadedTabsRef = React.useRef<{
+    certificates: boolean;
+    emails: boolean;
+    audit: boolean;
+    batches: boolean;
+  }>({ certificates: false, emails: false, audit: false, batches: false });
+
+  const loadTabDataset = async (target: SubTab, force: boolean = false) => {
+    try {
+      const needsCerts =
+        target === 'certificates' || target === 'reports' || target === 'bulk' || target === 'emails';
+      const needsEmails = target === 'emails' || target === 'reports';
+      const needsAudit = target === 'audit';
+      const needsBatches = target === 'bulk_email' || target === 'bulk' || target === 'reports';
+
+      const tasks: Array<Promise<any>> = [];
+      if (needsCerts && (force || !loadedTabsRef.current.certificates)) {
+        tasks.push(
+          fetchMfmCertificatesList().then((list) => {
+            setCertificates(list);
+            loadedTabsRef.current.certificates = true;
+          })
+        );
+      }
+      if (needsEmails && (force || !loadedTabsRef.current.emails)) {
+        tasks.push(
+          fetchMfmEmailLogsAdmin().then((res) => {
+            setEmailLogs(res.emails);
+            loadedTabsRef.current.emails = true;
+          })
+        );
+      }
+      if (needsAudit && (force || !loadedTabsRef.current.audit)) {
+        tasks.push(
+          fetchMfmAuditLogsAdmin().then((logs) => {
+            setAuditLogs(logs);
+            loadedTabsRef.current.audit = true;
+          })
+        );
+      }
+      if (needsBatches && (force || !loadedTabsRef.current.batches)) {
+        tasks.push(
+          fetchMfmBatchesAdmin().then((list) => {
+            setBatches(list);
+            loadedTabsRef.current.batches = true;
+          })
+        );
+      }
+      if (tasks.length > 0) {
+        await Promise.allSettled(tasks);
+      }
+    } catch {
+      // Handled per-request on manual refresh
+    }
+  };
+
   const loadAllData = async (isManualRefresh: boolean = false) => {
     if (isManualRefresh) {
       setIsRefreshing(true);
@@ -247,14 +303,19 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
       setLoading(true);
     }
     try {
-      const [healthRes, ovRes, certsRes, trnsRes, emsRes, audsRes, batchRes] = await Promise.allSettled([
+      const shouldLoadCerts = isManualRefresh || loadedTabsRef.current.certificates || subTab === 'certificates' || subTab === 'reports';
+      const shouldLoadEmails = isManualRefresh || loadedTabsRef.current.emails || subTab === 'emails' || subTab === 'reports';
+      const shouldLoadAudit = isManualRefresh || loadedTabsRef.current.audit || subTab === 'audit';
+      const shouldLoadBatches = isManualRefresh || loadedTabsRef.current.batches || subTab === 'bulk_email' || subTab === 'bulk' || subTab === 'reports';
+
+      const [healthRes, ovRes, trnsRes, certsRes, emsRes, audsRes, batchRes] = await Promise.allSettled([
         checkMfmBackendHealth(),
-        fetchMfmOverview(),
-        fetchMfmCertificatesList(),
+        fetchMfmOverview({ forceFresh: isManualRefresh }),
         fetchMfmTrainingsAdmin(),
-        fetchMfmEmailLogsAdmin(),
-        fetchMfmAuditLogsAdmin(),
-        fetchMfmBatchesAdmin(),
+        shouldLoadCerts ? fetchMfmCertificatesList() : Promise.resolve(null),
+        shouldLoadEmails ? fetchMfmEmailLogsAdmin() : Promise.resolve(null),
+        shouldLoadAudit ? fetchMfmAuditLogsAdmin() : Promise.resolve(null),
+        shouldLoadBatches ? fetchMfmBatchesAdmin() : Promise.resolve(null),
       ]);
 
       const health = healthRes.status === 'fulfilled' ? healthRes.value : null;
@@ -268,34 +329,40 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
         errors.push(ovRes.reason?.message || 'Failed to load overview metrics.');
       }
 
-      if (certsRes.status === 'fulfilled') {
-        setCertificates(certsRes.value);
-      } else {
-        errors.push(certsRes.reason?.message || 'Failed to load certificates.');
-      }
-
       if (trnsRes.status === 'fulfilled') {
         setTrainings(trnsRes.value);
       } else {
         errors.push(trnsRes.reason?.message || 'Failed to load trainings.');
       }
 
-      if (emsRes.status === 'fulfilled') {
+      if (certsRes.status === 'fulfilled' && certsRes.value !== null) {
+        setCertificates(certsRes.value);
+        loadedTabsRef.current.certificates = true;
+      } else if (certsRes.status === 'rejected') {
+        errors.push(certsRes.reason?.message || 'Failed to load certificates.');
+      }
+
+      if (emsRes.status === 'fulfilled' && emsRes.value !== null) {
         setEmailLogs(emsRes.value.emails);
-      } else {
+        loadedTabsRef.current.emails = true;
+      } else if (emsRes.status === 'rejected') {
         errors.push(emsRes.reason?.message || 'Failed to load email logs.');
       }
 
-      if (audsRes.status === 'fulfilled') {
+      if (audsRes.status === 'fulfilled' && audsRes.value !== null) {
         setAuditLogs(audsRes.value);
+        loadedTabsRef.current.audit = true;
       }
 
-      if (batchRes.status === 'fulfilled') {
+      if (batchRes.status === 'fulfilled' && batchRes.value !== null) {
         setBatches(batchRes.value);
+        loadedTabsRef.current.batches = true;
       }
 
       // Trigger child participant registry refresh too without reloading the page
-      setRefreshSignal((prev) => prev + 1);
+      if (isManualRefresh) {
+        setRefreshSignal((prev) => prev + 1);
+      }
 
       if (errors.length > 0) {
         setNotice({ type: 'error', text: errors[0] });
@@ -323,6 +390,12 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
   useEffect(() => {
     void loadAllData(false);
   }, []);
+
+  useEffect(() => {
+    if (!loading) {
+      void loadTabDataset(subTab, false);
+    }
+  }, [subTab, loading]);
 
   const filteredCertificates = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
