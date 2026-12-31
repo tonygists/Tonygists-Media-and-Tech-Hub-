@@ -4,7 +4,7 @@ import {
   Share2, Send, LogIn, Sparkles, Facebook, Bookmark,
   Link, Check, Instagram, Twitter, SlidersHorizontal, RotateCcw, ChevronDown,
   Rss, FolderTree, Volume2, ArrowRight, Clock, BookOpen, ChevronRight,
-  AlertCircle, ExternalLink, CheckCircle, Award, Linkedin, Reply, ShieldCheck
+  AlertCircle, ExternalLink, CheckCircle, Award, Linkedin, Reply, ShieldCheck, Mail
 } from 'lucide-react';
 import { BlogPost, Comment, AdPlacement, SiteSettings, SidebarSettings, EditorialPersona } from '../../types';
 import { 
@@ -35,6 +35,14 @@ import {
   resolvePageSeoMetadata,
   applySeoMetadataToDocument,
 } from '../../lib/seoMetadata';
+import { ShareArticleModal } from '../common/ShareArticleModal';
+import {
+  buildArticleShareData,
+  buildSocialShareUrls,
+  canUseNativeMobileShare,
+  triggerNativeShare,
+  copyTextToClipboard,
+} from '../../lib/shareUtils';
 
 const LEGACY_URL_ALIASES: Record<string, string> = {
   'check-out-some-of-tony-gists-graphics': 'tony-gists-graphics-design',
@@ -240,6 +248,10 @@ export const BlogView: React.FC<BlogViewProps> = ({
   // Custom Social Sharing states
   const [copiedLink, setCopiedLink] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+  const [shareFeedbackType, setShareFeedbackType] = useState<'success' | 'error'>('success');
+  const [isShareModalOpen, setIsShareModalOpen] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
 
   // Clean consolidated editorial categories
   const categories = useMemo(() => {
@@ -767,54 +779,107 @@ export const BlogView: React.FC<BlogViewProps> = ({
     }
   };
 
-  const handleSocialShare = (platform: 'whatsapp' | 'facebook' | 'linkedin' | 'twitter' | 'telegram' | 'reddit' | 'pinterest' | 'instagram' | 'copy') => {
-    if (!currentPost) return;
-    const shareId = currentPost.slug || currentPost.id;
-    const rawUrl = `${window.location.origin}/blog/${shareId}`;
-    const shareUrl = encodeURIComponent(rawUrl);
-    const shareText = encodeURIComponent(`${currentPost.title} - TonyGists Media Hub`);
-    
-    let url = '';
-    if (platform === 'whatsapp') {
-      url = `https://api.whatsapp.com/send?text=${shareText}%20${shareUrl}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
-    } else if (platform === 'facebook') {
-      url = `https://www.facebook.com/sharer/sharer.php?u=${shareUrl}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
-    } else if (platform === 'linkedin') {
-      url = `https://www.linkedin.com/sharing/share-offsite/?url=${shareUrl}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
-    } else if (platform === 'twitter') {
-      url = `https://twitter.com/intent/tweet?text=${shareText}&url=${shareUrl}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
-    } else if (platform === 'telegram') {
-      url = `https://t.me/share/url?url=${shareUrl}&text=${shareText}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
-    } else if (platform === 'reddit') {
-      url = `https://www.reddit.com/submit?url=${shareUrl}&title=${shareText}`;
-      window.open(url, '_blank');
-    } else if (platform === 'pinterest') {
-      const pinImage = currentPost.imageUrl ? encodeURIComponent(currentPost.imageUrl) : '';
-      url = `https://pinterest.com/pin/create/button/?url=${shareUrl}&description=${shareText}&media=${pinImage}`;
-      window.open(url, '_blank');
-    } else if (platform === 'instagram') {
-      try {
-        navigator.clipboard.writeText(rawUrl);
-        setShareFeedback("Instagram does not support web URL pre-population. Link copied to clipboard! Share it in your Story or Bio.");
-        setTimeout(() => setShareFeedback(null), 8500);
-      } catch (err) {
-        setShareFeedback("Failed to copy link. Please copy the page URL from your device browser address bar.");
-        setTimeout(() => setShareFeedback(null), 5000);
+  const shareData = useMemo(
+    () => (currentPost ? buildArticleShareData(currentPost) : null),
+    [currentPost]
+  );
+
+  const shareUrls = useMemo(
+    () => (shareData ? buildSocialShareUrls(shareData) : null),
+    [shareData]
+  );
+
+  useEffect(() => {
+    setIsShareModalOpen(false);
+    setCopiedLink(false);
+    setShareFeedback(null);
+    if (copyTimerRef.current) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    if (feedbackTimerRef.current) {
+      window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+  }, [selectedPostId, currentPost?.id, currentPost?.slug]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
+
+  const showShareFeedback = (message: string, type: 'success' | 'error' = 'success', duration = 5000) => {
+    setShareFeedbackType(type);
+    setShareFeedback(message);
+    if (feedbackTimerRef.current) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setShareFeedback(null);
+      feedbackTimerRef.current = null;
+    }, duration);
+  };
+
+  const handleOpenShare = async () => {
+    if (!shareData) return;
+    if (canUseNativeMobileShare()) {
+      const outcome = await triggerNativeShare(shareData);
+      if (outcome === 'unavailable') {
+        setIsShareModalOpen(true);
       }
-    } else if (platform === 'copy') {
-      try {
-        navigator.clipboard.writeText(rawUrl);
-        setCopiedLink(true);
-        setTimeout(() => setCopiedLink(false), 3000);
-      } catch (err) {
-        setShareFeedback("Unable to copy automatically. Please copy the URL from your browser address bar.");
-        setTimeout(() => setShareFeedback(null), 5000);
+      return;
+    }
+    setIsShareModalOpen(true);
+  };
+
+  const handleCopyArticleLink = async () => {
+    if (!shareData) return;
+    const result = await copyTextToClipboard(shareData.url);
+    if (result.ok) {
+      setCopiedLink(true);
+      showShareFeedback('Article link copied successfully!', 'success', 4500);
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
       }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedLink(false);
+        copyTimerRef.current = null;
+      }, 3000);
+    } else {
+      setCopiedLink(false);
+      showShareFeedback(
+        result.error || 'Unable to copy automatically. Please copy the URL from your browser address bar.',
+        'error',
+        6500
+      );
+    }
+  };
+
+  const handleInstagramShare = async () => {
+    if (!shareData) return;
+    const result = await copyTextToClipboard(shareData.url);
+    if (result.ok) {
+      setCopiedLink(true);
+      showShareFeedback(
+        'Article link copied successfully! Paste it in your Instagram Story, Bio, or Direct Message.',
+        'success',
+        7500
+      );
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedLink(false);
+        copyTimerRef.current = null;
+      }, 3000);
+    } else {
+      showShareFeedback(
+        result.error || 'Unable to copy automatically. Please copy the URL from your browser address bar.',
+        'error',
+        6500
+      );
     }
   };
 
@@ -931,16 +996,28 @@ export const BlogView: React.FC<BlogViewProps> = ({
               <span className="text-slate-900 dark:text-white font-semibold truncate max-w-[180px] sm:max-w-xs">{currentPost.title}</span>
             </nav>
 
-            <button 
-              onClick={() => {
-                setSelectedPostId(null);
-                setTab('blog', null, null);
-              }}
-              className="inline-flex items-center space-x-2 text-xs font-mono font-bold text-rose-500 hover:text-rose-600 active:scale-95 transition-all w-fit cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              <span>Back to Blog</span>
-            </button>
+            <div className="flex items-center space-x-3 shrink-0">
+              <button
+                type="button"
+                onClick={handleOpenShare}
+                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-[#315BFF] hover:bg-[#254EDB] text-white text-xs font-bold shadow-sm active:scale-95 transition-all cursor-pointer"
+                aria-label="Share this article"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share</span>
+              </button>
+              <button 
+                type="button"
+                onClick={() => {
+                  setSelectedPostId(null);
+                  setTab('blog', null, null);
+                }}
+                className="inline-flex items-center space-x-2 text-xs font-mono font-bold text-rose-500 hover:text-rose-600 active:scale-95 transition-all w-fit cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Back to Blog</span>
+              </button>
+            </div>
           </div>
 
           {/* Top of Post Banner Slot - Renders only when monetization/adsApproved is true */}
@@ -1097,113 +1174,164 @@ export const BlogView: React.FC<BlogViewProps> = ({
               </div>
 
               {/* Share triggers */}
+              {shareUrls && (
               <div className="space-y-3 pt-4 border-t border-slate-800/10 dark:border-white/10">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <p className="text-[10px] uppercase font-mono text-slate-500 font-bold">Share Story</p>
-                  {copiedLink && (
-                    <span className="text-[9px] text-emerald-500 font-bold flex items-center space-x-1">
-                      <Check className="w-3 h-3" />
-                      <span>Copied!</span>
-                    </span>
-                  )}
+                  <div className="flex items-center space-x-2">
+                    {copiedLink && (
+                      <span className="text-[10px] text-emerald-500 font-bold flex items-center space-x-1">
+                        <Check className="w-3 h-3" />
+                        <span>Copied!</span>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleOpenShare}
+                      className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-md bg-[#315BFF] hover:bg-[#254EDB] text-white text-[10px] font-bold transition-colors cursor-pointer active:scale-95"
+                      title="Open sharing menu"
+                    >
+                      <Share2 className="w-3 h-3" />
+                      <span>Share</span>
+                    </button>
+                  </div>
                 </div>
                 
                 {shareFeedback ? (
-                  <div className="p-2.5 rounded-lg text-[10px] leading-relaxed bg-rose-500/10 border border-rose-500/20 text-rose-450 dark:text-rose-400 select-all font-medium transition-all">
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={`p-2.5 rounded-lg text-[11px] leading-relaxed border font-medium transition-all ${
+                      shareFeedbackType === 'success'
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300 select-all'
+                    }`}
+                  >
                     {shareFeedback}
                   </div>
                 ) : null}
 
                 <div className="grid grid-cols-2 md:grid-cols-2 xl:grid-cols-3 gap-1.5">
                   {/* WhatsApp */}
-                  <button 
-                    onClick={() => handleSocialShare('whatsapp')}
+                  <a 
+                    href={shareUrls.whatsapp}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="p-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
                     title="Share via WhatsApp"
                   >
                     <span>WhatsApp</span>
-                  </button>
+                  </a>
 
                   {/* Facebook */}
-                  <button 
-                    onClick={() => handleSocialShare('facebook')}
+                  <a 
+                    href={shareUrls.facebook}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="p-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
                     title="Share via Facebook"
                   >
                     <Facebook className="w-3 h-3" />
                     <span>Facebook</span>
-                  </button>
+                  </a>
 
                   {/* LinkedIn */}
-                  <button 
-                    onClick={() => handleSocialShare('linkedin')}
+                  <a 
+                    href={shareUrls.linkedin}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="p-2 rounded-lg bg-[#0A66C2] hover:bg-[#084e96] text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
                     title="Share via LinkedIn"
                   >
                     <Linkedin className="w-3 h-3" />
                     <span>LinkedIn</span>
-                  </button>
+                  </a>
 
                   {/* Twitter / X */}
-                  <button 
-                    onClick={() => handleSocialShare('twitter')}
-                    className="p-2 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-850 dark:bg-white/10 dark:hover:bg-white/15 dark:border-transparent text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
+                  <a 
+                    href={shareUrls.twitter}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-2 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-800 dark:bg-white/10 dark:hover:bg-white/15 dark:border-transparent text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
                     title="Share via X / Twitter"
                   >
                     <Twitter className="w-3 h-3 text-sky-400" />
                     <span>X</span>
-                  </button>
+                  </a>
 
                   {/* Telegram */}
-                  <button 
-                    onClick={() => handleSocialShare('telegram')}
+                  <a 
+                    href={shareUrls.telegram}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="p-2 rounded-lg bg-sky-500 hover:bg-sky-600 text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
                     title="Share via Telegram"
                   >
                     <Send className="w-3 h-3 text-white" />
                     <span>Telegram</span>
-                  </button>
+                  </a>
+
+                  {/* Email */}
+                  <a 
+                    href={shareUrls.email}
+                    className="p-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
+                    title="Share via Email"
+                  >
+                    <Mail className="w-3 h-3 text-white" />
+                    <span>Email</span>
+                  </a>
 
                   {/* Instagram */}
                   <button 
-                    onClick={() => handleSocialShare('instagram')}
+                    type="button"
+                    onClick={handleInstagramShare}
                     className="p-2 rounded-lg bg-gradient-to-tr from-yellow-500 via-pink-600 to-purple-600 text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
-                    title="Share to Instagram"
+                    title="Copy link for Instagram"
                   >
                     <Instagram className="w-3 h-3" />
                     <span>Instagram</span>
                   </button>
 
                   {/* Reddit */}
-                  <button 
-                    onClick={() => handleSocialShare('reddit')}
+                  <a 
+                    href={shareUrls.reddit}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="p-2 rounded-lg bg-[#FF4500] hover:bg-[#E03D00] text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
                     title="Share to Reddit"
                   >
                     <span className="font-mono text-white text-[10px] font-black mr-0.5">r/</span>
                     <span>Reddit</span>
-                  </button>
+                  </a>
 
                   {/* Pinterest */}
-                  <button 
-                    onClick={() => handleSocialShare('pinterest')}
+                  <a 
+                    href={shareUrls.pinterest}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="p-2 rounded-lg bg-[#BD081C] hover:bg-[#A30718] text-white transition-all text-[11px] flex items-center justify-center space-x-1 font-bold cursor-pointer shadow-sm hover:shadow active:scale-95"
                     title="Share to Pinterest"
                   >
                     <span className="font-serif text-[11px] italic font-black mr-0.5">P</span>
                     <span>Pinterest</span>
-                  </button>
+                  </a>
                 </div>
 
-                {/* Copy Link Button */}
+                {/* Copy Article Link Button */}
                 <button 
-                  onClick={() => handleSocialShare('copy')}
-                  className="w-full p-2 mt-1 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-850 dark:bg-white/5 dark:border-white/5 dark:hover:bg-white/10 text-slate-300 dark:text-slate-100 hover:text-white transition-all text-[11px] flex items-center justify-center space-x-1.5 font-bold cursor-pointer active:scale-95"
+                  type="button"
+                  onClick={handleCopyArticleLink}
+                  className={`w-full p-2.5 mt-1 rounded-lg border transition-all text-[11px] flex items-center justify-center space-x-1.5 font-bold cursor-pointer active:scale-95 ${
+                    copiedLink
+                      ? 'bg-emerald-600 border-emerald-500 text-white'
+                      : 'bg-slate-900 border-slate-800 hover:bg-slate-800 dark:bg-white/5 dark:border-white/10 dark:hover:bg-white/10 text-slate-100 hover:text-white'
+                  }`}
                 >
-                  {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Link className="w-3.5 h-3.5 text-[#315BFF]" />}
-                  <span>{copiedLink ? 'Story Link Copied!' : 'Copy Direct Link'}</span>
+                  {copiedLink ? <Check className="w-3.5 h-3.5 text-white" /> : <Link className="w-3.5 h-3.5 text-[#315BFF]" />}
+                  <span>{copiedLink ? 'Copied!' : 'Copy Article Link'}</span>
                 </button>
               </div>
+              )}
 
               </div>
 
@@ -1452,43 +1580,57 @@ export const BlogView: React.FC<BlogViewProps> = ({
                       </a>
                     )}
                   </div>
+                  {shareUrls && (
                   <div className="pt-4 border-t border-purple-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
                     <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">Share this milestone:</span>
                     <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleSocialShare('facebook')}
+                      <a
+                        href={shareUrls.facebook}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer transition-colors"
                       >
                         <Facebook className="w-3.5 h-3.5" />
                         <span>Facebook</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSocialShare('whatsapp')}
+                      </a>
+                      <a
+                        href={shareUrls.whatsapp}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer transition-colors"
                       >
                         <Share2 className="w-3.5 h-3.5" />
                         <span>WhatsApp</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSocialShare('linkedin')}
+                      </a>
+                      <a
+                        href={shareUrls.linkedin}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-[#0A66C2] hover:bg-[#084e96] text-white text-xs font-bold cursor-pointer transition-colors"
                       >
                         <Linkedin className="w-3.5 h-3.5" />
                         <span>LinkedIn</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSocialShare('twitter')}
+                      </a>
+                      <a
+                        href={shareUrls.twitter}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer transition-colors"
                       >
                         <Twitter className="w-3.5 h-3.5 text-sky-400" />
                         <span>X</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={handleOpenShare}
+                        className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-[#315BFF] hover:bg-[#254EDB] text-white text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>More</span>
                       </button>
                     </div>
                   </div>
+                  )}
                 </div>
               )}
 
@@ -2055,6 +2197,16 @@ export const BlogView: React.FC<BlogViewProps> = ({
             </div>
 
           </div>
+
+          {shareData && shareUrls && (
+            <ShareArticleModal
+              isOpen={isShareModalOpen}
+              onClose={() => setIsShareModalOpen(false)}
+              shareData={shareData}
+              shareUrls={shareUrls}
+              isDarkMode={isDarkMode}
+            />
+          )}
         </div>
       ) : isLoading ? (
         /* High-fidelity single-post skeleton loading state (prevents blog listing flash) */
