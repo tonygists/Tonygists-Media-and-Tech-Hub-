@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles,
   X,
@@ -25,6 +25,15 @@ import {
   Image as ImageIcon,
   Calendar,
   RefreshCw,
+  Bold,
+  Italic,
+  Underline,
+  List,
+  ListOrdered,
+  Quote,
+  Link as LinkIcon,
+  Code,
+  RemoveFormatting,
 } from 'lucide-react';
 import { BlogCategory, BlogPost, GenerationJob, GenerationJobSettings } from '../../../types';
 import {
@@ -131,6 +140,12 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
   const [selectedDraftIds, setSelectedDraftIds] = useState<Set<string>>(new Set());
   const [editingDraft, setEditingDraft] = useState<BlogPost | null>(null);
   const [editorMode, setEditorMode] = useState<'edit' | 'preview'>('edit');
+  const [bodyEditorMode, setBodyEditorMode] = useState<'visual' | 'html'>('visual');
+  const [visualSyncTick, setVisualSyncTick] = useState<number>(0);
+  const [showLinkInput, setShowLinkInput] = useState<boolean>(false);
+  const [linkUrlInput, setLinkUrlInput] = useState<string>('https://');
+  const visualEditorRef = useRef<HTMLDivElement | null>(null);
+  const savedSelectionRef = useRef<Range | null>(null);
   const [scheduleDateTime, setScheduleDateTime] = useState<string>('');
   const [showSchedulePicker, setShowSchedulePicker] = useState<boolean>(false);
   const [isUploadingImage, setIsUploadingImage] = useState<boolean>(false);
@@ -157,6 +172,62 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
       loadActiveJob();
     }
   }, [isOpen, initialTab]);
+
+  // Keep the visual editor populated when switching drafts, modes, or regenerating
+  useEffect(() => {
+    if (
+      activeTab === 'drafts' &&
+      editingDraft &&
+      editorMode === 'edit' &&
+      bodyEditorMode === 'visual' &&
+      visualEditorRef.current
+    ) {
+      const nextHtml = sanitizePreviewHtml(editingDraft.content || '');
+      if (visualEditorRef.current.innerHTML !== nextHtml) {
+        visualEditorRef.current.innerHTML = nextHtml;
+      }
+    }
+  }, [activeTab, editingDraft?.id, editorMode, bodyEditorMode, visualSyncTick]);
+
+  const execVisualFormat = (command: string, value?: string) => {
+    const el = visualEditorRef.current;
+    if (!el) return;
+    el.focus();
+    document.execCommand(command, false, value);
+    const updatedHtml = el.innerHTML;
+    setEditingDraft((prev) => (prev ? { ...prev, content: updatedHtml } : prev));
+  };
+
+  const openInlineLinkBar = () => {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      savedSelectionRef.current = sel.getRangeAt(0).cloneRange();
+    }
+    setLinkUrlInput('https://');
+    setShowLinkInput(true);
+  };
+
+  const applyInlineLink = () => {
+    const trimmed = linkUrlInput.trim();
+    if (!trimmed || !/^https?:\/\/|^\/|^mailto:/i.test(trimmed)) {
+      setStatusNotice({ type: 'error', message: 'Enter a valid URL starting with https://, http://, /, or mailto:' });
+      return;
+    }
+    const el = visualEditorRef.current;
+    if (el) {
+      el.focus();
+      const sel = window.getSelection();
+      if (sel && savedSelectionRef.current) {
+        sel.removeAllRanges();
+        sel.addRange(savedSelectionRef.current);
+      }
+      document.execCommand('createLink', false, trimmed);
+      const updatedHtml = el.innerHTML;
+      setEditingDraft((prev) => (prev ? { ...prev, content: updatedHtml } : prev));
+    }
+    setShowLinkInput(false);
+    savedSelectionRef.current = null;
+  };
 
   // Poll running generation job
   useEffect(() => {
@@ -315,6 +386,8 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
       await onPostsChanged();
       setEditingDraft(data.post);
       setEditorMode('edit');
+      setBodyEditorMode('visual');
+      setVisualSyncTick((t) => t + 1);
       setShowSchedulePicker(false);
       setScheduleDateTime('');
       setActiveTab('drafts');
@@ -352,6 +425,8 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
       await onPostsChanged();
       setEditingDraft(data.post);
       setEditorMode('edit');
+      setBodyEditorMode('visual');
+      setVisualSyncTick((t) => t + 1);
       setStatusNotice({
         type: 'success',
         message: `Regenerated fresh draft "${data.post.title}" (${data.post.category}).`,
@@ -1552,14 +1627,218 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                         />
                       </div>
 
-                      <div className="space-y-1">
-                        <label className="font-bold text-slate-300">Article Body (HTML)</label>
-                        <textarea
-                          rows={12}
-                          value={editingDraft.content || ''}
-                          onChange={(e) => setEditingDraft({ ...editingDraft, content: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-indigo-200 font-mono"
-                        />
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="font-bold text-slate-300">
+                            Article Body
+                          </label>
+                          <div className="inline-flex rounded-lg bg-slate-900 border border-slate-800 p-0.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBodyEditorMode('visual');
+                                setVisualSyncTick((t) => t + 1);
+                              }}
+                              className={`px-2.5 py-1 rounded-md font-bold transition cursor-pointer ${
+                                bodyEditorMode === 'visual'
+                                  ? 'bg-rose-600 text-white'
+                                  : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              Visual
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowLinkInput(false);
+                                setBodyEditorMode('html');
+                              }}
+                              className={`px-2.5 py-1 rounded-md font-bold flex items-center gap-1 transition cursor-pointer ${
+                                bodyEditorMode === 'html'
+                                  ? 'bg-slate-700 text-white'
+                                  : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              <Code className="w-3 h-3" />
+                              <span>HTML</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {bodyEditorMode === 'visual' ? (
+                          <div className="rounded-xl bg-slate-900 border border-slate-800 overflow-hidden focus-within:border-rose-500/60">
+                            {/* Formatting Toolbar */}
+                            <div className="flex flex-wrap items-center gap-1 px-2 py-1.5 bg-slate-950/90 border-b border-slate-800">
+                              <button
+                                type="button"
+                                title="Bold"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('bold')}
+                                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Bold className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Italic"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('italic')}
+                                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Italic className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Underline"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('underline')}
+                                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Underline className="w-3.5 h-3.5" />
+                              </button>
+                              <span className="w-px h-4 bg-slate-800 mx-0.5" />
+                              <button
+                                type="button"
+                                title="Heading 2"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('formatBlock', 'H2')}
+                                className="px-2 py-1 rounded-lg text-[11px] font-bold text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                H2
+                              </button>
+                              <button
+                                type="button"
+                                title="Heading 3"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('formatBlock', 'H3')}
+                                className="px-2 py-1 rounded-lg text-[11px] font-bold text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                H3
+                              </button>
+                              <button
+                                type="button"
+                                title="Paragraph"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('formatBlock', 'P')}
+                                className="px-2 py-1 rounded-lg text-[11px] font-bold text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                P
+                              </button>
+                              <span className="w-px h-4 bg-slate-800 mx-0.5" />
+                              <button
+                                type="button"
+                                title="Bullet List"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('insertUnorderedList')}
+                                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                <List className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Numbered List"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('insertOrderedList')}
+                                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                <ListOrdered className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Blockquote"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('formatBlock', 'BLOCKQUOTE')}
+                                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Quote className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Insert Link"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={openInlineLinkBar}
+                                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                <LinkIcon className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Clear Formatting"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => execVisualFormat('removeFormat')}
+                                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                              >
+                                <RemoveFormatting className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            {showLinkInput && (
+                              <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-slate-950 border-b border-slate-800">
+                                <input
+                                  type="url"
+                                  value={linkUrlInput}
+                                  onChange={(e) => setLinkUrlInput(e.target.value)}
+                                  placeholder="https://example.com"
+                                  className="flex-1 min-w-[160px] px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      applyInlineLink();
+                                    }
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={applyInlineLink}
+                                  className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-[11px] cursor-pointer"
+                                >
+                                  Apply Link
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowLinkInput(false)}
+                                  className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 text-[11px] cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Editable Formatted Surface */}
+                            <div
+                              ref={visualEditorRef}
+                              contentEditable
+                              suppressContentEditableWarning
+                              aria-label="Article Body Editor"
+                              onInput={(e) => {
+                                const nextHtml = e.currentTarget.innerHTML;
+                                setEditingDraft((prev) => (prev ? { ...prev, content: nextHtml } : prev));
+                              }}
+                              onPaste={(e) => {
+                                e.preventDefault();
+                                const htmlData = e.clipboardData.getData('text/html');
+                                const textData = e.clipboardData.getData('text/plain');
+                                if (htmlData) {
+                                  document.execCommand('insertHTML', false, sanitizePreviewHtml(htmlData));
+                                } else {
+                                  document.execCommand('insertText', false, textData);
+                                }
+                                if (visualEditorRef.current) {
+                                  const nextHtml = visualEditorRef.current.innerHTML;
+                                  setEditingDraft((prev) => (prev ? { ...prev, content: nextHtml } : prev));
+                                }
+                              }}
+                              className="min-h-[280px] max-h-[520px] overflow-y-auto px-4 py-3.5 text-sm leading-relaxed text-slate-100 outline-none [&_h2]:text-lg [&_h2]:font-bold [&_h2]:text-white [&_h2]:mt-5 [&_h2]:mb-2 [&_h3]:text-base [&_h3]:font-bold [&_h3]:text-indigo-200 [&_h3]:mt-4 [&_h3]:mb-1 [&_p]:mb-3 [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:mb-3 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:mb-3 [&_li]:mb-1 [&_strong]:font-bold [&_strong]:text-white [&_blockquote]:border-l-2 [&_blockquote]:border-amber-400 [&_blockquote]:pl-3 [&_blockquote]:italic [&_blockquote]:text-slate-300 [&_blockquote]:my-3 [&_a]:text-sky-400 [&_a]:underline"
+                            />
+                          </div>
+                        ) : (
+                          <textarea
+                            rows={12}
+                            value={editingDraft.content || ''}
+                            onChange={(e) => setEditingDraft({ ...editingDraft, content: e.target.value })}
+                            className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-indigo-200 font-mono text-xs"
+                          />
+                        )}
                       </div>
                     </>
                   )}
@@ -1735,7 +2014,12 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                             <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
                               <button
                                 type="button"
-                                onClick={() => setEditingDraft(post)}
+                                onClick={() => {
+                                  setEditingDraft(post);
+                                  setEditorMode('edit');
+                                  setBodyEditorMode('visual');
+                                  setVisualSyncTick((t) => t + 1);
+                                }}
                                 className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1 cursor-pointer"
                               >
                                 <Eye className="w-3.5 h-3.5" />
