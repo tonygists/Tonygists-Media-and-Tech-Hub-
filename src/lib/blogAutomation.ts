@@ -14,6 +14,15 @@ import {
 import { getSmartCategoryFeaturedImage, suggestFeaturedImageForTopic } from './blogDeduplicationCore';
 import { deriveMeaningfulTitleFromContent, generateSeoSlug } from './postTitleGenerator';
 import { DEFAULT_EDITORIAL_PERSONAS } from './editorialPersonas';
+import {
+  extractTopicAndUrls,
+  checkArticleQuality,
+  isSafePublicHttpUrl,
+  ParsedTopicInfo,
+  AppPageContext,
+} from './topicContext';
+export { extractTopicAndUrls, checkArticleQuality, fetchSafePageContext } from './topicContext';
+export type { ParsedTopicInfo, AppPageContext, ArticleQualityReport } from './topicContext';
 
 export interface CategoryDefinition {
   id: string;
@@ -165,6 +174,9 @@ export function getDefaultBlogCategories(): BlogCategory[] {
 }
 
 export type EditorialTopicDomain =
+  | 'app_download'
+  | 'product_review'
+  | 'product_overview'
   | 'celebrations'
   | 'faith_inspirational'
   | 'sports'
@@ -276,7 +288,15 @@ export const ALL_SUGGESTED_CATEGORY_NAMES: string[] = Array.from(
 );
 
 export function detectTopicDomain(title: string, content: string = ''): EditorialTopicDomain {
-  const titleLower = String(title || '').toLowerCase();
+  const parsed = extractTopicAndUrls(title);
+  if (parsed.isAppDownloadTopic) {
+    return 'app_download';
+  }
+  if (parsed.isReviewTopic) {
+    return 'product_review';
+  }
+
+  const titleLower = parsed.cleanTopic.toLowerCase();
   const bodySample = String(content || '').replace(/<[^>]*>/g, ' ').toLowerCase().slice(0, 600);
 
   const checkPatterns: Array<{ domain: EditorialTopicDomain; rx: RegExp }> = [
@@ -285,12 +305,13 @@ export function detectTopicDomain(title: string, content: string = ''): Editoria
     { domain: 'sports', rx: /\b(football|soccer|premier league|champions league|afcon|fifa|super eagles|basketball|nba|tennis|athletics|olympics|sports|tournament|match preview|world cup|boxing|formula 1)\b/i },
     { domain: 'entertainment', rx: /\b(movie|film|nollywood|music|afrobeats|album|concert|celebrity|actor|actress|singer|entertainment|comedy|cinema|netflix|grammy|headies|showbiz)\b/i },
     { domain: 'politics', rx: /\b(election|president|governor|senate|parliament|governance|democracy|minister|government|politics|diplomacy|legislation|national assembly)\b/i },
+    { domain: 'product_overview', rx: /\b(what is|introducing|features of|overview of)\b/i },
+    { domain: 'tutorials', rx: /\b(how to|step[- ]by[- ]step|beginner'?s guide|tutorial|walkthrough|guide to|set\s*up|configure|enable|disable|remove|reset|backup|back\s+up|fix)\b/i },
     { domain: 'cybersecurity', rx: /\b(cybersecurity|cyber security|phishing|malware|ransomware|firewall|encryption|2fa|data breach|password hygiene|online scam|waf)\b/i },
     { domain: 'ai', rx: /\b(artificial intelligence|machine learning|deep learning|llm|generative ai|neural network|chatbot|prompt engineering|gemini)\b/i },
     { domain: 'education', rx: /\b(education|school|university|college|student|exam|examination|jamb|waec|neco|cbt|scholarship|curriculum|teacher|academic|study tips|classroom|edtech|admissions)\b/i },
     { domain: 'health_lifestyle', rx: /\b(health|wellness|fitness|diet|nutrition|sleep|mental health|stress|workout|exercise|medical|doctor|hygiene|self-care|recipe|cooking|travel|fashion|lifestyle|parenting|relationship|morning routine)\b/i },
     { domain: 'breaking_news', rx: /\b(breaking news|latest news|developing story|official announcement|current affairs|just in|press release)\b/i },
-    { domain: 'tutorials', rx: /\b(how to|step[- ]by[- ]step|beginner'?s guide|tutorial|walkthrough|checklist|tips for|tips to)\b/i },
     { domain: 'business', rx: /\b(business|entrepreneurship|entrepreneur|startup|sme|marketing|sales|finance|economy|investment|profit|leadership|management|budget|tax|inflation|freelance|side hustle|e-commerce)\b/i },
     { domain: 'technology', rx: /\b(technology|tech|software|cloud|hosting|domain|server|internet|coding|programming|typescript|react|api|database|android|ios|mobile app|smartphone|computer|hardware|digital)\b/i },
   ];
@@ -402,6 +423,9 @@ export function classifyArticleCategory(
   if (!bestName || bestScore === 0) {
     const domain = detectTopicDomain(title, content);
     const domainToCategory: Record<EditorialTopicDomain, string> = {
+      app_download: 'Mobile Applications',
+      product_review: 'Technology and Innovation',
+      product_overview: 'Technology and Innovation',
       celebrations: 'Lifestyle & Celebrations',
       faith_inspirational: 'Faith & Inspiration',
       sports: 'Sports',
@@ -597,10 +621,12 @@ export function getTargetWordRange(settings?: Partial<GenerationJobSettings>): s
 export function buildAiArticlePrompt(
   topic: string,
   settings: Partial<GenerationJobSettings> = {},
-  existingTitles: string[] = []
+  existingTitles: string[] = [],
+  pageContext?: AppPageContext | null
 ): string {
-  const cleanTopic = String(topic || '').trim();
-  const domain = detectTopicDomain(cleanTopic);
+  const parsed = extractTopicAndUrls(topic);
+  const cleanTopic = parsed.cleanTopic || String(topic || '').trim();
+  const domain = detectTopicDomain(topic);
   const language = settings.language || 'English';
   const wordRange = getTargetWordRange(settings);
   const style = settings.style || 'journalistic';
@@ -613,6 +639,17 @@ export function buildAiArticlePrompt(
     : `Analyze the exact topic "${cleanTopic}" and assign the SINGLE most accurate category from: ${categoryList}. NEVER default to Technology unless the topic is genuinely about technology.`;
 
   const domainToneHint: Record<EditorialTopicDomain, string> = {
+    app_download: `This is an APPLICATION DOWNLOAD & INSTALLATION GUIDE for "${pageContext?.name || parsed.extractedAppName || cleanTopic}". Structure it specifically around:
+- Introduction explaining what the app is and why someone would download it.
+- About ${pageContext?.name || parsed.extractedAppName || 'the App'} (using ONLY verified facts from the topic or supplied page — never invent permissions, file sizes, version numbers, or compatibility).
+- Where to Download ${pageContext?.name || parsed.extractedAppName || 'the App'} (reference the official store cleanly without dumping raw URLs inside prose).
+- Step-by-Step Instructions for Downloading the Application (numbered list).
+- How to Install the Downloaded APK on an Android Phone (if Android/APK or Tonygists App Store applies; otherwise clear platform-neutral installation steps).
+- How to Open and Get Started with the Application.
+- Frequently Asked Questions relevant specifically to downloading and installing this app.
+- Conclusion encouraging readers to use the official destination and ending with a clearly formatted Download Now CTA anchor link (<a href="..." target="_blank" rel="noopener noreferrer">Download Now</a>).`,
+    product_review: `This is a PRODUCT/APP REVIEW for "${pageContext?.name || parsed.extractedProductName || cleanTopic}". Cover what the product is, actual verified features/highlights, practical pros and considerations, who it suits best, and a grounded verdict. Never invent fake benchmark scores, pricing, or unverified specs.`,
+    product_overview: `This is a PRODUCT OVERVIEW for "${pageContext?.name || parsed.extractedProductName || cleanTopic}". Explain clearly what the product is, what problem it addresses, its real verified features, practical use cases, and how to get started. Never invent unverified features or requirements.`,
     celebrations: 'This is a celebratory/holiday article. Write with warmth, gratitude, hope, meaningful reflection, heartfelt shareable wishes/messages, practical fresh-start ideas, and an uplifting conclusion. Do NOT inject software or technology jargon.',
     faith_inspirational: 'Write with sincerity, warmth, hope, and encouraging reflection suitable for a general faith-friendly and inspirational readership.',
     sports: 'Write with energetic, fair sports journalism covering context, key storylines, teamwork, fan engagement, and verified principles without fabricating scores, dates, or player quotes.',
@@ -624,11 +661,33 @@ export function buildAiArticlePrompt(
     business: 'Write sharp, practical business and entrepreneurship guidance with realistic strategies for operators, freelancers, and growing teams.',
     cybersecurity: 'Write clear, defensive digital safety advice with actionable hygiene steps for everyday users and organizations.',
     ai: 'Write balanced, accurate analysis of artificial intelligence grounded in verifiable capabilities, limitations, and responsible use.',
-    tutorials: 'Write a crisp, logical step-by-step guide with numbered or bulleted actionable takeaways.',
+    tutorials: 'Write a genuine, topic-specific step-by-step tutorial with concrete numbered steps tied directly to the requested subject. Explain technical processes in simple language and include practical examples.',
     technology: 'Write insightful, accessible technology journalism focusing on real-world utility, trade-offs, and practical reliability.',
     general: 'Write clear, engaging, human-readable editorial journalism directly addressing every angle of the requested title.',
   };
 
+  const urlContextLines: string[] = [];
+  if (parsed.primaryUrl) {
+    urlContextLines.push(`SUPPLIED OFFICIAL URL: ${parsed.primaryUrl}`);
+    urlContextLines.push(
+      parsed.isAppDownloadTopic
+        ? '- Present this URL cleanly as a clickable Download Now call-to-action link (<a href="' + parsed.primaryUrl + '" target="_blank" rel="noopener noreferrer">Download Now</a>). NEVER paste the raw URL inside the article title, headings, slug, or awkwardly inside sentences.'
+        : '- Reference this URL cleanly as an HTML anchor link (<a href="' + parsed.primaryUrl + '" target="_blank" rel="noopener noreferrer">...</a>) with descriptive link text. NEVER paste the raw URL inside the title, headings, or slug.'
+    );
+  }
+  if (pageContext) {
+    urlContextLines.push('VERIFIED INFORMATION FETCHED FROM THE SUPPLIED PAGE (use only these real details; do NOT invent missing specs):');
+    if (pageContext.name) urlContextLines.push(`- Name: ${pageContext.name}`);
+    if (pageContext.description) urlContextLines.push(`- Description: ${pageContext.description}`);
+    if (pageContext.category) urlContextLines.push(`- Category: ${pageContext.category}`);
+    if (pageContext.version) urlContextLines.push(`- Version: ${pageContext.version}`);
+    if (pageContext.developer) urlContextLines.push(`- Developer: ${pageContext.developer}`);
+    if (pageContext.operatingSystem) urlContextLines.push(`- Operating System: ${pageContext.operatingSystem}`);
+  } else if (parsed.primaryUrl) {
+    urlContextLines.push('NOTE: Automated page details were not available. Do NOT invent version numbers, file sizes, specific permissions, minimum Android versions, or unverified features.');
+  }
+
+  const urlContextBlock = urlContextLines.length > 0 ? `\n\n${urlContextLines.join('\n')}` : '';
   const customNote = settings.customInstruction ? `\nADDITIONAL EDITORIAL GUIDELINES: ${settings.customInstruction}` : '';
   const avoidTitles = existingTitles.length > 0
     ? `\nAVOID DUPLICATING EXISTING HEADLINES LIKE: ${existingTitles.slice(0, 12).join(' | ')}`
@@ -636,27 +695,36 @@ export function buildAiArticlePrompt(
 
   return `
 You are a senior editor and subject-matter journalist at TonyGists Media & Tech Hub (https://www.tonygists.name.ng).
-Write a complete, original, high-value, AdSense-compliant editorial article specifically about the EXACT title/topic below:
-"${cleanTopic}"
+Write a complete, original, high-value, topic-specific article directly addressing the exact topic below:
+"${cleanTopic}"${urlContextBlock}
 
 STRICT TOPIC FIDELITY (HIGHEST PRIORITY):
 - Every section, heading, subheading, example, keyword, tag, URL slug, and featured image suggestion MUST directly serve "${cleanTopic}".
-- NEVER substitute, drift from, or replace "${cleanTopic}" with an unrelated topic (for example, if the title is "Happy New Year 2027", write a celebratory New Year 2027 article — NOT a technology article).
+- NEVER change the user's topic into a general motivational, productivity, or generic checklist article.
 - DOMAIN GUIDANCE: ${domainToneHint[domain]}
 
+STRICTLY PROHIBITED GENERIC AI FILLER (DO NOT USE ANY OF THESE):
+- "Clarify Your Goal First"
+- "Prepare Your Essentials"
+- "Complete One Step at a Time"
+- "Common Mistakes to Avoid"
+- "Test and Refine"
+- "With patience and a structured checklist"
+- Any vague advice about writing down goals, gathering notes/materials, rushing multiple steps, or bookmarking for a refresher.
+
 STRICT EDITORIAL & FACT-CHECKING RULES:
-1. ZERO FABRICATION: Never invent breaking news events, quotes, named sources, exact survey percentages, dollar figures, scores, or study citations. If covering current affairs or developing news, present verified context honestly and advise checking official primary sources for live updates.
-2. ORIGINALITY & SEO QUALITY: Write fresh, natural, human-readable prose with zero keyword stuffing and zero repetitive boilerplate.
+1. ZERO FABRICATION: Never invent application features, permissions, file sizes, version numbers, compatibility requirements, breaking news events, quotes, exact percentages, scores, or citations.
+2. ORIGINALITY & RELEVANCE: Write for the reader, not to fill space. Relevance, accuracy, and usefulness matter more than article length.
 3. LANGUAGE & STYLE: Write fluently in ${language}. Use a ${style} writing tone tailored for: ${audience}.
-4. STRUCTURE & HTML FORMAT: Return clean semantic HTML in "content" using ONLY <h2>, <h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, and <blockquote> tags (no markdown, no <h1>, no inline scripts). Include an engaging introduction, well-organized sections with headings and subheadings, practical insights, and a compelling conclusion. Target length: ${wordRange}.
+4. STRUCTURE & HTML FORMAT: Return clean semantic HTML in "content" using ONLY <h2>, <h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, <a>, and <blockquote> tags (no markdown, no <h1>, no inline scripts). Include an engaging introduction, topic-specific headings/subheadings, practical steps or explanations, and a meaningful conclusion directly tied to "${cleanTopic}". Target length: ${wordRange}.
 5. CATEGORY: ${categoryInstruction}
-6. SEO & VISUALS (${seoLevel.toUpperCase()}): Craft a compelling SEO title (<= 70 chars) preserving the core topic, a clean lowercase hyphenated URL slug, a 140-160 character metaDescription, concise metaTitle, 5-8 relevant tags, comma-separated seoKeywords, a descriptive featuredImageSuggestion describing the ideal cover image, and 4-6 suggestedImageKeywords.${customNote}${avoidTitles}
+6. SEO & VISUALS (${seoLevel.toUpperCase()}): Craft a clean, compelling SEO title (<= 75 chars, NO raw URLs), a clean lowercase hyphenated URL slug (NO URLs), a 140-160 character metaDescription, concise metaTitle, 5-8 relevant tags, comma-separated seoKeywords, a descriptive featuredImageSuggestion, and 4-6 suggestedImageKeywords.${customNote}${avoidTitles}
 
 Return ONLY a valid JSON object with these exact keys:
 {
-  "title": "Engaging headline directly matching the requested topic",
+  "title": "Clean, topic-specific headline without raw URLs",
   "slug": "clean-seo-url-slug",
-  "excerpt": "Concise 1-2 sentence summary for cards and feeds",
+  "excerpt": "Concise 1-2 sentence summary directly about the topic",
   "content": "<p>Engaging introduction...</p><h2>...</h2><p>...</p>",
   "category": "Single most accurate category",
   "tags": ["Tag1", "Tag2", "Tag3", "Tag4", "Tag5"],
@@ -693,6 +761,160 @@ function escapeHtmlBasic(value: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function getCleanDestinationLabel(parsed: ParsedTopicInfo, pageContext?: AppPageContext | null): string {
+  if (parsed.isTonygistsAppStoreUrl) return 'Tonygists App Store';
+  if (pageContext?.developer && parsed.urlHost) return `${parsed.urlHost}`;
+  if (parsed.urlHost) return parsed.urlHost.replace(/^www\./i, '');
+  return 'the official download page';
+}
+
+function buildReferenceLinkBlock(parsed: ParsedTopicInfo, pageContext?: AppPageContext | null): string {
+  if (!parsed.primaryUrl) return '';
+  const valid = isSafePublicHttpUrl(parsed.primaryUrl);
+  if (!valid) return '';
+  const href = escapeHtmlBasic(valid.toString());
+  const label = escapeHtmlBasic(pageContext?.name || getCleanDestinationLabel(parsed, pageContext));
+  return `<p><strong>Official Resource:</strong> <a href="${href}" target="_blank" rel="noopener noreferrer">Visit ${label}</a></p>`;
+}
+
+function buildAppDownloadArticleContent(
+  parsed: ParsedTopicInfo,
+  pageContext?: AppPageContext | null,
+  customInstruction?: string
+): { headline: string; excerpt: string; content: string; tags: string[] } {
+  const appName = (pageContext?.name || parsed.extractedAppName || parsed.cleanTopic)
+    .replace(/\b(how to download|download|install)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim() || 'the Application';
+  const safeApp = escapeHtmlBasic(appName);
+  const storeLabel = getCleanDestinationLabel(parsed, pageContext);
+  const safeStore = escapeHtmlBasic(storeLabel);
+  const isAndroid =
+    parsed.isApkOrAndroidTopic ||
+    Boolean(pageContext?.operatingSystem && /android/i.test(pageContext.operatingSystem));
+  const validUrl = parsed.primaryUrl ? isSafePublicHttpUrl(parsed.primaryUrl) : null;
+  const safeHref = validUrl ? escapeHtmlBasic(validUrl.toString()) : '';
+
+  const headline = isAndroid
+    ? `How to Download and Install ${appName} on Android`
+    : `How to Download and Install ${appName}`;
+
+  const verifiedDesc = pageContext?.description ? pageContext.description.trim() : '';
+  const safeVerifiedDesc = verifiedDesc ? escapeHtmlBasic(verifiedDesc) : '';
+  const isCallBlocker = /call\s*blocker/i.test(appName);
+
+  const introPurpose = safeVerifiedDesc
+    ? safeVerifiedDesc
+    : isCallBlocker
+      ? `${safeApp} is a utility application designed to help users manage and reduce unwanted phone calls.`
+      : `${safeApp} is a software application listed on ${safeStore}.`;
+
+  const excerpt = safeVerifiedDesc
+    ? `Learn how to safely download and install ${appName} from ${storeLabel}. ${verifiedDesc}`.slice(0, 195)
+    : `Step-by-step instructions to find, download, and install ${appName}${isAndroid ? ' on Android' : ''} from ${storeLabel}.`;
+
+  const verifiedDetailsItems: string[] = [];
+  if (pageContext?.developer) {
+    verifiedDetailsItems.push(`<li><strong>Publisher / Developer:</strong> ${escapeHtmlBasic(pageContext.developer)}</li>`);
+  }
+  if (pageContext?.category) {
+    verifiedDetailsItems.push(`<li><strong>Category:</strong> ${escapeHtmlBasic(pageContext.category)}</li>`);
+  }
+  if (pageContext?.version) {
+    verifiedDetailsItems.push(`<li><strong>Listed Version:</strong> ${escapeHtmlBasic(pageContext.version)}</li>`);
+  }
+  if (pageContext?.operatingSystem) {
+    verifiedDetailsItems.push(`<li><strong>Platform:</strong> ${escapeHtmlBasic(pageContext.operatingSystem)}</li>`);
+  }
+
+  const downloadCtaBlock = safeHref
+    ? `<p><strong>Download Now:</strong> <a href="${safeHref}" target="_blank" rel="noopener noreferrer">Download ${safeApp} from ${safeStore}</a></p>`
+    : '';
+
+  const instructionBlock = customInstruction && customInstruction.trim()
+    ? `<h3>Editorial Note</h3><p>${escapeHtmlBasic(customInstruction.trim())}</p>`
+    : '';
+
+  const installSection = isAndroid
+    ? `
+      <h2>How to Install the Downloaded APK on an Android Phone</h2>
+      <p>Because ${safeApp} is downloaded directly as an Android installation file (APK) from ${safeStore}, follow these simple steps to complete installation:</p>
+      <ol>
+        <li><strong>Open Your Downloads Folder:</strong> Pull down your notification bar and tap the completed download notification, or open your phone&apos;s File Manager and go to the <strong>Downloads</strong> folder.</li>
+        <li><strong>Tap the ${safeApp} APK File:</strong> Select the downloaded installation file to begin setup.</li>
+        <li><strong>Allow Browser Installation (If Prompted):</strong> Android may ask you to allow your browser or file manager to install apps. Tap <strong>Settings</strong>, switch on the permission for that source, and return to the installer.</li>
+        <li><strong>Confirm Installation:</strong> Tap <strong>Install</strong> and wait a few moments until Android finishes installing the application.</li>
+        <li><strong>Finish Setup:</strong> Once installed, tap <strong>Open</strong> (or <strong>Done</strong>) to exit the installer cleanly.</li>
+      </ol>
+      <p><em>Tip:</em> After installation completes, you can switch off the temporary &ldquo;Install unknown apps&rdquo; toggle for your browser in your device settings for added peace of mind.</p>
+    `
+    : `
+      <h2>How to Install ${safeApp}</h2>
+      <ol>
+        <li><strong>Locate the Downloaded File:</strong> Open your device&apos;s Downloads folder or notification shade after the download completes.</li>
+        <li><strong>Start the Installer:</strong> Open the downloaded file and follow the standard installation prompts displayed by your device.</li>
+        <li><strong>Review Official Listing Requirements:</strong> Check the official listing page on ${safeStore} if your device displays a compatibility or storage notice.</li>
+      </ol>
+    `;
+
+  const content = `
+    <p>${introPurpose} If you want a reliable, straightforward way to get ${safeApp}${isAndroid ? ' on your Android phone' : ''}, downloading it from the official source ensures you receive the authentic application listing without risking misleading third-party downloads.</p>
+
+    <h2>About ${safeApp}</h2>
+    <p>${safeVerifiedDesc || `${safeApp} is offered through ${safeStore}, where visitors can review the app&apos;s current listing details, description, and download options before installing.`}${isCallBlocker && !safeVerifiedDesc ? ' Checking the official app listing lets you see the exact call-blocking options, supported devices, and release details currently provided by the publisher.' : ''}</p>
+    ${verifiedDetailsItems.length > 0 ? `<ul>${verifiedDetailsItems.join('\n')}</ul>` : ''}
+
+    <h2>Where to Download ${safeApp}</h2>
+    <p>Always download ${safeApp} directly from the official ${safeStore} listing rather than random mirror sites or forwarded chat files. Using the official page helps ensure you get the latest published package directly from the source.</p>
+    ${downloadCtaBlock}
+
+    <h2>Step-by-Step Instructions for Downloading ${safeApp}</h2>
+    <ol>
+      <li><strong>Open the Official Download Page:</strong> Use the <strong>Download Now</strong> link above to go straight to the ${safeApp} listing on ${safeStore}.</li>
+      <li><strong>Confirm the App Listing:</strong> Check that the title clearly shows <strong>${safeApp}</strong> and review any version, publisher, or compatibility information displayed on the page.</li>
+      <li><strong>Tap the Download Button:</strong> Start the download using your mobile browser over a stable Wi-Fi or mobile data connection.</li>
+      <li><strong>Wait for the Download to Finish:</strong> Keep your browser open until the file download notification shows that it has completed cleanly.</li>
+    </ol>
+
+    ${installSection}
+
+    <h2>How to Open and Get Started with ${safeApp}</h2>
+    <ol>
+      <li><strong>Launch ${safeApp}:</strong> Find the ${safeApp} icon on your home screen or in your app drawer and tap it to open.</li>
+      <li><strong>Follow the In-App Prompts:</strong> Complete any on-screen setup prompts shown inside the app so it can function as intended on your device.</li>
+      <li><strong>Review Your Settings:</strong> Take a moment to explore the app&apos;s main controls and customize preferences according to your needs.</li>
+    </ol>
+
+    <h2>Frequently Asked Questions</h2>
+    <h3>Where should I download ${safeApp} safely?</h3>
+    <p>Download ${safeApp} directly from the official ${safeStore} listing linked in this article. Avoid unofficial download directories or modified files shared elsewhere.</p>
+    <h3>What if the APK file does not install on my Android phone?</h3>
+    <p>First check that your phone has enough free storage space and that the file finished downloading completely. If Android blocks the installer, grant temporary permission for your browser or file manager to install apps from that source, then tap the file again. You can also check the official listing page for any stated device compatibility details.</p>
+    <h3>How do I check the latest version or app details?</h3>
+    <p>Visit the official ${safeApp} listing on ${safeStore} at any time to confirm current release information, publisher notes, and updates.</p>
+    <h3>Do I need to pay to use the official download page?</h3>
+    <p>Check the official listing on ${safeStore} directly for current availability and any app details provided by the publisher.</p>
+
+    ${instructionBlock}
+
+    <h2>Conclusion</h2>
+    <p>Getting ${safeApp} installed${isAndroid ? ' on your Android phone' : ''} is quick and straightforward when you use the official ${safeStore} page and follow the download and installation steps above. Use the link below to visit the official destination and download ${safeApp} safely.</p>
+    ${downloadCtaBlock}
+  `.trim();
+
+  const tags = Array.from(
+    new Set([
+      appName.slice(0, 32),
+      isAndroid ? 'Android Apps' : 'App Download',
+      isAndroid ? 'APK Installation' : 'Software Guide',
+      parsed.isTonygistsAppStoreUrl ? 'Tonygists App Store' : 'Mobile Applications',
+      'Download Guide',
+    ])
+  ).slice(0, 6);
+
+  return { headline, excerpt, content, tags };
+}
+
 function buildDomainArticleContent(
   cleanTopic: string,
   domain: EditorialTopicDomain,
@@ -701,15 +923,90 @@ function buildDomainArticleContent(
   lengthMode: 'short' | 'medium' | 'long',
   style: string,
   seed: number,
-  customInstruction?: string
+  customInstruction?: string,
+  parsedInfo?: ParsedTopicInfo,
+  pageContext?: AppPageContext | null
 ): { headline: string; excerpt: string; content: string; tags: string[] } {
-  const safeTopic = escapeHtmlBasic(cleanTopic);
+  const parsed = parsedInfo || extractTopicAndUrls(cleanTopic);
+  const topicText = parsed.cleanTopic || cleanTopic;
+  const safeTopic = escapeHtmlBasic(topicText);
   const safeAudience = escapeHtmlBasic(audience);
-  const yearMatch = cleanTopic.match(/\b(20\d{2})\b/);
+  const yearMatch = topicText.match(/\b(20\d{2})\b/);
   const topicYear = yearMatch ? yearMatch[1] : String(new Date().getFullYear() + 1);
   const instructionBlock = customInstruction && customInstruction.trim()
     ? `<h3>Editorial Note</h3><p>${escapeHtmlBasic(customInstruction.trim())}</p>`
     : '';
+  const refLinkBlock = domain !== 'app_download' ? buildReferenceLinkBlock(parsed, pageContext) : '';
+
+  if (domain === 'app_download') {
+    return buildAppDownloadArticleContent(parsed, pageContext, customInstruction);
+  }
+
+  if (domain === 'product_review') {
+    const productName = pageContext?.name || parsed.extractedProductName || topicText;
+    const safeProduct = escapeHtmlBasic(productName);
+    const descLine = pageContext?.description
+      ? escapeHtmlBasic(pageContext.description)
+      : `${safeProduct} offers a dedicated option worth evaluating carefully against your actual needs.`;
+    const headline = /review/i.test(topicText) ? topicText : `${productName} Review: Features, Practical Value & Verdict`;
+    const excerpt = `An honest, grounded review of ${productName}, examining what it offers, who it suits best, and what to verify before using it.`.slice(0, 195);
+    const content = `
+      <p>${descLine} This review takes a straightforward look at <strong>${safeProduct}</strong> so you can decide whether it fits your day-to-day workflow before trying it out.</p>
+      <h2>Overview of ${safeProduct}</h2>
+      <p>${pageContext?.description ? escapeHtmlBasic(pageContext.description) : `Before installing or choosing ${safeProduct}, check the official product page to verify current features, supported platforms, and release information.`}</p>
+      ${pageContext?.category || pageContext?.version || pageContext?.developer ? `<ul>
+        ${pageContext.developer ? `<li><strong>Developer:</strong> ${escapeHtmlBasic(pageContext.developer)}</li>` : ''}
+        ${pageContext.category ? `<li><strong>Category:</strong> ${escapeHtmlBasic(pageContext.category)}</li>` : ''}
+        ${pageContext.version ? `<li><strong>Version Listed:</strong> ${escapeHtmlBasic(pageContext.version)}</li>` : ''}
+      </ul>` : ''}
+      <h2>What to Evaluate Before Using ${safeProduct}</h2>
+      <ul>
+        <li><strong>Core Purpose:</strong> Check whether the main functions listed on the official page match the exact problem you want to solve.</li>
+        <li><strong>Ease of Setup:</strong> Review how straightforward it is to install, configure, and access everyday options.</li>
+        <li><strong>Compatibility &amp; Updates:</strong> Confirm supported devices and recent update notes directly from the publisher.</li>
+      </ul>
+      <h2>Who ${safeProduct} Is Best Suited For</h2>
+      <p>${safeProduct} is most useful for ${safeAudience} looking for a focused tool that matches the capabilities described on its official listing page.</p>
+      ${refLinkBlock}
+      ${instructionBlock}
+      <h2>Final Verdict</h2>
+      <p>Choosing <strong>${safeProduct}</strong> comes down to verifying that its official features meet your real needs. Review the official listing directly and test how well it fits your daily routine.</p>
+    `.trim();
+    return {
+      headline,
+      excerpt,
+      content,
+      tags: [productName.slice(0, 32), 'Review', 'Apps & Software', 'TonyGists'],
+    };
+  }
+
+  if (domain === 'product_overview') {
+    const productName = pageContext?.name || parsed.extractedProductName || topicText;
+    const safeProduct = escapeHtmlBasic(productName);
+    const headline = topicText.length >= 18 && topicText.length <= 78 ? topicText : `${productName}: What It Is and How It Works`;
+    const excerpt = (pageContext?.description || `A clear introduction to ${productName}, explaining its purpose, verified details, and how readers can get started.`).slice(0, 195);
+    const content = `
+      <p>${pageContext?.description ? escapeHtmlBasic(pageContext.description) : `<strong>${safeProduct}</strong> is designed to address a specific user need in a straightforward way. Here is a clear overview of what it is and how to explore it responsibly.`}</p>
+      <h2>What ${safeProduct} Does</h2>
+      <p>Understanding <strong>${safeProduct}</strong> starts with reviewing its primary purpose directly on the official page, so you know exactly what features and capabilities are currently included.</p>
+      <h2>How to Get Started With ${safeProduct}</h2>
+      <ol>
+        <li>Visit the official page for ${safeProduct} to confirm the latest available information.</li>
+        <li>Check compatibility with your device and review any setup guidance provided by the publisher.</li>
+        <li>Start with the core features and adjust settings only as needed.</li>
+      </ol>
+      ${refLinkBlock}
+      ${instructionBlock}
+      <h2>Conclusion</h2>
+      <p>Whether you are evaluating <strong>${safeProduct}</strong> for personal or professional use, relying on verified official details ensures a smooth and reliable experience.</p>
+    `.trim();
+    return {
+      headline,
+      excerpt,
+      content,
+      tags: [productName.slice(0, 32), 'Product Overview', 'Technology', 'TonyGists'],
+    };
+  }
 
   if (domain === 'celebrations') {
     const isNewYear = /new year/i.test(cleanTopic);
@@ -938,27 +1235,60 @@ function buildDomainArticleContent(
   }
 
   if (domain === 'tutorials') {
-    const headline = cleanTopic.length >= 20 && cleanTopic.length <= 78 ? cleanTopic : `${cleanTopic}: A Clear Step-by-Step Guide`;
-    const excerpt = `Follow this clear, beginner-friendly walkthrough on ${cleanTopic} with practical tips, common pitfalls to avoid, and next steps.`;
+    const action = (parsed.actionSubject || topicText).replace(/[?!.]+$/g, '').trim();
+    const safeAction = escapeHtmlBasic(action);
+    const headline = topicText.length >= 20 && topicText.length <= 78
+      ? topicText
+      : `How to ${action.replace(/^how\s+to\s+/i, '')}: Practical Guide`;
+    const excerpt = `A practical, straightforward guide explaining how to ${action.replace(/^how\s+to\s+/i, '')}, with clear instructions and helpful answers.`.slice(0, 195);
+    const lowerAction = action.toLowerCase();
+    const isAccountOrSecurity = /\b(password|2fa|two[- ]factor|account|login|privacy|security|email|gmail|whatsapp|facebook)\b/i.test(lowerAction);
+    const isDeviceOrSettings = /\b(phone|android|iphone|windows|laptop|pc|browser|cache|screen|storage|wifi|wi-fi|bluetooth|settings|update|backup|back up)\b/i.test(lowerAction);
+
+    const stepsHtml = isAccountOrSecurity
+      ? `
+        <ol>
+          <li><strong>Open the Official App or Website:</strong> Sign in directly through the trusted service or official app settings rather than clicking links from messages.</li>
+          <li><strong>Go to Account Security or Privacy Settings:</strong> Locate the section related to <strong>${safeAction}</strong> in your account menu.</li>
+          <li><strong>Update and Confirm the Setting:</strong> Follow the exact on-screen prompts to apply the change and verify it with your registered phone number, email, or authenticator app if requested.</li>
+          <li><strong>Sign Out and Verify It Works:</strong> Refresh your settings page or check your security dashboard to confirm the change is active.</li>
+        </ol>
+      `
+      : isDeviceOrSettings
+        ? `
+          <ol>
+            <li><strong>Open Your Device or App Settings:</strong> Navigate directly to the settings menu responsible for <strong>${safeAction}</strong>.</li>
+            <li><strong>Locate the Relevant Option:</strong> Use the Settings search bar if available so you jump straight to the exact control without digging through unrelated menus.</li>
+            <li><strong>Apply the Change Carefully:</strong> Toggle or adjust the required setting and read any confirmation prompt before proceeding.</li>
+            <li><strong>Confirm the Result:</strong> Re-check the feature or restart the app/device if required so the new configuration takes effect cleanly.</li>
+          </ol>
+        `
+        : `
+          <ol>
+            <li><strong>Open the Right Tool or Official Source:</strong> Go directly to the platform, menu, or resource required for <strong>${safeAction}</strong>.</li>
+            <li><strong>Follow the Required Process for ${safeAction}:</strong> Work through the exact options shown on screen, checking labels carefully before confirming each action.</li>
+            <li><strong>Verify the Output:</strong> Confirm that <strong>${safeAction}</strong> completed successfully and check that everything displays or behaves as expected.</li>
+            <li><strong>Save Your Changes:</strong> Keep any confirmation notice, updated file, or reference link so you can confirm the outcome later.</li>
+          </ol>
+        `;
+
     const content = `
-      <p>Getting started with <strong>${safeTopic}</strong> becomes much simpler when you break it into clear, manageable steps. This walkthrough gives ${safeAudience} a practical path from planning to confident execution.</p>
-      <h2>Step-by-Step Guide</h2>
-      <ol>
-        <li><strong>Clarify Your Goal First:</strong> Write down the exact result you want before making changes or selecting tools.</li>
-        <li><strong>Prepare Your Essentials:</strong> Gather the materials, notes, or settings you need so you can work without interruptions.</li>
-        <li><strong>Complete One Step at a Time:</strong> Focus on finishing each small milestone cleanly and double-checking your progress before moving on.</li>
-        <li><strong>Test and Refine:</strong> Review the final outcome from a fresh perspective and make simple adjustments where needed.</li>
-      </ol>
-      <h2>Common Mistakes to Avoid</h2>
+      <p>If you are looking for a clear explanation of <strong>${safeTopic}</strong>, this guide walks through the practical steps in simple language so you can complete <strong>${safeAction}</strong> accurately without guesswork.</p>
+      <h2>What You Should Know About ${safeTopic}</h2>
+      <p>Before changing settings or starting <strong>${safeAction}</strong>, make sure you are working inside the official app, website, or device menu designed for that task. Following the official process keeps your device and information safe.</p>
+      <h2>How to ${escapeHtmlBasic(action.replace(/^how\s+to\s+/i, ''))}</h2>
+      ${stepsHtml}
+      <h2>Quick Troubleshooting Checks</h2>
       <ul>
-        <li>Skipping initial planning and trying to rush multiple steps at once.</li>
-        <li>Ignoring small errors that are much easier to fix early.</li>
+        <li>If an option mentioned above appears under a slightly different label, use the search bar inside your app or device settings.</li>
+        <li>If a page fails to load or save, check your internet connection and verify that you are signed into the correct account or using an updated version of the app.</li>
       </ul>
+      ${refLinkBlock}
       ${instructionBlock}
       <h2>Conclusion</h2>
-      <p>With patience and a structured checklist, mastering <strong>${safeTopic}</strong> is well within reach. Bookmark this guide and revisit each step whenever you need a clear refresher.</p>
+      <p>Following the exact official steps for <strong>${safeAction}</strong> helps you finish quickly and accurately. Always check official documentation whenever a platform updates its menus or interface.</p>
     `.trim();
-    return { headline, excerpt, content, tags: ['Guide', 'Tutorial', 'How-To', 'Practical Tips', 'Learning'] };
+    return { headline, excerpt, content, tags: [action.slice(0, 32), 'How-To', 'Tutorial', 'Practical Guide'] };
   }
 
   if (domain === 'cybersecurity' || domain === 'ai' || domain === 'technology') {
@@ -1031,7 +1361,8 @@ export function buildStructuredFallbackArticle(
   topic: string,
   settings: Partial<GenerationJobSettings> = {},
   seed: number = Date.now(),
-  customCategories?: BlogCategory[]
+  customCategories?: BlogCategory[],
+  pageContext?: AppPageContext | null
 ): {
   title: string;
   slug: string;
@@ -1050,15 +1381,18 @@ export function buildStructuredFallbackArticle(
   featuredImageSuggestion: string;
   suggestedImageKeywords: string[];
 } {
-  const cleanTopic = String(topic || 'Latest Editorial Insights & Practical Perspectives').trim();
-  const domain = detectTopicDomain(cleanTopic);
+  const parsed = extractTopicAndUrls(topic || 'Latest Editorial Insights & Practical Perspectives');
+  const cleanTopic = parsed.cleanTopic || String(topic || 'Latest Editorial Insights & Practical Perspectives').trim();
+  const domain = detectTopicDomain(topic);
   const classification = classifyArticleCategory(
     cleanTopic,
     cleanTopic,
     settings.autoDetectCategory ? undefined : settings.category,
     customCategories
   );
-  const category = classification.category;
+  const category = domain === 'app_download' && (!settings.category || settings.autoDetectCategory || settings.category === 'auto')
+    ? 'Mobile Applications'
+    : classification.category;
   const language = settings.language || 'English';
   const audience = settings.targetAudience || 'general readers, families, and professionals';
   const lengthMode = settings.length || 'medium';
@@ -1072,15 +1406,21 @@ export function buildStructuredFallbackArticle(
     lengthMode,
     style,
     seed,
-    settings.customInstruction
+    settings.customInstruction,
+    parsed,
+    pageContext
   );
 
   const title = deriveMeaningfulTitleFromContent(built.content, built.headline, cleanTopic);
-  const slug = generateSeoSlug(cleanTopic.length >= 10 && cleanTopic.length <= 72 ? `${cleanTopic}` : title);
+  const slug = generateSeoSlug(title || cleanTopic);
   const metaTitle = `${title.slice(0, 60)} | TonyGists Media & Tech Hub`;
   const metaDescription = built.excerpt.slice(0, 158);
   const seoKeywords = Array.from(
-    new Set([cleanTopic.toLowerCase(), ...built.tags.map((t) => t.toLowerCase())])
+    new Set([
+      ...(parsed.extractedAppName ? [parsed.extractedAppName.toLowerCase()] : []),
+      cleanTopic.toLowerCase(),
+      ...built.tags.map((t) => t.toLowerCase()),
+    ])
   ).slice(0, 8).join(', ');
   const imageHint = suggestFeaturedImageForTopic(category, title);
 
@@ -1134,8 +1474,10 @@ export function parseAndNormalizeAiArticle(
   settings: Partial<GenerationJobSettings> = {},
   existingSlugs?: Set<string>,
   customCategories?: BlogCategory[],
-  options: { strict?: boolean } = {}
+  options: { strict?: boolean } = {},
+  pageContext?: AppPageContext | null
 ) {
+  const parsedTopic = extractTopicAndUrls(topic);
   let parsed: any = null;
   if (rawText) {
     try {
@@ -1162,7 +1504,7 @@ export function parseAndNormalizeAiArticle(
         true
       );
     }
-    const fb = buildStructuredFallbackArticle(topic, settings, Date.now(), customCategories);
+    const fb = buildStructuredFallbackArticle(topic, settings, Date.now(), customCategories, pageContext);
     const slug = generateSeoSlug(fb.title, existingSlugs);
     return { ...fb, slug };
   }
@@ -1171,15 +1513,43 @@ export function parseAndNormalizeAiArticle(
     .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
     .trim();
 
-  const title = deriveMeaningfulTitleFromContent(sanitizedContent, String(parsed.title).trim(), topic);
+  // Strip raw URLs if the AI accidentally copied them into the headline
+  const cleanedRawTitle = String(parsed.title || '')
+    .replace(/https?:\/\/[^\s<>()[\]"']+/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const title = deriveMeaningfulTitleFromContent(sanitizedContent, cleanedRawTitle, parsedTopic.cleanTopic);
+
+  // Enforce final quality-control gate: reject generic AI filler or off-topic output
+  const quality = checkArticleQuality({ title, content: sanitizedContent }, topic);
+  if (!quality.ok) {
+    if (options.strict) {
+      throw new AiGenerationError(
+        'AI_QUALITY_CHECK_FAILED',
+        `Generated article failed quality check: ${quality.issues.join(' ')}`,
+        502,
+        true
+      );
+    }
+    const fb = buildStructuredFallbackArticle(topic, settings, Date.now(), customCategories, pageContext);
+    const slug = generateSeoSlug(fb.title, existingSlugs);
+    return { ...fb, slug };
+  }
+
   const classification = classifyArticleCategory(
     title,
     sanitizedContent,
     settings.autoDetectCategory ? undefined : (settings.category || parsed.category),
     customCategories
   );
-  const category = classification.category;
-  const slug = generateSeoSlug(parsed.slug || title, existingSlugs);
+  const category = parsedTopic.isAppDownloadTopic && (!settings.category || settings.autoDetectCategory || settings.category === 'auto')
+    ? 'Mobile Applications'
+    : classification.category;
+  const cleanedRawSlug = String(parsed.slug || '')
+    .replace(/https?:\/\/[^\s<>()[\]"']+/gi, '')
+    .trim();
+  const slug = generateSeoSlug(cleanedRawSlug || title, existingSlugs);
   const plainSummary = stripHtmlTags(sanitizedContent).slice(0, 175);
   const excerpt = String(parsed.excerpt || parsed.summary || plainSummary).trim();
   const metaTitle = String(parsed.metaTitle || `${title} | TonyGists Media & Tech Hub`).trim();

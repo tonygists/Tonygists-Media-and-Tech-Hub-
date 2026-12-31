@@ -13,8 +13,11 @@ import {
 import {
   buildAiArticlePrompt,
   buildStructuredFallbackArticle,
+  checkArticleQuality,
   classifyArticleCategory,
   estimateReadingTime,
+  extractTopicAndUrls,
+  fetchSafePageContext,
   parseAndNormalizeAiArticle
 } from './src/lib/blogAutomation';
 import { suggestFeaturedImageForTopic } from './src/lib/blogDeduplicationCore';
@@ -415,8 +418,13 @@ async function generateArticleWithTimeout(
     let generated: any = null;
     let aiProvider = 'structured-editorial-engine';
 
+    const parsedTopic = extractTopicAndUrls(topic);
+    const pageContext = parsedTopic.primaryUrl
+      ? await fetchSafePageContext(parsedTopic.primaryUrl).catch(() => null)
+      : null;
+
     if (aiClient) {
-      const prompt = buildAiArticlePrompt(topic, settings, existingTitles);
+      const prompt = buildAiArticlePrompt(topic, settings, existingTitles, pageContext);
 
       try {
         const genPromise = aiClient.models.generateContent({
@@ -440,7 +448,7 @@ async function generateArticleWithTimeout(
 
         const text = response?.text || '';
         if (text) {
-          generated = parseAndNormalizeAiArticle(text, topic, settings);
+          generated = parseAndNormalizeAiArticle(text, topic, settings, undefined, undefined, {}, pageContext);
           aiProvider = 'gemini-4-hydrogen';
         }
       } catch (aiErr: any) {
@@ -451,21 +459,16 @@ async function generateArticleWithTimeout(
       }
     }
 
-    // If AI client was missing or response could not parse, use domain-aware structured editorial synthesizer
+    // If AI client was missing or response could not parse, use topic-specific structured editorial synthesizer
     if (!generated || !generated.title || !generated.content) {
-      if (settings.strictCustomTopic) {
-        generated = buildStructuredFallbackArticle(topic, settings, Date.now() + attempts);
-      } else {
-        const isGeneralDefaultTopic =
-          (!settings.category || settings.autoDetectCategory || settings.category === 'Technology' || settings.category === 'Business' || settings.category === 'Apps') &&
-          (!settings.language || settings.language === 'English');
-        const legacyFallback = isGeneralDefaultTopic ? generateHighQualityFallbackArticle(topic, Date.now(), attempts) : null;
-        if (legacyFallback && legacyFallback.title && !legacyFallback.title.includes(topic)) {
-          generated = legacyFallback;
-        } else {
-          generated = buildStructuredFallbackArticle(topic, settings, Date.now() + attempts);
-        }
-      }
+      generated = buildStructuredFallbackArticle(topic, settings, Date.now() + attempts, undefined, pageContext);
+      aiProvider = 'structured-editorial-fallback';
+    }
+
+    // Final quality-control gate before persisting
+    const qc = checkArticleQuality({ title: generated.title, content: generated.content }, topic);
+    if (!qc.ok) {
+      generated = buildStructuredFallbackArticle(topic, settings, Date.now() + attempts, undefined, pageContext);
       aiProvider = 'structured-editorial-fallback';
     }
 

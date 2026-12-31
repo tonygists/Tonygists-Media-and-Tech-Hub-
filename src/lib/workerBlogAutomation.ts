@@ -12,8 +12,11 @@ import {
   buildAiReplyDraft,
   buildLabelledSampleComments,
   buildStructuredFallbackArticle,
+  checkArticleQuality,
   classifyArticleCategory,
   DEFAULT_COMMENT_MODERATION_SETTINGS,
+  extractTopicAndUrls,
+  fetchSafePageContext,
   generateTopicPoolForSettings,
   getCategorySlug,
   getDefaultBlogCategories,
@@ -525,12 +528,22 @@ async function generateOneDraftInWorker(
   const existingNormTitles = new Set<string>(existingPosts.map((p) => getNormalizedTitleKey(p.title || '')).filter(Boolean));
   const existingFingerprints = new Set<string>(existingPosts.map((p) => getContentFingerprint(p.content || '')).filter(Boolean));
 
-  const prompt = buildAiArticlePrompt(topic, settings, existingPosts.slice(0, 10).map((p) => p.title));
+  const parsedTopic = extractTopicAndUrls(topic);
+  const pageContext = parsedTopic.primaryUrl
+    ? await fetchSafePageContext(parsedTopic.primaryUrl).catch(() => null)
+    : null;
+
+  const prompt = buildAiArticlePrompt(topic, settings, existingPosts.slice(0, 10).map((p) => p.title), pageContext);
   const aiOutput = await callEdgeAiEngine(prompt, env);
 
   let article = aiOutput
-    ? parseAndNormalizeAiArticle(aiOutput.text, topic, settings, existingSlugs, categories)
-    : buildStructuredFallbackArticle(topic, settings, Date.now(), categories);
+    ? parseAndNormalizeAiArticle(aiOutput.text, topic, settings, existingSlugs, categories, {}, pageContext)
+    : buildStructuredFallbackArticle(topic, settings, Date.now(), categories, pageContext);
+
+  const qc = checkArticleQuality({ title: article.title, content: article.content }, topic);
+  if (!qc.ok) {
+    article = buildStructuredFallbackArticle(topic, settings, Date.now(), categories, pageContext);
+  }
 
   // Ensure uniqueness
   let fp = getContentFingerprint(article.content);
@@ -552,7 +565,10 @@ async function generateOneDraftInWorker(
     normKey = getNormalizedTitleKey(article.title);
   }
 
-  const slug = generateSeoSlug(article.slug || article.title, existingSlugs);
+  const cleanTitleForSlug = String(article.slug || article.title)
+    .replace(/https?:\/\/[^\s<>()[\]"']+/gi, '')
+    .trim();
+  const slug = generateSeoSlug(cleanTitleForSlug || parsedTopic.cleanTopic, existingSlugs);
   const id = `post_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const nowIso = new Date().toISOString();
   const isScheduled = Boolean(settings.scheduledAt);
