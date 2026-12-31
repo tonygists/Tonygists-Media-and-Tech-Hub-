@@ -385,8 +385,9 @@ function invalidateD1CollectionCachePages(collection?: string): void {
 
 const PAGES_PUBLIC_ORIGIN = 'https://tonygists-media-tech-hub.tonygiststv.workers.dev';
 const PAGES_CHUNK_MAX_EMAILS = 500;
-const PAGES_CHUNK_MAX_MS = 22000;
-const PAGES_STALE_LEASE_MS = 45000;
+const PAGES_CHUNK_MAX_MS = 18000;
+const PAGES_STALE_LEASE_MS = 25000;
+const PAGES_INITIAL_STALE_MS = 8000;
 const PAGES_RESEND_BATCH_SIZE = 50;
 const PAGES_PARALLEL_CONCURRENCY = 5;
 let d1TablesEnsuredPages = false;
@@ -1951,7 +1952,11 @@ async function hydrateEmailImagesPages(
 
     if (!base64Content && rawUrl.startsWith('http')) {
       try {
-        const res = await fetch(rawUrl);
+        const fetchInit: RequestInit = {};
+        if (typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function') {
+          fetchInit.signal = (AbortSignal as any).timeout(6000);
+        }
+        const res = await fetch(rawUrl, fetchInit);
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (res.ok && ct.startsWith('image/')) {
           const buf = await res.arrayBuffer();
@@ -2912,12 +2917,12 @@ async function runPagesIndependentCampaignTask(
 async function runPagesBroadcastTask(
   env: any,
   broadcastId: string,
-  options?: { retryOnlyFailed?: boolean; expectedLeaseId?: string; origin?: string },
+  options?: { retryOnlyFailed?: boolean; expectedLeaseId?: string; origin?: string; preloadedJob?: any },
   waitUntil?: (p: Promise<any>) => void
 ) {
   let job: any = null;
   try {
-    job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+    job = options?.preloadedJob || (await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId));
     if (!job || !Array.isArray(job.recipients)) return;
     if (job.status === 'Paused' || job.status === 'Completed' || job.status === 'Completed with Errors') return;
     if (options?.expectedLeaseId && job.chunkLeaseId && job.chunkLeaseId !== options.expectedLeaseId) return;
@@ -2925,11 +2930,44 @@ async function runPagesBroadcastTask(
     const leaseId = options?.expectedLeaseId || `bcast_chunk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
     const chunkStartMs = Date.now();
     const startIso = new Date(chunkStartMs).toISOString();
-    const suppressionMap = await getD1SuppressionMap(env.DB);
+    const apiKey = (env.RESEND_API_KEY || '').trim();
+    if (!apiKey) {
+      job.status = 'Failed';
+      job.chunkState = 'failed';
+      job.errorMessage = 'Resend API key (RESEND_API_KEY) is not configured in Cloudflare Pages secrets.';
+      job.lastUpdatedAt = startIso;
+      recomputeBroadcastCountersPages(job);
+      await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+      return;
+    }
+
+    // Reclaim any orphaned Processing/Sending rows without a Resend message ID from a previously dropped lease
+    for (const r of job.recipients) {
+      if (r && !r.resendMessageId && (r.status === 'Processing' || r.status === 'Sending')) {
+        r.status = 'Queued';
+        r.updatedAt = startIso;
+      }
+    }
+
+    job.status = 'Sending';
+    job.chunkState = 'running';
+    job.chunkLeaseId = leaseId;
+    job.chunkStartedAt = startIso;
+    job.chunkHeartbeatAt = startIso;
+    job.chunkNumber = Number(job.chunkNumber || 0) + 1;
+    job.lastUpdatedAt = startIso;
+    delete job.errorMessage;
+    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+
+    const rawSuppressionMap = await getD1SuppressionMap(env.DB);
+    let suppressionMap = rawSuppressionMap;
     const skipBulkSubScan = job.sendToMode === 'specificEmail' || job.recipients.length <= 5;
     let subsByEmail: Map<string, any> | undefined;
     if (!skipBulkSubScan) {
-      const reconciledSubs = reconcileSubscribers(await getAllD1SubscribersUnified(env.DB), suppressionMap);
+      const rawSubs = await getAllD1SubscribersUnified(env.DB);
+      const hydratedSubs = await hydrateBackupSubscribersInD1Pages(env.DB, rawSubs, rawSuppressionMap);
+      suppressionMap = hydratedSubs.suppressionMap;
+      const reconciledSubs = reconcileSubscribers(hydratedSubs.subs, suppressionMap);
       subsByEmail = new Map<string, any>();
       for (const s of reconciledSubs) {
         const em = normalizeNewsletterEmail(s?.email);
@@ -2942,7 +2980,12 @@ async function runPagesBroadcastTask(
     let hydratedImages: any[] = [];
     const emailAttachments: any[] = [];
     try {
-      const hydratedRes = await hydrateEmailImagesPages(env, job.emailImages || [], deliveryMethod);
+      const hydratedRes = await Promise.race([
+        hydrateEmailImagesPages(env, job.emailImages || [], deliveryMethod),
+        new Promise<{ hydrated: any[]; errors: string[] }>((resolve) =>
+          setTimeout(() => resolve({ hydrated: [], errors: ['Image hydration timed out'] }), 8000)
+        ),
+      ]);
       hydratedImages = hydratedRes.hydrated || [];
       emailAttachments.push(...buildEmailAttachmentsPages(hydratedImages, deliveryMethod));
       if (Array.isArray(job.attachments) && job.attachments.length > 0) {
@@ -2954,20 +2997,9 @@ async function runPagesBroadcastTask(
     }
     const normalizedBanner = normalizePublicAssetUrlPages(job.bannerUrl || '', options?.origin);
 
-    job.status = 'Sending';
-    job.chunkState = 'running';
-    job.chunkLeaseId = leaseId;
-    job.chunkStartedAt = startIso;
-    job.chunkHeartbeatAt = startIso;
-    job.chunkNumber = Number(job.chunkNumber || 0) + 1;
-    job.lastUpdatedAt = startIso;
-    delete job.errorMessage;
-    await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-
     const recs: any[] = job.recipients;
     const fromAddress = resolveSenderAddressPages(env);
     const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
-    const apiKey = (env.RESEND_API_KEY || '').trim();
     const plainTextBody = stripHtmlToPlainText(job.body) || job.subject;
     const canUseBatchApi = emailAttachments.length === 0;
     const batchWaveSize = canUseBatchApi ? PAGES_RESEND_BATCH_SIZE : PAGES_PARALLEL_CONCURRENCY;
@@ -3135,7 +3167,7 @@ async function runPagesBroadcastTask(
           suppressionMap,
           subsByEmail,
           liveCheck: skipBulkSubScan,
-          skipFullScan: skipBulkSubScan,
+          skipFullScan: true,
         });
         if (!liveElig.eligible) {
           const nowIso = new Date().toISOString();
@@ -3189,10 +3221,11 @@ async function runPagesBroadcastTask(
           text: plainTextBody,
           reply_to: replyTo,
         }));
+        const remainingChunkMs = Math.max(5000, PAGES_CHUNK_MAX_MS - (Date.now() - chunkStartMs));
         const batchRes = await sendResendBatchRequest(apiKey, batchItems, {
           idempotencyKey: `bcast-${broadcastId}-w${wave[0].index}-${wave[wave.length - 1].index}`,
-          maxAttempts: 4,
-          timeoutMs: 14000,
+          maxAttempts: 2,
+          timeoutMs: Math.min(10000, remainingChunkMs),
         });
         if (batchRes.rateLimited) {
           job.rateLimitHits = Number(job.rateLimitHits || 0) + 1;
@@ -8301,7 +8334,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         recomputeBroadcastCountersPages(active);
         if ((active.status === 'Sending' || active.status === 'Queued' || active.status === 'sending') && (active.pendingCount || 0) > 0) {
           const heartbeatAgeMs = Date.now() - new Date(active.chunkHeartbeatAt || active.chunkStartedAt || active.lastUpdatedAt || 0).getTime();
-          if (active.chunkState === 'awaiting_next_chunk' || !active.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS) {
+          const neverStartedStale = Number(active.chunkNumber || 0) === 0 && Number(active.processedCount || 0) === 0 && heartbeatAgeMs > PAGES_INITIAL_STALE_MS;
+          if (active.chunkState === 'awaiting_next_chunk' || !active.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS || neverStartedStale) {
             const newLeaseId = `bcast_poll_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
             const nowIso = new Date().toISOString();
             active.status = 'Sending';
@@ -8312,7 +8346,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
             active.lastUpdatedAt = nowIso;
             await saveD1Doc(env.DB, 'newsletterBroadcasts', active.id, active);
 
-            const task = runPagesBroadcastTask(env, active.id, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
+            const task = runPagesBroadcastTask(env, active.id, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: active }, context?.waitUntil);
             if (context && typeof context.waitUntil === 'function') {
               context.waitUntil(task);
             } else {
@@ -8555,7 +8589,12 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         });
       }
 
-      const task = runPagesBroadcastTask(env, broadcastId, { expectedLeaseId: initialLeaseId, origin: url.origin }, context?.waitUntil);
+      const task = runPagesBroadcastTask(
+        env,
+        broadcastId,
+        { expectedLeaseId: initialLeaseId, origin: url.origin, preloadedJob: broadcastRecord },
+        context?.waitUntil
+      );
       if (context && typeof context.waitUntil === 'function') {
         context.waitUntil(task);
       } else {
@@ -8710,7 +8749,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       delete job.errorMessage;
       await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
-      const task = runPagesBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
+      const task = runPagesBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: job }, context?.waitUntil);
       if (context && typeof context.waitUntil === 'function') {
         context.waitUntil(task);
       } else {
@@ -8887,7 +8926,8 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
       recomputeBroadcastCountersPages(job);
       if ((job.status === 'Sending' || job.status === 'Queued' || job.status === 'sending') && (job.pendingCount || 0) > 0) {
         const heartbeatAgeMs = Date.now() - new Date(job.chunkHeartbeatAt || job.chunkStartedAt || job.lastUpdatedAt || 0).getTime();
-        if (job.chunkState === 'awaiting_next_chunk' || !job.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS) {
+        const neverStartedStale = Number(job.chunkNumber || 0) === 0 && Number(job.processedCount || 0) === 0 && heartbeatAgeMs > PAGES_INITIAL_STALE_MS;
+        if (job.chunkState === 'awaiting_next_chunk' || !job.chunkState || heartbeatAgeMs > PAGES_STALE_LEASE_MS || neverStartedStale) {
           const newLeaseId = `bcast_get_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
           const nowIso = new Date().toISOString();
           job.status = 'Sending';
@@ -8897,7 +8937,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           job.chunkHeartbeatAt = nowIso;
           job.lastUpdatedAt = nowIso;
           await saveD1Doc(env.DB, 'newsletterBroadcasts', job.id, job);
-          const task = runPagesBroadcastTask(env, job.id, { expectedLeaseId: newLeaseId, origin: url.origin }, context?.waitUntil);
+          const task = runPagesBroadcastTask(env, job.id, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: job }, context?.waitUntil);
           if (context && typeof context.waitUntil === 'function') {
             context.waitUntil(task);
           } else {
