@@ -686,7 +686,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                               </a>
                             </h3>
 
-                            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 line-clamp-3 leading-relaxed">
+                            <p className="text-sm md:text-[15px] font-medium text-[#374151] dark:text-slate-300 line-clamp-3 leading-[1.6]">
                               {getExcerpt(post.summary || post.content)}
                             </p>
                           </div>

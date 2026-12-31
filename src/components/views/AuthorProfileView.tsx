@@ -610,7 +610,7 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
                           {post.title}
                         </h3>
 
-                        <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed line-clamp-3">
+                        <p className="text-sm md:text-[15px] font-medium text-[#374151] dark:text-slate-300 leading-[1.6] line-clamp-3">
                           {cleanSummary}
                         </p>
                       </div>

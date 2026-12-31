@@ -2549,11 +2549,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                             >
                               {post.title}
                             </a>
-                            <p className={`text-xs line-clamp-3 leading-relaxed ${
-                              isAwardPost
-                                ? 'text-slate-600 dark:text-slate-300'
-                                : 'text-slate-400'
-                            }`}>
+                            <p className="text-sm md:text-[15px] font-medium line-clamp-3 leading-[1.6] text-[#374151] dark:text-slate-300">
                               {post.summary}
                             </p>
                           </div>
