@@ -632,6 +632,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
                               alt={post.imageAlt || post.title}
                               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                               referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                const img = e.currentTarget;
+                                if (img.dataset.fallbackApplied) return;
+                                img.dataset.fallbackApplied = '1';
+                                img.src = getUniquePostImage(post.title, post.category, '', post.content);
+                              }}
                             />
                             <a
                               href={postUrl}

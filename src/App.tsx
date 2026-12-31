@@ -460,7 +460,7 @@ export default function App() {
     } else if (normalizedTab === 'contact') {
       newPath = '/contact';
     } else if (normalizedTab === 'blog') {
-      newPath = postId ? `/blog/${postId}` : '/blog';
+      newPath = postId ? `/blog/${encodeURIComponent(postId)}` : '/blog';
     } else if (normalizedTab === 'services') {
       newPath = itemId ? `/services/${itemId}` : '/services';
     } else if (normalizedTab === 'products') {

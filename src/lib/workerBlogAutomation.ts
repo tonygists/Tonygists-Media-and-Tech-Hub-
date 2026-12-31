@@ -304,6 +304,64 @@ async function saveD1Post(db: any, post: any): Promise<void> {
   `).bind('posts', post.id, JSON.stringify(post), nowIso).run();
 }
 
+export function isPubliclyPublishedPost(post: any): boolean {
+  if (!post || typeof post !== 'object') return false;
+  const st = String(post.status || '').toLowerCase().trim();
+  if (st === 'deleted' || st === 'draft' || st === 'unpublished' || st === 'scheduled' || st === 'archived') {
+    return false;
+  }
+  if (post.published === false) return false;
+  return true;
+}
+
+export function findPostByExactSlugOrId(posts: any[], rawSlugOrId: string): any | null {
+  if (!Array.isArray(posts) || !rawSlugOrId) return null;
+  const target = decodeURIComponent(String(rawSlugOrId)).trim();
+  if (!target) return null;
+  const lower = target.toLowerCase();
+
+  // 1. Exact slug match (highest priority)
+  const exactSlug = posts.find((p) => p && typeof p.slug === 'string' && p.slug === target);
+  if (exactSlug) return exactSlug;
+  const ciSlug = posts.find((p) => p && typeof p.slug === 'string' && p.slug.toLowerCase() === lower);
+  if (ciSlug) return ciSlug;
+
+  // 2. Exact database ID match
+  const exactId = posts.find((p) => p && String(p.id) === target);
+  if (exactId) return exactId;
+  const ciId = posts.find((p) => p && p.id && String(p.id).toLowerCase() === lower);
+  if (ciId) return ciId;
+
+  // 3. Exact legacy bloggerId match
+  const exactBlogger = posts.find((p) => p && p.bloggerId && String(p.bloggerId) === target);
+  if (exactBlogger) return exactBlogger;
+
+  return null;
+}
+
+export function ensureUniqueWorkerSlug(
+  rawSlug: string,
+  title: string,
+  existingPosts: any[],
+  excludeId?: string
+): string {
+  const taken = new Set<string>();
+  for (const p of existingPosts || []) {
+    if (!p || (excludeId && String(p.id) === String(excludeId))) continue;
+    if (p.status === 'deleted') continue;
+    if (p.slug) taken.add(String(p.slug).toLowerCase().trim());
+  }
+  const cleanedInput = String(rawSlug || '').trim();
+  const baseCandidate =
+    cleanedInput &&
+    !cleanedInput.startsWith('ai_gen_') &&
+    !cleanedInput.startsWith('ai-gen-') &&
+    !(excludeId && cleanedInput === excludeId)
+      ? cleanedInput
+      : title || 'article';
+  return generateSeoSlug(baseCandidate, taken);
+}
+
 async function saveD1Job(db: any, job: GenerationJob): Promise<void> {
   if (!db || !db.prepare) return;
   try {
@@ -394,6 +452,9 @@ async function persistBlogCoverToR2(
   slug: string,
   fallbackUrl: string
 ): Promise<{ imageUrl: string; r2ObjectKey?: string }> {
+  if (fallbackUrl && fallbackUrl.startsWith('/images/editorial/')) {
+    return { imageUrl: fallbackUrl };
+  }
   if (!env.R2_BUCKET || typeof env.R2_BUCKET.put !== 'function') {
     return { imageUrl: fallbackUrl };
   }
@@ -782,18 +843,25 @@ export async function handleWorkerBlogAutomationRoutes(
   // 0. PUBLIC BLOG POSTS READ ENDPOINTS (D1 AUTHORITATIVE)
   // ===========================================================================
   if (path === '/api/blog/posts' && method === 'GET') {
-    const posts = (await getAllD1Posts(env.DB)).filter((p) => p && p.status !== 'deleted');
+    const includeDrafts = url.searchParams.get('includeDrafts') === 'true';
+    const isAdminReq = includeDrafts ? (await resolveBlogAutomationAdmin(request, env, url, providedAuth)).isAdmin : false;
+    const allPosts = await getAllD1Posts(env.DB);
+    const posts = allPosts.filter((p) => p && p.status !== 'deleted' && (isAdminReq || isPubliclyPublishedPost(p)));
     return jsonResp({ success: true, posts }, corsHeaders);
   }
 
   if (path.startsWith('/api/blog/posts/') && method === 'GET') {
     const slugOrId = decodeURIComponent(path.replace(/^\/api\/blog\/posts\//, '').split('/')[0] || '').trim();
-    const posts = (await getAllD1Posts(env.DB)).filter((p) => p && p.status !== 'deleted');
-    const matched = posts.find(
-      (p) => p.slug === slugOrId || p.id === slugOrId || p.bloggerId === slugOrId
-    );
-    if (!matched) {
+    if (!slugOrId) {
       return jsonResp({ success: false, error: 'Post not found' }, corsHeaders, 404);
+    }
+    const includeDrafts = url.searchParams.get('includeDrafts') === 'true';
+    const isAdminReq = includeDrafts ? (await resolveBlogAutomationAdmin(request, env, url, providedAuth)).isAdmin : false;
+    const allPosts = (await getAllD1Posts(env.DB)).filter((p) => p && p.status !== 'deleted');
+    const eligible = isAdminReq ? allPosts : allPosts.filter(isPubliclyPublishedPost);
+    const matched = findPostByExactSlugOrId(eligible, slugOrId);
+    if (!matched) {
+      return jsonResp({ success: false, error: 'Post not found', requestedSlug: slugOrId }, corsHeaders, 404);
     }
     return jsonResp({ success: true, post: matched }, corsHeaders);
   }
@@ -1129,11 +1197,17 @@ export async function handleWorkerBlogAutomationRoutes(
     const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('posts', targetId).first().catch(() => null);
     if (!row?.data) return jsonResp({ success: false, error: 'Post not found' }, corsHeaders, 404);
     const existing = safeJsonParse<any>(row.data, {});
+    const allPosts = await getAllD1Posts(env.DB);
+    const nextTitle = String(body.title || existing.title || 'Untitled Article').trim();
+    const requestedSlug = String(body.slug || existing.slug || '').trim();
+    const uniqueSlug = ensureUniqueWorkerSlug(requestedSlug, nextTitle, allPosts, targetId);
     const nowIso = new Date().toISOString();
     const updated = {
       ...existing,
       ...body,
       id: targetId,
+      title: nextTitle,
+      slug: uniqueSlug,
       status: 'published',
       published: true,
       publishedAt: existing.publishedAt || nowIso,
@@ -1262,10 +1336,11 @@ export async function handleWorkerBlogAutomationRoutes(
     const targetId = String(body.id || `post_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).trim();
     const row = await env.DB.prepare('SELECT data FROM documents WHERE collection = ? AND id = ?').bind('posts', targetId).first().catch(() => null);
     const existing = row?.data ? safeJsonParse<any>(row.data, {}) : {};
+    const allPosts = await getAllD1Posts(env.DB);
     const nowIso = new Date().toISOString();
     const cleanTitle = String(body.title || existing.title || 'Untitled Article').trim();
     const rawSlug = String(body.slug || existing.slug || '').trim();
-    const cleanSlug = rawSlug && !rawSlug.startsWith('ai_gen_') ? rawSlug : generateSeoSlug(cleanTitle);
+    const cleanSlug = ensureUniqueWorkerSlug(rawSlug, cleanTitle, allPosts, targetId);
     const status = String(body.status || existing.status || (body.published === false ? 'draft' : 'published'));
     const published = status === 'published' || (body.published === true && status !== 'draft');
 
@@ -1282,7 +1357,7 @@ export async function handleWorkerBlogAutomationRoutes(
       updatedAt: nowIso,
     };
     await saveD1Post(env.DB, saved);
-    return jsonResp({ success: true, id: targetId, post: saved }, corsHeaders);
+    return jsonResp({ success: true, id: targetId, slug: cleanSlug, post: saved }, corsHeaders);
   }
 
   // ===========================================================================

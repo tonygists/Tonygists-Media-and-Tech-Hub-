@@ -33,7 +33,6 @@ export function getNormalizedSlugKey(slug?: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/^ai[-_]gen[-_]*/, '')
-    .replace(/-\d+$/, '')
     .replace(/[^a-z0-9]/g, '')
     .trim();
 }

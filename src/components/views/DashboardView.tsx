@@ -7045,8 +7045,9 @@ const AdminDashboard: React.FC<{
                               {setTab && (
                                 <button 
                                   onClick={() => {
-                                    if (setSelectedPostId) setSelectedPostId(post.id);
-                                    setTab('blog', null, post.id);
+                                    const targetSlug = post.slug || post.id;
+                                    if (setSelectedPostId) setSelectedPostId(targetSlug);
+                                    setTab('blog', null, targetSlug);
                                   }}
                                   className="bg-slate-950 border border-slate-800 hover:bg-rose-600 hover:text-white text-slate-400 p-2 rounded-lg cursor-pointer transition-colors"
                                   title="Preview Post in App"

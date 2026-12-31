@@ -379,7 +379,7 @@ async function savePostToD1AndCache(post: any, settings?: Partial<GenerationJobS
       list = JSON.parse(fs.readFileSync(BLOGGER_CACHE_FILE, 'utf8'));
       if (!Array.isArray(list)) list = [];
     }
-    const existingIdx = list.findIndex((p: any) => p.id === targetId || p.slug === normalizedRecord.slug);
+    const existingIdx = list.findIndex((p: any) => p.id === targetId);
     if (existingIdx >= 0) {
       list[existingIdx] = { ...list[existingIdx], ...normalizedRecord };
     } else {

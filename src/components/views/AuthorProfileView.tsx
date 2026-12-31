@@ -105,10 +105,11 @@ export const AuthorProfileView: React.FC<AuthorProfileViewProps> = ({
   }, [authorArticles, searchQuery, selectedCategory]);
 
   const handleArticleClick = (post: BlogPost) => {
+    const targetSlug = post.slug || post.id;
     if (setSelectedPostId) {
-      setSelectedPostId(post.slug || post.id);
+      setSelectedPostId(targetSlug);
     }
-    setTab('blog', post.slug || post.id);
+    setTab('blog', null, targetSlug);
   };
 
   const handleCopyProfileUrl = () => {

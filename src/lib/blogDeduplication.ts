@@ -300,14 +300,14 @@ export function deduplicateBlogPosts(posts: BlogPost[]): BlogPost[] {
     }
 
     const titleKey = getNormalizedTitleKey(post.title);
-    const slugKey = getNormalizedSlugKey(post.slug);
+    const exactSlugKey = String(post.slug || '').toLowerCase().trim();
     const fingerprint = getContentFingerprint(post.content);
 
-    // If already seen by title key (length >= 8), slug key (length >= 8), or fingerprint (length >= 40)
-    if (titleKey && titleKey.length >= 8 && seenTitleKeys.has(titleKey)) {
+    // Deduplicate only on true duplicates: exact same slug, or exact same normalized title + matching slug/fingerprint
+    if (exactSlugKey && exactSlugKey.length >= 3 && seenSlugs.has(exactSlugKey)) {
       continue;
     }
-    if (slugKey && slugKey.length >= 8 && seenSlugs.has(slugKey)) {
+    if (titleKey && titleKey.length >= 8 && seenTitleKeys.has(titleKey)) {
       continue;
     }
     if (fingerprint && fingerprint.length >= 40 && seenFingerprints.has(fingerprint)) {
@@ -317,7 +317,7 @@ export function deduplicateBlogPosts(posts: BlogPost[]): BlogPost[] {
     // Register identifiers
     seenIds.add(post.id);
     if (titleKey) seenTitleKeys.add(titleKey);
-    if (slugKey) seenSlugs.add(slugKey);
+    if (exactSlugKey) seenSlugs.add(exactSlugKey);
     if (fingerprint) seenFingerprints.add(fingerprint);
 
     // Ensure every post has a clean editorial image matching its topic

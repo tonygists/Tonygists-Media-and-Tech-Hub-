@@ -910,7 +910,7 @@ function normalizeEditorialPostCategory(rawCategory?: string, slug?: string, tit
     'Tonygists News / Awards & Recognition': 'Awards & Recognition',
   };
   if (map[c]) return map[c];
-  const valid8 = [
+  const validCategories = [
     'Technology and Innovation',
     'Artificial Intelligence',
     'Software Development',
@@ -921,10 +921,27 @@ function normalizeEditorialPostCategory(rawCategory?: string, slug?: string, tit
     'Education and Digital Learning',
     'Awards & Recognition',
     'App Privacy Policies',
+    'Lifestyle & Celebrations',
+    'Health',
+    'Health & Wellness',
+    'Sports',
+    'Entertainment',
+    'Politics',
+    'Science',
+    'Finance',
+    'Latest News',
+    'General News',
+    'International News',
+    'Faith & Inspiration',
   ];
-  if (valid8.includes(c)) return c;
+  if (validCategories.includes(c)) return c;
+  // Preserve explicit editorial categories assigned by admins or AI rather than forcing them into Technology
+  if (c && c.length >= 3 && c.toLowerCase() !== 'uncategorized' && c.toLowerCase() !== 'general' && c.toLowerCase() !== 'imported') {
+    return c;
+  }
   const text = `${c} ${title || ''}`.toLowerCase();
   if (text.includes('award') || text.includes('recognition') || text.includes('most influential ceo') || text.includes('leader of the year')) return 'Awards & Recognition';
+  if (text.includes('christmas') || text.includes('new year') || text.includes('easter') || text.includes('celebration') || text.includes('holiday')) return 'Lifestyle & Celebrations';
   if (text.includes('artificial intelligence') || /\bai\b/.test(text)) return 'Artificial Intelligence';
   if (text.includes('cyber') || text.includes('privacy') || text.includes('password')) return 'Cybersecurity';
   if (text.includes('mobile') || text.includes('android') || text.includes('app')) return 'Mobile Applications';
@@ -968,7 +985,8 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
       snap.forEach((d: any) => {
         const p = { id: d.id, ...d.data() } as BlogPost;
         if (deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug)) || (p.bloggerId && deletedIds.has(p.bloggerId))) return;
-        if (!includeDrafts && (p.published === false || p.status === 'unpublished' || p.status === 'draft' || p.status === 'deleted')) return;
+        const st = String(p.status || '').toLowerCase();
+        if (!includeDrafts && (p.published === false || st === 'unpublished' || st === 'draft' || st === 'scheduled' || st === 'deleted')) return;
 
         if (!p.slug || isInternalIdentifier(p.slug) || p.slug === p.id) {
           p.slug = generateSeoSlug(p.title || 'article');
@@ -978,9 +996,8 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
         p.category = normalizeEditorialPostCategory(p.category, p.slug, p.title);
         if (p.category === 'App Privacy Policies') p.isComplianceDocument = true;
 
-        if (!mergedMap.has(p.id) && (!p.slug || !mergedMap.has(p.slug))) {
-          mergedMap.set(p.id, p);
-          if (p.slug) mergedMap.set(p.slug, p);
+        if (!mergedMap.has(String(p.id))) {
+          mergedMap.set(String(p.id), p);
         }
       });
     }
@@ -990,18 +1007,18 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
 
   // 2. Fetch from server REST API /api/blog/posts
   try {
-    const res = await fetch('/api/blog/posts');
+    const res = await fetch('/api/blog/posts', { cache: 'no-store' });
     if (res.ok) {
       const data = await res.json();
       if (data && Array.isArray(data.posts)) {
         data.posts.forEach((p: BlogPost) => {
           if (deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug))) return;
-          if (!includeDrafts && (p.published === false || p.status === 'unpublished' || p.status === 'draft' || p.status === 'deleted')) return;
+          const st = String(p.status || '').toLowerCase();
+          if (!includeDrafts && (p.published === false || st === 'unpublished' || st === 'draft' || st === 'scheduled' || st === 'deleted')) return;
           p.category = normalizeEditorialPostCategory(p.category, p.slug, p.title);
           if (p.category === 'App Privacy Policies') p.isComplianceDocument = true;
-          if (!mergedMap.has(p.id) && (!p.slug || !mergedMap.has(p.slug))) {
-            mergedMap.set(p.id, p);
-            if (p.slug) mergedMap.set(p.slug, p);
+          if (!mergedMap.has(String(p.id))) {
+            mergedMap.set(String(p.id), p);
           }
         });
       }
@@ -1044,7 +1061,7 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
     }
   } catch (e) {}
 
-  const mergedList = Array.from(new Set(mergedMap.values()));
+  const mergedList = Array.from(mergedMap.values());
 
   const getMs = (dateVal: any): number => parseToMs(dateVal);
 
@@ -1063,85 +1080,32 @@ export async function fetchSingleBlogPost(idOrSlug: string, includeDrafts: boole
   if (!idOrSlug) return null;
   await syncDeletedIdsFromServer();
   const decodedTarget = decodeURIComponent(idOrSlug).trim();
+  const lowerTarget = decodedTarget.toLowerCase();
   const deletedIds = getDeletedPostIds();
   if (deletedIds.has(decodedTarget)) return null;
 
-  // 0. Resolve directly from EXPANDED_BLOG_POSTS first if matched by slug or id
-  if (Array.isArray(EXPANDED_BLOG_POSTS)) {
-    const exactFlagship = EXPANDED_BLOG_POSTS.find(p => p.slug === decodedTarget || p.id === decodedTarget);
-    if (exactFlagship) {
-      return {
-        ...exactFlagship,
-        category: normalizeEditorialPostCategory(exactFlagship.category, exactFlagship.slug, exactFlagship.title),
-        imageUrl: getUniquePostImage(exactFlagship.title, exactFlagship.category, exactFlagship.imageUrl, exactFlagship.content),
-        views: 0,
-      };
+  const isEligible = (p: BlogPost | null | undefined): p is BlogPost => {
+    if (!p) return false;
+    if (deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug)) || (p.bloggerId && deletedIds.has(p.bloggerId))) {
+      return false;
     }
-  }
-
-  // A. Direct document lookup in Firestore
-  try {
-    const docRef = doc(db, COLL_POSTS, decodedTarget);
-    const snap = await getDoc(docRef);
-    if (snap.exists()) {
-      const post = { id: snap.id, ...snap.data() } as BlogPost;
-      if (deletedIds.has(post.id) || (post.slug && deletedIds.has(post.slug)) || (post.bloggerId && deletedIds.has(post.bloggerId))) return null;
-
-      if (isPlaceholderTitle(post.title)) {
-        post.title = deriveMeaningfulTitleFromContent(post.content || '', post.title, post.slug || post.id);
-      }
-
-      if (!post.slug || isInternalIdentifier(post.slug) || post.slug === post.id) {
-        post.slug = generateSeoSlug(post.title || 'article');
-      } else {
-        post.slug = sanitizeSlug(post.slug, post.title);
-      }
-      post.category = normalizeEditorialPostCategory(post.category, post.slug, post.title);
-      if (includeDrafts || (post.published !== false && post.status !== 'unpublished' && post.status !== 'draft' && post.status !== 'deleted')) {
-        return post;
-      }
+    const st = String(p.status || '').toLowerCase();
+    if (st === 'deleted') return false;
+    if (!includeDrafts && (p.published === false || st === 'unpublished' || st === 'draft' || st === 'scheduled')) {
+      return false;
     }
-  } catch (fsErr) {
-    console.warn(`[Single post lookup] Direct doc read skipped for "${decodedTarget}":`, fsErr);
-  }
+    return true;
+  };
 
-  // B. Query Firestore by clean slug
+  // A. Query Server REST API first (D1 authoritative for AI-generated & published posts)
   try {
-    const qSlug = query(collection(db, COLL_POSTS), where('slug', '==', decodedTarget));
-    const snapSlug = await getDocs(qSlug);
-    if (!snapSlug.empty) {
-      const docSnap = snapSlug.docs[0];
-      const post = { id: docSnap.id, ...docSnap.data() } as BlogPost;
-      if (deletedIds.has(post.id) || (post.slug && deletedIds.has(post.slug)) || (post.bloggerId && deletedIds.has(post.bloggerId))) return null;
-
-      if (isPlaceholderTitle(post.title)) {
-        post.title = deriveMeaningfulTitleFromContent(post.content || '', post.title, post.slug || post.id);
-      }
-
-      if (!post.slug || isInternalIdentifier(post.slug) || post.slug === post.id) {
-        post.slug = generateSeoSlug(post.title || 'article');
-      } else {
-        post.slug = sanitizeSlug(post.slug, post.title);
-      }
-      post.category = normalizeEditorialPostCategory(post.category, post.slug, post.title);
-      if (includeDrafts || (post.published !== false && post.status !== 'unpublished' && post.status !== 'draft' && post.status !== 'deleted')) {
-        return post;
-      }
-    }
-  } catch (qErr) {
-    console.warn(`[Single post lookup] Slug query skipped for "${decodedTarget}":`, qErr);
-  }
-
-  // C. Query Server REST API /api/blog/posts/:slug
-  try {
-    const res = await fetch(`/api/blog/posts/${encodeURIComponent(decodedTarget)}`);
+    const querySuffix = includeDrafts ? '?includeDrafts=true' : '';
+    const res = await fetch(`/api/blog/posts/${encodeURIComponent(decodedTarget)}${querySuffix}`, { cache: 'no-store' });
     if (res.ok) {
       const data = await res.json();
       if (data && data.post) {
         const p = data.post as BlogPost;
-        if (!deletedIds.has(p.id) && (!p.slug || !deletedIds.has(p.slug))) {
-          p.published = true;
-          p.status = 'published';
+        if (isEligible(p)) {
           p.category = normalizeEditorialPostCategory(p.category, p.slug, p.title);
           return p;
         }
@@ -1151,14 +1115,65 @@ export async function fetchSingleBlogPost(idOrSlug: string, includeDrafts: boole
     console.warn(`[Single post lookup] REST API query skipped for "${decodedTarget}":`, apiErr);
   }
 
-  // D. Search all posts in local catalog
+  // B. Resolve exact match from authoritative EXPANDED_BLOG_POSTS
+  if (Array.isArray(EXPANDED_BLOG_POSTS)) {
+    const exactFlagship =
+      EXPANDED_BLOG_POSTS.find(p => p.slug === decodedTarget) ||
+      EXPANDED_BLOG_POSTS.find(p => p.slug && p.slug.toLowerCase() === lowerTarget) ||
+      EXPANDED_BLOG_POSTS.find(p => p.id === decodedTarget);
+    if (exactFlagship) {
+      const item: BlogPost = {
+        ...exactFlagship,
+        category: normalizeEditorialPostCategory(exactFlagship.category, exactFlagship.slug, exactFlagship.title),
+        imageUrl: getUniquePostImage(exactFlagship.title, exactFlagship.category, exactFlagship.imageUrl, exactFlagship.content),
+        views: 0,
+      };
+      if (isEligible(item)) return item;
+    }
+  }
+
+  // C. Query Firestore strictly by exact slug first
+  try {
+    const qSlug = query(collection(db, COLL_POSTS), where('slug', '==', decodedTarget));
+    const snapSlug = await getDocs(qSlug);
+    if (!snapSlug.empty) {
+      const docSnap = snapSlug.docs[0];
+      const post = { id: docSnap.id, ...docSnap.data() } as BlogPost;
+      if (isPlaceholderTitle(post.title)) {
+        post.title = deriveMeaningfulTitleFromContent(post.content || '', post.title, post.slug || post.id);
+      }
+      post.category = normalizeEditorialPostCategory(post.category, post.slug, post.title);
+      if (isEligible(post)) return post;
+    }
+  } catch (qErr) {
+    console.warn(`[Single post lookup] Slug query skipped for "${decodedTarget}":`, qErr);
+  }
+
+  // D. Direct document lookup by ID in Firestore
+  try {
+    const docRef = doc(db, COLL_POSTS, decodedTarget);
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      const post = { id: snap.id, ...snap.data() } as BlogPost;
+      if (isPlaceholderTitle(post.title)) {
+        post.title = deriveMeaningfulTitleFromContent(post.content || '', post.title, post.slug || post.id);
+      }
+      post.category = normalizeEditorialPostCategory(post.category, post.slug, post.title);
+      if (isEligible(post)) return post;
+    }
+  } catch (fsErr) {
+    console.warn(`[Single post lookup] Direct doc read skipped for "${decodedTarget}":`, fsErr);
+  }
+
+  // E. Strict exact lookup in local catalog (exact slug first, then exact ID, then bloggerId — NO fuzzy title fallback)
   try {
     const allPosts = await fetchBlogPosts(undefined, true, includeDrafts);
-    const found = allPosts.find(p => p.slug === decodedTarget || p.id === decodedTarget || sanitizeSlug(p.title) === decodedTarget);
-    if (found) {
-      if (deletedIds.has(found.id) || (found.slug && deletedIds.has(found.slug)) || (found.bloggerId && deletedIds.has(found.bloggerId))) {
-        return null;
-      }
+    const found =
+      allPosts.find(p => p && typeof p.slug === 'string' && p.slug === decodedTarget) ||
+      allPosts.find(p => p && typeof p.slug === 'string' && p.slug.toLowerCase() === lowerTarget) ||
+      allPosts.find(p => p && p.id === decodedTarget) ||
+      allPosts.find(p => p && p.bloggerId === decodedTarget);
+    if (found && isEligible(found)) {
       return found;
     }
   } catch (e) {}
@@ -1213,16 +1228,14 @@ export function subscribeToBlogPosts(callback: (posts: BlogPost[]) => void, filt
     fetchBlogPosts(filterCategory, includeFuture, includeDrafts).then(fullCatalog => {
       const mergedMap = new Map<string, BlogPost>();
       resultList.forEach(p => {
-        mergedMap.set(p.id, p);
-        if (p.slug) mergedMap.set(p.slug, p);
+        mergedMap.set(String(p.id), p);
       });
       fullCatalog.forEach(p => {
-        if (!mergedMap.has(p.id) && (!p.slug || !mergedMap.has(p.slug))) {
-          mergedMap.set(p.id, p);
-          if (p.slug) mergedMap.set(p.slug, p);
+        if (!mergedMap.has(String(p.id))) {
+          mergedMap.set(String(p.id), p);
         }
       });
-      const completeList = Array.from(new Set(mergedMap.values()));
+      const completeList = Array.from(mergedMap.values());
       completeList.sort((x, y) => getMs(y.publishedAt) - getMs(x.publishedAt));
       callback(deduplicateBlogPosts(completeList));
     }).catch(() => {

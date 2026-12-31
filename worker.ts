@@ -11532,9 +11532,33 @@ export default {
             try {
               const d1Posts = await getAllD1CollectionDocs(env.DB, 'posts');
               if (Array.isArray(d1Posts) && d1Posts.length > 0) {
-                posts = [...d1Posts, ...posts];
+                const publicD1Posts = d1Posts.filter((p: any) => {
+                  if (!p) return false;
+                  const st = String(p.status || '').toLowerCase();
+                  return st !== 'deleted' && st !== 'draft' && st !== 'unpublished' && st !== 'scheduled' && p.published !== false;
+                });
+                posts = [...publicD1Posts, ...posts];
               }
             } catch {}
+          }
+        }
+
+        let articleNotFound = false;
+        if (isArticleRoute) {
+          const postRouteMatch = reqPath.match(/^\/(?:blog|post|posts)\/([^/?#]+)/i);
+          const rawKey = postRouteMatch ? postRouteMatch[1] : queryPostId;
+          if (rawKey && !['category', 'tag'].includes(rawKey.toLowerCase())) {
+            const decoded = decodeURIComponent(rawKey).trim();
+            const lowerDecoded = decoded.toLowerCase();
+            const found =
+              posts.find((p: any) => p && typeof p.slug === 'string' && p.slug === decoded) ||
+              posts.find((p: any) => p && typeof p.slug === 'string' && p.slug.toLowerCase() === lowerDecoded) ||
+              posts.find((p: any) => p && p.id && String(p.id) === decoded) ||
+              posts.find((p: any) => p && p.id && String(p.id).toLowerCase() === lowerDecoded) ||
+              posts.find((p: any) => p && p.bloggerId && String(p.bloggerId).toLowerCase() === lowerDecoded);
+            if (!found) {
+              articleNotFound = true;
+            }
           }
         }
 
@@ -11558,7 +11582,7 @@ export default {
         headers.delete('content-encoding');
 
         return new Response(method === 'HEAD' ? null : enrichedHtml, {
-          status: 200,
+          status: articleNotFound ? 404 : 200,
           headers,
         });
       } catch (seoErr) {

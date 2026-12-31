@@ -904,17 +904,22 @@ export function resolvePageSeoMetadata(ctx: SeoResolutionContext): SeoMetadata {
     (queryPostId && (pathname === '/' || lowerPath === '/blog') ? queryPostId : '');
 
   if (resolvedPostKey && !['category', 'tag'].includes(resolvedPostKey.toLowerCase())) {
+    const lowerKey = resolvedPostKey.toLowerCase();
+    const eligiblePosts = Array.isArray(ctx.posts)
+      ? ctx.posts.filter((p) => {
+          if (!p) return false;
+          const st = String(p.status || '').toLowerCase();
+          return st !== 'deleted' && st !== 'draft' && st !== 'unpublished' && st !== 'scheduled' && p.published !== false;
+        })
+      : [];
     const matchedPost =
       ctx.post ||
-      (Array.isArray(ctx.posts)
-        ? ctx.posts.find(
-            (p) =>
-              p &&
-              (p.slug === resolvedPostKey ||
-                p.id === resolvedPostKey ||
-                p.bloggerId === resolvedPostKey)
-          )
-        : null);
+      eligiblePosts.find((p) => p && typeof p.slug === 'string' && p.slug === resolvedPostKey) ||
+      eligiblePosts.find((p) => p && typeof p.slug === 'string' && p.slug.toLowerCase() === lowerKey) ||
+      eligiblePosts.find((p) => p && p.id && String(p.id) === resolvedPostKey) ||
+      eligiblePosts.find((p) => p && p.id && String(p.id).toLowerCase() === lowerKey) ||
+      eligiblePosts.find((p) => p && p.bloggerId && String(p.bloggerId).toLowerCase() === lowerKey) ||
+      null;
 
     if (matchedPost) {
       const rawTitle = String(matchedPost.seoTitle || matchedPost.title || 'Editorial Article').trim();
@@ -996,6 +1001,16 @@ export function resolvePageSeoMetadata(ctx: SeoResolutionContext): SeoMetadata {
         },
       });
     }
+
+    // Never substitute an unrelated or homepage article when a specific blog slug does not exist
+    const notFoundCanonical = `${CANONICAL_ORIGIN}/blog/${encodeURIComponent(resolvedPostKey)}`;
+    return makeMeta({
+      title: `Article Not Found | ${SITE_NAME}`,
+      description: `The requested article could not be found on ${SITE_NAME}.`,
+      canonicalUrl: notFoundCanonical,
+      ogImage: globalOgFallback,
+      robots: 'noindex, nofollow',
+    });
   }
 
   // 6. Search Pages (/blog?search=... or /search?q=...)

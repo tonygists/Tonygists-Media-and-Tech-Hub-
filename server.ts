@@ -15246,11 +15246,39 @@ app.post('/api/blog/save-post', async (req, res) => {
       postData.title = deriveMeaningfulTitleFromContent(postData.content, postData.title, postData.slug || postData.id);
     }
 
-    const postId = postData.id || ('post_' + Date.now());
-    const rawSlug = postData.slug ? postData.slug.trim() : '';
-    const slug = (rawSlug && !isInternalIdentifier(rawSlug) && rawSlug !== postId)
+    const postId = String(postData.id || ('post_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7))).trim();
+    const rawSlug = postData.slug ? String(postData.slug).trim() : '';
+
+    // Ensure cache is loaded so we can guarantee slug uniqueness against all other articles
+    if (!cachedBloggerPosts) {
+      cachedBloggerPosts = loadDiskBloggerCache() || [];
+    }
+    const takenSlugs = new Set<string>();
+    const registerTaken = (p: any) => {
+      if (!p || String(p.id) === postId || p.status === 'deleted') return;
+      if (p.slug) takenSlugs.add(String(p.slug).toLowerCase().trim());
+    };
+    cachedBloggerPosts.forEach(registerTaken);
+    try {
+      const d1All = await d1Database.queryDocuments('posts').catch(() => []);
+      if (Array.isArray(d1All)) d1All.forEach(registerTaken);
+    } catch {}
+    try {
+      if (fs.existsSync(IMPORTED_POSTS_FILE)) {
+        const impAll = JSON.parse(fs.readFileSync(IMPORTED_POSTS_FILE, 'utf-8'));
+        if (Array.isArray(impAll)) impAll.forEach(registerTaken);
+      }
+    } catch {}
+
+    const baseSlug = (rawSlug && !isInternalIdentifier(rawSlug) && rawSlug !== postId)
       ? sanitizeSlug(rawSlug, postData.title)
       : generateSeoSlug(postData.title || 'article');
+    let slug = baseSlug;
+    let slugCounter = 2;
+    while (takenSlugs.has(slug.toLowerCase())) {
+      slug = `${baseSlug}-${slugCounter}`;
+      slugCounter++;
+    }
 
     const isPendingDraftOrScheduled = postData.status === 'draft' || postData.status === 'scheduled' || postData.published === false;
     const rawViews = postData.viewCount !== undefined ? postData.viewCount : postData.views;
@@ -15265,13 +15293,9 @@ app.post('/api/blog/save-post', async (req, res) => {
     // Save to Firestore via REST and Cloudflare D1 mirror
     const writeSuccess = await saveFirestorePostREST(postId, fullPostData);
     await d1Database.saveDocument('posts', postId, fullPostData).catch(() => {});
-    
-    // Also update in-memory cache and disk cache
-    if (!cachedBloggerPosts) {
-      cachedBloggerPosts = loadDiskBloggerCache() || [];
-    }
 
-    const existingIdx = cachedBloggerPosts.findIndex((p: any) => p.id === postId || p.slug === slug);
+    // Match strictly by postId so saving a distinct article can NEVER overwrite another article
+    const existingIdx = cachedBloggerPosts.findIndex((p: any) => String(p.id) === postId);
     if (existingIdx >= 0) {
       cachedBloggerPosts[existingIdx] = { ...cachedBloggerPosts[existingIdx], ...fullPostData };
     } else {
@@ -15297,7 +15321,7 @@ app.post('/api/blog/save-post', async (req, res) => {
       if (fs.existsSync(IMPORTED_POSTS_FILE)) {
         try { imported = JSON.parse(fs.readFileSync(IMPORTED_POSTS_FILE, 'utf-8')); } catch (e) {}
       }
-      const impIdx = imported.findIndex((p: any) => p.id === postId || p.slug === slug);
+      const impIdx = imported.findIndex((p: any) => String(p.id) === postId);
       if (impIdx >= 0) {
         imported[impIdx] = { ...imported[impIdx], ...fullPostData };
       } else {
@@ -15314,7 +15338,7 @@ app.post('/api/blog/save-post', async (req, res) => {
       console.warn(`[Post Save Notice] Firestore REST write was unsuccessful for post "${postId}", but saved to server disk backup.`);
     }
 
-    return res.json({ success: true, id: postId, slug, firestoreSaved: writeSuccess });
+    return res.json({ success: true, id: postId, slug, post: fullPostData, firestoreSaved: writeSuccess });
   } catch (err: any) {
     console.error('[Blog Post Save Server Error]:', err);
     return res.status(500).json({ error: err?.message || String(err) });
@@ -16843,7 +16867,7 @@ if (!fs.existsSync(uploadsDir)) {
 }
 
 // Serve /uploads, /api/uploads, and /apps directly from local cache or Cloudflare R2
-app.get(['/uploads/:filename', '/api/uploads/:filename', '/apps/:part1/:filename', '/apps/:filename'], async (req, res, next) => {
+app.get(['/uploads/blog/:filename', '/api/uploads/blog/:filename', '/uploads/:filename', '/api/uploads/:filename', '/apps/:part1/:filename', '/apps/:filename'], async (req, res, next) => {
   const normalizedPath = req.path.startsWith('/api/uploads/')
     ? req.path.replace(/^\/api\/uploads\//, 'uploads/')
     : (req.path.startsWith('/') ? req.path.slice(1) : req.path);
@@ -17676,17 +17700,24 @@ async function getAllCatalogPostsServer(): Promise<any[]> {
     };
   };
 
+  const isPublicDoc = (rawP: any): boolean => {
+    if (!rawP) return false;
+    const st = String(rawP.status || '').toLowerCase().trim();
+    if (st === 'deleted' || st === 'draft' || st === 'unpublished' || st === 'scheduled' || st === 'archived') return false;
+    if (rawP.published === false) return false;
+    return true;
+  };
+
   // 1. Get Firestore posts via REST
   try {
     const firestorePosts = await getFirestorePostsREST();
     if (Array.isArray(firestorePosts)) {
       firestorePosts.forEach(rawP => {
         if (rawP && rawP.id && !deletedIds.has(rawP.id) && !deletedIds.has(rawP.slug) && !deletedIds.has(rawP.bloggerId)) {
-          if (rawP.status !== 'deleted') {
-            const enriched = enrichIfEmpty({ ...rawP, published: true, status: 'published' });
+          if (isPublicDoc(rawP)) {
+            const enriched = enrichIfEmpty(rawP);
             if (isValidArticle(enriched)) {
-              mergedMap.set(enriched.id, enriched);
-              if (enriched.slug) mergedMap.set(enriched.slug, enriched);
+              mergedMap.set(String(enriched.id), enriched);
             }
           }
         }
@@ -17700,12 +17731,13 @@ async function getAllCatalogPostsServer(): Promise<any[]> {
     if (bloggerRes && Array.isArray(bloggerRes.posts)) {
       bloggerRes.posts.forEach(rawP => {
         if (rawP && rawP.id && !deletedIds.has(rawP.id) && !deletedIds.has(rawP.slug) && !deletedIds.has(rawP.bloggerId)) {
-          const enriched = enrichIfEmpty({ ...rawP, published: true, status: 'published' });
-          if (isValidArticle(enriched)) {
-            const existingInMap = mergedMap.get(enriched.id) || (enriched.slug ? mergedMap.get(enriched.slug) : null);
-            if (!existingInMap || !isValidArticle(existingInMap)) {
-              mergedMap.set(enriched.id, enriched);
-              if (enriched.slug) mergedMap.set(enriched.slug, enriched);
+          if (isPublicDoc(rawP)) {
+            const enriched = enrichIfEmpty(rawP);
+            if (isValidArticle(enriched)) {
+              const existingInMap = mergedMap.get(String(enriched.id));
+              if (!existingInMap || !isValidArticle(existingInMap)) {
+                mergedMap.set(String(enriched.id), enriched);
+              }
             }
           }
         }
@@ -17720,12 +17752,13 @@ async function getAllCatalogPostsServer(): Promise<any[]> {
       if (Array.isArray(data)) {
         data.forEach(rawP => {
           if (rawP && rawP.id && !deletedIds.has(rawP.id) && !deletedIds.has(rawP.slug)) {
-            const enriched = enrichIfEmpty({ ...rawP, published: true, status: 'published' });
-            if (isValidArticle(enriched)) {
-              const existingInMap = mergedMap.get(enriched.id) || (enriched.slug ? mergedMap.get(enriched.slug) : null);
-              if (!existingInMap || !isValidArticle(existingInMap)) {
-                mergedMap.set(enriched.id, enriched);
-                if (enriched.slug) mergedMap.set(enriched.slug, enriched);
+            if (isPublicDoc(rawP)) {
+              const enriched = enrichIfEmpty(rawP);
+              if (isValidArticle(enriched)) {
+                const existingInMap = mergedMap.get(String(enriched.id));
+                if (!existingInMap || !isValidArticle(existingInMap)) {
+                  mergedMap.set(String(enriched.id), enriched);
+                }
               }
             }
           }
@@ -17741,10 +17774,9 @@ async function getAllCatalogPostsServer(): Promise<any[]> {
         if (rawP && rawP.id && !deletedIds.has(rawP.id) && !deletedIds.has(rawP.slug)) {
           const enriched = enrichIfEmpty({ ...rawP, published: true, status: 'published' });
           if (isValidArticle(enriched)) {
-            const existingInMap = mergedMap.get(enriched.id) || (enriched.slug ? mergedMap.get(enriched.slug) : null);
+            const existingInMap = mergedMap.get(String(enriched.id));
             if (!existingInMap || !isValidArticle(existingInMap)) {
-              mergedMap.set(enriched.id, enriched);
-              if (enriched.slug) mergedMap.set(enriched.slug, enriched);
+              mergedMap.set(String(enriched.id), enriched);
             }
           }
         }
@@ -17752,7 +17784,7 @@ async function getAllCatalogPostsServer(): Promise<any[]> {
     }
   } catch (e) {}
 
-  const rawList = Array.from(new Set(mergedMap.values())).filter((p: any) => isValidArticle(p));
+  const rawList = Array.from(mergedMap.values()).filter((p: any) => isValidArticle(p));
   rawList.sort((a: any, b: any) => new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime());
   
   // Enforce robust deduplication by ID, Slug, Normalized Title, and Content Fingerprint
@@ -17833,22 +17865,25 @@ async function serveSeoHtmlForRequest(req: express.Request, res: express.Respons
         (Boolean(queryPostId) && (lowerPath === '/' || lowerPath === '/index.html')));
 
     let posts: any[] = [];
+    let articleNotFound = false;
     if (isArticleRoute) {
       posts = await getAllCatalogPostsServer();
-      // Preserve 301 permanent redirect from internal ID / legacy slug to clean canonical slug URL
       const postRouteMatch = reqPath.match(/^\/(?:blog|post|posts)\/([^/?#]+)/i);
-      const rawIdOrSlug = postRouteMatch ? postRouteMatch[1] : '';
+      const rawIdOrSlug = postRouteMatch ? postRouteMatch[1] : queryPostId;
       if (rawIdOrSlug) {
         const decoded = decodeURIComponent(rawIdOrSlug).trim();
         const lowerDecoded = decoded.toLowerCase();
-        const matched = posts.find(
-          (p: any) =>
-            p &&
-            ((p.id && String(p.id).toLowerCase() === lowerDecoded) ||
-              (p.slug && String(p.slug).toLowerCase() === lowerDecoded) ||
-              (p.bloggerId && String(p.bloggerId).toLowerCase() === lowerDecoded))
-        );
-        if (matched && matched.slug && matched.slug !== decoded && matched.slug !== rawIdOrSlug) {
+        // Match exact slug first, then exact id, then legacy bloggerId
+        const matched =
+          posts.find((p: any) => p && typeof p.slug === 'string' && p.slug === decoded) ||
+          posts.find((p: any) => p && typeof p.slug === 'string' && p.slug.toLowerCase() === lowerDecoded) ||
+          posts.find((p: any) => p && p.id && String(p.id) === decoded) ||
+          posts.find((p: any) => p && p.id && String(p.id).toLowerCase() === lowerDecoded) ||
+          posts.find((p: any) => p && p.bloggerId && String(p.bloggerId).toLowerCase() === lowerDecoded);
+
+        if (!matched) {
+          articleNotFound = true;
+        } else if (postRouteMatch && matched.slug && matched.slug !== decoded && matched.slug !== rawIdOrSlug) {
           return res.redirect(301, `/blog/${encodeURIComponent(matched.slug)}`);
         }
       }
@@ -17885,7 +17920,7 @@ async function serveSeoHtmlForRequest(req: express.Request, res: express.Respons
     const enrichedHtml = injectSeoMetadataIntoHtml(html, seoMeta);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    return res.status(200).send(enrichedHtml);
+    return res.status(articleNotFound ? 404 : 200).send(enrichedHtml);
   } catch (error) {
     console.warn('[SEO Interceptor Warning] Continuing standard fallback:', error);
     return next();
@@ -18612,7 +18647,13 @@ app.get('/api/blog/posts/:slug', async (req, res) => {
     }
 
     const posts = await getAllCatalogPostsServer();
-    const match = posts.find(p => p.slug === decoded || p.id === decoded || p.bloggerId === decoded);
+    const lowerDecoded = decoded.toLowerCase();
+    const match =
+      posts.find(p => p && typeof p.slug === 'string' && p.slug === decoded) ||
+      posts.find(p => p && typeof p.slug === 'string' && p.slug.toLowerCase() === lowerDecoded) ||
+      posts.find(p => p && p.id && String(p.id) === decoded) ||
+      posts.find(p => p && p.id && String(p.id).toLowerCase() === lowerDecoded) ||
+      posts.find(p => p && p.bloggerId && String(p.bloggerId) === decoded);
     
     if (match) {
       if (deletedIds.has(match.id) || (match.slug && deletedIds.has(match.slug)) || (match.bloggerId && deletedIds.has(match.bloggerId))) {
@@ -18620,7 +18661,7 @@ app.get('/api/blog/posts/:slug', async (req, res) => {
       }
       res.json({ success: true, post: match });
     } else {
-      res.status(404).json({ success: false, error: "Post not found" });
+      res.status(404).json({ success: false, error: "Post not found", requestedSlug: decoded });
     }
   } catch (error: any) {
     res.status(500).json({ success: false, error: error.message });

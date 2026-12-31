@@ -733,6 +733,12 @@ function renderWidgetContent(widget: SidebarWidget, ctx: any) {
                         alt={post.title}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          if (img.dataset.fallbackApplied) return;
+                          img.dataset.fallbackApplied = '1';
+                          img.src = getUniquePostImage(post.title, post.category, '', post.content);
+                        }}
                       />
                     </div>
                   )}
@@ -846,6 +852,12 @@ function renderWidgetContent(widget: SidebarWidget, ctx: any) {
                         alt={post.title}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          if (img.dataset.fallbackApplied) return;
+                          img.dataset.fallbackApplied = '1';
+                          img.src = getUniquePostImage(post.title, post.category, '', post.content);
+                        }}
                       />
                       <span className="absolute top-1 left-1 w-5 h-5 rounded bg-slate-950/85 text-white font-mono text-[10px] font-bold flex items-center justify-center tabular-nums">
                         {index + 1}
@@ -1390,6 +1402,12 @@ function renderWidgetContent(widget: SidebarWidget, ctx: any) {
                         alt={post.title}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          if (img.dataset.fallbackApplied) return;
+                          img.dataset.fallbackApplied = '1';
+                          img.src = getUniquePostImage(post.title, post.category, '', post.content);
+                        }}
                       />
                     </div>
                   )}

@@ -372,39 +372,95 @@ export const BlogView: React.FC<BlogViewProps> = ({
 
   // Track viewed post IDs in memory to avoid duplicate view count increments
   const viewedPostIdsRef = useRef<Set<string>>(new Set());
+  // Monotonic request token so out-of-order async responses can never overwrite the active article
+  const requestIdRef = useRef<number>(0);
 
-  // Second Effect - Load single post details when selectedPostId changes
+  const findExactPostInList = (list: BlogPost[], rawTarget: string): BlogPost | null => {
+    if (!rawTarget || !Array.isArray(list) || list.length === 0) return null;
+    const decoded = decodeURIComponent(rawTarget).trim();
+    const lower = decoded.toLowerCase();
+    const aliasTarget = LEGACY_URL_ALIASES[decoded] || LEGACY_URL_ALIASES[rawTarget];
+    if (aliasTarget) {
+      const aliased = list.find(p => p && (p.slug === aliasTarget || p.id === aliasTarget));
+      if (aliased) return aliased;
+    }
+
+    // 1. Exact slug match (case-sensitive then case-insensitive)
+    const exactSlug = list.find(p => p && typeof p.slug === 'string' && p.slug === decoded);
+    if (exactSlug) return exactSlug;
+    const ciSlug = list.find(p => p && typeof p.slug === 'string' && p.slug.toLowerCase() === lower);
+    if (ciSlug) return ciSlug;
+
+    // 2. Exact ID match
+    const exactId = list.find(p => p && p.id === decoded);
+    if (exactId) return exactId;
+    const ciId = list.find(p => p && p.id && String(p.id).toLowerCase() === lower);
+    if (ciId) return ciId;
+
+    // 3. Exact legacy bloggerId match
+    const exactBlogger = list.find(p => p && p.bloggerId && String(p.bloggerId) === decoded);
+    if (exactBlogger) return exactBlogger;
+
+    // 4. Only strip legacy imported_/post- prefixes if no exact slug/ID matched
+    const stripped = decoded.replace(/^imported_/, '').replace(/^post-/, '');
+    if (stripped && stripped !== decoded) {
+      const strippedAlias = LEGACY_URL_ALIASES[stripped];
+      if (strippedAlias) {
+        const aliased = list.find(p => p && (p.slug === strippedAlias || p.id === strippedAlias));
+        if (aliased) return aliased;
+      }
+      const byStripped = list.find(p => p && (p.slug === stripped || p.id === stripped || p.id === 'post-' + stripped));
+      if (byStripped) return byStripped;
+    }
+
+    return null;
+  };
+
+  // Second Effect - Load single post details strictly keyed by selectedPostId
   useEffect(() => {
     let active = true;
+    const reqId = ++requestIdRef.current;
 
     if (selectedPostId) {
-      if (!currentPost) setIsLoading(true);
+      const rawTarget = selectedPostId;
+      const decoded = decodeURIComponent(rawTarget).trim();
+
+      // Immediately clear previous article if it does not strictly match the newly requested URL slug/ID
+      setCurrentPost((prev) => {
+        if (!prev) return null;
+        const matchesPrev =
+          prev.slug === decoded ||
+          prev.id === decoded ||
+          (prev.slug && prev.slug.toLowerCase() === decoded.toLowerCase()) ||
+          (prev.bloggerId && prev.bloggerId === decoded);
+        return matchesPrev ? prev : null;
+      });
+      setIsLoading(true);
+
       async function loadPostDetail() {
-        const rawTarget = selectedPostId || '';
-        const decoded = decodeURIComponent(rawTarget);
-        let normalized = decoded.replace(/^imported_/, '').replace(/^post-/, '');
-
-        let targetId = LEGACY_URL_ALIASES[decoded] || LEGACY_URL_ALIASES[rawTarget] || LEGACY_URL_ALIASES[normalized] || normalized;
-
-        if (targetId !== rawTarget && targetId !== decoded) {
-          setSelectedPostId(targetId);
+        const aliasTarget = LEGACY_URL_ALIASES[decoded] || LEGACY_URL_ALIASES[rawTarget];
+        if (aliasTarget && aliasTarget !== decoded) {
+          setSelectedPostId(aliasTarget);
           if (window.history && window.history.replaceState) {
-            window.history.replaceState(null, '', `/blog/${targetId}`);
+            window.history.replaceState(null, '', `/blog/${encodeURIComponent(aliasTarget)}`);
           }
           return;
         }
 
-        const existing = posts.find(p => p.id === targetId || p.slug === targetId || p.id === 'post-' + targetId || p.slug === 'post-' + targetId || p.id === decoded || p.slug === decoded);
+        const existing = findExactPostInList(posts, rawTarget);
         if (existing) {
-          if (active) {
+          if (active && reqId === requestIdRef.current) {
             setCurrentPost(existing);
             setIsLoading(false);
           }
-          // If the post has a clean SEO slug and URL contains an ID or internal identifier, upgrade URL state seamlessly
-          if (existing.slug && existing.slug !== rawTarget && existing.slug !== decoded) {
+          // Only canonicalize URL when the URL currently holds an internal ID / bloggerId / alias
+          const isIdUrl =
+            existing.id === decoded ||
+            (existing.bloggerId && existing.bloggerId === decoded);
+          if (isIdUrl && existing.slug && existing.slug !== decoded) {
             setSelectedPostId(existing.slug);
             if (window.history && window.history.replaceState) {
-              window.history.replaceState(null, '', `/blog/${existing.slug}`);
+              window.history.replaceState(null, '', `/blog/${encodeURIComponent(existing.slug)}`);
             }
           }
           if (!viewedPostIdsRef.current.has(existing.id)) {
@@ -414,16 +470,19 @@ export const BlogView: React.FC<BlogViewProps> = ({
           return;
         }
 
-        if (active) setIsLoading(true);
-
         try {
-          const postObj = await fetchSingleBlogPost(targetId);
-          if (postObj && active) {
+          const postObj = await fetchSingleBlogPost(decoded);
+          if (!active || reqId !== requestIdRef.current) return;
+
+          if (postObj) {
             setCurrentPost(postObj);
-            if (postObj.slug && postObj.slug !== rawTarget && postObj.slug !== decoded) {
+            const isIdUrl =
+              postObj.id === decoded ||
+              (postObj.bloggerId && postObj.bloggerId === decoded);
+            if (isIdUrl && postObj.slug && postObj.slug !== decoded) {
               setSelectedPostId(postObj.slug);
               if (window.history && window.history.replaceState) {
-                window.history.replaceState(null, '', `/blog/${postObj.slug}`);
+                window.history.replaceState(null, '', `/blog/${encodeURIComponent(postObj.slug)}`);
               }
             }
             if (!viewedPostIdsRef.current.has(postObj.id)) {
@@ -431,26 +490,32 @@ export const BlogView: React.FC<BlogViewProps> = ({
               incrementPostViews(postObj.id, typeof document !== 'undefined' ? document.referrer : '');
             }
           } else {
-            const localPool = [...FALLBACK_POSTS, ...(IMPORTED_POSTS as BlogPost[])];
-            const localObj = !isPostDeleted(targetId) && !isPostDeleted(decoded) 
-              ? localPool.find(p => !isPostDeleted(p.id) && !isPostDeleted(p.slug) && (p.id === targetId || p.slug === targetId || p.id === decoded || p.slug === decoded))
-              : null;
-            if (localObj && active) {
+            const localPool = [...FALLBACK_POSTS, ...(IMPORTED_POSTS as BlogPost[])].filter(
+              p => p && !isPostDeleted(p.id) && !isPostDeleted(p.slug)
+            );
+            const localObj = !isPostDeleted(decoded) ? findExactPostInList(localPool, decoded) : null;
+            if (localObj) {
               setCurrentPost(localObj);
-              if (localObj.slug && localObj.slug !== rawTarget && localObj.slug !== decoded) {
+              if (localObj.id === decoded && localObj.slug && localObj.slug !== decoded) {
                 setSelectedPostId(localObj.slug);
                 if (window.history && window.history.replaceState) {
-                  window.history.replaceState(null, '', `/blog/${localObj.slug}`);
+                  window.history.replaceState(null, '', `/blog/${encodeURIComponent(localObj.slug)}`);
                 }
               }
-            } else if (active) {
+            } else {
+              // Strictly show 404 Article Not Found — never substitute another article
               setCurrentPost(null);
             }
           }
         } catch (err) {
           console.error("Could not load post detail logs", err);
+          if (active && reqId === requestIdRef.current) {
+            setCurrentPost(null);
+          }
         } finally {
-          if (active) setIsLoading(false);
+          if (active && reqId === requestIdRef.current) {
+            setIsLoading(false);
+          }
         }
       }
       loadPostDetail();
@@ -463,34 +528,41 @@ export const BlogView: React.FC<BlogViewProps> = ({
     };
   }, [selectedPostId]);
 
-  // Third Effect - Smoothly synchronize currentPost when posts array updates in background
+  // Third Effect - Smoothly synchronize currentPost when posts array updates in background (strictly same article only)
   useEffect(() => {
     if (selectedPostId && posts.length > 0) {
-      const decoded = decodeURIComponent(selectedPostId);
-      const normalized = decoded.replace(/^imported_/, '').replace(/^post-/, '');
-      const targetId = LEGACY_URL_ALIASES[decoded] || LEGACY_URL_ALIASES[selectedPostId] || LEGACY_URL_ALIASES[normalized] || normalized;
-      const match = posts.find(p => p.id === targetId || p.slug === targetId || p.id === 'post-' + targetId || p.slug === 'post-' + targetId || p.id === decoded || p.slug === decoded);
-      if (match) {
-        if (!currentPost) {
-          setCurrentPost(match);
-        } else if (match.content && (!currentPost.content || match.content.length > currentPost.content.length)) {
-          setCurrentPost(match);
-        }
+      const match = findExactPostInList(posts, selectedPostId);
+      if (!match) return;
+      if (!currentPost) {
+        setCurrentPost(match);
+      } else if (
+        currentPost.id === match.id &&
+        match.content &&
+        (!currentPost.content || match.content.length > currentPost.content.length)
+      ) {
+        setCurrentPost(match);
       }
     }
   }, [posts, selectedPostId, currentPost]);
 
-  // Synchronize client-side SEO and social sharing meta tags when viewing a blog post
+  // Synchronize client-side SEO and social sharing meta tags when viewing a blog post or 404
   useEffect(() => {
-    if (!currentPost) return;
-    const slugOrId = currentPost.slug || currentPost.id;
-    const resolvedImg = getUniquePostImage(currentPost.title, currentPost.category, currentPost.imageUrl, currentPost.content);
-    const meta = resolvePageSeoMetadata({
-      pathname: `/blog/${encodeURIComponent(slugOrId)}`,
-      post: { ...currentPost, imageUrl: currentPost.imageUrl || resolvedImg },
-    });
-    applySeoMetadataToDocument(meta);
-  }, [currentPost]);
+    if (currentPost) {
+      const slugOrId = currentPost.slug || currentPost.id;
+      const resolvedImg = getUniquePostImage(currentPost.title, currentPost.category, currentPost.imageUrl, currentPost.content);
+      const meta = resolvePageSeoMetadata({
+        pathname: `/blog/${encodeURIComponent(slugOrId)}`,
+        post: { ...currentPost, imageUrl: currentPost.imageUrl || resolvedImg },
+      });
+      applySeoMetadataToDocument(meta);
+    } else if (selectedPostId && !isLoading) {
+      const meta = resolvePageSeoMetadata({
+        pathname: `/blog/${encodeURIComponent(selectedPostId)}`,
+        posts: [],
+      });
+      applySeoMetadataToDocument(meta);
+    }
+  }, [currentPost, selectedPostId, isLoading]);
 
   // Parent and Child posts calculation
   const parentPost = useMemo(() => {
@@ -917,6 +989,12 @@ export const BlogView: React.FC<BlogViewProps> = ({
                 src={getUniquePostImage(currentPost.title, currentPost.category, currentPost.featuredImage || currentPost.imageUrl, currentPost.content)} 
                 alt={currentPost.imageAlt || currentPost.title} 
                 className="w-full h-auto max-h-[75vh] object-contain object-center block"
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  if (img.dataset.fallbackApplied) return;
+                  img.dataset.fallbackApplied = '1';
+                  img.src = getUniquePostImage(currentPost.title, currentPost.category, '', currentPost.content);
+                }}
               />
             </div>
             <div className={`p-5 sm:p-7 space-y-3 ${
@@ -1208,7 +1286,11 @@ export const BlogView: React.FC<BlogViewProps> = ({
                     </div>
                   </div>
                   <button 
-                    onClick={() => setSelectedPostId(parentPost.slug || parentPost.id)}
+                    onClick={() => {
+                      const targetSlug = parentPost.slug || parentPost.id;
+                      setSelectedPostId(targetSlug);
+                      setTab('blog', null, targetSlug);
+                    }}
                     className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs transition-all active:scale-95 flex items-center space-x-1.5 self-start md:self-auto cursor-pointer"
                   >
                     <span>View Series Directory</span>
@@ -1457,7 +1539,11 @@ export const BlogView: React.FC<BlogViewProps> = ({
                     {childPosts.map(child => (
                       <div 
                         key={child.id}
-                        onClick={() => setSelectedPostId(child.slug || child.id)}
+                        onClick={() => {
+                          const targetSlug = child.slug || child.id;
+                          setSelectedPostId(targetSlug);
+                          setTab('blog', null, targetSlug);
+                        }}
                         className="p-4 rounded-2xl bg-slate-950 border border-slate-800/80 hover:border-amber-500/60 transition-all cursor-pointer group space-y-2.5 shadow-md hover:shadow-amber-500/10"
                       >
                         <div className="flex items-center justify-between">
@@ -1498,7 +1584,8 @@ export const BlogView: React.FC<BlogViewProps> = ({
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                     {relatedPosts.map(rel => {
-                      const postUrl = `/blog/${rel.slug || rel.id}`;
+                      const targetSlug = rel.slug || rel.id;
+                      const postUrl = `/blog/${encodeURIComponent(targetSlug)}`;
                       return (
                         <div 
                           key={rel.id}
@@ -1509,7 +1596,8 @@ export const BlogView: React.FC<BlogViewProps> = ({
                             onClick={(e) => {
                               if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
                                 e.preventDefault();
-                                setSelectedPostId(rel.slug || rel.id);
+                                setSelectedPostId(targetSlug);
+                                setTab('blog', null, targetSlug);
                               }
                             }}
                             className="block space-y-2 flex-1 cursor-pointer"
@@ -1527,9 +1615,10 @@ export const BlogView: React.FC<BlogViewProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                setSelectedPostId(rel.slug || rel.id);
+                                setSelectedPostId(targetSlug);
+                                setTab('blog', null, targetSlug);
                               }}
-                              className="text-rose-500 hover:underline font-semibold text-xs inline-flex items-center space-x-1"
+                              className="text-rose-500 hover:underline font-semibold text-xs inline-flex items-center space-x-1 cursor-pointer"
                             >
                               <span>Read story</span>
                               <span>→</span>
@@ -2002,14 +2091,14 @@ export const BlogView: React.FC<BlogViewProps> = ({
           </div>
         </div>
       ) : (
-        /* Post not found state */
+        /* Strict 404 Article Not Found state — never substitutes another article */
         <div className="max-w-xl mx-auto my-16 p-8 text-center space-y-4 bg-slate-50 dark:bg-slate-900/50 rounded-2xl border border-slate-200 dark:border-slate-800 animate-fadeIn">
-          <div className="w-12 h-12 rounded-2xl bg-[#315BFF]/10 text-[#315BFF] flex items-center justify-center mx-auto">
-            <AlertCircle className="w-6 h-6" />
+          <div className="w-14 h-14 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center mx-auto font-mono font-bold text-lg">
+            404
           </div>
-          <h3 className="text-lg font-bold font-display text-slate-900 dark:text-white">Article Not Found</h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            The article you are looking for may have been updated or moved.
+          <h1 className="text-xl font-bold font-display text-slate-900 dark:text-white">Article Not Found</h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            We couldn&apos;t find a published article matching <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200">/blog/{selectedPostId}</span>. It may have been removed, unpublished, or the link may be incorrect.
           </p>
           <button
             onClick={() => {
@@ -2243,12 +2332,18 @@ export const BlogView: React.FC<BlogViewProps> = ({
                             : 'bg-slate-950/20 dark:bg-white/5 border-slate-800/15 dark:border-white/10 hover:border-rose-500/20'
                         }`}
                       >
-                        <div className="relative h-48 bg-slate-950 flex items-center justify-center overflow-hidden">
+                        <div className="relative h-48 bg-slate-900 flex items-center justify-center overflow-hidden">
                           <img 
                             referrerPolicy="no-referrer"
                             src={getUniquePostImage(post.title, post.category, post.featuredImage || post.imageUrl, post.content)} 
                             alt={post.imageAlt || post.title} 
-                            className="w-full h-full object-contain object-center group-hover:scale-102 transition-transform duration-500"
+                            className="w-full h-full object-contain object-center group-hover:scale-102 transition-transform duration-500 text-slate-200 text-xs p-2"
+                            onError={(e) => {
+                              const img = e.currentTarget;
+                              if (img.dataset.fallbackApplied) return;
+                              img.dataset.fallbackApplied = '1';
+                              img.src = getUniquePostImage(post.title, post.category, '', post.content);
+                            }}
                           />
                           {isAwardPost ? (
                             <span className="absolute bottom-3 left-3 inline-flex items-center space-x-1.5 bg-purple-950/95 text-amber-300 border border-amber-400/45 font-semibold text-[10px] px-2.5 py-1 rounded-md uppercase tracking-wide">
@@ -2285,7 +2380,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                               </p>
                             )}
                             <a 
-                              href={`/blog/${post.slug || post.id}`}
+                              href={`/blog/${encodeURIComponent(post.slug || post.id)}`}
                               onClick={(e) => {
                                 if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
                                   e.preventDefault();
@@ -2327,7 +2422,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                               Tony Odijie
                             </a>
                             <a 
-                              href={post.originalUrl || `/blog/${post.slug || post.id}`}
+                              href={post.originalUrl || `/blog/${encodeURIComponent(post.slug || post.id)}`}
                               target={post.originalUrl ? "_blank" : "_self"}
                               rel="noopener noreferrer"
                               onClick={(e) => {
