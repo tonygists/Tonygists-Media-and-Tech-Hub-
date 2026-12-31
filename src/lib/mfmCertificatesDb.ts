@@ -169,54 +169,72 @@ export async function safeFetchMfmAdmin(
   return { res, data };
 }
 
-export async function checkMfmBackendHealth(): Promise<MfmBackendHealth> {
-  const checkedAt = new Date().toISOString();
-  const endpoint = '/api/mfm-certificates/health';
-  let res: Response;
-  try {
-    res = await fetchAdminApi(endpoint, { method: 'GET' }, 10000);
-  } catch (err: any) {
+export async function checkMfmBackendHealth(options?: { forceFresh?: boolean }): Promise<MfmBackendHealth> {
+  const now = Date.now();
+  if (!options?.forceFresh && mfmHealthClientCache && now < mfmHealthClientCache.expiresAt) {
+    return mfmHealthClientCache.data;
+  }
+  if (!options?.forceFresh && mfmHealthInFlight) {
+    return mfmHealthInFlight;
+  }
+  const promise = (async (): Promise<MfmBackendHealth> => {
+    const checkedAt = new Date().toISOString();
+    const endpoint = '/api/mfm-certificates/health';
+    let res: Response;
+    try {
+      res = await fetchAdminApi(endpoint, { method: 'GET' }, 10000);
+    } catch (err: any) {
+      return {
+        ok: false,
+        status: 'unreachable',
+        checkedAt,
+        message: formatMfmNetworkError(err, 'Unable to reach certificate backend.', endpoint),
+      };
+    }
+
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success) {
+      const result: MfmBackendHealth = {
+        ok: true,
+        status: 'healthy',
+        runtime: data.runtime,
+        checkedAt: data.checkedAt || checkedAt,
+        httpStatus: res.status,
+        database: data.database,
+        services: data.services,
+        routes: data.routes,
+      };
+      mfmHealthClientCache = { data: result, expiresAt: Date.now() + 30_000 };
+      return result;
+    }
+
+    if (res.status === 404) {
+      return {
+        ok: false,
+        status: 'outdated_deployment',
+        checkedAt,
+        httpStatus: 404,
+        message:
+          'The live website is running an older backend deployment without the latest Participant Import & Health Check routes. Deploy the latest Cloudflare Pages build to sync all endpoints.',
+      };
+    }
+
     return {
       ok: false,
-      status: 'unreachable',
+      status: 'degraded',
+      runtime: data?.runtime,
       checkedAt,
-      message: formatMfmNetworkError(err, 'Unable to reach certificate backend.', endpoint),
-    };
-  }
-
-  const data = await res.json().catch(() => ({}));
-  if (res.ok && data?.success) {
-    return {
-      ok: true,
-      status: 'healthy',
-      runtime: data.runtime,
-      checkedAt: data.checkedAt || checkedAt,
       httpStatus: res.status,
-      database: data.database,
-      services: data.services,
-      routes: data.routes,
+      message: formatMfmApiError(res, data, 'Backend health check failed.', endpoint),
     };
-  }
+  })();
 
-  if (res.status === 404) {
-    return {
-      ok: false,
-      status: 'outdated_deployment',
-      checkedAt,
-      httpStatus: 404,
-      message:
-        'The live website is running an older backend deployment without the latest Participant Import & Health Check routes. Deploy the latest Cloudflare Pages build to sync all endpoints.',
-    };
+  mfmHealthInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (mfmHealthInFlight === promise) mfmHealthInFlight = null;
   }
-
-  return {
-    ok: false,
-    status: 'degraded',
-    runtime: data?.runtime,
-    checkedAt,
-    httpStatus: res.status,
-    message: formatMfmApiError(res, data, 'Backend health check failed.', endpoint),
-  };
 }
 
 // ------------------------------------------------------------------
@@ -228,8 +246,22 @@ let mfmOverviewClientCache: {
 } | null = null;
 let mfmOverviewInFlight: Promise<{ overview: MfmDashboardOverview; resendConfigured: boolean }> | null = null;
 
+let mfmHealthClientCache: { data: MfmBackendHealth; expiresAt: number } | null = null;
+let mfmHealthInFlight: Promise<MfmBackendHealth> | null = null;
+let mfmTrainingsClientCache: { data: MfmTrainingProgramme[]; expiresAt: number } | null = null;
+let mfmTrainingsInFlight: Promise<MfmTrainingProgramme[]> | null = null;
+let mfmBatchesClientCache: { data: MfmBulkGenerationBatch[]; expiresAt: number } | null = null;
+let mfmBatchesInFlight: Promise<MfmBulkGenerationBatch[]> | null = null;
+
 export function invalidateMfmOverviewClientCache(): void {
   mfmOverviewClientCache = null;
+}
+
+export function invalidateMfmAllClientCaches(): void {
+  mfmOverviewClientCache = null;
+  mfmHealthClientCache = null;
+  mfmTrainingsClientCache = null;
+  mfmBatchesClientCache = null;
 }
 
 export async function fetchMfmOverview(options?: { forceFresh?: boolean }): Promise<{
@@ -328,6 +360,7 @@ export async function generateMfmCertificateAdmin(payload: {
   if (!res.ok || !data?.success) {
     throw new Error(formatMfmApiError(res, data, 'Failed to generate certificate.', endpoint));
   }
+  invalidateMfmAllClientCaches();
   return {
     certificate: data.certificate,
     verificationUrl: data.verificationUrl,
@@ -366,13 +399,31 @@ export async function lookupMfmRecipientsAdmin(payload: {
   };
 }
 
-export async function fetchMfmBatchesAdmin(): Promise<MfmBulkGenerationBatch[]> {
-  const endpoint = '/api/mfm-certificates/batches';
-  const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to load bulk batch history.');
-  if (!res.ok || !data?.success) {
-    throw new Error(formatMfmApiError(res, data, 'Failed to load bulk batch history.', endpoint));
+export async function fetchMfmBatchesAdmin(options?: { forceFresh?: boolean }): Promise<MfmBulkGenerationBatch[]> {
+  const now = Date.now();
+  if (!options?.forceFresh && mfmBatchesClientCache && now < mfmBatchesClientCache.expiresAt) {
+    return mfmBatchesClientCache.data;
   }
-  return Array.isArray(data.batches) ? data.batches : [];
+  if (!options?.forceFresh && mfmBatchesInFlight) {
+    return mfmBatchesInFlight;
+  }
+  const promise = (async () => {
+    const endpoint = '/api/mfm-certificates/batches';
+    const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to load bulk batch history.');
+    if (!res.ok || !data?.success) {
+      throw new Error(formatMfmApiError(res, data, 'Failed to load bulk batch history.', endpoint));
+    }
+    const list = Array.isArray(data.batches) ? data.batches : [];
+    mfmBatchesClientCache = { data: list, expiresAt: Date.now() + 30_000 };
+    return list;
+  })();
+
+  mfmBatchesInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (mfmBatchesInFlight === promise) mfmBatchesInFlight = null;
+  }
 }
 
 export async function saveMfmBatchAdmin(
@@ -387,6 +438,7 @@ export async function saveMfmBatchAdmin(
   if (!res.ok || !data?.success) {
     throw new Error(data?.error || 'Failed to record bulk generation batch.');
   }
+  invalidateMfmAllClientCaches();
   return data.batch;
 }
 
@@ -457,6 +509,7 @@ export async function bulkGenerateMfmCertificatesAdmin(payload: {
   if (!res.ok || !data?.success) {
     throw new Error(formatMfmApiError(res, data, 'Failed to process bulk certificate generation.', endpoint));
   }
+  invalidateMfmAllClientCaches();
   return {
     generated: Array.isArray(data.generated) ? data.generated : [],
     skippedDuplicates: Array.isArray(data.skippedDuplicates) ? data.skippedDuplicates : [],
@@ -499,6 +552,7 @@ export async function reissueMfmCertificateAdmin(
   if (!res.ok || !data?.success) {
     throw new Error(formatMfmApiError(res, data, 'Failed to reissue certificate.', endpoint));
   }
+  invalidateMfmAllClientCaches();
   return {
     certificate: data.certificate,
     supersededCertificate: data.supersededCertificate,
@@ -523,6 +577,7 @@ export async function revokeMfmCertificateAdmin(
   if (!res.ok || !data?.success) {
     throw new Error(formatMfmApiError(res, data, 'Failed to revoke certificate.', endpoint));
   }
+  invalidateMfmAllClientCaches();
   return data.certificate;
 }
 
@@ -543,6 +598,7 @@ export async function deleteMfmCertificateAdmin(
   if (!res.ok || !data?.success) {
     throw new Error(formatMfmApiError(res, data, 'Failed to delete certificate.', endpoint));
   }
+  invalidateMfmAllClientCaches();
   return {
     deletedId: data.deletedId || certificateId,
     certificateNumber: data.certificateNumber || '',
@@ -566,6 +622,7 @@ export async function bulkDeleteMfmCertificatesAdmin(
   if (!res.ok || !data?.success) {
     throw new Error(formatMfmApiError(res, data, 'Failed to delete selected certificates.', endpoint));
   }
+  invalidateMfmAllClientCaches();
   return {
     deletedCount: Number(data.deletedCount || 0),
     deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : [],
@@ -586,6 +643,7 @@ export async function sendMfmCertificateEmailAdmin(certificateId: string): Promi
   if (!res.ok || !data?.success) {
     throw new Error(formatMfmApiError(res, data, 'Failed to send certificate email.', endpoint));
   }
+  invalidateMfmOverviewClientCache();
   return { certificate: data.certificate, emailLog: data.emailLog };
 }
 
@@ -607,6 +665,7 @@ export async function sendBulkMfmCertificateEmailsAdmin(certificateIds: string[]
   if (!res.ok && !data?.sentCount) {
     throw new Error(formatMfmApiError(res, data, 'Bulk email delivery failed.', endpoint));
   }
+  invalidateMfmOverviewClientCache();
   return {
     sentCount: Number(data?.sentCount || 0),
     failedCount: Number(data?.failedCount || 0),
@@ -641,16 +700,35 @@ export async function retryMfmCertificateEmailAdmin(emailId: string): Promise<{
   if (!res.ok || !data?.success) {
     throw new Error(formatMfmApiError(res, data, 'Retry delivery failed.', endpoint));
   }
+  invalidateMfmOverviewClientCache();
   return { emailLog: data.emailLog, certificate: data.certificate };
 }
 
-export async function fetchMfmTrainingsAdmin(): Promise<MfmTrainingProgramme[]> {
-  const endpoint = '/api/mfm-certificates/trainings';
-  const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to fetch training programmes.');
-  if (!res.ok || !data?.success) {
-    throw new Error(formatMfmApiError(res, data, 'Failed to fetch training programmes.', endpoint));
+export async function fetchMfmTrainingsAdmin(options?: { forceFresh?: boolean }): Promise<MfmTrainingProgramme[]> {
+  const now = Date.now();
+  if (!options?.forceFresh && mfmTrainingsClientCache && now < mfmTrainingsClientCache.expiresAt) {
+    return mfmTrainingsClientCache.data;
   }
-  return Array.isArray(data.trainings) ? data.trainings : [];
+  if (!options?.forceFresh && mfmTrainingsInFlight) {
+    return mfmTrainingsInFlight;
+  }
+  const promise = (async () => {
+    const endpoint = '/api/mfm-certificates/trainings';
+    const { res, data } = await safeFetchMfmAdmin(endpoint, undefined, 'Failed to fetch training programmes.');
+    if (!res.ok || !data?.success) {
+      throw new Error(formatMfmApiError(res, data, 'Failed to fetch training programmes.', endpoint));
+    }
+    const list = Array.isArray(data.trainings) ? data.trainings : [];
+    mfmTrainingsClientCache = { data: list, expiresAt: Date.now() + 30_000 };
+    return list;
+  })();
+
+  mfmTrainingsInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (mfmTrainingsInFlight === promise) mfmTrainingsInFlight = null;
+  }
 }
 
 export async function saveMfmTrainingAdmin(
@@ -672,6 +750,7 @@ export async function saveMfmTrainingAdmin(
   if (!res.ok || !data?.success) {
     throw new Error(formatMfmApiError(res, data, 'Failed to save training programme.', endpoint));
   }
+  invalidateMfmAllClientCaches();
   return data.training;
 }
 

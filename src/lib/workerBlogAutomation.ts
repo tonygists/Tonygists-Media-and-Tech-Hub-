@@ -180,12 +180,20 @@ function jsonResp(payload: any, corsHeaders: Record<string, string>, status = 20
   });
 }
 
-async function seedDefaultCategoriesIfEmpty(db: any): Promise<BlogCategory[]> {
+let defaultCategoriesSeeded = false;
+let lastScheduledMaintenanceAtMs = 0;
+const SCHEDULED_MAINTENANCE_COOLDOWN_MS = 10 * 60 * 1000;
+const COMMENT_MODERATION_RULE_COLS =
+  'id, auto_approve_clean, auto_hide_spam, spam_score_threshold, block_links_threshold, blocked_keywords, require_auth, auto_generate_starters, starters_per_post, updated_at';
+
+async function seedDefaultCategoriesIfEmpty(db: any, options?: { skipIfMemoized?: boolean }): Promise<BlogCategory[]> {
   if (!db || !db.prepare) return getDefaultBlogCategories();
+  if (options?.skipIfMemoized && defaultCategoriesSeeded) return [];
   try {
     const existing = await db.prepare('SELECT id, name, slug, description, keywords, color, is_default, post_count, created_at, updated_at FROM blog_categories ORDER BY name ASC').all();
     const rows = existing?.results || [];
     if (rows.length > 0) {
+      defaultCategoriesSeeded = true;
       return rows.map((r: any) => ({
         id: r.id,
         name: r.name,
@@ -218,6 +226,7 @@ async function seedDefaultCategoriesIfEmpty(db: any): Promise<BlogCategory[]> {
         c.updatedAt || new Date().toISOString()
       ).run();
     }
+    defaultCategoriesSeeded = true;
     return defaults;
   } catch {
     return getDefaultBlogCategories();
@@ -758,13 +767,25 @@ async function processWorkerGenerationJobChunk(
 
 export async function runScheduledMaintenance(env: WorkerAutomationEnv): Promise<void> {
   if (!env.DB) return;
+  const nowMs = Date.now();
+  if (lastScheduledMaintenanceAtMs > 0 && nowMs - lastScheduledMaintenanceAtMs < SCHEDULED_MAINTENANCE_COOLDOWN_MS) {
+    return;
+  }
+  lastScheduledMaintenanceAtMs = nowMs;
+
   await ensureAutomationTables(env.DB);
-  await seedDefaultCategoriesIfEmpty(env.DB);
-  // Publish any scheduled posts whose publishedAt has passed
+  await seedDefaultCategoriesIfEmpty(env.DB, { skipIfMemoized: true });
+  // Publish only scheduled posts whose publishedAt has passed without scanning all full article bodies
   try {
-    const posts = await getAllD1Posts(env.DB);
-    const nowMs = Date.now();
-    for (const p of posts) {
+    const res = await env.DB
+      .prepare('SELECT id, data FROM documents WHERE collection = ? AND data LIKE ? LIMIT 50')
+      .bind('posts', '%"scheduled"%')
+      .all();
+    const rows = Array.isArray(res?.results) ? res.results : [];
+    for (const row of rows) {
+      const parsed = safeJsonParse<any>(row?.data, null);
+      if (!parsed) continue;
+      const p = { id: row.id, ...parsed };
       if (p.status === 'scheduled' && p.publishedAt) {
         const pubMs = new Date(p.publishedAt).getTime();
         if (!isNaN(pubMs) && pubMs <= nowMs) {
@@ -1839,7 +1860,7 @@ export async function handleWorkerBlogAutomationRoutes(
     if (!post || (!post.id && !post.slug)) {
       return jsonResp({ success: false, error: 'Post data required' }, corsHeaders, 400);
     }
-    const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
+    const rulesRow = await env.DB.prepare(`SELECT ${COMMENT_MODERATION_RULE_COLS} FROM comment_moderation_rules WHERE id = ?`).bind('default').first().catch(() => null);
     const autoEnabled = rulesRow?.auto_generate_starters === undefined ? true : Boolean(rulesRow.auto_generate_starters);
     const configuredCount = Math.max(
       MIN_STARTERS_PER_POST,
@@ -1919,7 +1940,7 @@ export async function handleWorkerBlogAutomationRoutes(
     if (!post || (!post.id && !post.slug)) {
       return jsonResp({ success: false, error: 'Post data required' }, corsHeaders, 400);
     }
-    const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
+    const rulesRow = await env.DB.prepare(`SELECT ${COMMENT_MODERATION_RULE_COLS} FROM comment_moderation_rules WHERE id = ?`).bind('default').first().catch(() => null);
     const configuredCount = Math.max(
       MIN_STARTERS_PER_POST,
       Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
@@ -1953,7 +1974,7 @@ export async function handleWorkerBlogAutomationRoutes(
     await ensureAutomationTables(env.DB);
     const body: any = await request.json().catch(() => ({}));
     const postsList: any[] = Array.isArray(body?.posts) ? body.posts : [];
-    const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
+    const rulesRow = await env.DB.prepare(`SELECT ${COMMENT_MODERATION_RULE_COLS} FROM comment_moderation_rules WHERE id = ?`).bind('default').first().catch(() => null);
     const configuredCount = Math.max(
       MIN_STARTERS_PER_POST,
       Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
@@ -2087,7 +2108,7 @@ export async function handleWorkerBlogAutomationRoutes(
 
   if (path === '/api/admin/comments/auto-moderate' && method === 'POST') {
     await ensureAutomationTables(env.DB);
-    const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
+    const rulesRow = await env.DB.prepare(`SELECT ${COMMENT_MODERATION_RULE_COLS} FROM comment_moderation_rules WHERE id = ?`).bind('default').first().catch(() => null);
     const rules: CommentModerationSettings = rulesRow
       ? {
           id: 'default',

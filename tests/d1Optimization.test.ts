@@ -211,6 +211,140 @@ async function runTests() {
   const pagesSrc = fs.readFileSync('functions/api/[[catchall]].ts', 'utf8');
   assert.match(pagesSrc, /idx_documents_collection_updated/, 'Pages Function should create documents index');
 
+  // 7. Pass 2 checks: single-column certificate number lookup & batched bulk writes
+  let listNumbersCalls = 0;
+  let listCertsForGenCalls = 0;
+  let saveCertSingleCalls = 0;
+  let saveCertBatchCalls = 0;
+  let savedBatchCertCount = 0;
+  let appendAuditSingleCalls = 0;
+  let appendAuditBatchCalls = 0;
+  let savedBatchAuditCount = 0;
+  let saveParticipantSingleCalls = 0;
+  let saveParticipantBatchCalls = 0;
+  let savedBatchParticipantCount = 0;
+
+  const batchMockStore: MfmStoreAdapter = {
+    ...mockStore,
+    async listCertificates() {
+      listCertsForGenCalls++;
+      return [];
+    },
+    async listCertificateNumbers() {
+      listNumbersCalls++;
+      return ['MFM-2026-0001'];
+    },
+    async saveCertificate() {
+      saveCertSingleCalls++;
+    },
+    async saveCertificatesBatch(certs) {
+      saveCertBatchCalls++;
+      savedBatchCertCount += certs.length;
+    },
+    async appendAuditLog() {
+      appendAuditSingleCalls++;
+    },
+    async appendAuditLogsBatch(logs) {
+      appendAuditBatchCalls++;
+      savedBatchAuditCount += logs.length;
+    },
+    async listParticipants() {
+      return [];
+    },
+    async saveParticipant() {
+      saveParticipantSingleCalls++;
+    },
+    async saveParticipantsBatch(participants) {
+      saveParticipantBatchCalls++;
+      savedBatchParticipantCount += participants.length;
+    },
+  };
+
+  const makePost = (path: string, body: any) =>
+    handleMfmCertificateRequestCore({
+      method: 'POST',
+      path,
+      searchParams: new URLSearchParams(),
+      body,
+      origin: 'https://www.tonygists.name.ng',
+      clientIp: '127.0.0.1',
+      corsHeaders: {},
+      authorizeAdmin: async () => ({ isAdmin: true, isSuperAdmin: true, actor: 'admin@test', role: 'admin' }),
+      store: batchMockStore,
+      sendEmail: async () => ({ success: false, provider: 'resend' }),
+      resendConfigured: true,
+    });
+
+  // /generate uses listCertificateNumbers instead of full listCertificates() scan
+  const genRes = await makePost('/api/mfm-certificates/generate', {
+    studentName: 'Ada Lovelace',
+    studentEmail: 'ada@example.com',
+    trainingTitle: 'Data Systems',
+    certificateType: 'completion',
+    commencementDate: '2026-02-01',
+    completionDate: '2026-02-05',
+    issueDate: '2026-02-06',
+    sendEmail: false,
+  });
+  assert.equal(genRes?.status, 201);
+  assert.equal(listNumbersCalls, 1);
+  assert.equal(listCertsForGenCalls, 0);
+
+  // /bulk-generate flushes certificates & audit logs via batch methods
+  const bulkRes = await makePost('/api/mfm-certificates/bulk-generate', {
+    rows: [
+      {
+        studentName: 'Alice One',
+        studentEmail: 'alice@example.com',
+        trainingTitle: 'Cloud Ops',
+        certificateType: 'completion',
+        commencementDate: '2026-03-01',
+        completionDate: '2026-03-05',
+        issueDate: '2026-03-06',
+      },
+      {
+        studentName: 'Bob Two',
+        studentEmail: 'bob@example.com',
+        trainingTitle: 'Cloud Ops',
+        certificateType: 'completion',
+        commencementDate: '2026-03-01',
+        completionDate: '2026-03-05',
+        issueDate: '2026-03-06',
+      },
+    ],
+    sendEmails: false,
+  });
+  assert.equal(bulkRes?.status, 201);
+  assert.equal(saveCertBatchCalls, 1);
+  assert.equal(savedBatchCertCount, 2);
+  assert.equal(appendAuditBatchCalls, 1);
+  assert.equal(savedBatchAuditCount, 3); // 2 generated + 1 bulk_imported summary
+  assert.equal(saveCertSingleCalls, 1); // only from single /generate above
+  assert.equal(appendAuditSingleCalls, 1); // only from single /generate above
+
+  // /participants/bulk-save flushes via saveParticipantsBatch
+  const ptcRes = await makePost('/api/mfm-certificates/participants/bulk-save', {
+    participants: [
+      { fullName: 'Grace Hopper', email: 'grace@example.com', trainingTitle: 'Compilers' },
+      { fullName: 'Alan Turing', email: 'alan@example.com', trainingTitle: 'Logic' },
+    ],
+    source: 'csv',
+  });
+  assert.equal(ptcRes?.status, 201);
+  assert.equal(saveParticipantBatchCalls, 1);
+  assert.equal(savedBatchParticipantCount, 2);
+  assert.equal(saveParticipantSingleCalls, 0);
+
+  // Static guards for Pass 2 optimizations
+  const blogAutoSrc = fs.readFileSync('src/lib/workerBlogAutomation.ts', 'utf8');
+  assert.doesNotMatch(blogAutoSrc, /SELECT \* FROM comment_moderation_rules/, 'No SELECT * on comment_moderation_rules should remain');
+  assert.match(blogAutoSrc, /SCHEDULED_MAINTENANCE_COOLDOWN_MS/, 'runScheduledMaintenance should enforce cooldown');
+  assert.match(blogAutoSrc, /%"scheduled"%/, 'runScheduledMaintenance should filter scheduled posts only');
+  assert.match(workerSrc, /preloadedBroadcasts/, 'worker cron should reuse preloadedBroadcasts');
+  assert.match(workerSrc, /d1AppsCache/, 'GET /api/apps should use TTL cache');
+  assert.match(workerSrc, /buildD1QuotaExceededResponse/, 'worker.ts should return HTTP 429 on D1 quota exceeded');
+  assert.match(pagesSrc, /buildD1QuotaExceededResponse/, 'Pages Function should return HTTP 429 on D1 quota exceeded');
+
   console.log('All D1 optimization tests passed!');
 }
 

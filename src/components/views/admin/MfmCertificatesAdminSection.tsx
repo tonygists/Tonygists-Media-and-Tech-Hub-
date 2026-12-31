@@ -309,13 +309,13 @@ export const MfmCertificatesAdminSection: React.FC<MfmCertificatesAdminSectionPr
       const shouldLoadBatches = isManualRefresh || loadedTabsRef.current.batches || subTab === 'bulk_email' || subTab === 'bulk' || subTab === 'reports';
 
       const [healthRes, ovRes, trnsRes, certsRes, emsRes, audsRes, batchRes] = await Promise.allSettled([
-        checkMfmBackendHealth(),
+        checkMfmBackendHealth({ forceFresh: isManualRefresh }),
         fetchMfmOverview({ forceFresh: isManualRefresh }),
-        fetchMfmTrainingsAdmin(),
+        fetchMfmTrainingsAdmin({ forceFresh: isManualRefresh }),
         shouldLoadCerts ? fetchMfmCertificatesList() : Promise.resolve(null),
         shouldLoadEmails ? fetchMfmEmailLogsAdmin() : Promise.resolve(null),
         shouldLoadAudit ? fetchMfmAuditLogsAdmin() : Promise.resolve(null),
-        shouldLoadBatches ? fetchMfmBatchesAdmin() : Promise.resolve(null),
+        shouldLoadBatches ? fetchMfmBatchesAdmin({ forceFresh: isManualRefresh }) : Promise.resolve(null),
       ]);
 
       const health = healthRes.status === 'fulfilled' ? healthRes.value : null;

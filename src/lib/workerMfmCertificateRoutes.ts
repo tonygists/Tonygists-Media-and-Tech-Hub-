@@ -128,6 +128,10 @@ export interface MfmStoreAdapter {
     limit: number;
     offset: number;
   }): Promise<{ logs: MfmCertificateAuditLog[]; totalCount: number }>;
+  listCertificateNumbers?(yearPrefix?: string): Promise<string[]>;
+  saveCertificatesBatch?(certs: MfmCertificateRecord[]): Promise<void>;
+  saveParticipantsBatch?(participants: MfmParticipantRecord[]): Promise<void>;
+  appendAuditLogsBatch?(logs: MfmCertificateAuditLog[]): Promise<void>;
 }
 
 // Per-isolate caches for read-heavy MFM dashboard & catalog endpoints (invalidated on every write)
@@ -816,6 +820,104 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
       invalidateMfmCaches('health');
     },
 
+    async listCertificateNumbers(yearPrefix?: string) {
+      await ensureMfmCertificatesD1Tables(db);
+      const cleanPrefix = String(yearPrefix || '').trim();
+      const res = cleanPrefix
+        ? await db
+            .prepare('SELECT certificate_number FROM mfm_certificates WHERE certificate_number LIKE ?')
+            .bind(`${cleanPrefix}%`)
+            .all()
+        : await db.prepare('SELECT certificate_number FROM mfm_certificates').all();
+      return (Array.isArray(res?.results) ? res.results : [])
+        .map((r: any) => String(r?.certificate_number || '').trim())
+        .filter(Boolean);
+    },
+
+    async saveCertificatesBatch(certs: MfmCertificateRecord[]) {
+      if (!Array.isArray(certs) || certs.length === 0) return;
+      await ensureMfmCertificatesD1Tables(db);
+      const sql = `
+        INSERT INTO mfm_certificates (
+          id, certificate_number, verification_token, version,
+          parent_certificate_id, supersedes_certificate_number, superseded_by_certificate_id,
+          training_id, training_title, certificate_type, student_name, student_email,
+          commencement_date, completion_date, issue_date, remarks,
+          student_id, signatory, institution_name, template, category_label, batch_id,
+          status, revocation_reason, revoked_at, revoked_by,
+          verification_count, last_verified_at, email_status, last_emailed_at,
+          created_by, created_at, updated_at
+        ) VALUES (
+          ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?
+        )
+        ON CONFLICT(id) DO UPDATE SET
+          status = excluded.status,
+          superseded_by_certificate_id = excluded.superseded_by_certificate_id,
+          revocation_reason = excluded.revocation_reason,
+          revoked_at = excluded.revoked_at,
+          revoked_by = excluded.revoked_by,
+          verification_count = excluded.verification_count,
+          last_verified_at = excluded.last_verified_at,
+          email_status = excluded.email_status,
+          last_emailed_at = excluded.last_emailed_at,
+          updated_at = excluded.updated_at
+      `;
+      const bindCert = (cert: MfmCertificateRecord) =>
+        db.prepare(sql).bind(
+          cert.id,
+          cert.certificateNumber,
+          cert.verificationToken,
+          cert.version,
+          cert.parentCertificateId ?? null,
+          cert.supersedesCertificateNumber ?? null,
+          cert.supersededByCertificateId ?? null,
+          cert.trainingId ?? null,
+          cert.trainingTitle,
+          cert.certificateType,
+          cert.studentName,
+          cert.studentEmail,
+          cert.commencementDate,
+          cert.completionDate,
+          cert.issueDate,
+          cert.remarks || '',
+          cert.studentId || '',
+          cert.signatory || '',
+          cert.institutionName || '',
+          cert.template || 'official_mfm_v1',
+          cert.categoryLabel || '',
+          cert.batchId ?? null,
+          cert.status,
+          cert.revocationReason || '',
+          cert.revokedAt ?? null,
+          cert.revokedBy ?? null,
+          cert.verificationCount,
+          cert.lastVerifiedAt ?? null,
+          cert.emailStatus,
+          cert.lastEmailedAt ?? null,
+          cert.createdBy || '',
+          cert.createdAt,
+          cert.updatedAt
+        );
+      for (const chunk of chunkArray(certs, 40)) {
+        const stmts = chunk.map(bindCert);
+        if (typeof db.batch === 'function') {
+          await db.batch(stmts);
+        } else {
+          for (const stmt of stmts) await stmt.run();
+        }
+      }
+      invalidateMfmCaches('overview');
+      invalidateMfmCaches('batches');
+      invalidateMfmCaches('health');
+    },
+
     async deleteCertificate(id: string) {
       await ensureMfmCertificatesD1Tables(db);
       await db
@@ -1040,6 +1142,39 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
       invalidateMfmCaches('overview');
     },
 
+    async appendAuditLogsBatch(logs: MfmCertificateAuditLog[]) {
+      if (!Array.isArray(logs) || logs.length === 0) return;
+      await ensureMfmCertificatesD1Tables(db);
+      const sql = `
+        INSERT INTO mfm_certificate_audit_logs (
+          id, certificate_id, certificate_number, training_id,
+          action, actor, actor_role, details, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `;
+      const bindLog = (log: MfmCertificateAuditLog) =>
+        db.prepare(sql).bind(
+          log.id,
+          log.certificateId ?? null,
+          log.certificateNumber ?? null,
+          log.trainingId ?? null,
+          log.action,
+          log.actor,
+          log.actorRole,
+          log.details,
+          JSON.stringify(log.metadata || {}),
+          log.createdAt
+        );
+      for (const chunk of chunkArray(logs, 40)) {
+        const stmts = chunk.map(bindLog);
+        if (typeof db.batch === 'function') {
+          await db.batch(stmts);
+        } else {
+          for (const stmt of stmts) await stmt.run();
+        }
+      }
+      invalidateMfmCaches('overview');
+    },
+
     async listBatches() {
       await ensureMfmCertificatesD1Tables(db);
       const res = await db
@@ -1246,6 +1381,49 @@ export function createD1MfmStore(db: any): MfmStoreAdapter {
           p.createdBy || '', p.updatedBy || '', p.createdAt, p.updatedAt
         )
         .run();
+      invalidateMfmCaches('health');
+    },
+    async saveParticipantsBatch(participants: MfmParticipantRecord[]) {
+      if (!Array.isArray(participants) || participants.length === 0) return;
+      await ensureMfmCertificatesD1Tables(db);
+      const sql = `
+        INSERT INTO mfm_participants (
+          id, full_name, first_name, middle_name, last_name, email, phone, gender,
+          organisation, department, position, state, country, registration_number,
+          training_id, training_title, certificate_type, custom_fields_json,
+          source, source_file_name, import_batch_id, forms_submission_id, forms_slug,
+          status, confidence_score, extraction_warnings_json, extraction_errors_json,
+          certificate_id, certificate_number, created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          full_name=excluded.full_name, first_name=excluded.first_name, middle_name=excluded.middle_name,
+          last_name=excluded.last_name, email=excluded.email, phone=excluded.phone, gender=excluded.gender,
+          organisation=excluded.organisation, department=excluded.department, position=excluded.position,
+          state=excluded.state, country=excluded.country, registration_number=excluded.registration_number,
+          training_id=excluded.training_id, training_title=excluded.training_title,
+          certificate_type=excluded.certificate_type, custom_fields_json=excluded.custom_fields_json,
+          status=excluded.status, extraction_warnings_json=excluded.extraction_warnings_json,
+          extraction_errors_json=excluded.extraction_errors_json, certificate_id=excluded.certificate_id,
+          certificate_number=excluded.certificate_number, updated_by=excluded.updated_by, updated_at=excluded.updated_at
+      `;
+      const bindParticipant = (p: MfmParticipantRecord) =>
+        db.prepare(sql).bind(
+          p.id, p.fullName, p.firstName, p.middleName, p.lastName, p.email, p.phone, p.gender,
+          p.organisation, p.department, p.position, p.state, p.country, p.registrationNumber,
+          p.trainingId || null, p.trainingTitle, p.certificateType || '', JSON.stringify(p.customFields || {}),
+          p.source, p.sourceFileName || '', p.importBatchId || null, p.formsSubmissionId || null, p.formsSlug || null,
+          p.status, p.confidenceScore ?? null, JSON.stringify(p.extractionWarnings || []),
+          JSON.stringify(p.extractionErrors || []), p.certificateId || null, p.certificateNumber || null,
+          p.createdBy || '', p.updatedBy || '', p.createdAt, p.updatedAt
+        );
+      for (const chunk of chunkArray(participants, 40)) {
+        const stmts = chunk.map(bindParticipant);
+        if (typeof db.batch === 'function') {
+          await db.batch(stmts);
+        } else {
+          for (const stmt of stmts) await stmt.run();
+        }
+      }
       invalidateMfmCaches('health');
     },
     async deleteParticipant(id: string) {
@@ -2620,7 +2798,6 @@ export async function handleMfmCertificateRequestCore(params: {
           updatedBy: auth.actor,
           updatedAt: nowIso,
         };
-        await store.saveParticipant(merged);
         updated.push(merged);
         if (merged.email) byEmail.set(merged.email.toLowerCase(), merged);
         continue;
@@ -2640,11 +2817,21 @@ export async function handleMfmCertificateRequestCore(params: {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      await store.saveParticipant(toSave);
       saved.push(toSave);
       if (toSave.email) byEmail.set(toSave.email.toLowerCase(), toSave);
       if (toSave.registrationNumber) byReg.set(toSave.registrationNumber.toUpperCase(), toSave);
       if (toSave.formsSubmissionId) byFormsSub.set(toSave.formsSubmissionId, toSave);
+    }
+
+    const participantsToPersist = [...updated, ...saved];
+    if (participantsToPersist.length > 0) {
+      if (store.saveParticipantsBatch) {
+        await store.saveParticipantsBatch(participantsToPersist);
+      } else {
+        for (const rec of participantsToPersist) {
+          await store.saveParticipant(rec);
+        }
+      }
     }
 
     if (store.saveImportBatch) {
@@ -3038,8 +3225,10 @@ export async function handleMfmCertificateRequestCore(params: {
       });
     }
 
-    const existingAll = await store.listCertificates();
-    const existingNumbers = existingAll.map((c) => c.certificateNumber);
+    const issueYear = String(validated.data.issueDate || '').match(/^(\d{4})/)?.[1];
+    const existingNumbers = store.listCertificateNumbers
+      ? await store.listCertificateNumbers(issueYear ? `MFM-${issueYear}-` : undefined)
+      : (await store.listCertificates()).map((c) => c.certificateNumber);
     const nowIso = new Date().toISOString();
     const certificateNumber = generateUniqueCertificateNumber(
       existingNumbers,
@@ -3166,6 +3355,10 @@ export async function handleMfmCertificateRequestCore(params: {
     const failedRows: Array<{ index: number; studentName: string; studentEmail: string; error: string }> = [];
     const emailFailures: Array<{ certificateNumber: string; email: string; error: string }> = [];
 
+    const certsToSave: MfmCertificateRecord[] = [];
+    const auditLogsToSave: MfmCertificateAuditLog[] = [];
+    const certsForGeneration: MfmCertificateRecord[] = [];
+
     for (let i = 0; i < rawRows.length; i++) {
       const item = rawRows[i];
       const validated = validateMfmCertificatePayload({
@@ -3210,7 +3403,7 @@ export async function handleMfmCertificateRequestCore(params: {
       usedNumbers.add(certificateNumber.toUpperCase());
       const verificationToken = generateCryptographicVerificationToken(32);
 
-      let cert: MfmCertificateRecord = {
+      const cert: MfmCertificateRecord = {
         id: makeShortId('mfm_cert'),
         certificateNumber,
         verificationToken,
@@ -3249,7 +3442,7 @@ export async function handleMfmCertificateRequestCore(params: {
         updatedAt: nowIso,
       };
 
-      await store.saveCertificate(cert);
+      certsToSave.push(cert);
       if (existingActive) {
         const superseded: MfmCertificateRecord = {
           ...existingActive,
@@ -3260,11 +3453,11 @@ export async function handleMfmCertificateRequestCore(params: {
           revokedBy: auth.actor,
           updatedAt: nowIso,
         };
-        await store.saveCertificate(superseded);
+        certsToSave.push(superseded);
       }
       activeByKey.set(dedupeKey, cert);
 
-      await store.appendAuditLog({
+      auditLogsToSave.push({
         id: makeShortId('mfm_aud'),
         certificateId: cert.id,
         certificateNumber: cert.certificateNumber,
@@ -3279,7 +3472,23 @@ export async function handleMfmCertificateRequestCore(params: {
         createdAt: nowIso,
       });
 
-      if (sendEmails) {
+      certsForGeneration.push(cert);
+    }
+
+    // Flush certificates in D1 batches (chunks of 40) with a single cache invalidation
+    if (certsToSave.length > 0) {
+      if (store.saveCertificatesBatch) {
+        await store.saveCertificatesBatch(certsToSave);
+      } else {
+        for (const c of certsToSave) {
+          await store.saveCertificate(c);
+        }
+      }
+    }
+
+    if (sendEmails) {
+      for (let i = 0; i < certsForGeneration.length; i++) {
+        let cert = certsForGeneration[i];
         const dispatch = await dispatchSingleCertificateEmail({
           cert,
           origin,
@@ -3296,12 +3505,13 @@ export async function handleMfmCertificateRequestCore(params: {
             error: dispatch.error || 'Email delivery failed.',
           });
         }
+        generated.push(cert);
       }
-
-      generated.push(cert);
+    } else {
+      generated.push(...certsForGeneration);
     }
 
-    await store.appendAuditLog({
+    auditLogsToSave.push({
       id: makeShortId('mfm_aud'),
       trainingId: body?.trainingId || null,
       action: 'bulk_imported',
@@ -3319,6 +3529,14 @@ export async function handleMfmCertificateRequestCore(params: {
       },
       createdAt: new Date().toISOString(),
     });
+
+    if (store.appendAuditLogsBatch) {
+      await store.appendAuditLogsBatch(auditLogsToSave);
+    } else {
+      for (const log of auditLogsToSave) {
+        await store.appendAuditLog(log);
+      }
+    }
 
     return new Response(
       JSON.stringify({
@@ -3631,9 +3849,12 @@ export async function handleMfmCertificateRequestCore(params: {
 
     const reason =
       sanitizeCleanText(body?.reason, 300) || 'Corrected and reissued by administrator';
-    const existingAll = await store.listCertificates();
+    const issueYear = String(validated.data.issueDate || '').match(/^(\d{4})/)?.[1];
+    const existingNumbers = store.listCertificateNumbers
+      ? await store.listCertificateNumbers(issueYear ? `MFM-${issueYear}-` : undefined)
+      : (await store.listCertificates()).map((c) => c.certificateNumber);
     const certificateNumber = generateUniqueCertificateNumber(
-      existingAll.map((c) => c.certificateNumber),
+      existingNumbers,
       validated.data.issueDate
     );
     const verificationToken = generateCryptographicVerificationToken(32);

@@ -14,6 +14,7 @@ import {
   mergeSubscribersPreferringLive,
 } from '../../src/lib/subscriberSnapshotHydration';
 import {
+  buildD1QuotaExceededResponse,
   createTtlCache,
   isD1QuotaExceededError,
 } from '../../src/lib/d1Optimization';
@@ -796,8 +797,10 @@ async function getEligibleSubscribersPages(
   blockedUnsubscribedEmails: string[];
 }> {
   const d1Subs = await getAllD1SubscribersUnified(db);
-  const suppressionMap = await getD1SuppressionMap(db);
-  const allReconciled = reconcileSubscribers(d1Subs, suppressionMap);
+  const initialSuppMap = await getD1SuppressionMap(db);
+  const hydrated = await hydrateBackupSubscribersInD1Pages(db, d1Subs, initialSuppMap);
+  const suppressionMap = hydrated.suppressionMap;
+  const allReconciled = reconcileSubscribers(hydrated.subs, suppressionMap);
 
   const seenEmails = new Set<string>();
   const excludedEmails = new Set<string>();
@@ -10777,7 +10780,11 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
                 headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
               });
             }
-          } catch (e) {}
+          } catch (e: any) {
+            if (isD1QuotaExceededError(e)) {
+              return buildD1QuotaExceededResponse(corsHeaders);
+            }
+          }
         }
 
         if (collectionName === 'copyright_records') {
@@ -10823,10 +10830,17 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         // List collection
         let items: any[] = [];
         if (env.DB && env.DB.prepare) {
-          await ensureD1Tables(env.DB);
-          items = collectionName === 'subscribers'
-            ? await getAllD1SubscribersUnified(env.DB)
-            : await getAllD1CollectionDocs(env.DB, collectionName);
+          try {
+            await ensureD1Tables(env.DB);
+            items = collectionName === 'subscribers'
+              ? await getAllD1SubscribersUnified(env.DB)
+              : await getAllD1CollectionDocs(env.DB, collectionName);
+          } catch (err: any) {
+            if (isD1QuotaExceededError(err)) {
+              return buildD1QuotaExceededResponse(corsHeaders);
+            }
+            throw err;
+          }
         }
 
         if (collectionName === 'gallery_sections' || collectionName === 'gallery_images') {

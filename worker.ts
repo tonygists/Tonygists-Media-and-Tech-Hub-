@@ -23,6 +23,7 @@ import {
   mergeSubscribersPreferringLive,
 } from './src/lib/subscriberSnapshotHydration';
 import {
+  buildD1QuotaExceededResponse,
   createTtlCache,
   isD1QuotaExceededError,
 } from './src/lib/d1Optimization';
@@ -199,6 +200,7 @@ const PUBLIC_CACHEABLE_COLLECTIONS = new Set([
 
 const d1PublicCollectionCache = createTtlCache<any[]>(60_000, { maxEntries: 64, staleGraceMs: 600_000 });
 const d1SuppressionMapCache = createTtlCache<Map<string, any>>(15_000, { maxEntries: 4, staleGraceMs: 300_000 });
+const d1AppsCache = createTtlCache<any[]>(60_000, { maxEntries: 4, staleGraceMs: 600_000 });
 
 function invalidateD1CollectionCache(collection?: string): void {
   if (!collection) {
@@ -656,8 +658,10 @@ async function getEligibleSubscribersWorker(db: any, category: string = 'allUpda
   blockedUnsubscribedEmails: string[];
 }> {
   const d1Subs = await getAllD1SubscribersUnified(db);
-  const suppressionMap = await getD1SuppressionMap(db);
-  const allReconciled = reconcileSubscribers(d1Subs, suppressionMap);
+  const initialSuppMap = await getD1SuppressionMap(db);
+  const hydrated = await hydrateBackupSubscribersInD1(db, d1Subs, initialSuppMap);
+  const suppressionMap = hydrated.suppressionMap;
+  const allReconciled = reconcileSubscribers(hydrated.subs, suppressionMap);
 
   const seenEmails = new Set<string>();
   const excludedEmails = new Set<string>();
@@ -3689,7 +3693,11 @@ async function launchScheduledCampaignWorker(
   return { started: true, broadcast: broadcastRecord };
 }
 
-async function processDueScheduledNewslettersWorker(env: Env, ctx?: any): Promise<{ checked: number; dispatched: string[]; synced: string[] }> {
+async function processDueScheduledNewslettersWorker(
+  env: Env,
+  ctx?: any,
+  preloadedBroadcasts?: any[]
+): Promise<{ checked: number; dispatched: string[]; synced: string[] }> {
   if (!env.DB || !env.DB.prepare) return { checked: 0, dispatched: [], synced: [] };
   await ensureD1Tables(env.DB);
   await reconcileAndAdvanceAllMultiBatchPlansWorker(env, ctx);
@@ -3723,7 +3731,9 @@ async function processDueScheduledNewslettersWorker(env: Env, ctx?: any): Promis
     }
   }
 
-  const existingBroadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
+  const existingBroadcasts = Array.isArray(preloadedBroadcasts)
+    ? preloadedBroadcasts
+    : await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
   const hasActiveSend = existingBroadcasts.some((b: any) => b && (b.status === 'Sending' || b.status === 'sending'));
   if (hasActiveSend) {
     return { checked: items.length, dispatched, synced };
@@ -10933,23 +10943,43 @@ export default {
     // 3. APP STORE API
     // ------------------------------------------------------------------------
     if (path === '/api/apps' && method === 'GET') {
+      const showAll = url.searchParams.get('all') === 'true';
+      const cacheKey = showAll ? 'apps:all' : 'apps:public';
+      const cacheHeader = showAll
+        ? 'private, max-age=30, stale-while-revalidate=60'
+        : 'public, max-age=60, s-maxage=180, stale-while-revalidate=600';
+      const cached = d1AppsCache.get(cacheKey);
+      if (cached) {
+        return new Response(JSON.stringify(cached), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
+        });
+      }
       try {
-        const showAll = url.searchParams.get('all') === 'true';
         let query = 'SELECT * FROM apps';
         if (!showAll) {
           query += ' WHERE is_deleted = 0 AND is_published = 1';
         }
-        query += ' ORDER BY created_at DESC';
+        query += ' ORDER BY created_at DESC LIMIT 200';
         
         let apps: any[] = [];
         if (env.DB && env.DB.prepare) {
           const res = await env.DB.prepare(query).all();
           apps = res.results || [];
+          d1AppsCache.set(cacheKey, apps);
         }
         return new Response(JSON.stringify(apps), {
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
         });
       } catch (err: any) {
+        const stale = d1AppsCache.getStale(cacheKey);
+        if (stale) {
+          return new Response(JSON.stringify(stale), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=30', ...corsHeaders }
+          });
+        }
+        if (isD1QuotaExceededError(err)) {
+          return buildD1QuotaExceededResponse(corsHeaders);
+        }
         return new Response(JSON.stringify({ error: err.message }), {
           status: 500,
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -10963,6 +10993,7 @@ export default {
       const appId = parts[3];
       if (env.DB && env.DB.prepare) {
         await env.DB.prepare('UPDATE apps SET downloads_count = downloads_count + 1 WHERE id = ?').bind(appId).run();
+        d1AppsCache.clear();
       }
       return new Response(JSON.stringify({ success: true }), {
         headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -11220,7 +11251,11 @@ export default {
                   headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheHeader, ...corsHeaders }
                 });
               }
-            } catch (e) {}
+            } catch (e: any) {
+              if (isD1QuotaExceededError(e)) {
+                return buildD1QuotaExceededResponse(corsHeaders);
+              }
+            }
           }
 
           if (collectionName === 'copyright_records') {
@@ -11266,10 +11301,17 @@ export default {
           // List collection
           let items: any[] = [];
           if (env.DB && env.DB.prepare) {
-            await ensureD1Tables(env.DB);
-            items = collectionName === 'subscribers'
-              ? await getAllD1SubscribersUnified(env.DB)
-              : await getAllD1CollectionDocs(env.DB, collectionName);
+            try {
+              await ensureD1Tables(env.DB);
+              items = collectionName === 'subscribers'
+                ? await getAllD1SubscribersUnified(env.DB)
+                : await getAllD1CollectionDocs(env.DB, collectionName);
+            } catch (err: any) {
+              if (isD1QuotaExceededError(err)) {
+                return buildD1QuotaExceededResponse(corsHeaders);
+              }
+              throw err;
+            }
           }
 
           if (collectionName === 'bank_accounts') {
@@ -11719,9 +11761,9 @@ export default {
   },
 
   async scheduled(_controller: any, env: Env, ctx: any): Promise<void> {
-    const resumeStalledNewsletterJobs = async () => {
+    const resumeStalledNewsletterJobs = async (): Promise<any[] | undefined> => {
       try {
-        if (!env.DB || !env.DB.prepare) return;
+        if (!env.DB || !env.DB.prepare) return undefined;
         await ensureD1Tables(env.DB);
         const broadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
         for (const b of broadcasts) {
@@ -11743,14 +11785,16 @@ export default {
             await runWorkerBatchTask(env, batch.id, { onlyFailed: batch.status === 'retrying', origin: WORKER_PUBLIC_ORIGIN }, ctx);
           }
         }
+        return broadcasts;
       } catch (err) {
         console.warn('[Scheduled Newsletter Resume Warning]:', err);
+        return undefined;
       }
     };
 
     const runNewsletterCronSequence = async () => {
-      await resumeStalledNewsletterJobs();
-      await processDueScheduledNewslettersWorker(env, ctx);
+      const preloadedBroadcasts = await resumeStalledNewsletterJobs();
+      await processDueScheduledNewslettersWorker(env, ctx, preloadedBroadcasts);
     };
 
     if (ctx && typeof ctx.waitUntil === 'function') {
