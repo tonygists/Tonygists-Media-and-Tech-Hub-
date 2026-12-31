@@ -644,6 +644,7 @@ const AdminDashboard: React.FC<{
   const [subscribers, setSubscribers] = useState<Subscriber[]>([]);
   const [subscribersError, setSubscribersError] = useState<string | null>(null);
   const [isLoadingSubscribers, setIsLoadingSubscribers] = useState<boolean>(true);
+  const isFetchingSubscribersRef = React.useRef<boolean>(false);
   const [orders, setOrders] = useState<Order[]>([]);
   const [ads, setAds] = useState<AdPlacement[]>([]);
   const [siteUsers, setSiteUsers] = useState<SiteUser[]>([]);
@@ -1571,18 +1572,26 @@ const AdminDashboard: React.FC<{
   };
 
   const handleRefreshSubscribers = async () => {
+    if (isFetchingSubscribersRef.current) return;
+    isFetchingSubscribersRef.current = true;
     setIsRefreshingSubs(true);
     setSubscribersError(null);
     try {
       const fresh = await fetchSubscribers(user?.email || undefined);
       if (Array.isArray(fresh)) {
-        setSubscribers(fresh.filter(s => s.status !== 'deleted'));
+        const cleaned = fresh.filter(s => s && s.status !== 'deleted');
+        setSubscribers(prev => (cleaned.length > 0 || prev.length === 0 ? cleaned : prev));
+        if (cleaned.length === 0) {
+          setSubscribersError(prevErr => prevErr || null);
+        } else {
+          setSubscribersError(null);
+        }
       }
-      setSubscribersError(null);
     } catch (e: any) {
       console.error("Error refreshing subscribers:", e);
       setSubscribersError(e?.message || "Failed to refresh subscriber records from the database.");
     } finally {
+      isFetchingSubscribersRef.current = false;
       setIsRefreshingSubs(false);
       setIsLoadingSubscribers(false);
     }
@@ -2517,6 +2526,20 @@ const AdminDashboard: React.FC<{
     setIsLoadingSubscribers(true);
     try {
       const subscribersPromise = fetchSubscribers(user?.email || undefined);
+      // Update subscriber UI independently so slow unrelated admin endpoints never block it
+      subscribersPromise
+        .then((subs) => {
+          if (Array.isArray(subs)) {
+            const cleaned = subs.filter(s => s && s.status !== 'deleted');
+            setSubscribers(prev => (cleaned.length > 0 || prev.length === 0 ? cleaned : prev));
+            setSubscribersError(null);
+          }
+          setIsLoadingSubscribers(false);
+        })
+        .catch((err) => {
+          setSubscribersError(err?.message || 'Unable to load real subscriber records from the database.');
+          setIsLoadingSubscribers(false);
+        });
 
       const results = await Promise.allSettled([
         withGuard(fetchBlogPosts(undefined, true, true), FALLBACK_POSTS),
@@ -2526,7 +2549,7 @@ const AdminDashboard: React.FC<{
         withGuard(fetchPortfolio(), FALLBACK_PORTFOLIO),
         withGuard(fetchAboutMembers(), DEFAULT_ABOUT_MEMBERS),
         withGuard(fetchInquiries(), SAMPLE_INQUIRIES),
-        subscribersPromise,
+        withGuard(subscribersPromise, null, 28000),
         withGuard(fetchAllOrders(), []),
         withGuard(fetchSiteSettings(), null),
         withGuard(fetchAds(), []),
@@ -2566,17 +2589,12 @@ const AdminDashboard: React.FC<{
       }
 
       const subResult = results[7];
-      if (subResult.status === 'fulfilled' && Array.isArray(subResult.value) && subResult.value.length > 0) {
-        setSubscribers(subResult.value as Subscriber[]);
-        setSubscribersError(null);
-      } else if (subResult.status === 'fulfilled' && Array.isArray(subResult.value)) {
-        setSubscribers(prev => prev.length > 0 ? prev : (subResult.value as Subscriber[]));
-        setSubscribersError(null);
-      } else {
-        const subErr = subResult.status === 'rejected'
-          ? (subResult.reason?.message || 'Unable to load real subscriber records from the database.')
-          : 'Unable to load real subscriber records from the database.';
-        setSubscribersError(subErr);
+      if (subResult.status === 'fulfilled' && Array.isArray(subResult.value)) {
+        const cleaned = (subResult.value as Subscriber[]).filter(s => s && s.status !== 'deleted');
+        if (cleaned.length > 0) {
+          setSubscribers(cleaned);
+          setSubscribersError(null);
+        }
       }
       setIsLoadingSubscribers(false);
 
@@ -2679,10 +2697,15 @@ const AdminDashboard: React.FC<{
   }, [isBlogModalOpen, blogEditorTab, editingPost.content]);
 
   useEffect(() => {
-    if (activeAdminSection === 'newsletter' || activeAdminSection === 'subscribers') {
+    if (
+      activeAdminSection === 'newsletter' ||
+      activeAdminSection === 'subscribers' ||
+      activeAdminSection === 'newsletter_batch' ||
+      activeAdminSection === 'newsletter_scheduling'
+    ) {
       fetchNewsletterLogs();
       loadDraftsList();
-      if (subscribers.length === 0 && !isLoadingSubscribers && !isRefreshingSubs) {
+      if (subscribers.length === 0 && !isFetchingSubscribersRef.current) {
         handleRefreshSubscribers();
       }
       try {
@@ -2697,7 +2720,7 @@ const AdminDashboard: React.FC<{
   }, [activeAdminSection]);
 
   useEffect(() => {
-    if (user?.email && (subscribers.length === 0 || subscribersError) && !isLoadingSubscribers && !isRefreshingSubs && !isBroadcastActiveRef.current) {
+    if (user?.email && (subscribers.length === 0 || subscribersError) && !isFetchingSubscribersRef.current && !isBroadcastActiveRef.current) {
       handleRefreshSubscribers();
     }
   }, [user?.email]);

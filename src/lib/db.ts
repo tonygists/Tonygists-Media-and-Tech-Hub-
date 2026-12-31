@@ -3085,8 +3085,9 @@ export async function deleteSubscriber(idOrEmail: string): Promise<void> {
 }
 
 export async function fetchSubscribers(fallbackAdminEmail?: string): Promise<Subscriber[]> {
-  const headers = await getAdminAuthHeaders(false, fallbackAdminEmail);
+  let headers = await getAdminAuthHeaders(false, fallbackAdminEmail);
   let lastErrorMsg = '';
+  let didForceRefreshAuth = false;
 
   const isTransientStatus = (status: number) => status === 502 || status === 503 || status === 504 || status === 429;
   const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -3100,6 +3101,23 @@ export async function fetchSubscribers(fallbackAdminEmail?: string): Promise<Sub
       const cacheBust = Date.now();
       try {
         const res = await fetchApiWithWorkerFallback(`${baseUrl}?_t=${cacheBust}`, { headers, cache: 'no-store' }, 25000);
+        if (res.status === 401 && !didForceRefreshAuth) {
+          didForceRefreshAuth = true;
+          headers = await getAdminAuthHeaders(false, fallbackAdminEmail, true);
+          const retryRes = await fetchApiWithWorkerFallback(`${baseUrl}?_t=${Date.now()}`, { headers, cache: 'no-store' }, 25000);
+          if (retryRes.ok) {
+            const retryData = await retryRes.json().catch(() => null);
+            if (isPrimary && retryData && retryData.success && Array.isArray(retryData.subscribers)) {
+              return applyClientSuppressionOverlay(retryData.subscribers);
+            }
+            if (!isPrimary && Array.isArray(retryData)) {
+              return applyClientSuppressionOverlay(retryData);
+            }
+          }
+          const retryErr = await retryRes.json().catch(() => ({}));
+          lastErrorMsg = retryErr?.error || `Authorization failed while loading subscribers (HTTP ${retryRes.status}).`;
+          return null;
+        }
         if (res.ok) {
           const data = await res.json().catch(() => null);
           if (isPrimary && data && data.success && Array.isArray(data.subscribers)) {
@@ -3131,14 +3149,18 @@ export async function fetchSubscribers(fallbackAdminEmail?: string): Promise<Sub
   };
 
   const primaryList = await attemptEndpoint('/api/newsletter/subscribers', true);
-  if (primaryList !== null) {
+  if (primaryList !== null && primaryList.length > 0) {
     return primaryList;
   }
 
+  // If primary failed OR unexpectedly returned an empty array, double-check the unified collection endpoint
   const fallbackList = await attemptEndpoint('/api/data/subscribers', false);
-  if (fallbackList !== null) {
+  if (fallbackList !== null && fallbackList.length > 0) {
     return fallbackList;
   }
+
+  if (primaryList !== null) return primaryList;
+  if (fallbackList !== null) return fallbackList;
 
   throw new Error(lastErrorMsg || 'Unable to load real subscriber records from the database.');
 }

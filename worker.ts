@@ -16,6 +16,12 @@ import {
   injectSeoMetadataIntoHtml,
 } from './src/lib/seoMetadata';
 import { BACKUP_SUBSCRIBERS_SNAPSHOT, BACKUP_UNSUBSCRIBED_EMAILS } from './src/data/backupSubscribersSnapshot';
+import {
+  buildMissingBackupSubscriberRecords,
+  executeD1StatementsResilient,
+  mergeBackupUnsubscribedIntoSuppressionMap,
+  mergeSubscribersPreferringLive,
+} from './src/lib/subscriberSnapshotHydration';
 import { validateAndBuildHtmlSnippetSave } from './src/lib/htmlSnippetStore';
 import { sanitizeAndValidateSiteSettingsPayload } from './src/lib/siteSettingsValidation';
 import {
@@ -750,6 +756,7 @@ async function getAllD1CollectionDocs(db: any, collection: string): Promise<any[
   let offset = 0;
   let hasMore = true;
 
+  let retriedTableEnsure = false;
   while (hasMore) {
     try {
       const res = await db.prepare(
@@ -771,6 +778,11 @@ async function getAllD1CollectionDocs(db: any, collection: string): Promise<any[
         hasMore = false;
       }
     } catch (err) {
+      if (!retriedTableEnsure && offset === 0) {
+        retriedTableEnsure = true;
+        d1TablesEnsured = false;
+        try { await ensureD1Tables(db); continue; } catch {}
+      }
       console.warn(`[D1 Paginated Query Error on ${collection}]:`, err);
       hasMore = false;
     }
@@ -787,6 +799,7 @@ async function getAllD1SubscribersUnified(db: any): Promise<any[]> {
   let offset = 0;
   let hasMore = true;
 
+  let retriedTableEnsure = false;
   while (hasMore) {
     try {
       const res = await db.prepare(
@@ -820,6 +833,11 @@ async function getAllD1SubscribersUnified(db: any): Promise<any[]> {
         hasMore = false;
       }
     } catch (err) {
+      if (!retriedTableEnsure && offset === 0) {
+        retriedTableEnsure = true;
+        d1TablesEnsured = false;
+        try { await ensureD1Tables(db); continue; } catch {}
+      }
       console.warn('[D1 SQL subscribers query warning]:', err);
       hasMore = false;
     }
@@ -941,96 +959,95 @@ async function hydrateBackupSubscribersInD1(
   db: any,
   d1Subs: any[],
   suppressionMap: Map<string, any>
-): Promise<{ subs: any[]; suppressionMap: Map<string, any>; hydratedCount: number }> {
+): Promise<{ subs: any[]; suppressionMap: Map<string, any>; hydratedCount: number; usedMemoryFallback?: boolean }> {
+  const nowIso = new Date().toISOString();
+  const baseSuppMap = mergeBackupUnsubscribedIntoSuppressionMap(suppressionMap, BACKUP_UNSUBSCRIBED_EMAILS, nowIso);
+
   if (!db || !db.prepare || !Array.isArray(BACKUP_SUBSCRIBERS_SNAPSHOT) || BACKUP_SUBSCRIBERS_SNAPSHOT.length === 0) {
-    return { subs: d1Subs, suppressionMap, hydratedCount: 0 };
+    return { subs: d1Subs, suppressionMap: baseSuppMap, hydratedCount: 0 };
   }
   if (_workerBackupHydratedOnce && d1Subs.length >= BACKUP_SUBSCRIBERS_SNAPSHOT.length) {
-    return { subs: d1Subs, suppressionMap, hydratedCount: 0 };
+    return { subs: d1Subs, suppressionMap: baseSuppMap, hydratedCount: 0 };
   }
 
   const suppStatements: any[] = [];
   for (const [unsubEmail, info] of Object.entries(BACKUP_UNSUBSCRIBED_EMAILS)) {
     const cleanEmail = unsubEmail.trim().toLowerCase();
     if (!suppressionMap.has(cleanEmail)) {
-      const ts = info.unsubscribedAt || new Date().toISOString();
+      const ts = info.unsubscribedAt || nowIso;
       suppStatements.push(
         db.prepare(`
           INSERT INTO suppression_registry (id, email, reason, source, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?)
-          ON CONFLICT(email) DO NOTHING
+          ON CONFLICT DO NOTHING
         `).bind(`supp_${cleanEmail.replace(/[^a-z0-9]+/g, '_')}`, cleanEmail, info.reason || 'unsubscribed', 'backup_snapshot', ts, ts)
       );
     }
   }
 
-  let nextSuppMap = suppressionMap;
+  let nextSuppMap = baseSuppMap;
   if (suppStatements.length > 0) {
     try {
-      await executeD1Batch(db, suppStatements, 80);
-      nextSuppMap = await getD1SuppressionMap(db);
+      await executeD1StatementsResilient(db, suppStatements, 80);
+      const freshSupp = await getD1SuppressionMap(db);
+      nextSuppMap = mergeBackupUnsubscribedIntoSuppressionMap(freshSupp, BACKUP_UNSUBSCRIBED_EMAILS, nowIso);
     } catch {}
   }
 
-  const existingSubscriberEmails = new Set(
-    d1Subs.map((item: any) => String(item?.email || '').trim().toLowerCase()).filter(Boolean)
+  const missingRecords = buildMissingBackupSubscriberRecords(
+    d1Subs,
+    nextSuppMap,
+    BACKUP_SUBSCRIBERS_SNAPSHOT,
+    nowIso
   );
-  const nowIso = new Date().toISOString();
+
+  if (missingRecords.length === 0) {
+    _workerBackupHydratedOnce = true;
+    return { subs: d1Subs, suppressionMap: nextSuppMap, hydratedCount: 0 };
+  }
+
   const insertStatements: any[] = [];
-  let hydratedCount = 0;
-
-  for (const subscriber of BACKUP_SUBSCRIBERS_SNAPSHOT) {
-    if (!subscriber || !subscriber.email) continue;
-    const cleanEmail = String(subscriber.email).trim().toLowerCase();
-    if (existingSubscriberEmails.has(cleanEmail)) continue;
-    const suppression = nextSuppMap.get(cleanEmail);
-    if (suppression && (suppression.reason === 'deleted' || suppression.source === 'admin_deletion')) continue;
-
-    const isUnsubscribed = Boolean(suppression) || subscriber.subscribed === false || subscriber.status === 'unsubscribed';
-    const record = {
-      id: subscriber.id || cleanEmail.replace(/[^a-z0-9]+/g, '_'),
-      email: cleanEmail,
-      name: subscriber.name || '',
-      subscribed: !isUnsubscribed,
-      status: isUnsubscribed ? 'unsubscribed' : 'active',
-      subscribedAt: subscriber.subscribedAt || (subscriber as any).createdAt || nowIso,
-      unsubscribedAt: isUnsubscribed ? (subscriber.unsubscribedAt || suppression?.created_at || nowIso) : null,
-      unsubscribeToken: subscriber.unsubscribeToken || `unsub_${Math.random().toString(36).slice(2)}`,
-      updatedAt: subscriber.updatedAt || nowIso
-    };
-
+  for (const record of missingRecords) {
+    const serialized = JSON.stringify(record);
     insertStatements.push(
       db.prepare(`
         INSERT INTO documents (collection, id, data, updated_at)
         VALUES (?, ?, ?, ?)
         ON CONFLICT(collection, id) DO NOTHING
-      `).bind('subscribers', record.id, JSON.stringify(record), record.updatedAt)
+      `).bind('subscribers', record.id, serialized, record.updatedAt)
     );
     insertStatements.push(
       db.prepare(`
         INSERT INTO subscribers (id, email, name, data, status, subscribed_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO NOTHING
-      `).bind(record.id, record.email, record.name, JSON.stringify(record), record.status, record.subscribedAt, record.updatedAt)
+        ON CONFLICT DO NOTHING
+      `).bind(record.id, record.email, record.name, serialized, record.status, record.subscribedAt, record.updatedAt)
     );
-    existingSubscriberEmails.add(cleanEmail);
-    hydratedCount++;
   }
 
-  if (insertStatements.length > 0) {
-    try {
-      await executeD1Batch(db, insertStatements, 80);
+  try {
+    const batchResult = await executeD1StatementsResilient(db, insertStatements, 80);
+    if (batchResult.failed === 0) {
       _workerBackupHydratedOnce = true;
-      const refreshedSubs = await getAllD1SubscribersUnified(db);
-      return { subs: refreshedSubs, suppressionMap: nextSuppMap, hydratedCount };
-    } catch (err) {
-      console.warn('[Worker batched backup hydration warning]', err);
     }
-  } else {
-    _workerBackupHydratedOnce = true;
+    const refreshedSubs = await getAllD1SubscribersUnified(db);
+    const mergedSubs = mergeSubscribersPreferringLive(refreshedSubs, d1Subs, missingRecords);
+    const usedMemoryFallback = batchResult.failed > 0 || refreshedSubs.length < mergedSubs.length;
+    return {
+      subs: mergedSubs,
+      suppressionMap: nextSuppMap,
+      hydratedCount: missingRecords.length,
+      usedMemoryFallback,
+    };
+  } catch (err) {
+    console.warn('[Worker resilient backup hydration warning]', err);
+    return {
+      subs: mergeSubscribersPreferringLive([], d1Subs, missingRecords),
+      suppressionMap: nextSuppMap,
+      hydratedCount: missingRecords.length,
+      usedMemoryFallback: true,
+    };
   }
-
-  return { subs: d1Subs, suppressionMap: nextSuppMap, hydratedCount: 0 };
 }
 
 async function inspectD1Schema(db: any): Promise<{
@@ -5478,6 +5495,7 @@ export default {
             activeCount,
             unsubscribedCount,
             pendingCount,
+            ...(hydrated.usedMemoryFallback ? { degradedFallback: true } : {}),
             subscribers: returnedSubscribers
           }), {
             headers: { 
