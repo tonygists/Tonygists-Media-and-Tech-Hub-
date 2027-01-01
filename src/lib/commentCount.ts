@@ -13,7 +13,15 @@ import { doc, updateDoc, increment, serverTimestamp, setDoc } from './firestoreM
 const db = null;
 import { BlogPost, Comment } from '../types';
 import { fetchApiWithWorkerFallback, getAdminAuthHeaders } from './db';
-import { isEditorialComment, isRealVisitorComment } from './editorialDiscussions';
+import {
+  isEditorialComment,
+  isRealVisitorComment,
+  commentBelongsToPost,
+  isCommentPublished,
+  isCommentPendingModeration,
+} from './editorialDiscussions';
+
+export { commentBelongsToPost, isCommentPublished, isCommentPendingModeration };
 
 const COLL_POSTS = 'posts';
 export const MAX_ALLOWED_COMMENTS = 50_000_000;
@@ -63,34 +71,6 @@ export function formatExactCommentCount(val: number | string | undefined | null)
  */
 export function generateInitialPostComments(_postId: string, _title: string = '', _category: string = ''): number {
   return 0;
-}
-
-function commentBelongsToPost(post: Partial<BlogPost>, c: Comment): boolean {
-  const normPostId = post.id ? post.id.replace(/^(imported_|post-)/, '').toLowerCase() : '';
-  const normPostSlug = post.slug ? post.slug.toLowerCase() : '';
-
-  if (c.postId && (c.postId === post.id || c.postId === post.slug)) return true;
-  if (c.postSlug && (c.postSlug === post.slug || c.postSlug === post.id)) return true;
-
-  const normCommentPostId = c.postId ? c.postId.replace(/^(imported_|post-)/, '').toLowerCase() : '';
-  const normCommentSlug = c.postSlug ? c.postSlug.replace(/^(imported_|post-)/, '').toLowerCase() : '';
-
-  if (normCommentPostId && (normCommentPostId === normPostId || normCommentPostId === normPostSlug)) return true;
-  if (normCommentSlug && (normCommentSlug === normPostSlug || normCommentSlug === normPostId)) return true;
-
-  if (post.bloggerId && (c.postId === post.bloggerId || c.postSlug === post.bloggerId)) return true;
-  return false;
-}
-
-function isCommentPublished(c: Comment): boolean {
-  if (!c) return false;
-  if (c.isSample === true || c.isDemo === true || c.isSpam === true) return false;
-  const st = String(c.status || '').toLowerCase();
-  if (['spam', 'hidden', 'rejected', 'deleted', 'pending', 'unapproved'].includes(st)) {
-    return false;
-  }
-  if (c.isApproved === false) return false;
-  return true;
 }
 
 /**

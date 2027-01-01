@@ -18,6 +18,7 @@ import {
   AdminAuthorizationResult
 } from '../../src/lib/firebaseTokenVerifier';
 import { handleWorkerBlogAutomationRoutes, invalidateWorkerPostsCache } from '../../src/lib/workerBlogAutomation';
+import { analyzeCommentSpam } from '../../src/lib/blogAutomation';
 import { handleWorkerCountdownRoutes } from '../../src/lib/workerCountdownRoutes';
 import {
   ensureWebsitePopupsD1Table,
@@ -982,14 +983,17 @@ async function getAllD1CollectionDocs(db: any, collection: string): Promise<any[
   while (hasMore) {
     try {
       const res = await db.prepare(
-        'SELECT data FROM documents WHERE collection = ? LIMIT ? OFFSET ?'
+        'SELECT id, data FROM documents WHERE collection = ? LIMIT ? OFFSET ?'
       ).bind(collection, pageSize, offset).all();
 
       if (res && Array.isArray(res.results) && res.results.length > 0) {
         for (const r of res.results) {
           try {
             const parsed = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-            if (parsed) results.push(parsed);
+            if (parsed && typeof parsed === 'object') {
+              if (!parsed.id && r.id) parsed.id = r.id;
+              results.push(parsed);
+            }
           } catch {}
         }
         offset += res.results.length;
@@ -11310,11 +11314,29 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
             }
           }
         }
+        let docBody: any = body;
+        if (collectionName === 'comments' && !docId && docBody && !docBody.isSample) {
+          const spamCheck = analyzeCommentSpam(
+            String(docBody.content || ''),
+            String(docBody.authorName || ''),
+            String(docBody.authorEmail || '')
+          );
+          docBody = {
+            ...docBody,
+            id: targetId,
+            spamScore: spamCheck.spamScore,
+            spamReasons: spamCheck.reasons,
+            isSpam: spamCheck.isSpam,
+            isReadByAdmin: false,
+            isApproved: spamCheck.isSpam ? false : (docBody.isApproved !== false),
+            status: spamCheck.isSpam ? 'spam' : (docBody.status || 'published')
+          };
+        }
         await env.DB.prepare(`
           INSERT INTO documents (collection, id, data, updated_at) 
           VALUES (?, ?, ?, ?) 
           ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
-        `).bind(collectionName, targetId, JSON.stringify(body), new Date().toISOString()).run();
+        `).bind(collectionName, targetId, JSON.stringify(docBody), new Date().toISOString()).run();
         if (collectionName === 'posts') invalidateWorkerPostsCache();
         return new Response(JSON.stringify({ success: true, id: targetId }), {
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }

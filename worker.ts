@@ -855,14 +855,17 @@ async function getAllD1CollectionDocs(db: any, collection: string): Promise<any[
   while (hasMore) {
     try {
       const res = await db.prepare(
-        'SELECT data FROM documents WHERE collection = ? LIMIT ? OFFSET ?'
+        'SELECT id, data FROM documents WHERE collection = ? LIMIT ? OFFSET ?'
       ).bind(collection, pageSize, offset).all();
 
       if (res && Array.isArray(res.results) && res.results.length > 0) {
         for (const r of res.results) {
           try {
             const parsed = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-            if (parsed) results.push(parsed);
+            if (parsed && typeof parsed === 'object') {
+              if (!parsed.id && r.id) parsed.id = r.id;
+              results.push(parsed);
+            }
           } catch {}
         }
         offset += res.results.length;
@@ -11763,6 +11766,7 @@ export default {
             );
             docBody = {
               ...docBody,
+              id: targetId,
               spamScore: spamCheck.spamScore,
               spamReasons: spamCheck.reasons,
               isSpam: spamCheck.isSpam,

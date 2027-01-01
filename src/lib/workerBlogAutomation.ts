@@ -24,9 +24,14 @@ import {
   parseAndNormalizeAiArticle,
 } from './blogAutomation';
 import {
+  commentBelongsToPost,
   generateEditorialDiscussionStarters,
+  isCommentPublished,
   isEditorialComment,
   isLegacyEditorialStarter,
+  isRealVisitorComment,
+  mergeCommentReplies,
+  parseCommentTimestampMs,
   DEFAULT_STARTERS_PER_POST,
   MIN_STARTERS_PER_POST,
   MAX_STARTERS_PER_POST,
@@ -944,7 +949,7 @@ export async function handleWorkerBlogAutomationRoutes(
     return jsonResp({ success: true, posts, fromCache: readRes.fromCache }, corsHeaders, 200, cacheHeader);
   }
 
-  if (path.startsWith('/api/blog/posts/') && method === 'GET') {
+  if (path.startsWith('/api/blog/posts/') && !/^\/api\/blog\/posts\/[^/]+\/comments$/.test(path) && method === 'GET') {
     const slugOrId = decodeURIComponent(path.replace(/^\/api\/blog\/posts\//, '').split('/')[0] || '').trim();
     if (!slugOrId) {
       return jsonResp({ success: false, error: 'Post not found' }, corsHeaders, 404);
@@ -2048,6 +2053,168 @@ export async function handleWorkerBlogAutomationRoutes(
     }
   }
 
+  const normalizeWorkerCommentRow = (row: any): Comment | null => {
+    if (!row?.data) return null;
+    const parsed = safeJsonParse<Comment | null>(row.data, null);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const resolvedId = String(parsed.id || row.id || '').trim();
+    if (!resolvedId) return null;
+    return {
+      ...parsed,
+      id: resolvedId,
+    };
+  };
+
+  const loadWorkerCommentRepliesMap = async (postFilter?: { id?: string; slug?: string; bloggerId?: string }): Promise<Map<string, any[]>> => {
+    const map = new Map<string, any[]>();
+    try {
+      const rRes = await env.DB.prepare(
+        'SELECT id, comment_id, post_id, author_name, author_email, is_admin_reply, is_ai_drafted, content, created_at, updated_at FROM comment_replies'
+      ).all().catch(() => ({ results: [] }));
+      for (const r of rRes?.results || []) {
+        const cid = String(r.comment_id || '').trim();
+        if (!cid) continue;
+        if (postFilter && r.post_id && !commentBelongsToPost(postFilter, { postId: r.post_id, postSlug: r.post_id } as any)) {
+          // Still allow attachment if comment_id belongs to this post's comments (merged below by comment.id)
+        }
+        const entry = {
+          id: String(r.id || `rep_${cid}_${map.size}`),
+          commentId: cid,
+          postId: String(r.post_id || ''),
+          authorName: String(r.author_name || 'Reader'),
+          authorEmail: String(r.author_email || ''),
+          isAdminReply: Boolean(r.is_admin_reply),
+          isAiDrafted: Boolean(r.is_ai_drafted),
+          content: String(r.content || ''),
+          createdAt: String(r.created_at || r.updated_at || new Date().toISOString()),
+          updatedAt: String(r.updated_at || r.created_at || new Date().toISOString()),
+        };
+        const arr = map.get(cid) || [];
+        arr.push(entry);
+        map.set(cid, arr);
+      }
+    } catch {}
+    return map;
+  };
+
+  const syncPostCachedCommentCount = async (postId: string, postSlug: string, bloggerId?: string) => {
+    try {
+      const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
+      const target = { id: postId, slug: postSlug, bloggerId };
+      const publishedForPost = (cRes?.results || [])
+        .map(normalizeWorkerCommentRow)
+        .filter((c): c is Comment => Boolean(c && isCommentPublished(c) && commentBelongsToPost(target, c)));
+      const exactCount = publishedForPost.length;
+
+      const allPosts = await getAllD1Posts(env.DB);
+      const matchedPost = allPosts.find((p: any) =>
+        p && (p.id === postId || p.slug === postSlug || (postSlug && p.id === postSlug) || (postId && p.slug === postId))
+      );
+      if (matchedPost) {
+        const updatedPost = {
+          ...matchedPost,
+          commentCount: exactCount,
+          approvedCommentsCount: exactCount,
+          updatedAt: new Date().toISOString(),
+        };
+        await saveD1Post(env.DB, updatedPost);
+      }
+      invalidateWorkerPostsCache();
+      return exactCount;
+    } catch {
+      return null;
+    }
+  };
+
+  // Dedicated unauthenticated public endpoint for fetching an article's published comments & replies
+  const postCommentsMatch = path.match(/^\/api\/blog\/posts\/([^/]+)\/comments$/);
+  if ((path === '/api/comments' || Boolean(postCommentsMatch)) && method === 'GET') {
+    await ensureAutomationTables(env.DB);
+    const slugOrIdFromPath = postCommentsMatch ? decodeURIComponent(postCommentsMatch[1] || '').trim() : '';
+    const postIdParam = String(url.searchParams.get('postId') || '').trim();
+    const postSlugParam = String(url.searchParams.get('postSlug') || url.searchParams.get('slug') || '').trim();
+    const bloggerIdParam = String(url.searchParams.get('bloggerId') || '').trim();
+
+    let resolvedId = postIdParam || slugOrIdFromPath;
+    let resolvedSlug = postSlugParam || slugOrIdFromPath;
+    let resolvedBloggerId = bloggerIdParam;
+
+    if (!resolvedId && !resolvedSlug) {
+      return jsonResp({ success: false, error: 'postId or postSlug query parameter is required.' }, corsHeaders, 400);
+    }
+
+    // Resolve full post identifiers from D1 posts if available (exact match only)
+    try {
+      const allPosts = await getAllD1Posts(env.DB);
+      const targetLower = (resolvedSlug || resolvedId).toLowerCase();
+      const matchedPost = allPosts.find((p: any) =>
+        p && (
+          (resolvedId && (p.id === resolvedId || p.slug === resolvedId)) ||
+          (resolvedSlug && (p.slug === resolvedSlug || p.id === resolvedSlug)) ||
+          (p.slug && String(p.slug).toLowerCase() === targetLower) ||
+          (p.id && String(p.id).toLowerCase() === targetLower) ||
+          (resolvedBloggerId && p.bloggerId && String(p.bloggerId) === resolvedBloggerId)
+        )
+      );
+      if (matchedPost) {
+        resolvedId = String(matchedPost.id || resolvedId);
+        resolvedSlug = String(matchedPost.slug || resolvedSlug);
+        resolvedBloggerId = String(matchedPost.bloggerId || resolvedBloggerId || '');
+      }
+    } catch {}
+
+    const targetPost = { id: resolvedId, slug: resolvedSlug, bloggerId: resolvedBloggerId };
+    const [cRes, repliesMap] = await Promise.all([
+      env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] })),
+      loadWorkerCommentRepliesMap(targetPost),
+    ]);
+
+    const seenIds = new Set<string>();
+    const comments: Comment[] = [];
+    for (const row of cRes?.results || []) {
+      const c = normalizeWorkerCommentRow(row);
+      if (!c || seenIds.has(c.id)) continue;
+      if (!isCommentPublished(c)) continue;
+      if (!commentBelongsToPost(targetPost, c)) continue;
+      seenIds.add(c.id);
+      const extraReplies = repliesMap.get(c.id) || [];
+      const mergedReplies = mergeCommentReplies(c.replies, extraReplies);
+      // Strip private email addresses from public comment payload for editorial/visitor privacy
+      const { authorEmail: _omitEmail, ...publicComment } = c as any;
+      comments.push({
+        ...publicComment,
+        authorEmail: '',
+        replies: mergedReplies.map((rep: any) => {
+          const { authorEmail: _omitRepEmail, ...pubRep } = rep || {};
+          return { ...pubRep, authorEmail: '' };
+        }),
+      } as Comment);
+    }
+
+    comments.sort((a, b) => parseCommentTimestampMs(b.publishedAt) - parseCommentTimestampMs(a.publishedAt));
+    const realVisitorCount = comments.filter(c => isRealVisitorComment(c)).length;
+    const editorialStarterCount = comments.filter(c => isEditorialComment(c)).length;
+    const repliesCount = comments.reduce((sum, c) => sum + (Array.isArray(c.replies) ? c.replies.length : 0), 0);
+
+    return new Response(JSON.stringify({
+      success: true,
+      postId: resolvedId,
+      postSlug: resolvedSlug,
+      totalCount: comments.length,
+      realVisitorCount,
+      editorialStarterCount,
+      repliesCount,
+      comments,
+    }), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        ...corsHeaders,
+      },
+    });
+  }
+
   // Public idempotent endpoint to ensure a published article has community discussion starters
   if (path === '/api/comments/editorial-starters/ensure' && method === 'POST') {
     await ensureAutomationTables(env.DB);
@@ -2065,24 +2232,30 @@ export async function handleWorkerBlogAutomationRoutes(
       Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
     );
     if (!autoEnabled) {
-      return jsonResp({ success: true, disabled: true, created: 0, upgraded: 0, starters: [] }, corsHeaders);
+      return jsonResp({ success: true, disabled: true, created: 0, upgraded: 0, publishedCount: 0, starters: [] }, corsHeaders);
     }
     const personas = await getWorkerEditorialPersonas();
 
-    const postId = String(post.id || post.slug);
-    const postSlug = String(post.slug || postId);
+    const postId = String(post.id || post.slug).trim();
+    const postSlug = String(post.slug || postId).trim();
+    const targetPost = { id: postId, slug: postSlug, bloggerId: post.bloggerId };
     const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
     const existingForPost = (cRes?.results || [])
-      .map((r: any) => safeJsonParse<Comment | null>(r.data, null))
-      .filter((c: Comment | null): c is Comment => Boolean(c && (c.postId === postId || c.postId === postSlug || c.postSlug === postSlug || c.postSlug === postId)));
+      .map(normalizeWorkerCommentRow)
+      .filter((c: Comment | null): c is Comment => Boolean(c && commentBelongsToPost(targetPost, c)));
     const existingStarters = existingForPost.filter(c => isEditorialComment(c));
 
     if (existingStarters.length > 0) {
       const hasLegacy = existingStarters.some(c => isLegacyEditorialStarter(c));
       if (!hasLegacy) {
-        return jsonResp({ success: true, created: 0, upgraded: 0, starters: existingStarters }, corsHeaders);
+        const publishedCount = existingStarters.filter(c => isCommentPublished(c)).length;
+        return jsonResp({ success: true, created: 0, upgraded: 0, publishedCount, verified: true, starters: existingStarters }, corsHeaders);
       }
-      const replacementPool = generateEditorialDiscussionStarters(post, Math.max(configuredCount, existingStarters.length), { personas });
+      const replacementPool = generateEditorialDiscussionStarters(
+        { ...post, id: postId, slug: postSlug },
+        Math.max(configuredCount, existingStarters.length),
+        { personas }
+      );
       let cursor = 0;
       let upgraded = 0;
       const nowIso = new Date().toISOString();
@@ -2097,6 +2270,8 @@ export async function handleWorkerBlogAutomationRoutes(
         upgraded++;
         const nextRow: Comment = {
           ...c,
+          postId: c.postId || postId,
+          postSlug: c.postSlug || postSlug,
           authorName: mapped.authorName,
           authorEmail: '',
           authorPhotoUrl: '',
@@ -2109,28 +2284,48 @@ export async function handleWorkerBlogAutomationRoutes(
           isEditorialStarter: true,
           isVerifiedUser: false,
           starterTopic: c.starterTopic || mapped.starterTopic,
+          status: c.status === 'hidden' || c.status === 'rejected' ? c.status : 'published',
+          isApproved: c.status === 'hidden' || c.status === 'rejected' ? false : true,
+          isSample: false,
+          isDemo: false,
+          isSpam: false,
           updatedAt: nowIso,
         };
         await env.DB.prepare('UPDATE documents SET data = ?, updated_at = ? WHERE collection = ? AND id = ?')
           .bind(JSON.stringify(nextRow), nowIso, 'comments', c.id).run();
         updatedStarters.push(nextRow);
       }
-      return jsonResp({ success: true, created: 0, upgraded, starters: updatedStarters }, corsHeaders);
+      await syncPostCachedCommentCount(postId, postSlug, post.bloggerId);
+      const publishedCount = updatedStarters.filter(c => isCommentPublished(c)).length;
+      return jsonResp({ success: true, created: 0, upgraded, publishedCount, verified: true, starters: updatedStarters }, corsHeaders);
     }
 
-    const starters = generateEditorialDiscussionStarters(post, configuredCount, { personas });
+    const starters = generateEditorialDiscussionStarters({ ...post, id: postId, slug: postSlug }, configuredCount, { personas });
     const nowIso = new Date().toISOString();
     for (const s of starters) {
       await env.DB.prepare(`
         INSERT INTO documents (collection, id, data, updated_at)
         VALUES ('comments', ?, ?, ?)
-        ON CONFLICT(collection, id) DO NOTHING
+        ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
       `).bind(s.id, JSON.stringify(s), nowIso).run();
     }
-    return jsonResp({ success: true, created: starters.length, upgraded: 0, starters }, corsHeaders);
+    const verifyRows = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
+    const persisted = (verifyRows?.results || [])
+      .map(normalizeWorkerCommentRow)
+      .filter((c): c is Comment => Boolean(c && isEditorialComment(c) && commentBelongsToPost(targetPost, c)));
+    const publishedCount = persisted.filter(c => isCommentPublished(c)).length;
+    await syncPostCachedCommentCount(postId, postSlug, post.bloggerId);
+    return jsonResp({
+      success: true,
+      created: persisted.length,
+      upgraded: 0,
+      publishedCount,
+      verified: persisted.length >= starters.length,
+      starters: persisted.length > 0 ? persisted : starters,
+    }, corsHeaders);
   }
 
-  // Admin endpoint to regenerate editorial starters for a single post (never touches real visitor comments)
+  // Admin endpoint to regenerate editorial starters for a single post (never touches real visitor comments or real replies)
   if (path === '/api/admin/comments/editorial-starters/regenerate' && method === 'POST') {
     await ensureAutomationTables(env.DB);
     const body: any = await request.json().catch(() => ({}));
@@ -2144,18 +2339,34 @@ export async function handleWorkerBlogAutomationRoutes(
       Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
     );
     const personas = await getWorkerEditorialPersonas();
-    const postId = String(post.id || post.slug);
-    const postSlug = String(post.slug || postId);
+    const postId = String(post.id || post.slug).trim();
+    const postSlug = String(post.slug || postId).trim();
+    const targetPost = { id: postId, slug: postSlug, bloggerId: post.bloggerId };
 
     const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
+    const preservedReplies: any[] = [];
     for (const r of cRes?.results || []) {
-      const c = safeJsonParse<Comment | null>(r.data, null);
-      if (c && isEditorialComment(c) && (c.postId === postId || c.postId === postSlug || c.postSlug === postSlug || c.postSlug === postId)) {
+      const c = normalizeWorkerCommentRow(r);
+      if (c && isEditorialComment(c) && commentBelongsToPost(targetPost, c)) {
+        if (Array.isArray(c.replies) && c.replies.length > 0) {
+          preservedReplies.push(...c.replies);
+        }
         await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('comments', r.id).run();
       }
     }
 
-    const starters = generateEditorialDiscussionStarters(post, configuredCount, { forceTimestamp: new Date().toISOString(), personas });
+    const starters = generateEditorialDiscussionStarters(
+      { ...post, id: postId, slug: postSlug },
+      configuredCount,
+      { forceTimestamp: new Date().toISOString(), personas }
+    );
+    if (preservedReplies.length > 0 && starters.length > 0) {
+      starters[0] = {
+        ...starters[0],
+        replies: mergeCommentReplies(starters[0].replies, preservedReplies.map(rep => ({ ...rep, commentId: starters[0].id }))),
+      };
+    }
+
     const nowIso = new Date().toISOString();
     for (const s of starters) {
       await env.DB.prepare(`
@@ -2164,14 +2375,35 @@ export async function handleWorkerBlogAutomationRoutes(
         ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
       `).bind(s.id, JSON.stringify(s), nowIso).run();
     }
-    return jsonResp({ success: true, regenerated: true, count: starters.length, created: starters.length, starters }, corsHeaders);
+
+    const verifyRows = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
+    const persisted = (verifyRows?.results || [])
+      .map(normalizeWorkerCommentRow)
+      .filter((c): c is Comment => Boolean(c && isEditorialComment(c) && commentBelongsToPost(targetPost, c)))
+      .sort((a, b) => parseCommentTimestampMs(b.publishedAt) - parseCommentTimestampMs(a.publishedAt));
+    const publishedCount = persisted.filter(c => isCommentPublished(c)).length;
+    const totalPublicCount = await syncPostCachedCommentCount(postId, postSlug, post.bloggerId);
+
+    return jsonResp({
+      success: true,
+      regenerated: true,
+      verified: persisted.length >= starters.length,
+      count: persisted.length,
+      created: persisted.length,
+      publishedCount,
+      totalPublicCount,
+      starters: persisted.length > 0 ? persisted : starters,
+    }, corsHeaders);
   }
 
   // Admin endpoint to activate/upgrade editorial starters across all supplied published posts
   if (path === '/api/admin/comments/editorial-starters/ensure-all' && method === 'POST') {
     await ensureAutomationTables(env.DB);
     const body: any = await request.json().catch(() => ({}));
-    const postsList: any[] = Array.isArray(body?.posts) ? body.posts : [];
+    let postsList: any[] = Array.isArray(body?.posts) ? body.posts : [];
+    if (postsList.length === 0) {
+      postsList = await getAllD1Posts(env.DB);
+    }
     const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
     const configuredCount = Math.max(
       MIN_STARTERS_PER_POST,
@@ -2180,7 +2412,7 @@ export async function handleWorkerBlogAutomationRoutes(
     const personas = await getWorkerEditorialPersonas();
     const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
     const existingComments = (cRes?.results || [])
-      .map((r: any) => safeJsonParse<Comment | null>(r.data, null))
+      .map(normalizeWorkerCommentRow)
       .filter((c: Comment | null): c is Comment => Boolean(c));
 
     let createdTotal = 0;
@@ -2189,17 +2421,18 @@ export async function handleWorkerBlogAutomationRoutes(
     const nowIso = new Date().toISOString();
 
     for (const p of postsList) {
-      if (!p || (!p.id && !p.slug) || p.isComplianceDocument || p.status === 'draft') continue;
+      if (!p || (!p.id && !p.slug) || p.isComplianceDocument || p.status === 'draft' || p.status === 'deleted') continue;
       postsProcessed++;
-      const pid = String(p.id || p.slug);
-      const pslug = String(p.slug || pid);
+      const pid = String(p.id || p.slug).trim();
+      const pslug = String(p.slug || pid).trim();
+      const targetPost = { id: pid, slug: pslug, bloggerId: p.bloggerId };
       const existingStarters = existingComments.filter(
-        c => isEditorialComment(c) && (c.postId === pid || c.postId === pslug || c.postSlug === pslug || c.postSlug === pid)
+        c => isEditorialComment(c) && commentBelongsToPost(targetPost, c)
       );
 
       if (existingStarters.length > 0) {
         if (existingStarters.some(c => isLegacyEditorialStarter(c))) {
-          const replacementPool = generateEditorialDiscussionStarters(p, Math.max(configuredCount, existingStarters.length), { personas });
+          const replacementPool = generateEditorialDiscussionStarters({ ...p, id: pid, slug: pslug }, Math.max(configuredCount, existingStarters.length), { personas });
           let cursor = 0;
           for (const c of existingStarters) {
             if (!isLegacyEditorialStarter(c)) continue;
@@ -2208,6 +2441,8 @@ export async function handleWorkerBlogAutomationRoutes(
             upgradedTotal++;
             const nextRow: Comment = {
               ...c,
+              postId: c.postId || pid,
+              postSlug: c.postSlug || pslug,
               authorName: mapped.authorName,
               authorEmail: '',
               authorPhotoUrl: '',
@@ -2220,6 +2455,11 @@ export async function handleWorkerBlogAutomationRoutes(
               isEditorialStarter: true,
               isVerifiedUser: false,
               starterTopic: c.starterTopic || mapped.starterTopic,
+              status: c.status === 'hidden' || c.status === 'rejected' ? c.status : 'published',
+              isApproved: c.status === 'hidden' || c.status === 'rejected' ? false : true,
+              isSample: false,
+              isDemo: false,
+              isSpam: false,
               updatedAt: nowIso,
             };
             await env.DB.prepare('UPDATE documents SET data = ?, updated_at = ? WHERE collection = ? AND id = ?')
@@ -2229,16 +2469,17 @@ export async function handleWorkerBlogAutomationRoutes(
         continue;
       }
 
-      const starters = generateEditorialDiscussionStarters(p, configuredCount, { personas });
+      const starters = generateEditorialDiscussionStarters({ ...p, id: pid, slug: pslug }, configuredCount, { personas });
       for (const s of starters) {
         await env.DB.prepare(`
           INSERT INTO documents (collection, id, data, updated_at)
           VALUES ('comments', ?, ?, ?)
-          ON CONFLICT(collection, id) DO NOTHING
+          ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
         `).bind(s.id, JSON.stringify(s), nowIso).run();
         createdTotal++;
       }
     }
+    invalidateWorkerPostsCache();
     return jsonResp({
       success: true,
       postsProcessed,

@@ -128,10 +128,14 @@ import {
   MAX_ALLOWED_COMMENTS
 } from './commentCount';
 import {
+  commentBelongsToPost,
   generateEditorialDiscussionStarters,
+  isCommentPublished,
+  isCommentPendingModeration,
   isEditorialComment,
   isLegacyEditorialStarter,
   isRealVisitorComment,
+  mergeCommentReplies,
   DEFAULT_STARTERS_PER_POST
 } from './editorialDiscussions';
 import {
@@ -173,10 +177,14 @@ export {
   filterPostRealVisitorComments,
   filterPostEditorialStarters,
   getPostDiscussionBreakdown,
+  commentBelongsToPost,
   generateEditorialDiscussionStarters,
+  isCommentPublished,
+  isCommentPendingModeration,
   isEditorialComment,
   isLegacyEditorialStarter,
   isRealVisitorComment,
+  mergeCommentReplies,
   AVATAR_DESIGN_VARIANTS,
   AVATAR_COLOR_PALETTES,
   DEFAULT_EDITORIAL_PERSONAS,
@@ -2156,32 +2164,32 @@ export async function deleteBlogPost(id: string, postDetails?: Partial<BlogPost>
   emitBlogPostsUpdated({ action: 'delete-post', postId: decodedId });
 }
 
+export function emitCommentsUpdated(detail?: { postId?: string; postSlug?: string; action?: string }): void {
+  notifyCollectionListeners(COLL_COMMENTS);
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('tonygists:comments-updated', { detail: detail || {} }));
+    } catch {}
+  }
+}
+
 export function getPostComments(post: BlogPost, commentList: Comment[], includeSamples: boolean = false): Comment[] {
   if (!post) return [];
 
-  const normPostId = post.id ? post.id.replace(/^(imported_|post-)/, '').toLowerCase() : '';
-  const normPostSlug = post.slug ? post.slug.toLowerCase() : '';
-
+  const seen = new Set<string>();
   const matched = (commentList || []).filter(c => {
     if (!c) return false;
-    if (!includeSamples && (c.isSample === true || c.isDemo === true)) return false;
-    if (c.isSpam === true || ['spam', 'rejected', 'deleted', 'hidden', 'pending', 'unapproved'].includes(String(c.status || '').toLowerCase())) {
-      return false;
+    const cid = String(c.id || '');
+    if (cid && seen.has(cid)) return false;
+    if (includeSamples && (c.isSample === true || c.isDemo === true)) {
+      if (!commentBelongsToPost(post, c)) return false;
+      if (cid) seen.add(cid);
+      return true;
     }
-    if (c.isApproved === false) return false;
-
-    if (c.postId && (c.postId === post.id || c.postId === post.slug)) return true;
-    if (c.postSlug && (c.postSlug === post.slug || c.postSlug === post.id)) return true;
-
-    const normCommentPostId = c.postId ? c.postId.replace(/^(imported_|post-)/, '').toLowerCase() : '';
-    const normCommentSlug = c.postSlug ? c.postSlug.replace(/^(imported_|post-)/, '').toLowerCase() : '';
-
-    if (normCommentPostId && (normCommentPostId === normPostId || normCommentPostId === normPostSlug)) return true;
-    if (normCommentSlug && (normCommentSlug === normPostSlug || normCommentSlug === normPostId)) return true;
-
-    if (post.bloggerId && (c.postId === post.bloggerId || c.postSlug === post.bloggerId)) return true;
-
-    return false;
+    if (!isCommentPublished(c)) return false;
+    if (!commentBelongsToPost(post, c)) return false;
+    if (cid) seen.add(cid);
+    return true;
   });
 
   // Sort latest comments first so newest discussions are always at the top
@@ -2191,6 +2199,55 @@ export function getPostComments(post: BlogPost, commentList: Comment[], includeS
 // Authoritative published discussion count from the same comments collection
 export function getPostCommentsCount(post: BlogPost, commentList: Comment[]): number {
   return getPostCommentCount(post, commentList);
+}
+
+/**
+ * Fetches published comments & merged replies for a single article directly from
+ * the unauthenticated public `/api/comments` endpoint (no-store). Falls back to
+ * reading `/api/data/comments` only if the dedicated route is unreachable.
+ */
+export async function fetchPostPublicComments(
+  post: Partial<BlogPost> | null | undefined
+): Promise<Comment[]> {
+  if (!post || (!post.id && !post.slug)) return [];
+  const params = new URLSearchParams();
+  if (post.id) params.set('postId', String(post.id));
+  if (post.slug) params.set('postSlug', String(post.slug));
+  if (post.bloggerId) params.set('bloggerId', String(post.bloggerId));
+  params.set('_t', String(Date.now()));
+
+  try {
+    const res = await fetchApiWithWorkerFallback(`/api/comments?${params.toString()}`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Pragma': 'no-cache',
+      },
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data?.success && Array.isArray(data.comments)) {
+        return data.comments
+          .filter((c: any) => c && isCommentPublished(c))
+          .map((c: any) => ({
+            ...c,
+            publishedAt: safeToISOString(c.publishedAt),
+            replies: Array.isArray(c.replies) ? c.replies : [],
+          }))
+          .sort((a: Comment, b: Comment) => parseToMs(b.publishedAt) - parseToMs(a.publishedAt));
+      }
+    }
+  } catch (err) {
+    console.warn('[fetchPostPublicComments] Direct endpoint fallback notice:', err);
+  }
+
+  try {
+    const all = await fetchComments(undefined, true);
+    return getPostComments(post as BlogPost, all, false);
+  } catch {
+    return [];
+  }
 }
 
 export function subscribeToComments(
@@ -2204,9 +2261,7 @@ export function subscribeToComments(
     if (snap) {
       snap.forEach((d) => {
         const data = d.data();
-        const isSample = data.isSample === true || data.isDemo === true;
-        const isHiddenOrSpam = data.isApproved === false || data.isSpam === true || ['hidden', 'rejected', 'deleted', 'spam', 'pending', 'unapproved'].includes(String(data.status || '').toLowerCase());
-        if (!onlyApproved || (!isSample && !isHiddenOrSpam)) {
+        if (!onlyApproved || isCommentPublished(data)) {
           const pubAt = safeToISOString(data.publishedAt);
           commentsMap.set(d.id, { id: d.id, ...data, publishedAt: pubAt } as Comment);
         }
@@ -2235,9 +2290,7 @@ export async function fetchComments(postId?: string, onlyApproved = true, _posts
     if (snap) {
       snap.forEach((d: any) => {
         const data = d.data();
-        const isSample = data.isSample === true || data.isDemo === true;
-        const isHiddenOrSpam = data.isApproved === false || data.isSpam === true || ['hidden', 'rejected', 'deleted', 'spam', 'pending', 'unapproved'].includes(String(data.status || '').toLowerCase());
-        if (!onlyApproved || (!isSample && !isHiddenOrSpam)) {
+        if (!onlyApproved || isCommentPublished(data)) {
           const pubAt = safeToISOString(data.publishedAt);
           commentsMap.set(d.id, { id: d.id, ...data, publishedAt: pubAt } as Comment);
         }
@@ -2410,8 +2463,12 @@ export async function ensurePostEditorialStarters(
     });
     if (res.ok) {
       const data = await res.json().catch(() => null);
-      if (data?.created || data?.regenerated) {
-        notifyCollectionListeners(COLL_COMMENTS);
+      if (data?.created || data?.upgraded || data?.regenerated) {
+        emitCommentsUpdated({
+          postId: String(post.id || post.slug || ''),
+          postSlug: String(post.slug || post.id || ''),
+          action: data?.regenerated ? 'regenerate-starters' : 'ensure-starters',
+        });
       }
       return Array.isArray(data?.starters) ? data.starters : [];
     }
@@ -2461,7 +2518,7 @@ export async function ensureAllPostsEditorialStarters(
       const data = await res.json().catch(() => null);
       createdTotal = Number(data?.createdTotal || 0);
       postsProcessed = Number(data?.postsProcessed || 0);
-      notifyCollectionListeners(COLL_COMMENTS);
+      emitCommentsUpdated({ action: 'ensure-all-starters' });
     }
   } catch (err) {
     console.warn('[ensureAllPostsEditorialStarters] Notice:', err);

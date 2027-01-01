@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 import { AvatarDesignVariant } from '../../types';
 import { getDisplayInitials } from '../../lib/editorialPersonas';
 
@@ -8,9 +8,16 @@ interface PersonaAvatarProps {
   avatarDesign?: AvatarDesignVariant;
   primaryColor?: string;
   secondaryColor?: string;
+  size?: 'sm' | 'md' | 'lg';
   sizeClassName?: string;
   className?: string;
 }
+
+const SIZE_CLASS_MAP: Record<'sm' | 'md' | 'lg', string> = {
+  sm: 'w-8 h-8',
+  md: 'w-10 h-10',
+  lg: 'w-12 h-12',
+};
 
 /**
  * Distinct non-photographic SVG avatar component for fictional community
@@ -23,15 +30,18 @@ export const PersonaAvatar: React.FC<PersonaAvatarProps> = ({
   avatarDesign = 'monogram-prism',
   primaryColor = '#4338CA',
   secondaryColor = '#7C3AED',
-  sizeClassName = 'w-10 h-10',
+  size,
+  sizeClassName,
   className = '',
 }) => {
+  const reactUid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const resolvedSizeClass = sizeClassName || (size ? SIZE_CLASS_MAP[size] : 'w-10 h-10');
   const initials = getDisplayInitials(displayName);
-  const gradId = `pgrad_${personaId.replace(/[^a-zA-Z0-9_-]/g, '')}_${avatarDesign}`;
+  const gradId = `pgrad_${personaId.replace(/[^a-zA-Z0-9_-]/g, '')}_${avatarDesign}_${reactUid}`;
 
   return (
     <div
-      className={`${sizeClassName} rounded-xl overflow-hidden shrink-0 border border-white/25 dark:border-amber-400/30 shadow-sm relative select-none ${className}`}
+      className={`${resolvedSizeClass} rounded-xl overflow-hidden shrink-0 border border-white/25 dark:border-amber-400/30 shadow-sm relative select-none ${className}`}
       aria-label={`${displayName} discussion persona avatar`}
       title={`${displayName} · Community Discussion Persona`}
     >

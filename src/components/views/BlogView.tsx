@@ -8,10 +8,11 @@ import {
 } from 'lucide-react';
 import { BlogPost, Comment, AdPlacement, SiteSettings, SidebarSettings, EditorialPersona } from '../../types';
 import { 
-  fetchBlogPosts, fetchSingleBlogPost, fetchComments, createComment, addCommentReply, incrementPostViews,
+  fetchBlogPosts, fetchSingleBlogPost, fetchComments, fetchPostPublicComments, createComment, addCommentReply, incrementPostViews,
   subscribeToBlogPosts, subscribeToComments, subscribeToAds, getPostComments, getPostCommentsCount, parseToMs,
-  formatCommentCount, formatExactCommentCount, isPostDeleted, isEditorialComment, ensurePostEditorialStarters,
-  fetchSidebarSettings, DEFAULT_SIDEBAR_SETTINGS, DEFAULT_EDITORIAL_PERSONAS, fetchEditorialPersonas, resolvePersonaForComment
+  formatCommentCount, formatExactCommentCount, isPostDeleted, isEditorialComment, isCommentPublished, ensurePostEditorialStarters,
+  fetchSidebarSettings, DEFAULT_SIDEBAR_SETTINGS, DEFAULT_EDITORIAL_PERSONAS, fetchEditorialPersonas, resolvePersonaForComment,
+  commentBelongsToPost, mergeCommentReplies
 } from '../../lib/db';
 import { User as FirebaseUser } from 'firebase/auth';
 import { FALLBACK_POSTS } from '../../data/mockData';
@@ -92,6 +93,8 @@ export const BlogView: React.FC<BlogViewProps> = ({
   const [posts, setPosts] = useState<BlogPost[]>([]);
   const [currentPost, setCurrentPost] = useState<BlogPost | null>(null);
   const [allComments, setAllComments] = useState<Comment[]>([]);
+  const [activePostComments, setActivePostComments] = useState<Comment[] | null>(null);
+  const [activePostCommentsKey, setActivePostCommentsKey] = useState<string>('');
   const [sidebarSettings, setSidebarSettings] = useState<SidebarSettings>(() => {
     try {
       if (typeof window !== 'undefined') {
@@ -111,13 +114,36 @@ export const BlogView: React.FC<BlogViewProps> = ({
     return () => window.removeEventListener('tonygists:sidebar-settings-updated', onSettingsUpdate);
   }, []);
 
-  // Dynamically computed genuine reader comments for the currently active post
+  // Dynamically computed published comments (real visitor + approved discussion personas) strictly for the active post
   const postComments = useMemo(() => {
     if (!currentPost) return [];
-    return getPostComments(currentPost, allComments, false).filter(
-      (c) => !c.isSample && !c.isDemo && !c.isSpam && c.status !== 'spam'
-    );
-  }, [currentPost, allComments]);
+    const currentKey = `${currentPost.id || ''}::${currentPost.slug || ''}`;
+    const byId = new Map<string, Comment>();
+
+    const fromAll = getPostComments(currentPost, allComments, false);
+    const fromDedicated = (activePostCommentsKey === currentKey && Array.isArray(activePostComments))
+      ? activePostComments.filter(c => c && isCommentPublished(c) && commentBelongsToPost(currentPost, c))
+      : [];
+
+    for (const c of fromAll) {
+      if (c && c.id) byId.set(c.id, c);
+    }
+    for (const c of fromDedicated) {
+      if (!c || !c.id) continue;
+      const prev = byId.get(c.id);
+      if (prev) {
+        byId.set(c.id, {
+          ...prev,
+          ...c,
+          replies: mergeCommentReplies(prev.replies, c.replies),
+        });
+      } else {
+        byId.set(c.id, c);
+      }
+    }
+
+    return Array.from(byId.values()).sort((a, b) => parseToMs(b.publishedAt) - parseToMs(a.publishedAt));
+  }, [currentPost, allComments, activePostComments, activePostCommentsKey]);
   
   // Search and filter states
   const [searchQuery, setSearchQuery] = useState('');
@@ -604,9 +630,16 @@ export const BlogView: React.FC<BlogViewProps> = ({
     if (!hasStarter) {
       ensurePostEditorialStarters(currentPost).then((created) => {
         if (Array.isArray(created) && created.length > 0) {
+          const publishedCreated = created.filter(c => isCommentPublished(c));
+          setActivePostComments(prev => {
+            const base = Array.isArray(prev) ? prev : [];
+            const ids = new Set(base.map(x => x.id));
+            return [...publishedCreated.filter(c => !ids.has(c.id)), ...base]
+              .sort((a, b) => parseToMs(b.publishedAt) - parseToMs(a.publishedAt));
+          });
           setAllComments(prev => {
             const ids = new Set(prev.map(x => x.id));
-            const merged = [...created.filter(c => !ids.has(c.id)), ...prev];
+            const merged = [...publishedCreated.filter(c => !ids.has(c.id)), ...prev];
             return merged.sort((a, b) => parseToMs(b.publishedAt) - parseToMs(a.publishedAt));
           });
         }
@@ -614,16 +647,52 @@ export const BlogView: React.FC<BlogViewProps> = ({
     }
   }, [currentPost?.id, currentPost?.slug, commentsLoading, postComments.length]);
 
-  // Synchronize live comments whenever posts array updates
+  // Fetch the active article's published comments directly from the dedicated public endpoint (/api/comments)
   useEffect(() => {
-    if (posts.length > 0) {
-      const unsub = subscribeToComments((commentsData) => {
-        setAllComments(commentsData);
-        setCommentsLoading(false);
-      }, posts);
-      return () => unsub();
+    if (!currentPost || (!currentPost.id && !currentPost.slug)) {
+      setActivePostComments(null);
+      setActivePostCommentsKey('');
+      return;
     }
-  }, [posts]);
+    let cancelled = false;
+    const postKey = `${currentPost.id || ''}::${currentPost.slug || ''}`;
+    const loadActivePostComments = async () => {
+      try {
+        const fetched = await fetchPostPublicComments(currentPost);
+        if (cancelled) return;
+        setActivePostComments(fetched);
+        setActivePostCommentsKey(postKey);
+        setCommentsLoading(false);
+        if (fetched.length > 0) {
+          setAllComments(prev => {
+            const map = new Map<string, Comment>();
+            for (const c of prev) {
+              if (c && c.id) map.set(c.id, c);
+            }
+            for (const c of fetched) {
+              if (c && c.id) {
+                const existing = map.get(c.id);
+                map.set(c.id, existing ? { ...existing, ...c, replies: mergeCommentReplies(existing.replies, c.replies) } : c);
+              }
+            }
+            return Array.from(map.values()).sort((a, b) => parseToMs(b.publishedAt) - parseToMs(a.publishedAt));
+          });
+        }
+      } catch {
+        if (!cancelled) setCommentsLoading(false);
+      }
+    };
+    loadActivePostComments();
+
+    const handleCommentsUpdated = () => {
+      loadActivePostComments();
+    };
+    window.addEventListener('tonygists:comments-updated', handleCommentsUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('tonygists:comments-updated', handleCommentsUpdated);
+    };
+  }, [currentPost?.id, currentPost?.slug, currentPost?.bloggerId]);
 
   // Restore saved comment draft for current article if available
   useEffect(() => {
@@ -1100,10 +1169,18 @@ export const BlogView: React.FC<BlogViewProps> = ({
                   <Clock className="w-3.5 h-3.5 text-rose-400" />
                   <span>{readTimeMinutes} min read</span>
                 </span>
-                <span className="inline-flex items-center space-x-1.5 bg-slate-900/90 text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10" title={`${formatExactCommentCount(postComments.length)} published ${postComments.length === 1 ? 'comment' : 'comments'}`}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = document.getElementById('discussion');
+                    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }}
+                  className="inline-flex items-center space-x-1.5 bg-slate-900/90 hover:bg-slate-800/90 text-slate-200 text-xs font-mono px-3 py-1 rounded-full border border-white/10 transition-colors cursor-pointer"
+                  title={`${formatExactCommentCount(postComments.length)} published ${postComments.length === 1 ? 'comment' : 'comments'} — jump to discussion`}
+                >
                   <MessageSquare className="w-3.5 h-3.5 text-rose-400" />
                   <span>{formatExactCommentCount(postComments.length)} {postComments.length === 1 ? 'comment' : 'comments'}</span>
-                </span>
+                </button>
               </div>
               <h1 className="text-2xl sm:text-3xl md:text-4xl font-display font-medium text-white tracking-tight leading-tight max-w-4xl">
                 {currentPost.title}
@@ -1890,6 +1967,7 @@ export const BlogView: React.FC<BlogViewProps> = ({
                                 primaryColor={c.avatarColors?.[0] || persona.primaryColor}
                                 secondaryColor={c.avatarColors?.[1] || persona.secondaryColor}
                                 size="md"
+                                sizeClassName="w-10 h-10"
                                 className="border border-purple-200/80 dark:border-amber-400/30 shadow-sm"
                               />
                             ) : (

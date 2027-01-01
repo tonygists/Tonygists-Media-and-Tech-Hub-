@@ -546,3 +546,112 @@ export function isRealVisitorComment(c: Partial<Comment> | null | undefined): bo
   return true;
 }
 
+export const NON_PUBLIC_COMMENT_STATUSES = new Set([
+  'spam',
+  'hidden',
+  'rejected',
+  'deleted',
+  'pending',
+  'unapproved',
+]);
+
+export function normalizePostIdentifier(val: any): string {
+  return String(val ?? '')
+    .trim()
+    .replace(/^(imported_|post-)/i, '')
+    .toLowerCase();
+}
+
+export function parseCommentTimestampMs(ts: any): number {
+  if (!ts) return 0;
+  if (typeof ts === 'number') return Number.isFinite(ts) ? ts : 0;
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  if (typeof ts === 'object') {
+    if (typeof ts.toDate === 'function') {
+      try {
+        const d = ts.toDate();
+        return d instanceof Date && !Number.isNaN(d.getTime()) ? d.getTime() : 0;
+      } catch {
+        return 0;
+      }
+    }
+    const secs = typeof ts.seconds === 'number' ? ts.seconds : typeof ts._seconds === 'number' ? ts._seconds : NaN;
+    if (!Number.isNaN(secs)) return secs * 1000;
+  }
+  return 0;
+}
+
+export function isCommentPublished(c: Partial<Comment> | null | undefined): boolean {
+  if (!c) return false;
+  if (c.isSample === true || c.isDemo === true || c.isSpam === true) return false;
+  const st = String(c.status || '').trim().toLowerCase();
+  if (st && NON_PUBLIC_COMMENT_STATUSES.has(st)) {
+    return false;
+  }
+  if (c.isApproved === false) return false;
+  return true;
+}
+
+export function isCommentPendingModeration(c: Partial<Comment> | null | undefined): boolean {
+  if (!c || c.isSample === true || c.isDemo === true || c.isSpam === true) return false;
+  const st = String(c.status || '').trim().toLowerCase();
+  if (st === 'spam' || st === 'hidden' || st === 'rejected' || st === 'deleted') return false;
+  if (st === 'pending' || st === 'unapproved') return true;
+  return c.isApproved === false;
+}
+
+export function commentBelongsToPost(
+  post: { id?: string | null; slug?: string | null; bloggerId?: string | null } | null | undefined,
+  c: Partial<Comment> | null | undefined
+): boolean {
+  if (!post || !c) return false;
+  const rawPostId = String(post.id || '').trim();
+  const rawPostSlug = String(post.slug || '').trim();
+  const rawBloggerId = String(post.bloggerId || '').trim();
+
+  const rawCommentPostId = String(c.postId || '').trim();
+  const rawCommentSlug = String(c.postSlug || '').trim();
+
+  if (rawCommentPostId && ((rawPostId && rawCommentPostId === rawPostId) || (rawPostSlug && rawCommentPostId === rawPostSlug))) {
+    return true;
+  }
+  if (rawCommentSlug && ((rawPostSlug && rawCommentSlug === rawPostSlug) || (rawPostId && rawCommentSlug === rawPostId))) {
+    return true;
+  }
+
+  const normPostId = normalizePostIdentifier(rawPostId);
+  const normPostSlug = normalizePostIdentifier(rawPostSlug);
+  const normBloggerId = normalizePostIdentifier(rawBloggerId);
+  const normCommentPostId = normalizePostIdentifier(rawCommentPostId);
+  const normCommentSlug = normalizePostIdentifier(rawCommentSlug);
+
+  if (normCommentPostId && ((normPostId && normCommentPostId === normPostId) || (normPostSlug && normCommentPostId === normPostSlug))) {
+    return true;
+  }
+  if (normCommentSlug && ((normPostSlug && normCommentSlug === normPostSlug) || (normPostId && normCommentSlug === normPostId))) {
+    return true;
+  }
+  if (normBloggerId && (normCommentPostId === normBloggerId || normCommentSlug === normBloggerId)) {
+    return true;
+  }
+  return false;
+}
+
+export function mergeCommentReplies(existingReplies: any, extraReplies: any): any[] {
+  const map = new Map<string, any>();
+  const add = (r: any) => {
+    if (!r || typeof r !== 'object') return;
+    const key = String(r.id || `${r.authorName || ''}_${r.createdAt || ''}_${r.content || ''}`).trim();
+    if (!key) return;
+    const prev = map.get(key);
+    map.set(key, prev ? { ...prev, ...r } : r);
+  };
+  if (Array.isArray(existingReplies)) existingReplies.forEach(add);
+  if (Array.isArray(extraReplies)) extraReplies.forEach(add);
+  return Array.from(map.values()).sort(
+    (a, b) => parseCommentTimestampMs(a.createdAt || a.updatedAt) - parseCommentTimestampMs(b.createdAt || b.updatedAt)
+  );
+}

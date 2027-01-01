@@ -105,9 +105,14 @@ import {
   PRIORITY_EDITORIAL_CATEGORIES,
 } from './src/lib/blogAutomation';
 import {
+  commentBelongsToPost,
   generateEditorialDiscussionStarters,
+  isCommentPublished,
   isEditorialComment,
   isLegacyEditorialStarter,
+  isRealVisitorComment,
+  mergeCommentReplies,
+  parseCommentTimestampMs,
   DEFAULT_STARTERS_PER_POST,
   MIN_STARTERS_PER_POST,
   MAX_STARTERS_PER_POST,
@@ -16890,13 +16895,19 @@ function ensureEditorialStartersLocal(post: any, overrideCount?: number, regener
     MIN_STARTERS_PER_POST,
     Math.min(MAX_STARTERS_PER_POST, Number(overrideCount || rules.startersPerPost || DEFAULT_STARTERS_PER_POST))
   );
-  const postId = String(post.id || post.slug);
-  const postSlug = String(post.slug || postId);
+  const postId = String(post.id || post.slug).trim();
+  const postSlug = String(post.slug || postId).trim();
+  const targetPost = { id: postId, slug: postSlug, bloggerId: post.bloggerId };
   let comments = readLocalCollection('comments');
-  const matchesPost = (c: any) =>
-    c && (c.postId === postId || c.postId === postSlug || c.postSlug === postSlug || c.postSlug === postId);
+  const matchesPost = (c: any) => commentBelongsToPost(targetPost, c);
+  const preservedReplies: any[] = [];
 
   if (regenerate) {
+    for (const c of comments) {
+      if (isEditorialComment(c) && matchesPost(c) && Array.isArray(c.replies) && c.replies.length > 0) {
+        preservedReplies.push(...c.replies);
+      }
+    }
     comments = comments.filter((c: any) => !(isEditorialComment(c) && matchesPost(c)));
   } else {
     const existingStarters = comments.filter((c: any) => isEditorialComment(c) && matchesPost(c));
@@ -16905,10 +16916,17 @@ function ensureEditorialStartersLocal(post: any, overrideCount?: number, regener
       // while preserving any attached replies and leaving genuine visitor comments completely untouched.
       const hasLegacy = existingStarters.some((c: any) => isLegacyEditorialStarter(c));
       if (!hasLegacy) {
-        return { created: 0, upgraded: 0, regenerated: false, starters: existingStarters };
+        return {
+          created: 0,
+          upgraded: 0,
+          regenerated: false,
+          verified: true,
+          publishedCount: existingStarters.filter((c: any) => isCommentPublished(c)).length,
+          starters: existingStarters,
+        };
       }
       const replacementPool = generateEditorialDiscussionStarters(
-        post,
+        { ...post, id: postId, slug: postSlug },
         Math.max(targetCount, existingStarters.length),
         { personas: rules.personas }
       );
@@ -16922,6 +16940,8 @@ function ensureEditorialStartersLocal(post: any, overrideCount?: number, regener
         upgradedCount++;
         return {
           ...c,
+          postId: c.postId || postId,
+          postSlug: c.postSlug || postSlug,
           authorName: mapped.authorName,
           authorEmail: '',
           authorPhotoUrl: '',
@@ -16934,35 +16954,62 @@ function ensureEditorialStartersLocal(post: any, overrideCount?: number, regener
           isEditorialStarter: true,
           isVerifiedUser: false,
           starterTopic: c.starterTopic || mapped.starterTopic,
+          status: c.status === 'hidden' || c.status === 'rejected' ? c.status : 'published',
+          isApproved: c.status === 'hidden' || c.status === 'rejected' ? false : true,
+          isSample: false,
+          isDemo: false,
+          isSpam: false,
           updatedAt: nowIso,
         };
       });
       if (upgradedCount > 0) {
         writeLocalCollection('comments', updatedComments);
       }
+      const upgradedStarters = updatedComments.filter((c: any) => isEditorialComment(c) && matchesPost(c));
       return {
         created: 0,
         upgraded: upgradedCount,
         regenerated: false,
-        starters: updatedComments.filter((c: any) => isEditorialComment(c) && matchesPost(c)),
+        verified: true,
+        publishedCount: upgradedStarters.filter((c: any) => isCommentPublished(c)).length,
+        starters: upgradedStarters,
       };
     }
   }
 
   const starters = generateEditorialDiscussionStarters(
-    post,
+    { ...post, id: postId, slug: postSlug },
     targetCount,
     {
       personas: rules.personas,
       ...(regenerate ? { forceTimestamp: new Date().toISOString() } : {}),
     }
   );
+  if (preservedReplies.length > 0 && starters.length > 0) {
+    starters[0] = {
+      ...starters[0],
+      replies: mergeCommentReplies(
+        starters[0].replies,
+        preservedReplies.map((rep: any) => ({ ...rep, commentId: starters[0].id }))
+      ),
+    };
+  }
   const existingIds = new Set(comments.map((c: any) => c.id));
   const fresh = starters.filter(s => !existingIds.has(s.id));
   if (fresh.length > 0 || regenerate) {
     writeLocalCollection('comments', [...fresh, ...comments]);
   }
-  return { created: fresh.length, upgraded: 0, regenerated: regenerate, createdCount: fresh.length, starters };
+  const persisted = readLocalCollection('comments').filter((c: any) => isEditorialComment(c) && matchesPost(c));
+  const publishedCount = persisted.filter((c: any) => isCommentPublished(c)).length;
+  return {
+    created: fresh.length,
+    upgraded: 0,
+    regenerated: regenerate,
+    verified: persisted.length >= starters.length,
+    createdCount: fresh.length,
+    publishedCount,
+    starters: persisted.length > 0 ? persisted : starters,
+  };
 }
 
 // Idempotent non-destructive bootstrap for all built-in + cached articles (upgrades legacy starters while preserving replies & real visitor comments)
@@ -16991,6 +17038,94 @@ try {
   console.warn('[Discussions Startup Notice]:', err);
 }
 
+// Dedicated unauthenticated public endpoint for fetching an article's published comments & replies
+const handlePublicArticleCommentsExpress = (req: express.Request, res: express.Response) => {
+  setNoCacheHeaders(res);
+  const slugOrIdParam = String(req.params?.slugOrId || '').trim();
+  const postIdParam = String(req.query?.postId || '').trim();
+  const postSlugParam = String(req.query?.postSlug || req.query?.slug || '').trim();
+  const bloggerIdParam = String(req.query?.bloggerId || '').trim();
+
+  let resolvedId = postIdParam || slugOrIdParam;
+  let resolvedSlug = postSlugParam || slugOrIdParam;
+  let resolvedBloggerId = bloggerIdParam;
+
+  if (!resolvedId && !resolvedSlug) {
+    return res.status(400).json({ success: false, error: 'postId or postSlug query parameter is required.' });
+  }
+
+  try {
+    const localPosts = readLocalCollection('posts');
+    const diskPosts = loadDiskBloggerCache() || [];
+    const allPosts = [...localPosts, ...diskPosts, ...EXPANDED_BLOG_POSTS];
+    const targetLower = (resolvedSlug || resolvedId).toLowerCase();
+    const matchedPost = allPosts.find((p: any) =>
+      p && (
+        (resolvedId && (p.id === resolvedId || p.slug === resolvedId)) ||
+        (resolvedSlug && (p.slug === resolvedSlug || p.id === resolvedSlug)) ||
+        (p.slug && String(p.slug).toLowerCase() === targetLower) ||
+        (p.id && String(p.id).toLowerCase() === targetLower) ||
+        (resolvedBloggerId && p.bloggerId && String(p.bloggerId) === resolvedBloggerId)
+      )
+    );
+    if (matchedPost) {
+      resolvedId = String(matchedPost.id || resolvedId);
+      resolvedSlug = String(matchedPost.slug || resolvedSlug);
+      resolvedBloggerId = String(matchedPost.bloggerId || resolvedBloggerId || '');
+    }
+  } catch {}
+
+  const targetPost = { id: resolvedId, slug: resolvedSlug, bloggerId: resolvedBloggerId };
+  const allComments = readLocalCollection('comments');
+  const allReplies = readLocalCollection('comment_replies');
+  const repliesByCommentId = new Map<string, any[]>();
+  for (const r of allReplies) {
+    const cid = String(r?.commentId || r?.comment_id || '').trim();
+    if (!cid) continue;
+    const arr = repliesByCommentId.get(cid) || [];
+    arr.push(r);
+    repliesByCommentId.set(cid, arr);
+  }
+
+  const seenIds = new Set<string>();
+  const comments: any[] = [];
+  for (const c of allComments) {
+    if (!c || !c.id || seenIds.has(c.id)) continue;
+    if (!isCommentPublished(c)) continue;
+    if (!commentBelongsToPost(targetPost, c)) continue;
+    seenIds.add(c.id);
+    const mergedReplies = mergeCommentReplies(c.replies, repliesByCommentId.get(c.id) || []);
+    const { authorEmail: _omitEmail, ...pubComment } = c;
+    comments.push({
+      ...pubComment,
+      authorEmail: '',
+      replies: mergedReplies.map((rep: any) => {
+        const { authorEmail: _omitRepEmail, ...pubRep } = rep || {};
+        return { ...pubRep, authorEmail: '' };
+      }),
+    });
+  }
+
+  comments.sort((a, b) => parseCommentTimestampMs(b.publishedAt) - parseCommentTimestampMs(a.publishedAt));
+  const realVisitorCount = comments.filter(c => isRealVisitorComment(c)).length;
+  const editorialStarterCount = comments.filter(c => isEditorialComment(c)).length;
+  const repliesCount = comments.reduce((sum, c) => sum + (Array.isArray(c.replies) ? c.replies.length : 0), 0);
+
+  return res.json({
+    success: true,
+    postId: resolvedId,
+    postSlug: resolvedSlug,
+    totalCount: comments.length,
+    realVisitorCount,
+    editorialStarterCount,
+    repliesCount,
+    comments,
+  });
+};
+
+app.get('/api/comments', handlePublicArticleCommentsExpress);
+app.get('/api/blog/posts/:slugOrId/comments', handlePublicArticleCommentsExpress);
+
 app.post('/api/comments/editorial-starters/ensure', (req, res) => {
   const { post, count } = req.body || {};
   if (!post || (!post.id && !post.slug)) {
@@ -17006,7 +17141,7 @@ app.post('/api/admin/comments/editorial-starters/regenerate', (req, res) => {
     return res.status(400).json({ success: false, error: 'Post data is required' });
   }
   const result = ensureEditorialStartersLocal(post, count, true);
-  return res.json({ success: true, ...result, created: result.starters.length });
+  return res.json({ success: true, ...result, count: result.starters.length, created: result.starters.length });
 });
 
 app.post('/api/admin/comments/editorial-starters/ensure-all', (req, res) => {

@@ -59,7 +59,7 @@ import {
   unsubscribeSubscriber, fetchApiWithWorkerFallback,
   getAdminAuthHeaders, fetchAdminApi, fetchNewsletterBroadcastHistory as fetchBroadcastHistory, fetchNewsletterBroadcastDetail as fetchBroadcastById,
   fetchEducationNewsletterSubscribers,
-  isEditorialComment, isRealVisitorComment,
+  isEditorialComment, isRealVisitorComment, isCommentPublished, isCommentPendingModeration, commentBelongsToPost, emitCommentsUpdated,
   AVATAR_DESIGN_VARIANTS, AVATAR_COLOR_PALETTES, DEFAULT_EDITORIAL_PERSONAS,
   resolvePersonaForComment, sanitizePersonaPool, fetchEditorialPersonas, saveEditorialPersonas
 } from '../../lib/db';
@@ -2578,7 +2578,7 @@ const AdminDashboard: React.FC<{
         setPosts(prev => prev.length > 0 ? prev : FALLBACK_POSTS);
       }
 
-      if (results[1].status === 'fulfilled' && Array.isArray(results[1].value) && results[1].value.length > 0) {
+      if (results[1].status === 'fulfilled' && Array.isArray(results[1].value)) {
         setComments(results[1].value as Comment[]);
       }
 
@@ -7270,14 +7270,16 @@ const AdminDashboard: React.FC<{
               const visitorComments = nonSampleComments.filter(c => isRealVisitorComment(c));
 
               const unreadVisitorCount = visitorComments.filter(c => !c.isReadByAdmin).length;
-              const approvedVisitorCount = visitorComments.filter(c => c.isApproved && !c.isSpam && c.status !== 'hidden' && c.status !== 'rejected' && c.status !== 'spam').length;
-              const publishedEditorialCount = editorialStarters.filter(c => c.isApproved !== false && !c.isSpam && c.status !== 'hidden' && c.status !== 'rejected' && c.status !== 'spam').length;
+              const approvedVisitorCount = visitorComments.filter(c => isCommentPublished(c)).length;
+              const publishedEditorialCount = editorialStarters.filter(c => isCommentPublished(c)).length;
               const totalPublicDiscussionCount = approvedVisitorCount + publishedEditorialCount;
-              const pendingVisitorCount = visitorComments.filter(c => !c.isSpam && (c.status === 'pending' || (!c.isApproved && c.status !== 'hidden' && c.status !== 'rejected'))).length;
-              const spamCount = comments.filter(c => c.isSpam || c.status === 'spam').length;
-              const hiddenCount = comments.filter(c => c.status === 'hidden' || c.status === 'rejected').length;
+              const pendingVisitorCount = visitorComments.filter(c => isCommentPendingModeration(c)).length;
+              const spamCount = nonSampleComments.filter(c => c.isSpam || String(c.status || '').toLowerCase() === 'spam').length;
+              const hiddenCount = nonSampleComments.filter(c => ['hidden', 'rejected', 'deleted'].includes(String(c.status || '').toLowerCase())).length;
               const sampleCount = comments.filter(c => c.isSample || c.isDemo).length;
-              const totalRepliesCount = nonSampleComments.reduce((sum, item) => sum + (Array.isArray(item.replies) ? item.replies.length : 0), 0);
+              const totalRepliesCount = nonSampleComments
+                .filter(c => isCommentPublished(c))
+                .reduce((sum, item) => sum + (Array.isArray(item.replies) ? item.replies.length : 0), 0);
 
               const publishedEditorialPosts = posts.filter(p => !p.isComplianceDocument && p.status !== 'draft');
               const activeRegenPostId = editorialRegenPostId || (publishedEditorialPosts[0]?.id || posts[0]?.id || '');
@@ -7285,18 +7287,18 @@ const AdminDashboard: React.FC<{
               const filteredComments = comments.filter(c => {
                 if (commentPostFilter !== 'all') {
                   const post = posts.find(p => p.id === commentPostFilter || p.slug === commentPostFilter);
-                  const matchesId = c.postId === commentPostFilter || (post && (c.postId === post.id || c.postId === post.slug || c.postSlug === post.slug || c.postSlug === post.id));
-                  if (!matchesId) return false;
+                  const target = post || { id: commentPostFilter, slug: commentPostFilter };
+                  if (!commentBelongsToPost(target, c)) return false;
                 }
 
                 if (commentStatusFilter === 'visitor' && (c.isSample || c.isDemo || isEditorialComment(c))) return false;
                 if (commentStatusFilter === 'editorial' && (c.isSample || c.isDemo || !isEditorialComment(c))) return false;
                 if (commentStatusFilter === 'unread' && (c.isReadByAdmin || c.isSample || c.isDemo || isEditorialComment(c))) return false;
                 if (commentStatusFilter === 'sample' && !c.isSample && !c.isDemo) return false;
-                if (commentStatusFilter === 'spam' && !c.isSpam && c.status !== 'spam') return false;
-                if (commentStatusFilter === 'approved' && (c.isSample || c.isDemo || c.isSpam || c.isApproved === false || c.status === 'hidden' || c.status === 'rejected' || c.status === 'spam' || c.status === 'pending')) return false;
-                if (commentStatusFilter === 'hidden' && c.status !== 'hidden' && c.status !== 'rejected') return false;
-                if (commentStatusFilter === 'pending' && (c.isSample || c.isDemo || c.isApproved || c.status === 'hidden' || c.status === 'rejected' || c.status === 'spam')) return false;
+                if (commentStatusFilter === 'spam' && !c.isSpam && String(c.status || '').toLowerCase() !== 'spam') return false;
+                if (commentStatusFilter === 'approved' && !isCommentPublished(c)) return false;
+                if (commentStatusFilter === 'hidden' && !['hidden', 'rejected', 'deleted'].includes(String(c.status || '').toLowerCase())) return false;
+                if (commentStatusFilter === 'pending' && !isCommentPendingModeration(c)) return false;
 
                 if (commentSearchQuery.trim()) {
                   const q = commentSearchQuery.toLowerCase();
@@ -7325,6 +7327,7 @@ const AdminDashboard: React.FC<{
                   if (res.ok && data?.success) {
                     setSelectedCommentIds(new Set());
                     setCommentActionNotice(`Applied "${action}" to ${data.updatedCount || targetIds.length} entry(ies). Live counters synchronized.`);
+                    emitCommentsUpdated({ action });
                     await reloadAllAdminData();
                   } else if (!res.ok) {
                     alert(data?.error || 'Unauthorized administrator access required.');
@@ -7395,6 +7398,7 @@ const AdminDashboard: React.FC<{
                             const data = await res.json();
                             if (res.ok && data?.success) {
                               setCommentActionNotice(`Spam Scan complete: ${data.flaggedSpam || 0} spam flagged, ${data.autoApproved || 0} clean approved.`);
+                              emitCommentsUpdated({ action: 'auto-moderate' });
                               await reloadAllAdminData();
                             } else if (!res.ok) {
                               alert(data?.error || 'Unauthorized administrator access required.');
@@ -7497,6 +7501,7 @@ const AdminDashboard: React.FC<{
                                 setCommentActionNotice(
                                   `Activated ${data.createdTotal ?? data.totalCreated ?? 0} new starter(s) and upgraded ${data.upgradedTotal ?? 0} legacy entry(ies) across ${data.postsProcessed ?? data.postsActivated ?? 0} article(s).`
                                 );
+                                emitCommentsUpdated({ action: 'ensure-all-starters' });
                                 await reloadAllAdminData();
                               } else {
                                 alert(data?.error || 'Failed to activate editorial discussion starters.');
@@ -7579,12 +7584,15 @@ const AdminDashboard: React.FC<{
                                   post: {
                                     id: targetPost.id,
                                     slug: targetPost.slug,
+                                    bloggerId: targetPost.bloggerId,
                                     title: targetPost.title,
                                     subtitle: targetPost.subtitle,
+                                    summary: targetPost.summary || targetPost.excerpt,
                                     excerpt: targetPost.excerpt,
                                     category: targetPost.category,
                                     tags: targetPost.tags,
                                     content: targetPost.content,
+                                    publishedAt: targetPost.publishedAt,
                                     status: targetPost.status
                                   },
                                   count: Math.max(1, Math.min(6, Number(commentSettings.startersPerPost) || 3))
@@ -7592,9 +7600,17 @@ const AdminDashboard: React.FC<{
                               });
                               const data = await res.json();
                               if (res.ok && data?.success) {
+                                const publishedCount = typeof data.publishedCount === 'number'
+                                  ? data.publishedCount
+                                  : (Array.isArray(data.starters) ? data.starters.filter((s: any) => isCommentPublished(s)).length : 0);
                                 setCommentStatusFilter('editorial');
                                 setCommentPostFilter(targetPost.id);
-                                setCommentActionNotice(`Regenerated ${data.created || data.count || 0} community discussion starter(s) for "${targetPost.title}". All real visitor comments were preserved.`);
+                                if (publishedCount > 0) {
+                                  setCommentActionNotice(`Regenerated and published ${publishedCount} community discussion starter(s) for "${targetPost.title}". All real visitor comments were preserved.`);
+                                } else {
+                                  setCommentActionNotice(`Saved ${data.created || data.count || 0} discussion starter(s) for "${targetPost.title}", but 0 are currently publicly visible. Please check comment moderation status.`);
+                                }
+                                emitCommentsUpdated({ postId: targetPost.id, postSlug: targetPost.slug, action: 'regenerate-starters' });
                                 await reloadAllAdminData();
                               } else {
                                 alert(data?.error || 'Failed to regenerate discussion starters.');
@@ -7715,6 +7731,7 @@ const AdminDashboard: React.FC<{
                                   primaryColor={pal.primaryColor}
                                   secondaryColor={pal.secondaryColor}
                                   size="sm"
+                                  sizeClassName="w-8 h-8"
                                 />
                               );
                             })()}
@@ -7779,6 +7796,7 @@ const AdminDashboard: React.FC<{
                                       primaryColor={persona.primaryColor}
                                       secondaryColor={persona.secondaryColor}
                                       size="sm"
+                                      sizeClassName="w-8 h-8"
                                     />
                                     <div className="min-w-0">
                                       <p className="text-xs font-bold text-white truncate">{persona.displayName}</p>
@@ -7984,7 +8002,7 @@ const AdminDashboard: React.FC<{
                       >
                         <option value="all">-- All Blog Articles ({posts.length}) --</option>
                         {posts.map(p => {
-                          const pComments = comments.filter(c => !c.isSample && !c.isDemo && (c.postId === p.id || c.postId === p.slug || c.postSlug === p.slug || c.postSlug === p.id));
+                          const pComments = comments.filter(c => !c.isSample && !c.isDemo && commentBelongsToPost(p, c));
                           const pVisitor = pComments.filter(c => isRealVisitorComment(c)).length;
                           const pEditorial = pComments.filter(c => isEditorialComment(c)).length;
                           return (
@@ -8026,7 +8044,7 @@ const AdminDashboard: React.FC<{
                               ? c.authorName
                               : (persona?.displayName || 'Community Reader'))
                           : (c.authorName || 'Reader');
-                        const isApprovedComment = !c.isSample && !c.isDemo && !c.isSpam && c.isApproved !== false && c.status !== 'hidden' && c.status !== 'rejected' && c.status !== 'spam' && c.status !== 'pending';
+                        const isApprovedComment = isCommentPublished(c);
                         const isSelected = selectedCommentIds.has(c.id);
 
                         return (
@@ -8064,6 +8082,7 @@ const AdminDashboard: React.FC<{
                                   primaryColor={c.avatarColors?.[0] || persona.primaryColor}
                                   secondaryColor={c.avatarColors?.[1] || persona.secondaryColor}
                                   size="sm"
+                                  sizeClassName="w-8 h-8"
                                   className="mt-0.5 border border-purple-500/40"
                                 />
                               ) : c.authorPhotoUrl ? (
