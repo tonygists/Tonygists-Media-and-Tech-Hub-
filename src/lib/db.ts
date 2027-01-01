@@ -2286,7 +2286,7 @@ export async function fetchComments(postId?: string, onlyApproved = true, _posts
     if (postId) {
       q = query(collection(db, COLL_COMMENTS), where('postId', '==', postId), orderBy('publishedAt', 'desc'));
     }
-    const snap = await safeGetDocs(q, 2500);
+    const snap = await safeGetDocs(q, 15000);
     if (snap) {
       snap.forEach((d: any) => {
         const data = d.data();
@@ -2302,6 +2302,47 @@ export async function fetchComments(postId?: string, onlyApproved = true, _posts
 
   const result = Array.from(commentsMap.values());
   return result.sort((a, b) => parseToMs(b.publishedAt) - parseToMs(a.publishedAt));
+}
+
+/**
+ * Authoritative admin comment loader backed by GET /api/admin/comments (no-store, merged replies).
+ * Throws on failure so callers never wipe loaded admin comments to [] during transient network delays.
+ */
+export async function fetchAdminComments(): Promise<Comment[]> {
+  const res = await fetchAdminApi('/api/admin/comments', {
+    method: 'GET',
+    cache: 'no-store',
+  });
+  if (res.ok) {
+    const data = await res.json().catch(() => null);
+    const list = Array.isArray(data?.comments) ? data.comments : (Array.isArray(data) ? data : null);
+    if (list) {
+      return list
+        .filter((c: any) => c && typeof c === 'object' && c.id)
+        .map((c: any) => ({ ...c, publishedAt: safeToISOString(c.publishedAt) } as Comment))
+        .sort((a: Comment, b: Comment) => parseToMs(b.publishedAt) - parseToMs(a.publishedAt));
+    }
+  }
+
+  // Fallback for older deployed Workers that only expose /api/data/comments
+  if (res.status === 404) {
+    const fallbackRes = await fetchAdminApi('/api/data/comments', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (fallbackRes.ok) {
+      const list = await fallbackRes.json().catch(() => null);
+      if (Array.isArray(list)) {
+        return list
+          .filter((c: any) => c && typeof c === 'object' && c.id)
+          .map((c: any) => ({ ...c, publishedAt: safeToISOString(c.publishedAt) } as Comment))
+          .sort((a: Comment, b: Comment) => parseToMs(b.publishedAt) - parseToMs(a.publishedAt));
+      }
+    }
+    throw new Error(`Unable to load comments (${fallbackRes.status})`);
+  }
+
+  throw new Error(`Unable to load comments (${res.status})`);
 }
 
 export async function createComment(

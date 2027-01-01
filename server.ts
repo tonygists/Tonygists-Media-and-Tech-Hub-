@@ -17159,6 +17159,32 @@ const handlePublicArticleCommentsExpress = (req: express.Request, res: express.R
   });
 };
 
+app.get('/api/admin/comments', (_req, res) => {
+  setNoCacheHeaders(res);
+  const allComments = readLocalCollection('comments');
+  const allReplies = readLocalCollection('comment_replies');
+  const repliesByCommentId = new Map<string, any[]>();
+  for (const r of allReplies) {
+    const cid = String(r?.commentId || r?.comment_id || '').trim();
+    if (!cid) continue;
+    const arr = repliesByCommentId.get(cid) || [];
+    arr.push(r);
+    repliesByCommentId.set(cid, arr);
+  }
+  const seenIds = new Set<string>();
+  const comments: any[] = [];
+  for (const c of allComments) {
+    if (!c || !c.id || seenIds.has(c.id)) continue;
+    seenIds.add(c.id);
+    comments.push({
+      ...c,
+      replies: mergeCommentReplies(c.replies, repliesByCommentId.get(c.id) || []),
+    });
+  }
+  comments.sort((a, b) => parseCommentTimestampMs(b.publishedAt) - parseCommentTimestampMs(a.publishedAt));
+  return res.json({ success: true, total: comments.length, comments });
+});
+
 app.get('/api/comments', handlePublicArticleCommentsExpress);
 app.get('/api/blog/posts/:slugOrId/comments', handlePublicArticleCommentsExpress);
 

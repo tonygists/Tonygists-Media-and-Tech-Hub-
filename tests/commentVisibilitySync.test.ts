@@ -391,6 +391,30 @@ async function run() {
   assert.equal(pubAfterGenJson.editorialStarterCount, 5, 'Should contain 3 original + 2 newly appended persona comments');
   assert.ok(pubAfterGenJson.comments.every((c: any) => !c.authorEmail), 'Emails must remain stripped from public API');
 
+  // Test 7d: Dedicated admin GET /api/admin/comments MUST require auth (401) and return ALL comments including newly generated, pending, and spam
+  const unauthAdminCommentsRes = await handleWorkerBlogAutomationRoutes(
+    new Request('https://tonygists.name.ng/api/admin/comments', { method: 'GET' }),
+    env,
+    cors
+  );
+  assert.ok(unauthAdminCommentsRes);
+  assert.equal(unauthAdminCommentsRes.status, 401, 'Admin comments list route must remain protected');
+
+  const adminCommentsRes = await handleWorkerBlogAutomationRoutes(
+    new Request('https://tonygists.name.ng/api/admin/comments', { method: 'GET', headers: adminHeaders }),
+    env,
+    cors
+  );
+  assert.ok(adminCommentsRes);
+  assert.equal(adminCommentsRes.status, 200);
+  assert.match(adminCommentsRes.headers.get('Cache-Control') || '', /no-store/i);
+  const adminCommentsJson: any = await adminCommentsRes.json();
+  assert.equal(adminCommentsJson.success, true);
+  assert.equal(adminCommentsJson.total, 8, 'Admin list must return all 8 comments: 1 real + 3 original starters + 2 generated + 1 pending + 1 spam');
+  for (const s of genJson.starters) {
+    assert.ok(adminCommentsJson.comments.some((c: any) => c.id === s.id), 'Newly generated comment must appear in GET /api/admin/comments');
+  }
+
   // Test 8: Shared helper parity checks (status rules & exact admin vs public count)
   const allRows: Comment[] = Array.from(db._docs.values())
     .filter(d => d.collection === 'comments')
@@ -420,6 +444,8 @@ async function run() {
   const avatarSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/common/PersonaAvatar.tsx'), 'utf-8');
   assert.ok(blogViewSrc.includes('fetchPostPublicComments'), 'BlogView must fetch active article comments via fetchPostPublicComments');
   assert.ok(blogViewSrc.includes('tonygists:comments-updated'), 'BlogView must refresh on tonygists:comments-updated');
+  assert.ok(dashboardSrc.includes('fetchAdminComments()'), 'DashboardView must load comments via strict fetchAdminComments()');
+  assert.ok(!dashboardSrc.includes('withGuard(fetchComments(undefined, false), [])'), 'DashboardView must not wipe comments to [] on timeout');
   assert.ok(dashboardSrc.includes('emitCommentsUpdated'), 'DashboardView must emit comments-updated after admin actions');
   assert.ok(dashboardSrc.includes('isCommentPublished(c)'), 'DashboardView must use shared isCommentPublished');
   assert.ok(dashboardSrc.includes('/api/admin/comments/editorial-starters/generate'), 'DashboardView must wire Generate New Comments endpoint');

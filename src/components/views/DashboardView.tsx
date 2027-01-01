@@ -28,7 +28,7 @@ import {
   fetchBlogPosts, saveBlogPost, deleteBlogPost,
   bulkUpdateBlogPostStatus, bulkDeleteBlogPosts, updateBlogPostPublishStatus,
   isBlogspotPost, deleteAllBlogspotPosts, draftAllBlogspotPosts, publishAllBlogspotPosts,
-  fetchComments, approveComment, hideComment, deleteComment,
+  fetchComments, fetchAdminComments, approveComment, hideComment, deleteComment,
   fetchServices, saveService, deleteService,
   fetchProducts, saveProduct, deleteProduct,
   fetchPortfolio, savePortfolioItem, deletePortfolioItem,
@@ -2555,7 +2555,7 @@ const AdminDashboard: React.FC<{
 
       const results = await Promise.allSettled([
         withGuard(fetchBlogPosts(undefined, true, true), FALLBACK_POSTS),
-        withGuard(fetchComments(undefined, false), []),
+        fetchAdminComments(),
         withGuard(fetchServices(), FALLBACK_SERVICES),
         withGuard(fetchProducts(), FALLBACK_PRODUCTS),
         withGuard(fetchPortfolio(), FALLBACK_PORTFOLIO),
@@ -2650,6 +2650,12 @@ const AdminDashboard: React.FC<{
     const unsubComments = subscribeToComments((data) => {
       if (active && Array.isArray(data) && data.length > 0) setComments(data);
     }, undefined, false);
+    const onCommentsUpdated = () => {
+      fetchAdminComments()
+        .then((list) => { if (active) setComments(list); })
+        .catch(() => {});
+    };
+    window.addEventListener('tonygists:comments-updated', onCommentsUpdated);
     const unsubServices = subscribeToServices((data) => {
       if (active) setServices(data);
     });
@@ -2693,6 +2699,7 @@ const AdminDashboard: React.FC<{
 
     return () => {
       active = false;
+      window.removeEventListener('tonygists:comments-updated', onCommentsUpdated);
       unsubPosts();
       unsubComments();
       unsubServices();
@@ -2704,6 +2711,15 @@ const AdminDashboard: React.FC<{
       unsubHtmlSnippets();
     };
   }, []);
+
+  useEffect(() => {
+    if (activeAdminSection !== 'comments') return;
+    let active = true;
+    fetchAdminComments()
+      .then((list) => { if (active) setComments(list); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [activeAdminSection]);
 
   // Sync Rich Text Visual editor innerHTML with editingPost.content when modal state changes or switches tabs
   useEffect(() => {
@@ -7603,6 +7619,23 @@ const AdminDashboard: React.FC<{
                                   ? data.publishedCount
                                   : (Array.isArray(data.starters) ? data.starters.filter((s: any) => isCommentPublished(s)).length : 0);
                                 const totalPublic = typeof data.totalPublicCount === 'number' ? data.totalPublicCount : null;
+                                const mergedIncoming: Comment[] = Array.isArray(data.allArticleStarters) && data.allArticleStarters.length > 0
+                                  ? data.allArticleStarters
+                                  : (Array.isArray(data.starters) ? data.starters : []);
+                                if (mergedIncoming.length > 0) {
+                                  setComments(prev => {
+                                    const map = new Map<string, Comment>();
+                                    for (const c of prev) {
+                                      if (!c || !c.id) continue;
+                                      if (!isAppend && isEditorialComment(c) && commentBelongsToPost(selectedPost, c)) continue;
+                                      map.set(c.id, c);
+                                    }
+                                    for (const c of mergedIncoming) {
+                                      if (c && c.id) map.set(c.id, c);
+                                    }
+                                    return Array.from(map.values()).sort((a, b) => Date.parse(String(b.publishedAt || '')) - Date.parse(String(a.publishedAt || '')));
+                                  });
+                                }
                                 setCommentStatusFilter('approved');
                                 setCommentPostFilter(selectedPost.id);
                                 if (publishedCount > 0) {
@@ -7622,6 +7655,9 @@ const AdminDashboard: React.FC<{
                                   postSlug: selectedPost.slug,
                                   action: isAppend ? 'generate-new-comments' : 'regenerate-starters',
                                 });
+                                fetchAdminComments()
+                                  .then((freshComments) => setComments(freshComments))
+                                  .catch(() => {});
                                 await reloadAllAdminData();
                               } else {
                                 setCommentActionNotice(data?.error || (isAppend ? 'Failed to generate new comments.' : 'Failed to regenerate discussion starters.'));

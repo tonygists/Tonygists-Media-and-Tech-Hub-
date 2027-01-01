@@ -2126,6 +2126,40 @@ export async function handleWorkerBlogAutomationRoutes(
     }
   };
 
+  // Dedicated authenticated admin endpoint returning ALL persisted comments (visitor, persona starters, pending, spam, hidden) with merged replies
+  if (path === '/api/admin/comments' && method === 'GET') {
+    await ensureAutomationTables(env.DB);
+    const [cRes, repliesMap] = await Promise.all([
+      env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] })),
+      loadWorkerCommentRepliesMap(),
+    ]);
+    const seenIds = new Set<string>();
+    const comments: Comment[] = [];
+    for (const row of cRes?.results || []) {
+      const c = normalizeWorkerCommentRow(row);
+      if (!c || seenIds.has(c.id)) continue;
+      seenIds.add(c.id);
+      const extraReplies = repliesMap.get(c.id) || [];
+      comments.push({
+        ...c,
+        replies: mergeCommentReplies(c.replies, extraReplies),
+      } as Comment);
+    }
+    comments.sort((a, b) => parseCommentTimestampMs(b.publishedAt) - parseCommentTimestampMs(a.publishedAt));
+    return new Response(JSON.stringify({
+      success: true,
+      total: comments.length,
+      comments,
+    }), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        ...corsHeaders,
+      },
+    });
+  }
+
   // Dedicated unauthenticated public endpoint for fetching an article's published comments & replies
   const postCommentsMatch = path.match(/^\/api\/blog\/posts\/([^/]+)\/comments$/);
   if ((path === '/api/comments' || Boolean(postCommentsMatch)) && method === 'GET') {
