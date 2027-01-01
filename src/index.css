@@ -51,6 +51,65 @@
   background: #315BFF;
 }
 
+/* Bold, high-contrast horizontal scrollbar for admin data tables (overrides global thin rule) */
+.tg-admin-hscroll {
+  scrollbar-width: auto !important;
+  scrollbar-color: #315BFF #cbd5e1 !important;
+  scroll-behavior: auto !important;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y;
+}
+
+html.dark .tg-admin-hscroll,
+.dark .tg-admin-hscroll {
+  scrollbar-color: #4f75ff #0f172a !important;
+}
+
+.tg-admin-hscroll::-webkit-scrollbar {
+  height: 15px !important;
+  width: 14px !important;
+}
+
+.tg-admin-hscroll::-webkit-scrollbar-track {
+  background: #e2e8f0;
+  border-radius: 9999px;
+  border: 1px solid #cbd5e1;
+}
+
+html.dark .tg-admin-hscroll::-webkit-scrollbar-track,
+.dark .tg-admin-hscroll::-webkit-scrollbar-track {
+  background: #0f172a;
+  border: 1px solid #334155;
+}
+
+.tg-admin-hscroll::-webkit-scrollbar-thumb {
+  background: linear-gradient(90deg, #315BFF 0%, #6C35D9 100%);
+  border-radius: 9999px;
+  border: 2px solid #e2e8f0;
+  min-width: 64px;
+  cursor: grab;
+}
+
+html.dark .tg-admin-hscroll::-webkit-scrollbar-thumb,
+.dark .tg-admin-hscroll::-webkit-scrollbar-thumb {
+  background: linear-gradient(90deg, #4f75ff 0%, #8b5cf6 100%);
+  border: 2px solid #0f172a;
+}
+
+.tg-admin-hscroll::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(90deg, #254EDB 0%, #F59A23 100%);
+}
+
+.tg-admin-hscroll::-webkit-scrollbar-thumb:active {
+  background: #F59A23;
+  cursor: grabbing;
+}
+
+.tg-admin-hscroll::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 html, body, #root {
   overflow-anchor: none;
 }

@@ -32,7 +32,7 @@ import {
 } from 'lucide-react';
 import { BlogPost } from '../../../types';
 import {
-  fetchAdminBloggerPosts,
+  fetchAdminBloggerPostsDetailed,
   updateBlogPostPublishStatus,
   bulkUpdateBlogPostStatus,
   bulkDeleteBlogPosts,
@@ -46,6 +46,7 @@ import {
 } from '../../../lib/db';
 import { deduplicateBlogPosts } from '../../../lib/blogDeduplication';
 import {
+  getCanonicalPostStatus,
   resolvePostUrls,
   formatWatDateTime,
   getPostTimestampMs,
@@ -72,6 +73,8 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
   // 1. Data States
   const [posts, setPosts] = useState<BlogPost[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isPartialLoad, setIsPartialLoad] = useState<boolean>(false);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [lastSyncTime, setLastSyncTime] = useState<string>(new Date().toLocaleTimeString());
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
@@ -105,12 +108,14 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
     count: number;
   }>({ isOpen: false, mode: 'bulk', permanent: false, count: 0 });
 
-  // 5. Synced Top Horizontal Scrollbar Refs
+  // 5. Synced Top Horizontal Scrollbar Refs (jitter-free, no smooth-scroll feedback loop)
   const topScrollRef = useRef<HTMLDivElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const tableRef = useRef<HTMLTableElement | null>(null);
-  const isSyncingScrollRef = useRef<'top' | 'table' | null>(null);
-  const [tableScrollWidth, setTableScrollWidth] = useState<number>(1120);
+  const scrollSyncSourceRef = useRef<'top' | 'table' | null>(null);
+  const scrollSyncTimerRef = useRef<number | null>(null);
+  const preservedScrollLeftRef = useRef<number>(0);
+  const [tableScrollWidth, setTableScrollWidth] = useState<number>(1418);
   const [showTopScrollbar, setShowTopScrollbar] = useState<boolean>(true);
 
   // Show Toast
@@ -121,33 +126,59 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
     }, 4000);
   };
 
-  // Fetch posts on mount
-  const loadPosts = async () => {
-    setLoading(true);
+  // Fetch all posts (D1 + Firestore + catalog merged; never falsely reports 0 on error)
+  const loadPosts = async (forceRefresh: boolean = false, silent: boolean = false) => {
+    if (!silent) {
+      setLoading(true);
+    }
+    setLoadError(null);
+    setIsPartialLoad(false);
     try {
-      const data = await fetchAdminBloggerPosts();
-      setPosts(deduplicateBlogPosts(data || []));
+      const result = await fetchAdminBloggerPostsDetailed(forceRefresh);
+      const nextPosts = deduplicateBlogPosts(result.posts || []);
+      setPosts(nextPosts);
+      setLoadError(result.error || null);
+      setIsPartialLoad(Boolean(result.partial));
       setLastSyncTime(new Date().toLocaleTimeString());
     } catch (err: any) {
-      showToast('Notice: Loaded cached blog posts', 'info');
+      const msg = err?.message || 'Unable to load blog posts right now.';
+      setLoadError(msg);
+      if (!silent) showToast(msg, 'error');
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    loadPosts();
+    loadPosts(false, false);
+    const handleExternalUpdate = () => {
+      loadPosts(false, true);
+    };
+    window.addEventListener('tonygists:posts-updated', handleExternalUpdate);
+    return () => {
+      window.removeEventListener('tonygists:posts-updated', handleExternalUpdate);
+    };
   }, []);
 
-  // Keep top horizontal scrollbar width synchronized with the actual table width
+  // Keep top horizontal scrollbar width synchronized with the actual table width (stable, no state churn)
   useEffect(() => {
     const updateWidths = () => {
       const tableEl = tableRef.current;
       const scrollerEl = tableScrollRef.current;
       if (!tableEl || !scrollerEl) return;
-      const fullWidth = Math.max(tableEl.scrollWidth, tableEl.offsetWidth);
-      setTableScrollWidth(fullWidth);
-      setShowTopScrollbar(fullWidth > scrollerEl.clientWidth + 2);
+      const fullWidth = Math.max(Math.round(tableEl.scrollWidth), Math.round(tableEl.offsetWidth), 1418);
+      setTableScrollWidth(prev => (Math.abs(prev - fullWidth) > 1 ? fullWidth : prev));
+      const needsScroll = fullWidth > scrollerEl.clientWidth + 2;
+      setShowTopScrollbar(prev => (prev !== needsScroll ? needsScroll : prev));
+
+      // Preserve horizontal scroll position when post data refreshes
+      if (preservedScrollLeftRef.current > 0 && Math.abs(scrollerEl.scrollLeft - preservedScrollLeftRef.current) > 1) {
+        const clamped = Math.min(preservedScrollLeftRef.current, Math.max(0, fullWidth - scrollerEl.clientWidth));
+        scrollerEl.scrollLeft = clamped;
+        if (topScrollRef.current) topScrollRef.current.scrollLeft = clamped;
+      }
     };
 
     updateWidths();
@@ -163,31 +194,58 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
       window.cancelAnimationFrame(rafId);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', updateWidths);
+      if (scrollSyncTimerRef.current !== null) {
+        window.clearTimeout(scrollSyncTimerRef.current);
+      }
     };
   }, [posts.length, currentPage, pageSize, statusFilter, sourceFilter, categoryFilter, searchQuery, loading]);
 
+  const scheduleUnlockScrollSync = () => {
+    if (scrollSyncTimerRef.current !== null) {
+      window.clearTimeout(scrollSyncTimerRef.current);
+    }
+    scrollSyncTimerRef.current = window.setTimeout(() => {
+      scrollSyncSourceRef.current = null;
+      scrollSyncTimerRef.current = null;
+    }, 100);
+  };
+
   const handleTopScroll = () => {
-    if (isSyncingScrollRef.current === 'table') return;
+    if (scrollSyncSourceRef.current === 'table') return;
     const topEl = topScrollRef.current;
     const tableEl = tableScrollRef.current;
     if (!topEl || !tableEl) return;
-    isSyncingScrollRef.current = 'top';
-    tableEl.scrollLeft = topEl.scrollLeft;
-    window.requestAnimationFrame(() => {
-      isSyncingScrollRef.current = null;
-    });
+    const nextLeft = topEl.scrollLeft;
+    preservedScrollLeftRef.current = nextLeft;
+    if (Math.abs(tableEl.scrollLeft - nextLeft) <= 1) return;
+    scrollSyncSourceRef.current = 'top';
+    tableEl.scrollLeft = nextLeft;
+    scheduleUnlockScrollSync();
   };
 
   const handleTableScroll = () => {
-    if (isSyncingScrollRef.current === 'top') return;
+    if (scrollSyncSourceRef.current === 'top') return;
     const topEl = topScrollRef.current;
     const tableEl = tableScrollRef.current;
     if (!topEl || !tableEl) return;
-    isSyncingScrollRef.current = 'table';
-    topEl.scrollLeft = tableEl.scrollLeft;
-    window.requestAnimationFrame(() => {
-      isSyncingScrollRef.current = null;
-    });
+    const nextLeft = tableEl.scrollLeft;
+    preservedScrollLeftRef.current = nextLeft;
+    if (Math.abs(topEl.scrollLeft - nextLeft) <= 1) return;
+    scrollSyncSourceRef.current = 'table';
+    topEl.scrollLeft = nextLeft;
+    scheduleUnlockScrollSync();
+  };
+
+  const nudgeHorizontalScroll = (delta: number) => {
+    const tableEl = tableScrollRef.current;
+    const topEl = topScrollRef.current;
+    if (!tableEl) return;
+    const maxScroll = Math.max(0, tableEl.scrollWidth - tableEl.clientWidth);
+    const nextLeft = Math.max(0, Math.min(maxScroll, tableEl.scrollLeft + delta));
+    preservedScrollLeftRef.current = nextLeft;
+    scrollSyncSourceRef.current = null;
+    tableEl.scrollLeft = nextLeft;
+    if (topEl) topEl.scrollLeft = nextLeft;
   };
 
   // Sync feed from Blogger
@@ -466,23 +524,31 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
     return Array.from(set);
   }, [posts]);
 
-  // Aggregate Metrics (scoped by source filter)
+  // Aggregate Metrics (scoped by source filter; every post counted in exactly one bucket)
   const metrics = useMemo(() => {
+    const nowMs = Date.now();
     const scoped = posts.filter(p => {
       if (sourceFilter === 'blogger' && !isBlogspotPost(p)) return false;
       if (sourceFilter === 'native' && isBlogspotPost(p)) return false;
       return true;
     });
 
-    const isScheduledPost = (p: BlogPost) => String(p.status || '').toLowerCase() === 'scheduled';
-    const isPublishedPost = (p: BlogPost) => !isScheduledPost(p) && p.status !== 'draft' && p.status !== 'deleted' && p.status !== 'unpublished' && (p.published === true || p.status === 'published');
+    let published = 0;
+    let scheduled = 0;
+    let draft = 0;
+    let unpublished = 0;
+    let deleted = 0;
+
+    for (const p of scoped) {
+      const bucket = getCanonicalPostStatus(p, nowMs);
+      if (bucket === 'published') published++;
+      else if (bucket === 'scheduled') scheduled++;
+      else if (bucket === 'draft') draft++;
+      else if (bucket === 'deleted') deleted++;
+      else unpublished++;
+    }
 
     const total = scoped.length;
-    const published = scoped.filter(isPublishedPost).length;
-    const scheduled = scoped.filter(isScheduledPost).length;
-    const draft = scoped.filter(p => p.status === 'draft').length;
-    const unpublished = scoped.filter(p => p.status === 'unpublished' || (!isPublishedPost(p) && !isScheduledPost(p) && p.status !== 'draft' && p.status !== 'deleted')).length;
-    const deleted = scoped.filter(p => p.status === 'deleted').length;
     const blogspotCount = posts.filter(isBlogspotPost).length;
     const nativeCount = posts.filter(p => !isBlogspotPost(p)).length;
 
@@ -491,24 +557,20 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
 
   // Filtered and Sorted list
   const filteredPosts = useMemo(() => {
+    const nowMs = Date.now();
     return posts.filter(p => {
       // 0. Source filter
       if (sourceFilter === 'blogger' && !isBlogspotPost(p)) return false;
       if (sourceFilter === 'native' && isBlogspotPost(p)) return false;
 
-      const st = String(p.status || '').toLowerCase();
-      const isScheduled = st === 'scheduled';
-      const isDraft = st === 'draft';
-      const isDeleted = st === 'deleted';
-      const isPub = !isScheduled && !isDraft && !isDeleted && st !== 'unpublished' && (p.published === true || st === 'published');
-      const isUnpublished = st === 'unpublished' || (!isPub && !isScheduled && !isDraft && !isDeleted);
+      const bucket = getCanonicalPostStatus(p, nowMs);
 
       // 1. Status filter
-      if (statusFilter === 'published' && !isPub) return false;
-      if (statusFilter === 'scheduled' && !isScheduled) return false;
-      if (statusFilter === 'draft' && !isDraft) return false;
-      if (statusFilter === 'unpublished' && !isUnpublished) return false;
-      if (statusFilter === 'deleted' && !isDeleted) return false;
+      if (statusFilter === 'published' && bucket !== 'published') return false;
+      if (statusFilter === 'scheduled' && bucket !== 'scheduled') return false;
+      if (statusFilter === 'draft' && bucket !== 'draft') return false;
+      if (statusFilter === 'unpublished' && bucket !== 'unpublished') return false;
+      if (statusFilter === 'deleted' && bucket !== 'deleted') return false;
 
       // 2. Category filter
       if (categoryFilter !== 'all' && p.category !== categoryFilter) return false;
@@ -545,11 +607,11 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
         comparison = (a.title || '').localeCompare(b.title || '');
       } else if (sortBy === 'status') {
         const rank = (p: BlogPost) => {
-          const st = String(p.status || '').toLowerCase();
-          if (st === 'published' || (p.published === true && st !== 'scheduled')) return 4;
-          if (st === 'scheduled') return 3;
-          if (st === 'draft') return 2;
-          if (st === 'unpublished') return 1;
+          const bucket = getCanonicalPostStatus(p, nowMs);
+          if (bucket === 'published') return 4;
+          if (bucket === 'scheduled') return 3;
+          if (bucket === 'draft') return 2;
+          if (bucket === 'unpublished') return 1;
           return 0;
         };
         comparison = rank(b) - rank(a);
@@ -645,8 +707,8 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
 
   // Helper for badge display
   const getStatusBadge = (p: BlogPost) => {
-    const st = String(p.status || (p.published ? 'published' : 'unpublished')).toLowerCase();
-    if (st === 'scheduled') {
+    const bucket = getCanonicalPostStatus(p);
+    if (bucket === 'scheduled') {
       return (
         <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 whitespace-nowrap">
           <Clock className="w-3 h-3 shrink-0" />
@@ -654,7 +716,7 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
         </span>
       );
     }
-    if (st === 'published' || (p.published === true && st !== 'draft' && st !== 'deleted' && st !== 'unpublished')) {
+    if (bucket === 'published') {
       return (
         <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
@@ -662,7 +724,7 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
         </span>
       );
     }
-    if (st === 'draft') {
+    if (bucket === 'draft') {
       return (
         <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800">
           <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span>
@@ -670,7 +732,7 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
         </span>
       );
     }
-    if (st === 'deleted') {
+    if (bucket === 'deleted') {
       return (
         <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-800">
           <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
@@ -887,6 +949,17 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
           )}
 
           <button
+            type="button"
+            onClick={() => loadPosts(true)}
+            disabled={loading}
+            className="flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-xl text-xs font-bold shadow-sm transition cursor-pointer disabled:opacity-50"
+            title="Refresh native and saved blog posts without contacting the blocked Blogger source"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh Posts</span>
+          </button>
+
+          <button
             disabled={true}
             className="flex items-center gap-2 px-3.5 py-2 bg-slate-300 dark:bg-slate-800 text-slate-500 dark:text-slate-400 rounded-xl text-xs font-bold shadow-sm cursor-not-allowed"
             title="Importing from tonyodijie.blogspot.com is permanently blocked"
@@ -940,8 +1013,25 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
         </div>
       </div>
 
-      {/* Metrics Summary Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      {/* Partial Load Notice Banner */}
+      {isPartialLoad && !loadError && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800/70 text-xs text-amber-800 dark:text-amber-300">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>Showing all available records. One secondary source was temporarily slow or unreachable.</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => loadPosts(true)}
+            className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Metrics Summary Strip (all 6 canonical buckets visible & clickable) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <div 
           onClick={() => { setStatusFilter('all'); setCurrentPage(1); }}
           className={`bg-white dark:bg-slate-900 p-4 rounded-2xl border transition-all cursor-pointer ${
@@ -974,6 +1064,23 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
           </div>
           <div className="text-[10px] text-slate-500 mt-1">
             Visible on live app
+          </div>
+        </div>
+
+        <div 
+          onClick={() => { setStatusFilter('scheduled'); setCurrentPage(1); }}
+          className={`bg-white dark:bg-slate-900 p-4 rounded-2xl border transition-all cursor-pointer ${
+            statusFilter === 'scheduled' ? 'border-sky-500 ring-2 ring-sky-500/20' : 'border-slate-200 dark:border-slate-800'
+          }`}
+        >
+          <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-sky-600 dark:text-sky-400">
+            Scheduled
+          </div>
+          <div className="text-2xl font-extrabold text-sky-600 dark:text-sky-400 mt-0.5">
+            {metrics.scheduled}
+          </div>
+          <div className="text-[10px] text-slate-500 mt-1">
+            Awaiting WAT time
           </div>
         </div>
 
@@ -1331,12 +1438,29 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
         )}
       </div>
 
-      {/* Posts Table View — bounded independent scrolling with synced top scrollbar & sticky header */}
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden min-w-0 max-w-full">
+      {/* Posts Table View — bold, smooth, jitter-free horizontal scrolling with sticky top scrollbar */}
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-x-clip min-w-0 max-w-full">
         {loading ? (
           <div className="py-20 flex flex-col items-center justify-center gap-3 text-slate-500">
             <RefreshCw className="w-8 h-8 animate-spin text-orange-500" />
             <p className="text-sm font-medium">Loading blog posts...</p>
+          </div>
+        ) : loadError && posts.length === 0 ? (
+          <div className="py-20 flex flex-col items-center justify-center text-center px-4">
+            <div className="w-16 h-16 rounded-2xl bg-rose-500/10 border border-rose-500/30 flex items-center justify-center text-rose-500 mb-3">
+              <AlertTriangle className="w-8 h-8" />
+            </div>
+            <h3 className="text-lg font-bold text-slate-900 dark:text-white">Could not load blog posts</h3>
+            <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mt-1">
+              {loadError}
+            </p>
+            <button
+              type="button"
+              onClick={() => loadPosts(true)}
+              className="mt-4 px-4 py-2 bg-[#315BFF] hover:bg-[#254EDB] text-white rounded-xl text-xs font-bold cursor-pointer"
+            >
+              Retry Loading Posts
+            </button>
           </div>
         ) : filteredPosts.length === 0 ? (
           <div className="py-20 flex flex-col items-center justify-center text-center px-4">
@@ -1345,15 +1469,18 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
             </div>
             <h3 className="text-lg font-bold text-slate-900 dark:text-white">No posts found</h3>
             <p className="text-sm text-slate-500 dark:text-slate-400 max-w-sm mt-1">
-              {searchQuery || statusFilter !== 'all'
-                ? 'No posts match your current search or status filter.'
+              {searchQuery || statusFilter !== 'all' || sourceFilter !== 'all' || categoryFilter !== 'all'
+                ? 'No posts match your current search or filter selection.'
                 : 'No blog posts available yet.'}
             </p>
-            {(searchQuery || statusFilter !== 'all') && (
+            {(searchQuery || statusFilter !== 'all' || sourceFilter !== 'all' || categoryFilter !== 'all') && (
               <button
                 onClick={() => {
                   setSearchQuery('');
                   setStatusFilter('all');
+                  setSourceFilter('all');
+                  setCategoryFilter('all');
+                  setCurrentPage(1);
                 }}
                 className="mt-4 px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-200 cursor-pointer"
               >
@@ -1363,38 +1490,71 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
           </div>
         ) : (
           <div className="min-w-0 max-w-full">
-            {/* Synced Top Horizontal Scrollbar (accessible without scrolling to bottom of page) */}
+            {/* Sticky Bold Top Horizontal Scrollbar (always reachable without scrolling down) */}
             {showTopScrollbar && (
-              <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-800/70 px-3 pt-1.5 pb-1">
-                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
-                  <span>Scroll Table Horizontally</span>
-                  <span className="font-mono text-[10px] text-slate-400">↔ Drag scrollbar or swipe</span>
+              <div className="sticky top-0 z-20 border-b border-slate-200 dark:border-slate-700 bg-slate-50/95 dark:bg-slate-900/95 backdrop-blur-xs rounded-t-2xl px-3 pt-2 pb-2 shadow-xs">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
+                  <span className="flex items-center gap-1.5">
+                    <span className="inline-block w-2 h-2 rounded-full bg-[#315BFF]" />
+                    <span>Horizontal Table Scroll</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="hidden sm:inline font-mono text-[10px] font-medium normal-case text-slate-500 dark:text-slate-400">
+                      Drag bar, use trackpad, or swipe
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => nudgeHorizontalScroll(-320)}
+                      aria-label="Scroll table left"
+                      className="p-1 rounded-md bg-slate-200/80 dark:bg-slate-800 hover:bg-[#315BFF] hover:text-white text-slate-700 dark:text-slate-200 transition cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => nudgeHorizontalScroll(320)}
+                      aria-label="Scroll table right"
+                      className="p-1 rounded-md bg-slate-200/80 dark:bg-slate-800 hover:bg-[#315BFF] hover:text-white text-slate-700 dark:text-slate-200 transition cursor-pointer"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
                 <div
                   ref={topScrollRef}
                   onScroll={handleTopScroll}
                   aria-label="Top horizontal table scrollbar"
-                  className="overflow-x-auto overflow-y-hidden scroll-smooth h-3.5"
+                  className="tg-admin-hscroll overflow-x-auto overflow-y-hidden w-full h-[20px] min-h-[20px]"
                 >
-                  <div style={{ width: `${tableScrollWidth}px`, height: '1px' }} />
+                  <div style={{ width: `${tableScrollWidth}px`, height: '2px' }} />
                 </div>
               </div>
             )}
 
-            {/* Independent Scrollable Table Container with Sticky Header */}
+            {/* Independent Scrollable Table Container with Sticky Header & Fixed Column Widths */}
             <div
               ref={tableScrollRef}
               onScroll={handleTableScroll}
-              className="overflow-x-auto overflow-y-auto max-h-[68vh] scroll-smooth relative"
+              className="tg-admin-hscroll overflow-x-auto overflow-y-auto max-h-[68vh] relative w-full"
             >
               <table
                 ref={tableRef}
-                className="w-full min-w-[1080px] text-left border-collapse text-sm"
+                className="w-[1418px] min-w-[1418px] table-fixed text-left border-collapse text-sm"
               >
-                <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-800/95 backdrop-blur-sm shadow-xs">
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                <colgroup>
+                  <col style={{ width: '48px' }} />
+                  <col style={{ width: '300px' }} />
+                  <col style={{ width: '165px' }} />
+                  <col style={{ width: '165px' }} />
+                  <col style={{ width: '230px' }} />
+                  <col style={{ width: '130px' }} />
+                  <col style={{ width: '165px' }} />
+                  <col style={{ width: '215px' }} />
+                </colgroup>
+                <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-800 shadow-xs">
+                  <tr className="border-b border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                     {/* Select Header with state */}
-                    <th className="py-3.5 px-3 w-12 min-w-[48px] text-center">
+                    <th className="py-3.5 px-3 text-center">
                       <button
                         type="button"
                         onClick={handleToggleSelectPage}
@@ -1410,20 +1570,20 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
                         )}
                       </button>
                     </th>
-                    <th className="py-3.5 px-4 min-w-[270px]">Post & Featured Image</th>
-                    <th className="py-3.5 px-4 min-w-[140px]">Date</th>
-                    <th className="py-3.5 px-4 min-w-[155px]">Post ID</th>
-                    <th className="py-3.5 px-4 min-w-[225px]">Blog URL</th>
-                    <th className="py-3.5 px-4 min-w-[125px] text-center">Current Status</th>
-                    <th className="py-3.5 px-4 min-w-[155px]">Last Updated</th>
-                    <th className="py-3.5 px-4 min-w-[195px] text-right">Quick Actions</th>
+                    <th className="py-3.5 px-4">Post & Featured Image</th>
+                    <th className="py-3.5 px-4">Date</th>
+                    <th className="py-3.5 px-4">Post ID</th>
+                    <th className="py-3.5 px-4">Blog URL</th>
+                    <th className="py-3.5 px-4 text-center">Current Status</th>
+                    <th className="py-3.5 px-4">Last Updated</th>
+                    <th className="py-3.5 px-4 text-right">Quick Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
                   {paginatedPosts.map(post => {
-                    const st = String(post.status || '').toLowerCase();
-                    const isScheduled = st === 'scheduled';
-                    const isPub = !isScheduled && st !== 'draft' && st !== 'deleted' && st !== 'unpublished' && (post.published === true || st === 'published');
+                    const bucket = getCanonicalPostStatus(post);
+                    const isScheduled = bucket === 'scheduled';
+                    const isPub = bucket === 'published';
                     const isSelected = selectedIds.has(post.id);
                     const isProcessing = actionInProgress === post.id || actionInProgress === 'bulk' || actionInProgress === 'all';
                     const displayPostId = post.bloggerId || post.id.replace('blogger_', '').replace('imported_', '');
@@ -1457,6 +1617,8 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
                                 <img
                                   src={post.imageUrl}
                                   alt={post.title}
+                                  loading="lazy"
+                                  decoding="async"
                                   className="w-full h-full object-cover"
                                   onError={e => {
                                     (e.target as HTMLElement).style.display = 'none';
@@ -1954,7 +2116,7 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
         posts={posts}
         initialTab={aiInitialTab}
         onPostsChanged={async () => {
-          await loadPosts();
+          await loadPosts(true);
           if (onRefreshPosts) onRefreshPosts();
         }}
       />

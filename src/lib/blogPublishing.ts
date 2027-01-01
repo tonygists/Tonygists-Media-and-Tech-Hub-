@@ -202,6 +202,43 @@ export function isScheduledPostDue(post: any, nowMs: number = Date.now()): boole
   return targetMs <= nowMs;
 }
 
+export type CanonicalPostStatus = 'published' | 'scheduled' | 'draft' | 'unpublished' | 'deleted';
+
+/**
+ * Classifies any blog post into exactly one canonical status bucket.
+ * Handles missing optional fields, mixed-case values, and legacy status aliases
+ * so posts are never silently hidden or double-counted.
+ */
+export function getCanonicalPostStatus(post: any, nowMs: number = Date.now()): CanonicalPostStatus {
+  if (!post || typeof post !== 'object') return 'unpublished';
+  const rawStatus = String(post.status ?? '').toLowerCase().trim();
+
+  if (rawStatus === 'deleted' || rawStatus === 'trash' || rawStatus === 'trashed') {
+    return 'deleted';
+  }
+  if (rawStatus === 'draft' || rawStatus === 'drafts') {
+    return 'draft';
+  }
+  if (rawStatus === 'scheduled') {
+    return isScheduledPostDue(post, nowMs) ? 'published' : 'scheduled';
+  }
+  if (rawStatus === 'unpublished' || rawStatus === 'hidden' || rawStatus === 'archived' || rawStatus === 'private') {
+    return 'unpublished';
+  }
+  if (post.published === false) {
+    return 'unpublished';
+  }
+  // Respect future publish dates even if status was set to published
+  const pubMs = parseTimestampMs(post.publishedAt);
+  if (pubMs > 0 && pubMs > nowMs + 60_000) {
+    return 'scheduled';
+  }
+  if (rawStatus === 'published' || rawStatus === 'live' || rawStatus === 'active' || post.published === true || !rawStatus) {
+    return 'published';
+  }
+  return 'unpublished';
+}
+
 /**
  * Unified public visibility check used by APIs and frontend:
  * - Published posts with no future schedule are visible.
@@ -211,22 +248,7 @@ export function isScheduledPostDue(post: any, nowMs: number = Date.now()): boole
  */
 export function isPostPubliclyVisible(post: any, nowMs: number = Date.now()): boolean {
   if (!post || typeof post !== 'object') return false;
-  const st = String(post.status || '').toLowerCase().trim();
-  if (st === 'deleted' || st === 'draft' || st === 'unpublished' || st === 'archived') {
-    return false;
-  }
-  if (st === 'scheduled') {
-    return isScheduledPostDue(post, nowMs);
-  }
-  if (post.published === false) {
-    return false;
-  }
-  // If explicitly carrying a future publication date/time, do not show early
-  const pubMs = parseTimestampMs(post.publishedAt);
-  if (pubMs > 0 && pubMs > nowMs + 60_000) {
-    return false;
-  }
-  return true;
+  return getCanonicalPostStatus(post, nowMs) === 'published';
 }
 
 /**

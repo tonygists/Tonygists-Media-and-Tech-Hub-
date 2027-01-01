@@ -182,10 +182,15 @@ export async function ensureAutomationTables(db: any): Promise<void> {
   }
 }
 
-function jsonResp(payload: any, corsHeaders: Record<string, string>, status = 200): Response {
+function jsonResp(
+  payload: any,
+  corsHeaders: Record<string, string>,
+  status = 200,
+  cacheControl = 'no-store'
+): Response {
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': cacheControl, ...corsHeaders },
   });
 }
 
@@ -291,8 +296,22 @@ async function callEdgeAiEngine(
   return null;
 }
 
-async function getAllD1Posts(db: any): Promise<any[]> {
-  if (!db || !db.prepare) return [];
+const WORKER_POSTS_CACHE_TTL_MS = 60 * 1000;
+let workerPostsCache: { posts: any[]; fetchedAt: number } | null = null;
+
+export function invalidateWorkerPostsCache(): void {
+  workerPostsCache = null;
+}
+
+async function getAllD1PostsSafe(
+  db: any,
+  options?: { forceRefresh?: boolean }
+): Promise<{ posts: any[]; error: string | null; fromCache: boolean }> {
+  if (!db || !db.prepare) return { posts: [], error: 'Database binding unavailable', fromCache: false };
+  const nowMs = Date.now();
+  if (!options?.forceRefresh && workerPostsCache && nowMs - workerPostsCache.fetchedAt < WORKER_POSTS_CACHE_TTL_MS) {
+    return { posts: workerPostsCache.posts.slice(), error: null, fromCache: true };
+  }
   try {
     const res = await db.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('posts').all();
     const list: any[] = [];
@@ -300,10 +319,21 @@ async function getAllD1Posts(db: any): Promise<any[]> {
       const parsed = safeJsonParse<any>(row.data, null);
       if (parsed) list.push({ id: row.id, ...parsed });
     }
-    return list;
-  } catch {
-    return [];
+    workerPostsCache = { posts: list, fetchedAt: nowMs };
+    return { posts: list.slice(), error: null, fromCache: false };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    console.warn('[D1 Posts Read Error]:', msg);
+    if (workerPostsCache) {
+      return { posts: workerPostsCache.posts.slice(), error: msg, fromCache: true };
+    }
+    return { posts: [], error: msg, fromCache: false };
   }
+}
+
+async function getAllD1Posts(db: any, options?: { forceRefresh?: boolean }): Promise<any[]> {
+  const result = await getAllD1PostsSafe(db, options);
+  return result.posts;
 }
 
 async function saveD1Post(db: any, post: any): Promise<void> {
@@ -314,6 +344,7 @@ async function saveD1Post(db: any, post: any): Promise<void> {
     VALUES (?, ?, ?, ?)
     ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
   `).bind('posts', post.id, JSON.stringify(post), nowIso).run();
+  invalidateWorkerPostsCache();
 }
 
 export function isPubliclyPublishedPost(post: any, nowMs: number = Date.now()): boolean {
@@ -351,6 +382,9 @@ async function promoteDueScheduledPostsInPlace(
     } catch (e) {
       console.warn('[Scheduled Post Auto-Publish Warning]:', e);
     }
+  }
+  if (promoted > 0) {
+    invalidateWorkerPostsCache();
   }
   return promoted;
 }
@@ -894,14 +928,20 @@ export async function handleWorkerBlogAutomationRoutes(
   if (path === '/api/blog/posts' && method === 'GET') {
     const includeDrafts = url.searchParams.get('includeDrafts') === 'true';
     const isAdminReq = includeDrafts ? (await resolveBlogAutomationAdmin(request, env, url, providedAuth)).isAdmin : false;
-    const allPosts = await getAllD1Posts(env.DB);
+    const forceRefresh = isAdminReq && url.searchParams.get('refresh') === 'true';
+    const readRes = await getAllD1PostsSafe(env.DB, { forceRefresh });
+    if (readRes.error && readRes.posts.length === 0) {
+      return jsonResp({ success: false, error: `Unable to load blog posts: ${readRes.error}`, posts: [] }, corsHeaders, 503);
+    }
+    const allPosts = readRes.posts;
     await promoteDueScheduledPostsInPlace(env.DB, allPosts, TONYGISTS_PUBLIC_ORIGIN);
     const nowMs = Date.now();
     const posts = allPosts
       .filter((p) => p && p.status !== 'deleted' && (isAdminReq || isPubliclyPublishedPost(p, nowMs)))
       .map((p) => enrichPostWithCanonicalUrls(p, TONYGISTS_PUBLIC_ORIGIN))
       .sort((a, b) => getPostTimestampMs(b.publishedAt) - getPostTimestampMs(a.publishedAt));
-    return jsonResp({ success: true, posts }, corsHeaders);
+    const cacheHeader = isAdminReq ? 'no-store' : 'public, max-age=30, s-maxage=60, stale-while-revalidate=120';
+    return jsonResp({ success: true, posts, fromCache: readRes.fromCache }, corsHeaders, 200, cacheHeader);
   }
 
   if (path.startsWith('/api/blog/posts/') && method === 'GET') {
@@ -911,7 +951,11 @@ export async function handleWorkerBlogAutomationRoutes(
     }
     const includeDrafts = url.searchParams.get('includeDrafts') === 'true';
     const isAdminReq = includeDrafts ? (await resolveBlogAutomationAdmin(request, env, url, providedAuth)).isAdmin : false;
-    const allPosts = (await getAllD1Posts(env.DB)).filter((p) => p && p.status !== 'deleted');
+    const readRes = await getAllD1PostsSafe(env.DB);
+    if (readRes.error && readRes.posts.length === 0) {
+      return jsonResp({ success: false, error: `Unable to load post: ${readRes.error}` }, corsHeaders, 503);
+    }
+    const allPosts = readRes.posts.filter((p) => p && p.status !== 'deleted');
     await promoteDueScheduledPostsInPlace(env.DB, allPosts, TONYGISTS_PUBLIC_ORIGIN);
     const nowMs = Date.now();
     const eligible = isAdminReq ? allPosts : allPosts.filter((p) => isPubliclyPublishedPost(p, nowMs));
@@ -919,20 +963,30 @@ export async function handleWorkerBlogAutomationRoutes(
     if (!matched) {
       return jsonResp({ success: false, error: 'Post not found', requestedSlug: slugOrId }, corsHeaders, 404);
     }
-    return jsonResp({ success: true, post: enrichPostWithCanonicalUrls(matched, TONYGISTS_PUBLIC_ORIGIN) }, corsHeaders);
+    const cacheHeader = isAdminReq ? 'no-store' : 'public, max-age=60, s-maxage=120, stale-while-revalidate=300';
+    return jsonResp({ success: true, post: enrichPostWithCanonicalUrls(matched, TONYGISTS_PUBLIC_ORIGIN) }, corsHeaders, 200, cacheHeader);
   }
 
   if (path === '/api/blogger/posts' && method === 'GET') {
     const includeUnpublished = url.searchParams.get('includeUnpublished') === 'true' || url.searchParams.get('all') === 'true';
     const isAdminReq = includeUnpublished ? (await resolveBlogAutomationAdmin(request, env, url, providedAuth)).isAdmin : false;
-    const allPosts = await getAllD1Posts(env.DB);
+    if (includeUnpublished && !isAdminReq) {
+      return jsonResp({ success: false, error: 'Administrator authorization required to list unpublished posts.' }, corsHeaders, 401);
+    }
+    const forceRefresh = isAdminReq && url.searchParams.get('refresh') === 'true';
+    const readRes = await getAllD1PostsSafe(env.DB, { forceRefresh });
+    if (readRes.error && readRes.posts.length === 0) {
+      return jsonResp({ success: false, error: `Unable to load blog posts: ${readRes.error}`, posts: [] }, corsHeaders, 503);
+    }
+    const allPosts = readRes.posts;
     await promoteDueScheduledPostsInPlace(env.DB, allPosts, TONYGISTS_PUBLIC_ORIGIN);
     const nowMs = Date.now();
     const filtered = allPosts
       .filter((p) => p && (isAdminReq || (p.status !== 'deleted' && isPubliclyPublishedPost(p, nowMs))))
       .map((p) => enrichPostWithCanonicalUrls(p, TONYGISTS_PUBLIC_ORIGIN))
       .sort((a, b) => getPostTimestampMs(b.publishedAt) - getPostTimestampMs(a.publishedAt));
-    return jsonResp({ success: true, posts: filtered, totalAll: allPosts.length }, corsHeaders);
+    const cacheHeader = isAdminReq ? 'no-store' : 'public, max-age=30, s-maxage=60, stale-while-revalidate=120';
+    return jsonResp({ success: true, posts: filtered, totalAll: allPosts.length, fromCache: readRes.fromCache }, corsHeaders, 200, cacheHeader);
   }
 
   if ((path === '/api/blogger/publish-status' || path === '/api/admin/blog/bulk-status') && method === 'POST') {
@@ -985,6 +1039,7 @@ export async function handleWorkerBlogAutomationRoutes(
       if (!p || (!idSet.has(String(p.id)) && (!p.slug || !idSet.has(String(p.slug))))) continue;
       if (permanent) {
         await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('posts', p.id).run();
+        invalidateWorkerPostsCache();
       } else {
         await saveD1Post(env.DB, {
           ...p,
@@ -1014,6 +1069,7 @@ export async function handleWorkerBlogAutomationRoutes(
       if (!shouldDelete) continue;
       if (permanent) {
         await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('posts', p.id).run();
+        invalidateWorkerPostsCache();
       } else {
         await saveD1Post(env.DB, {
           ...p,
@@ -1477,6 +1533,7 @@ export async function handleWorkerBlogAutomationRoutes(
 
     if (permanent) {
       await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('posts', targetId).run();
+      invalidateWorkerPostsCache();
       return jsonResp({ success: true, id: targetId, deleted: true, permanent: true }, corsHeaders);
     }
 

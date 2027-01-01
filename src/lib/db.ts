@@ -959,7 +959,19 @@ function normalizeEditorialPostCategory(rawCategory?: string, slug?: string, tit
   return 'Technology and Innovation';
 }
 
+const CLIENT_POSTS_CACHE_TTL_MS = 30 * 1000;
+const clientPostsCache = new Map<string, { posts: BlogPost[]; fetchedAt: number }>();
+const clientPostsInflight = new Map<string, Promise<BlogPost[]>>();
+let adminPostsCache: { posts: BlogPost[]; error: string | null; fetchedAt: number } | null = null;
+let adminPostsInflight: Promise<{ posts: BlogPost[]; error: string | null; partial: boolean }> | null = null;
+
+export function invalidateClientBlogCaches(): void {
+  clientPostsCache.clear();
+  adminPostsCache = null;
+}
+
 export function emitBlogPostsUpdated(detail?: Record<string, any>): void {
+  invalidateClientBlogCaches();
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent('tonygists:posts-updated', { detail: detail || { ts: Date.now() } }));
   }
@@ -986,7 +998,24 @@ function normalizeBlogPostForCatalog(raw: BlogPost): BlogPost {
   return enrichPostWithCanonicalUrls(p) as BlogPost;
 }
 
-export async function fetchBlogPosts(filterCategory?: string, includeFuture: boolean = false, includeDrafts: boolean = false): Promise<BlogPost[]> {
+export async function fetchBlogPosts(
+  filterCategory?: string,
+  includeFuture: boolean = false,
+  includeDrafts: boolean = false,
+  forceRefresh: boolean = false
+): Promise<BlogPost[]> {
+  const cacheKey = `${filterCategory || 'ALL'}__${includeFuture ? '1' : '0'}__${includeDrafts ? '1' : '0'}`;
+  const nowCheck = Date.now();
+  if (!forceRefresh) {
+    const cached = clientPostsCache.get(cacheKey);
+    if (cached && nowCheck - cached.fetchedAt < CLIENT_POSTS_CACHE_TTL_MS) {
+      return cached.posts.slice();
+    }
+    const inflight = clientPostsInflight.get(cacheKey);
+    if (inflight) return inflight.then((list) => list.slice());
+  }
+
+  const workPromise = (async (): Promise<BlogPost[]> => {
   await syncDeletedIdsFromServer();
   const mergedMap = new Map<string, BlogPost>();
   const slugToIdMap = new Map<string, string>();
@@ -994,7 +1023,10 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
   const nowMs = Date.now();
 
   const isDeleted = (p: any) =>
-    !p || deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug)) || (p.bloggerId && deletedIds.has(p.bloggerId));
+    !p ||
+    Boolean(p.id && deletedIds.has(p.id)) ||
+    Boolean(p.slug && deletedIds.has(p.slug)) ||
+    Boolean(p.bloggerId && deletedIds.has(p.bloggerId));
 
   const registerPost = (raw: BlogPost, preferIncoming: boolean = false) => {
     if (isDeleted(raw)) return;
@@ -1071,9 +1103,14 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
   try {
     const headers: Record<string, string> = includeDrafts
       ? await getAdminAuthHeaders(false)
-      : { 'Cache-Control': 'no-store' };
-    const apiUrl = includeDrafts ? '/api/blog/posts?includeDrafts=true' : '/api/blog/posts';
-    const res = await fetch(apiUrl, { cache: 'no-store', headers });
+      : {};
+    const apiUrl = includeDrafts
+      ? `/api/blog/posts?includeDrafts=true${forceRefresh ? '&refresh=true' : ''}`
+      : '/api/blog/posts';
+    const res = await fetch(apiUrl, {
+      cache: includeDrafts || forceRefresh ? 'no-store' : 'default',
+      headers,
+    });
     if (res.ok) {
       const data = await res.json();
       if (data && Array.isArray(data.posts)) {
@@ -1144,7 +1181,18 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
 
   resultList.sort((a, b) => getPostTimestampMs(b.publishedAt) - getPostTimestampMs(a.publishedAt));
 
-  return deduplicateBlogPosts(resultList);
+  const deduped = deduplicateBlogPosts(resultList);
+  clientPostsCache.set(cacheKey, { posts: deduped, fetchedAt: Date.now() });
+  return deduped;
+  })();
+
+  clientPostsInflight.set(cacheKey, workPromise);
+  try {
+    const finalPosts = await workPromise;
+    return finalPosts.slice();
+  } finally {
+    clientPostsInflight.delete(cacheKey);
+  }
 }
 
 export async function fetchSingleBlogPost(idOrSlug: string, includeDrafts: boolean = false): Promise<BlogPost | null> {
@@ -1653,33 +1701,137 @@ export async function bulkUpdateBlogPostsPublishStatus(postIds: string[], publis
   return bulkUpdateBlogPostStatus(postIds, published ? 'published' : 'unpublished');
 }
 
+export interface AdminPostsLoadResult {
+  posts: BlogPost[];
+  error: string | null;
+  partial: boolean;
+}
+
 /**
- * Fetch all posts for the Admin Blog Post Manager (D1 authoritative merged with local/Firestore)
+ * Fetch all posts for the Admin Blog Post Manager with detailed error reporting.
+ * Always merges authoritative D1 records with Firestore + static catalog records so
+ * existing posts are never hidden if one source is empty, cold, or temporarily unavailable.
  */
-export async function fetchAdminBloggerPosts(): Promise<BlogPost[]> {
-  await syncDeletedIdsFromServer();
-  const deletedIds = getDeletedPostIds();
-  try {
-    const headers = await getAdminAuthHeaders(false);
-    const res = await fetch('/api/blogger/posts?includeUnpublished=true', {
-      cache: 'no-store',
-      headers: { ...headers, 'Cache-Control': 'no-store' }
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.posts)) {
-        const cleaned = data.posts
-          .filter((p: any) => p && !deletedIds.has(p.id) && !deletedIds.has(p.slug) && !deletedIds.has(p.bloggerId))
-          .map((p: BlogPost) => normalizeBlogPostForCatalog(p));
-        return cleaned;
-      }
-    }
-  } catch (err) {
-    console.warn("[fetchAdminBloggerPosts] API fetch notice:", err);
+export async function fetchAdminBloggerPostsDetailed(forceRefresh: boolean = false): Promise<AdminPostsLoadResult> {
+  const nowCheck = Date.now();
+  if (!forceRefresh && adminPostsCache && nowCheck - adminPostsCache.fetchedAt < CLIENT_POSTS_CACHE_TTL_MS) {
+    return {
+      posts: adminPostsCache.posts.slice(),
+      error: adminPostsCache.error,
+      partial: Boolean(adminPostsCache.error),
+    };
+  }
+  if (!forceRefresh && adminPostsInflight) {
+    const res = await adminPostsInflight;
+    return { posts: res.posts.slice(), error: res.error, partial: res.partial };
   }
 
-  // Fallback to merged catalog including drafts/scheduled/deleted
-  return fetchBlogPosts(undefined, true, true);
+  const runLoad = async (): Promise<AdminPostsLoadResult> => {
+    await syncDeletedIdsFromServer();
+    const deletedIds = getDeletedPostIds();
+    const mergedMap = new Map<string, BlogPost>();
+    const slugToIdMap = new Map<string, string>();
+    const errors: string[] = [];
+
+    const isDeleted = (p: any) =>
+      !p ||
+      Boolean(p.id && deletedIds.has(p.id)) ||
+      Boolean(p.slug && deletedIds.has(p.slug)) ||
+      Boolean(p.bloggerId && deletedIds.has(p.bloggerId));
+
+    const register = (raw: BlogPost, preferIncoming: boolean) => {
+      if (isDeleted(raw)) return;
+      const p = normalizeBlogPostForCatalog(raw);
+      const idKey = String(p.id || '').trim();
+      if (!idKey) return;
+      const existingId = mergedMap.has(idKey)
+        ? idKey
+        : (p.slug && slugToIdMap.has(p.slug.toLowerCase()) ? slugToIdMap.get(p.slug.toLowerCase())! : idKey);
+      const existing = mergedMap.get(existingId);
+      if (!existing) {
+        mergedMap.set(idKey, p);
+        if (p.slug) slugToIdMap.set(p.slug.toLowerCase(), idKey);
+        return;
+      }
+      const incomingFresh = getPostFreshnessMs(p);
+      const existingFresh = getPostFreshnessMs(existing);
+      const shouldReplace = preferIncoming ? incomingFresh >= existingFresh : incomingFresh > existingFresh;
+      if (shouldReplace) {
+        const effectiveViews = Math.max(Number(existing.viewCount ?? existing.views ?? 0), Number(p.viewCount ?? p.views ?? 0));
+        const merged = enrichPostWithCanonicalUrls({
+          ...existing,
+          ...p,
+          id: p.id || existing.id,
+          views: effectiveViews,
+          viewCount: effectiveViews,
+        }) as BlogPost;
+        mergedMap.set(existingId, merged);
+        if (merged.slug) slugToIdMap.set(merged.slug.toLowerCase(), existingId);
+      }
+    };
+
+    // 1. Load D1 authoritative admin list and Firestore/catalog merged list concurrently
+    const [d1Outcome, catalogOutcome] = await Promise.allSettled([
+      (async () => {
+        const headers = await getAdminAuthHeaders(false);
+        const res = await fetch(
+          `/api/blogger/posts?includeUnpublished=true${forceRefresh ? '&refresh=true' : ''}`,
+          { cache: 'no-store', headers: { ...headers, 'Cache-Control': 'no-store' } }
+        );
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(payload?.error || `Server returned HTTP ${res.status}`);
+        }
+        return Array.isArray(payload?.posts) ? (payload.posts as BlogPost[]) : [];
+      })(),
+      fetchBlogPosts(undefined, true, true, forceRefresh),
+    ]);
+
+    if (catalogOutcome.status === 'fulfilled' && Array.isArray(catalogOutcome.value)) {
+      catalogOutcome.value.forEach((p) => register(p, false));
+    } else if (catalogOutcome.status === 'rejected') {
+      errors.push(catalogOutcome.reason?.message || 'Catalog fetch failed');
+    }
+
+    if (d1Outcome.status === 'fulfilled' && Array.isArray(d1Outcome.value)) {
+      // D1 wins ties over older Firestore/static copies
+      d1Outcome.value.forEach((p) => register(p, true));
+    } else if (d1Outcome.status === 'rejected') {
+      const msg = d1Outcome.reason?.message || 'Server post API unavailable';
+      console.warn("[fetchAdminBloggerPosts] API fetch notice:", msg);
+      errors.push(msg);
+    }
+
+    const finalPosts = deduplicateBlogPosts(
+      Array.from(mergedMap.values()).sort(
+        (a, b) => getPostTimestampMs(b.scheduledAt || b.publishedAt) - getPostTimestampMs(a.scheduledAt || a.publishedAt)
+      )
+    );
+
+    const errorText = errors.length > 0 ? errors.join(' • ') : null;
+    adminPostsCache = { posts: finalPosts, error: errorText, fetchedAt: Date.now() };
+    return {
+      posts: finalPosts,
+      error: finalPosts.length === 0 ? errorText : null,
+      partial: errors.length > 0 && finalPosts.length > 0,
+    };
+  };
+
+  adminPostsInflight = runLoad();
+  try {
+    const result = await adminPostsInflight;
+    return { posts: result.posts.slice(), error: result.error, partial: result.partial };
+  } finally {
+    adminPostsInflight = null;
+  }
+}
+
+/**
+ * Fetch all posts for the Admin Blog Post Manager (D1 authoritative merged with Firestore & catalog)
+ */
+export async function fetchAdminBloggerPosts(forceRefresh: boolean = false): Promise<BlogPost[]> {
+  const res = await fetchAdminBloggerPostsDetailed(forceRefresh);
+  return res.posts;
 }
 
 export async function incrementPostViews(id: string, referrer?: string): Promise<void> {
