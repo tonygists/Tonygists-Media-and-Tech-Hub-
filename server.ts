@@ -16885,11 +16885,20 @@ function getLocalCommentRules() {
   };
 }
 
-function ensureEditorialStartersLocal(post: any, overrideCount?: number, regenerate = false) {
-  if (!post || (!post.id && !post.slug)) return { created: 0, upgraded: 0, regenerated: false, starters: [] as any[] };
+function ensureEditorialStartersLocal(
+  post: any,
+  overrideCount?: number,
+  regenerate = false,
+  options?: { mode?: 'ensure' | 'regenerate' | 'append'; focusTopic?: string }
+) {
+  if (!post || (!post.id && !post.slug)) return { created: 0, upgraded: 0, regenerated: false, starters: [] as any[], totalPublicCount: 0 };
+  const mode = options?.mode || (regenerate ? 'regenerate' : 'ensure');
+  const isAppend = mode === 'append';
+  const isRegenerate = mode === 'regenerate';
+  const focusTopic = String(options?.focusTopic || '').trim().slice(0, 120);
   const rules = getLocalCommentRules();
-  if (!regenerate && !rules.autoGenerateStarters) {
-    return { created: 0, upgraded: 0, regenerated: false, disabled: true, starters: [] as any[] };
+  if (!isRegenerate && !isAppend && !rules.autoGenerateStarters) {
+    return { created: 0, upgraded: 0, regenerated: false, disabled: true, starters: [] as any[], totalPublicCount: 0 };
   }
   const targetCount = Math.max(
     MIN_STARTERS_PER_POST,
@@ -16900,17 +16909,21 @@ function ensureEditorialStartersLocal(post: any, overrideCount?: number, regener
   const targetPost = { id: postId, slug: postSlug, bloggerId: post.bloggerId };
   let comments = readLocalCollection('comments');
   const matchesPost = (c: any) => commentBelongsToPost(targetPost, c);
+  const existingForPost = comments.filter(matchesPost);
+  const existingEditorial = existingForPost.filter((c: any) => isEditorialComment(c));
+  const excludePersonaIds = existingEditorial.map((c: any) => String(c.personaId || '')).filter(Boolean);
+  const excludeContents = existingForPost.map((c: any) => String(c.content || '')).filter(Boolean);
   const preservedReplies: any[] = [];
 
-  if (regenerate) {
-    for (const c of comments) {
-      if (isEditorialComment(c) && matchesPost(c) && Array.isArray(c.replies) && c.replies.length > 0) {
+  if (isRegenerate) {
+    for (const c of existingEditorial) {
+      if (Array.isArray(c.replies) && c.replies.length > 0) {
         preservedReplies.push(...c.replies);
       }
     }
     comments = comments.filter((c: any) => !(isEditorialComment(c) && matchesPost(c)));
-  } else {
-    const existingStarters = comments.filter((c: any) => isEditorialComment(c) && matchesPost(c));
+  } else if (!isAppend) {
+    const existingStarters = existingEditorial;
     if (existingStarters.length > 0) {
       // Automatically upgrade any legacy entries ("Tonygists Editorial Team" or missing personaId/avatarRef)
       // while preserving any attached replies and leaving genuine visitor comments completely untouched.
@@ -16977,12 +16990,22 @@ function ensureEditorialStartersLocal(post: any, overrideCount?: number, regener
     }
   }
 
+  const nowMs = Date.now();
   const starters = generateEditorialDiscussionStarters(
     { ...post, id: postId, slug: postSlug },
     targetCount,
     {
       personas: rules.personas,
-      ...(regenerate ? { forceTimestamp: new Date().toISOString() } : {}),
+      ...(isRegenerate || isAppend
+        ? {
+            forceTimestamp: new Date(nowMs).toISOString(),
+            uniqueIds: isAppend,
+            seedSalt: `${nowMs}_${existingEditorial.length}_${Math.random().toString(36).slice(2, 6)}`,
+            excludePersonaIds,
+            excludeContents,
+            focusTopic: focusTopic || undefined,
+          }
+        : {}),
     }
   );
   if (preservedReplies.length > 0 && starters.length > 0) {
@@ -16996,19 +17019,32 @@ function ensureEditorialStartersLocal(post: any, overrideCount?: number, regener
   }
   const existingIds = new Set(comments.map((c: any) => c.id));
   const fresh = starters.filter(s => !existingIds.has(s.id));
-  if (fresh.length > 0 || regenerate) {
+  if (fresh.length > 0 || isRegenerate) {
     writeLocalCollection('comments', [...fresh, ...comments]);
   }
-  const persisted = readLocalCollection('comments').filter((c: any) => isEditorialComment(c) && matchesPost(c));
-  const publishedCount = persisted.filter((c: any) => isCommentPublished(c)).length;
+  const freshIds = new Set(fresh.map(s => s.id));
+  const afterAll = readLocalCollection('comments');
+  const persistedAllForPost = afterAll.filter((c: any) => matchesPost(c));
+  const persistedEditorial = persistedAllForPost
+    .filter((c: any) => isEditorialComment(c))
+    .sort((a: any, b: any) => parseCommentTimestampMs(b.publishedAt) - parseCommentTimestampMs(a.publishedAt));
+  const returnedStarters = isAppend
+    ? persistedEditorial.filter((c: any) => freshIds.has(c.id))
+    : persistedEditorial;
+  const publishedCount = returnedStarters.filter((c: any) => isCommentPublished(c)).length;
+  const totalPublicCount = persistedAllForPost.filter((c: any) => isCommentPublished(c)).length;
   return {
+    mode,
     created: fresh.length,
+    generated: fresh.length,
     upgraded: 0,
-    regenerated: regenerate,
-    verified: persisted.length >= starters.length,
+    regenerated: isRegenerate,
+    verified: returnedStarters.length >= starters.length,
     createdCount: fresh.length,
     publishedCount,
-    starters: persisted.length > 0 ? persisted : starters,
+    totalPublicCount,
+    starters: returnedStarters.length > 0 ? returnedStarters : starters,
+    allArticleStarters: persistedEditorial,
   };
 }
 
@@ -17135,12 +17171,28 @@ app.post('/api/comments/editorial-starters/ensure', (req, res) => {
   return res.json({ success: true, ...result });
 });
 
-app.post('/api/admin/comments/editorial-starters/regenerate', (req, res) => {
-  const { post, count } = req.body || {};
+app.post('/api/admin/comments/editorial-starters/generate', (req, res) => {
+  const { post, count, mode, focusTopic } = req.body || {};
   if (!post || (!post.id && !post.slug)) {
     return res.status(400).json({ success: false, error: 'Post data is required' });
   }
-  const result = ensureEditorialStartersLocal(post, count, true);
+  const resolvedMode = mode === 'regenerate' ? 'regenerate' : 'append';
+  const result = ensureEditorialStartersLocal(post, count, resolvedMode === 'regenerate', {
+    mode: resolvedMode,
+    focusTopic: typeof focusTopic === 'string' ? focusTopic : undefined,
+  });
+  return res.json({ success: true, ...result, count: result.starters.length, created: result.starters.length, generated: result.starters.length });
+});
+
+app.post('/api/admin/comments/editorial-starters/regenerate', (req, res) => {
+  const { post, count, focusTopic } = req.body || {};
+  if (!post || (!post.id && !post.slug)) {
+    return res.status(400).json({ success: false, error: 'Post data is required' });
+  }
+  const result = ensureEditorialStartersLocal(post, count, true, {
+    mode: 'regenerate',
+    focusTopic: typeof focusTopic === 'string' ? focusTopic : undefined,
+  });
   return res.json({ success: true, ...result, count: result.starters.length, created: result.starters.length });
 });
 

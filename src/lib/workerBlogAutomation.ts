@@ -2325,6 +2325,99 @@ export async function handleWorkerBlogAutomationRoutes(
     }, corsHeaders);
   }
 
+  // Admin endpoint to generate NEW community discussion comments (append by default) or regenerate starters for a single post
+  if (path === '/api/admin/comments/editorial-starters/generate' && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const post = body?.post;
+    if (!post || (!post.id && !post.slug)) {
+      return jsonResp({ success: false, error: 'Post data required' }, corsHeaders, 400);
+    }
+    const mode = body?.mode === 'regenerate' ? 'regenerate' : 'append';
+    const focusTopic = String(body?.focusTopic || '').trim().slice(0, 120);
+    const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
+    const configuredCount = Math.max(
+      MIN_STARTERS_PER_POST,
+      Math.min(MAX_STARTERS_PER_POST, Number(body?.count || rulesRow?.starters_per_post || DEFAULT_STARTERS_PER_POST))
+    );
+    const personas = await getWorkerEditorialPersonas();
+    const postId = String(post.id || post.slug).trim();
+    const postSlug = String(post.slug || postId).trim();
+    const targetPost = { id: postId, slug: postSlug, bloggerId: post.bloggerId };
+
+    const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
+    const existingForPost = (cRes?.results || [])
+      .map(normalizeWorkerCommentRow)
+      .filter((c): c is Comment => Boolean(c && commentBelongsToPost(targetPost, c)));
+    const existingEditorial = existingForPost.filter(c => isEditorialComment(c));
+    const excludePersonaIds = existingEditorial.map(c => String(c.personaId || '')).filter(Boolean);
+    const excludeContents = existingForPost.map(c => String(c.content || '')).filter(Boolean);
+    const preservedReplies: any[] = [];
+
+    if (mode === 'regenerate') {
+      for (const c of existingEditorial) {
+        if (Array.isArray(c.replies) && c.replies.length > 0) {
+          preservedReplies.push(...c.replies);
+        }
+        await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('comments', c.id).run();
+      }
+    }
+
+    const nowMs = Date.now();
+    const starters = generateEditorialDiscussionStarters(
+      { ...post, id: postId, slug: postSlug },
+      configuredCount,
+      {
+        forceTimestamp: new Date(nowMs).toISOString(),
+        personas,
+        uniqueIds: mode === 'append',
+        seedSalt: `${nowMs}_${existingEditorial.length}_${Math.random().toString(36).slice(2, 6)}`,
+        excludePersonaIds,
+        excludeContents,
+        focusTopic: focusTopic || undefined,
+      }
+    );
+    if (preservedReplies.length > 0 && starters.length > 0) {
+      starters[0] = {
+        ...starters[0],
+        replies: mergeCommentReplies(starters[0].replies, preservedReplies.map(rep => ({ ...rep, commentId: starters[0].id }))),
+      };
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const generatedIds = new Set(starters.map(s => s.id));
+    for (const s of starters) {
+      await env.DB.prepare(`
+        INSERT INTO documents (collection, id, data, updated_at)
+        VALUES ('comments', ?, ?, ?)
+        ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+      `).bind(s.id, JSON.stringify(s), nowIso).run();
+    }
+
+    const verifyRows = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
+    const allArticleStarters = (verifyRows?.results || [])
+      .map(normalizeWorkerCommentRow)
+      .filter((c): c is Comment => Boolean(c && isEditorialComment(c) && commentBelongsToPost(targetPost, c)))
+      .sort((a, b) => parseCommentTimestampMs(b.publishedAt) - parseCommentTimestampMs(a.publishedAt));
+    const newlyPersisted = allArticleStarters.filter(c => generatedIds.has(c.id));
+    const publishedCount = newlyPersisted.filter(c => isCommentPublished(c)).length;
+    const totalPublicCount = await syncPostCachedCommentCount(postId, postSlug, post.bloggerId);
+
+    return jsonResp({
+      success: true,
+      mode,
+      regenerated: mode === 'regenerate',
+      verified: newlyPersisted.length >= starters.length,
+      count: newlyPersisted.length,
+      created: newlyPersisted.length,
+      generated: newlyPersisted.length,
+      publishedCount,
+      totalPublicCount,
+      starters: newlyPersisted.length > 0 ? newlyPersisted : starters,
+      allArticleStarters,
+    }, corsHeaders);
+  }
+
   // Admin endpoint to regenerate editorial starters for a single post (never touches real visitor comments or real replies)
   if (path === '/api/admin/comments/editorial-starters/regenerate' && method === 'POST') {
     await ensureAutomationTables(env.DB);
@@ -2333,6 +2426,7 @@ export async function handleWorkerBlogAutomationRoutes(
     if (!post || (!post.id && !post.slug)) {
       return jsonResp({ success: false, error: 'Post data required' }, corsHeaders, 400);
     }
+    const focusTopic = String(body?.focusTopic || '').trim().slice(0, 120);
     const rulesRow = await env.DB.prepare('SELECT * FROM comment_moderation_rules WHERE id = ?').bind('default').first().catch(() => null);
     const configuredCount = Math.max(
       MIN_STARTERS_PER_POST,
@@ -2345,20 +2439,34 @@ export async function handleWorkerBlogAutomationRoutes(
 
     const cRes = await env.DB.prepare('SELECT id, data FROM documents WHERE collection = ?').bind('comments').all().catch(() => ({ results: [] }));
     const preservedReplies: any[] = [];
+    const excludePersonaIds: string[] = [];
+    const excludeContents: string[] = [];
     for (const r of cRes?.results || []) {
       const c = normalizeWorkerCommentRow(r);
-      if (c && isEditorialComment(c) && commentBelongsToPost(targetPost, c)) {
-        if (Array.isArray(c.replies) && c.replies.length > 0) {
-          preservedReplies.push(...c.replies);
+      if (c && commentBelongsToPost(targetPost, c)) {
+        if (c.content) excludeContents.push(String(c.content));
+        if (isEditorialComment(c)) {
+          if (c.personaId) excludePersonaIds.push(String(c.personaId));
+          if (Array.isArray(c.replies) && c.replies.length > 0) {
+            preservedReplies.push(...c.replies);
+          }
+          await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('comments', r.id).run();
         }
-        await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('comments', r.id).run();
       }
     }
 
+    const nowMs = Date.now();
     const starters = generateEditorialDiscussionStarters(
       { ...post, id: postId, slug: postSlug },
       configuredCount,
-      { forceTimestamp: new Date().toISOString(), personas }
+      {
+        forceTimestamp: new Date(nowMs).toISOString(),
+        personas,
+        seedSalt: `${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+        excludePersonaIds,
+        excludeContents,
+        focusTopic: focusTopic || undefined,
+      }
     );
     if (preservedReplies.length > 0 && starters.length > 0) {
       starters[0] = {
@@ -2367,7 +2475,7 @@ export async function handleWorkerBlogAutomationRoutes(
       };
     }
 
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date(nowMs).toISOString();
     for (const s of starters) {
       await env.DB.prepare(`
         INSERT INTO documents (collection, id, data, updated_at)

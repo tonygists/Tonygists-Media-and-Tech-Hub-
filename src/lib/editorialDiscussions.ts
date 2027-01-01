@@ -182,14 +182,16 @@ function getStaggeredTimestamp(basePublishedAt: any, index: number, total: numbe
 export function selectPersonasForPost(
   post: Partial<BlogPost>,
   count: number,
-  personasPool?: EditorialPersona[]
+  personasPool?: EditorialPersona[],
+  options?: { seedSalt?: string; excludePersonaIds?: string[] }
 ): EditorialPersona[] {
   const sanitized = sanitizePersonaPool(personasPool);
   const enabled = sanitized.filter(p => p.enabled !== false);
   const pool = enabled.length > 0 ? enabled : DEFAULT_EDITORIAL_PERSONAS;
 
-  const seed = hashSeed(`${post.id || ''}|${post.slug || ''}|${post.title || ''}|persona-pick`);
-  // Deterministic Fisher-Yates shuffle seeded per article so different articles get varied persona casts
+  const salt = options?.seedSalt ? `|${options.seedSalt}` : '';
+  const seed = hashSeed(`${post.id || ''}|${post.slug || ''}|${post.title || ''}|persona-pick${salt}`);
+  // Deterministic Fisher-Yates shuffle seeded per article (+ optional salt) so different articles & generations get varied persona casts
   const shuffled = [...pool];
   let s = seed || 1337;
   for (let i = shuffled.length - 1; i > 0; i--) {
@@ -200,17 +202,27 @@ export function selectPersonasForPost(
     shuffled[j] = tmp;
   }
 
+  const excludedSet = new Set((options?.excludePersonaIds || []).map(id => String(id || '').trim()).filter(Boolean));
+  const unusedFirst = excludedSet.size > 0
+    ? [...shuffled.filter(p => !excludedSet.has(p.id)), ...shuffled.filter(p => excludedSet.has(p.id))]
+    : shuffled;
+
   const targetCount = clampCount(count);
   const picked: EditorialPersona[] = [];
   for (let i = 0; i < targetCount; i++) {
-    picked.push(shuffled[i % shuffled.length]);
+    picked.push(unusedFirst[i % unusedFirst.length]);
   }
   return picked;
 }
 
+function normalizePromptText(text: string): string {
+  return String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
 export function buildArticleStarterPrompts(
   post: Partial<BlogPost>,
-  count: number = DEFAULT_STARTERS_PER_POST
+  count: number = DEFAULT_STARTERS_PER_POST,
+  options?: { seedSalt?: string; excludeContents?: string[]; focusTopic?: string }
 ): Array<{ topic: string; content: string }> {
   const safeCount = clampCount(count);
   const title = String(post.title || 'this article').trim();
@@ -222,8 +234,11 @@ export function buildArticleStarterPrompts(
   const secondHeading = headings[1] || '';
   const keyTermA = concepts[0] || 'practical execution';
   const keyTermB = concepts[1] || 'local adoption';
+  const keyTermC = concepts[2] || 'steady progress';
   const theme = detectTheme(post, plainText);
-  const seed = hashSeed(`${post.id || ''}:${title}:${post.category || ''}`);
+  const focusTopic = String(options?.focusTopic || '').trim().slice(0, 120);
+  const salt = options?.seedSalt ? `:${options.seedSalt}` : '';
+  const seed = hashSeed(`${post.id || ''}:${title}:${post.category || ''}${salt}`);
 
   let pool: Array<{ topic: string; content: string }> = [];
 
@@ -454,24 +469,127 @@ export function buildArticleStarterPrompts(
     ];
   }
 
-  // Deterministic rotation so adjacent posts vary openings, lengths, and phrasing
-  const startIdx = seed % pool.length;
+  // Extended fresh-perspective prompts used when generating additional comments or regenerating without repeating
+  const useExtendedPool = Boolean(options?.seedSalt || focusTopic || (options?.excludeContents && options.excludeContents.length > 0));
+  const focusPrompts: Array<{ topic: string; content: string }> = focusTopic
+    ? [
+        {
+          topic: focusTopic.length > 28 ? `${focusTopic.slice(0, 25).trim()}...` : focusTopic,
+          content: `Thinking about ${focusTopic} in the context of "${shortTitle}" — what concrete step are you prioritizing first this season?`
+        },
+        {
+          topic: 'Community Reflection',
+          content: `Really appreciate the framing here. On ${focusTopic}, small consistent habits usually outlast big one-day plans.`
+        },
+        {
+          topic: 'Shared Experience',
+          content: `For anyone else focused on ${focusTopic} right now, what lesson from "${shortTitle}" resonated most strongly with you?`
+        },
+        {
+          topic: 'Looking Forward',
+          content: `If we revisit ${focusTopic} six months from now, what single milestone would make you proud of the progress you made?`
+        },
+        {
+          topic: 'Reader Tips',
+          content: `What tool, routine, or encouragement has helped you stay grounded around ${focusTopic} lately?`
+        },
+        {
+          topic: 'Practical Next Step',
+          content: `Connecting ${focusTopic} with ${keyTermA} makes this piece much more actionable — thanks for sharing it with the community.`
+        },
+      ]
+    : [];
+
+  const extendedFreshPool: Array<{ topic: string; content: string }> = useExtendedPool
+    ? [
+        {
+          topic: 'Fresh Perspective',
+          content: `Coming back to "${shortTitle}" — one thing that stands out is how intentional ${keyTermA} turns good intentions into real momentum.`
+        },
+        {
+          topic: 'Reader Check-In',
+          content: `What is one habit or mindset from this post you want to carry forward over the next few months?`
+        },
+        {
+          topic: 'Gratitude & Growth',
+          content: `Appreciated reading this today. Pausing to reflect on ${keyTermB} and ${keyTermC} keeps priorities clear when things get busy.`
+        },
+        {
+          topic: 'Community Voices',
+          content: `Always insightful seeing how different readers interpret "${shortTitle}". What single advice would you add for someone reading this for the first time?`
+        },
+        {
+          topic: 'Moving Forward',
+          content: `Clear, uplifting, and grounded. Pairing ${keyTermA} with steady weekly check-ins is where real results show up.`
+        },
+        {
+          topic: 'Actionable Reminder',
+          content: `Bookmarked this to revisit later. Which section here gave you the clearest nudge to take action right away?`
+        },
+        {
+          topic: 'Real-Life Impact',
+          content: `In your circle or workplace, what tends to make the biggest positive difference around ${keyTermB}?`
+        },
+        {
+          topic: 'Next Chapter',
+          content: `Thanks to the TonyGists team for putting "${shortTitle}" together. Looking forward to more thoughtful pieces on ${keyTermC}.`
+        },
+      ]
+    : [];
+
+  const combinedPool = focusPrompts.length > 0
+    ? [...focusPrompts, ...extendedFreshPool, ...pool]
+    : [...pool, ...extendedFreshPool];
+
+  const excludedNormalized = new Set((options?.excludeContents || []).map(normalizePromptText).filter(Boolean));
+  const startIdx = seed % combinedPool.length;
+  const rotated: Array<{ topic: string; content: string }> = [];
+  for (let i = 0; i < combinedPool.length; i++) {
+    rotated.push(combinedPool[(startIdx + i) % combinedPool.length]);
+  }
+
+  const freshOnly = excludedNormalized.size > 0
+    ? rotated.filter(p => !excludedNormalized.has(normalizePromptText(p.content)))
+    : rotated;
+  const ordered = freshOnly.length >= safeCount ? freshOnly : [...freshOnly, ...rotated.filter(p => excludedNormalized.has(normalizePromptText(p.content)))];
+
   const selected: Array<{ topic: string; content: string }> = [];
-  for (let i = 0; i < safeCount; i++) {
-    selected.push(pool[(startIdx + i) % pool.length]);
+  const usedInBatch = new Set<string>();
+  for (const item of ordered) {
+    if (selected.length >= safeCount) break;
+    const norm = normalizePromptText(item.content);
+    if (usedInBatch.has(norm) && ordered.length >= safeCount) continue;
+    usedInBatch.add(norm);
+    selected.push(item);
+  }
+  while (selected.length < safeCount) {
+    const base = ordered[selected.length % ordered.length];
+    const variantSuffix = selected.length + 1;
+    selected.push({
+      topic: base.topic,
+      content: `${base.content} (Discussion point #${variantSuffix})`
+    });
   }
   return selected;
 }
 
 /**
- * Generates deterministic, idempotent community discussion starter Comment records
+ * Generates community discussion starter Comment records
  * using diverse enabled fictional personas with consistent SVG avatar references.
  * Zero fictional visitor emails, zero fabricated verified badges, zero real-person photos.
  */
 export function generateEditorialDiscussionStarters(
   post: Partial<BlogPost>,
   count: number = DEFAULT_STARTERS_PER_POST,
-  options?: { forceTimestamp?: string; personas?: EditorialPersona[] }
+  options?: {
+    forceTimestamp?: string;
+    personas?: EditorialPersona[];
+    uniqueIds?: boolean;
+    seedSalt?: string;
+    excludePersonaIds?: string[];
+    excludeContents?: string[];
+    focusTopic?: string;
+  }
 ): Comment[] {
   const postId = String(post?.id || post?.slug || '').trim();
   if (!postId) return [];
@@ -479,17 +597,29 @@ export function generateEditorialDiscussionStarters(
   const cleanId = postId.replace(/^(imported_|post-)/, '').replace(/[^a-zA-Z0-9_-]/g, '_');
   const postSlug = String(post?.slug || postId).trim();
   const safeCount = clampCount(count);
-  const prompts = buildArticleStarterPrompts(post, safeCount);
-  const personas = selectPersonasForPost(post, safeCount, options?.personas);
+  const prompts = buildArticleStarterPrompts(post, safeCount, {
+    seedSalt: options?.seedSalt,
+    excludeContents: options?.excludeContents,
+    focusTopic: options?.focusTopic,
+  });
+  const personas = selectPersonasForPost(post, safeCount, options?.personas, {
+    seedSalt: options?.seedSalt,
+    excludePersonaIds: options?.excludePersonaIds,
+  });
+  const uniqueSuffix = options?.uniqueIds
+    ? `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    : '';
 
   return prompts.map((prompt, index) => {
     const persona = personas[index % personas.length];
     const publishedAt = options?.forceTimestamp
-      ? new Date(Date.parse(options.forceTimestamp) - (safeCount - index) * 60 * 1000).toISOString()
+      ? new Date(Date.parse(options.forceTimestamp) - (safeCount - 1 - index) * 60 * 1000).toISOString()
       : getStaggeredTimestamp(post.publishedAt, index, safeCount);
 
     return {
-      id: `editorial_${cleanId}_${index + 1}`,
+      id: uniqueSuffix
+        ? `editorial_${cleanId}_${uniqueSuffix}_${index + 1}`
+        : `editorial_${cleanId}_${index + 1}`,
       postId,
       postSlug,
       authorName: persona.displayName,

@@ -329,17 +329,79 @@ async function run() {
   );
   assert.ok(hasPreservedReply, 'Existing replies on replaced editorial starters must be preserved');
 
+  // Test 7b: Unauthenticated admin generate MUST remain protected (401)
+  const unauthGenRes = await handleWorkerBlogAutomationRoutes(
+    new Request('https://tonygists.name.ng/api/admin/comments/editorial-starters/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ post: newYearPost, count: 2, mode: 'append' }),
+    }),
+    env,
+    cors
+  );
+  assert.ok(unauthGenRes);
+  assert.equal(unauthGenRes.status, 401, 'Admin generate route must remain protected');
+
+  // Test 7c: Authorized admin generates 2 NEW comments (append mode) with a focus topic
+  const prevContents = new Set(regen2Json.starters.map((s: any) => s.content));
+  const prevIds = new Set(regen2Json.starters.map((s: any) => s.id));
+  const genRes = await handleWorkerBlogAutomationRoutes(
+    new Request('https://tonygists.name.ng/api/admin/comments/editorial-starters/generate', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        post: newYearPost,
+        count: 2,
+        mode: 'append',
+        focusTopic: '2027 goals and gratitude',
+      }),
+    }),
+    env,
+    cors
+  );
+  assert.ok(genRes);
+  assert.equal(genRes.status, 200);
+  const genJson: any = await genRes.json();
+  assert.equal(genJson.success, true);
+  assert.equal(genJson.mode, 'append');
+  assert.equal(genJson.verified, true);
+  assert.equal(genJson.generated, 2);
+  assert.equal(genJson.publishedCount, 2);
+  assert.equal(genJson.totalPublicCount, 6, 'Appending 2 new comments to 1 real + 3 existing starters must total 6 live comments');
+  for (const s of genJson.starters) {
+    assert.ok(!prevIds.has(s.id), 'Appended comments must use unique IDs and not overwrite existing starters');
+    assert.ok(!prevContents.has(s.content), 'Appended comments must not duplicate existing starter copy');
+    assert.equal(isCommentPublished(s), true);
+  }
+  assert.ok(
+    genJson.starters.some((s: any) => String(s.content || '').toLowerCase().includes('2027 goals and gratitude')),
+    'Optional focusTopic should guide newly generated comments'
+  );
+
+  // Verify unauthenticated public GET /api/comments immediately reflects all 6 published comments
+  const pubAfterGenRes = await handleWorkerBlogAutomationRoutes(
+    new Request(`https://tonygists.name.ng/api/comments?postId=${encodeURIComponent(newYearPost.id)}&postSlug=${encodeURIComponent(newYearPost.slug)}`, { method: 'GET' }),
+    env,
+    cors
+  );
+  assert.ok(pubAfterGenRes);
+  const pubAfterGenJson: any = await pubAfterGenRes.json();
+  assert.equal(pubAfterGenJson.totalCount, 6, 'Public API must immediately return all 6 live comments after Generate New');
+  assert.equal(pubAfterGenJson.realVisitorCount, 1, 'Real visitor comment must remain preserved');
+  assert.equal(pubAfterGenJson.editorialStarterCount, 5, 'Should contain 3 original + 2 newly appended persona comments');
+  assert.ok(pubAfterGenJson.comments.every((c: any) => !c.authorEmail), 'Emails must remain stripped from public API');
+
   // Test 8: Shared helper parity checks (status rules & exact admin vs public count)
   const allRows: Comment[] = Array.from(db._docs.values())
     .filter(d => d.collection === 'comments')
     .map(d => JSON.parse(d.data));
   const published = filterPostApprovedComments(newYearPost, allRows);
-  assert.equal(published.length, 4);
-  assert.equal(getPostCommentCount(newYearPost, allRows), 4);
+  assert.equal(published.length, 6);
+  assert.equal(getPostCommentCount(newYearPost, allRows), 6);
   const breakdown = getPostDiscussionBreakdown(newYearPost, allRows);
-  assert.equal(breakdown.totalPublished, 4);
+  assert.equal(breakdown.totalPublished, 6);
   assert.equal(breakdown.realVisitorCount, 1);
-  assert.equal(breakdown.editorialStarterCount, 3);
+  assert.equal(breakdown.editorialStarterCount, 5);
   assert.equal(isCommentPublished(pendingVisitor), false);
   assert.equal(isCommentPendingModeration(pendingVisitor), true);
   assert.equal(isCommentPublished(spamComment), false);
@@ -360,6 +422,9 @@ async function run() {
   assert.ok(blogViewSrc.includes('tonygists:comments-updated'), 'BlogView must refresh on tonygists:comments-updated');
   assert.ok(dashboardSrc.includes('emitCommentsUpdated'), 'DashboardView must emit comments-updated after admin actions');
   assert.ok(dashboardSrc.includes('isCommentPublished(c)'), 'DashboardView must use shared isCommentPublished');
+  assert.ok(dashboardSrc.includes('/api/admin/comments/editorial-starters/generate'), 'DashboardView must wire Generate New Comments endpoint');
+  assert.ok(dashboardSrc.includes('Generate New'), 'DashboardView must expose Generate New button');
+  assert.ok(dashboardSrc.includes('View Public'), 'DashboardView must link directly to public article discussion');
   assert.ok(avatarSrc.includes('useId()'), 'PersonaAvatar must generate unique gradient IDs via React useId()');
 
   console.log('ALL End-to-End Comment Visibility, Public API & Sync Tests PASSED!');

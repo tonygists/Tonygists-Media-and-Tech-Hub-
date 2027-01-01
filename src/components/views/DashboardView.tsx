@@ -654,6 +654,9 @@ const AdminDashboard: React.FC<{
   const [aiReplyTone, setAiReplyTone] = useState<'professional' | 'helpful' | 'friendly'>('professional');
   const [isSuggestingReply, setIsSuggestingReply] = useState(false);
   const [editorialRegenPostId, setEditorialRegenPostId] = useState<string>('');
+  const [generateCommentCount, setGenerateCommentCount] = useState<number>(3);
+  const [generateFocusTopic, setGenerateFocusTopic] = useState<string>('');
+  const [isGeneratingNewComments, setIsGeneratingNewComments] = useState(false);
   const [isRegeneratingStarters, setIsRegeneratingStarters] = useState(false);
   const [isEnsuringAllStarters, setIsEnsuringAllStarters] = useState(false);
   const [isSavingDiscussionRules, setIsSavingDiscussionRules] = useState(false);
@@ -7557,72 +7560,165 @@ const AdminDashboard: React.FC<{
                         </button>
                       </div>
 
-                      <div className="flex items-end gap-2">
-                        <div className="flex-1 min-w-0">
-                          <label className="text-[10px] font-mono uppercase text-slate-400 block mb-1">Regenerate Starters for Article</label>
-                          <select
-                            value={activeRegenPostId}
-                            onChange={(e) => setEditorialRegenPostId(e.target.value)}
-                            className="w-full px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-white truncate"
-                          >
-                            {publishedEditorialPosts.slice(0, 60).map(p => (
-                              <option key={p.id} value={p.id}>{p.title.slice(0, 48)}</option>
-                            ))}
-                          </select>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={isRegeneratingStarters || !activeRegenPostId}
-                          onClick={async () => {
-                            const targetPost = posts.find(p => p.id === activeRegenPostId || p.slug === activeRegenPostId);
-                            if (!targetPost) return;
-                            setIsRegeneratingStarters(true);
+                      <div className="space-y-2 md:col-span-3 pt-2 border-t border-slate-800/80">
+                        {(() => {
+                          const selectedPost = posts.find(p => p.id === activeRegenPostId || p.slug === activeRegenPostId);
+                          const selectedLiveCount = selectedPost
+                            ? nonSampleComments.filter(c => isCommentPublished(c) && commentBelongsToPost(selectedPost, c)).length
+                            : 0;
+                          const runArticleCommentGeneration = async (mode: 'append' | 'regenerate') => {
+                            if (!selectedPost) return;
+                            const isAppend = mode === 'append';
+                            if (isAppend) setIsGeneratingNewComments(true);
+                            else setIsRegeneratingStarters(true);
                             try {
-                              const res = await fetchAdminApi('/api/admin/comments/editorial-starters/regenerate', {
+                              const endpoint = isAppend
+                                ? '/api/admin/comments/editorial-starters/generate'
+                                : '/api/admin/comments/editorial-starters/regenerate';
+                              const res = await fetchAdminApi(endpoint, {
                                 method: 'POST',
                                 body: JSON.stringify({
+                                  mode,
                                   post: {
-                                    id: targetPost.id,
-                                    slug: targetPost.slug,
-                                    bloggerId: targetPost.bloggerId,
-                                    title: targetPost.title,
-                                    subtitle: targetPost.subtitle,
-                                    summary: targetPost.summary || targetPost.excerpt,
-                                    excerpt: targetPost.excerpt,
-                                    category: targetPost.category,
-                                    tags: targetPost.tags,
-                                    content: targetPost.content,
-                                    publishedAt: targetPost.publishedAt,
-                                    status: targetPost.status
+                                    id: selectedPost.id,
+                                    slug: selectedPost.slug,
+                                    bloggerId: selectedPost.bloggerId,
+                                    title: selectedPost.title,
+                                    subtitle: selectedPost.subtitle,
+                                    summary: selectedPost.summary || selectedPost.excerpt,
+                                    excerpt: selectedPost.excerpt,
+                                    category: selectedPost.category,
+                                    tags: selectedPost.tags,
+                                    content: selectedPost.content,
+                                    publishedAt: selectedPost.publishedAt,
+                                    status: selectedPost.status
                                   },
-                                  count: Math.max(1, Math.min(6, Number(commentSettings.startersPerPost) || 3))
+                                  count: Math.max(1, Math.min(6, Number(generateCommentCount || commentSettings.startersPerPost) || 3)),
+                                  focusTopic: generateFocusTopic.trim() || undefined,
                                 })
                               });
-                              const data = await res.json();
+                              const data = await res.json().catch(() => ({}));
                               if (res.ok && data?.success) {
                                 const publishedCount = typeof data.publishedCount === 'number'
                                   ? data.publishedCount
                                   : (Array.isArray(data.starters) ? data.starters.filter((s: any) => isCommentPublished(s)).length : 0);
-                                setCommentStatusFilter('editorial');
-                                setCommentPostFilter(targetPost.id);
+                                const totalPublic = typeof data.totalPublicCount === 'number' ? data.totalPublicCount : null;
+                                setCommentStatusFilter('approved');
+                                setCommentPostFilter(selectedPost.id);
                                 if (publishedCount > 0) {
-                                  setCommentActionNotice(`Regenerated and published ${publishedCount} community discussion starter(s) for "${targetPost.title}". All real visitor comments were preserved.`);
+                                  const actionWord = isAppend ? 'Generated and published' : 'Regenerated and published';
+                                  const totalText = totalPublic !== null ? ` Total live comments on this article: ${totalPublic}.` : '';
+                                  setCommentActionNotice(
+                                    `${actionWord} ${publishedCount} new community discussion comment(s) for "${selectedPost.title}".${totalText} All real visitor comments were preserved.`
+                                  );
+                                  if (isAppend) setGenerateFocusTopic('');
                                 } else {
-                                  setCommentActionNotice(`Saved ${data.created || data.count || 0} discussion starter(s) for "${targetPost.title}", but 0 are currently publicly visible. Please check comment moderation status.`);
+                                  setCommentActionNotice(
+                                    `Saved ${data.generated || data.created || data.count || 0} comment(s) for "${selectedPost.title}", but 0 are currently publicly visible. Please check comment moderation status.`
+                                  );
                                 }
-                                emitCommentsUpdated({ postId: targetPost.id, postSlug: targetPost.slug, action: 'regenerate-starters' });
+                                emitCommentsUpdated({
+                                  postId: selectedPost.id,
+                                  postSlug: selectedPost.slug,
+                                  action: isAppend ? 'generate-new-comments' : 'regenerate-starters',
+                                });
                                 await reloadAllAdminData();
                               } else {
-                                alert(data?.error || 'Failed to regenerate discussion starters.');
+                                setCommentActionNotice(data?.error || (isAppend ? 'Failed to generate new comments.' : 'Failed to regenerate discussion starters.'));
                               }
+                            } catch (err: any) {
+                              setCommentActionNotice(err?.message || 'Unable to reach server to generate comments.');
                             } finally {
-                              setIsRegeneratingStarters(false);
+                              if (isAppend) setIsGeneratingNewComments(false);
+                              else setIsRegeneratingStarters(false);
                             }
-                          }}
-                          className="px-3 py-1.5 rounded-xl bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/40 font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                        >
-                          {isRegeneratingStarters ? 'Updating...' : 'Regenerate'}
-                        </button>
+                          };
+
+                          return (
+                            <>
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <label className="text-[10px] font-mono uppercase text-slate-400">
+                                  Generate New Comments / Regenerate Starters for Article
+                                </label>
+                                {selectedPost && (
+                                  <div className="flex items-center gap-2 text-[10px] font-mono">
+                                    <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300">
+                                      {selectedLiveCount} live on public article
+                                    </span>
+                                    {selectedPost.slug && (
+                                      <a
+                                        href={`/blog/${encodeURIComponent(selectedPost.slug)}#discussion`}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 hover:underline font-semibold"
+                                      >
+                                        <span>View Public</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-1 lg:grid-cols-12 gap-2 items-center">
+                                <select
+                                  value={activeRegenPostId}
+                                  onChange={(e) => setEditorialRegenPostId(e.target.value)}
+                                  className="lg:col-span-4 w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white truncate"
+                                >
+                                  {publishedEditorialPosts.slice(0, 60).map(p => {
+                                    const countForOption = nonSampleComments.filter(c => isCommentPublished(c) && commentBelongsToPost(p, c)).length;
+                                    return (
+                                      <option key={p.id} value={p.id}>
+                                        {p.title.slice(0, 44)} ({countForOption} live)
+                                      </option>
+                                    );
+                                  })}
+                                </select>
+                                <select
+                                  aria-label="Number of comments to generate"
+                                  value={generateCommentCount}
+                                  onChange={(e) => setGenerateCommentCount(Math.max(1, Math.min(6, Number(e.target.value) || 3)))}
+                                  className="lg:col-span-2 w-full px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white font-mono"
+                                >
+                                  {[1, 2, 3, 4, 5, 6].map(n => (
+                                    <option key={n} value={n}>
+                                      {n} {n === 1 ? 'comment' : 'comments'}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="text"
+                                  value={generateFocusTopic}
+                                  onChange={(e) => setGenerateFocusTopic(e.target.value)}
+                                  maxLength={120}
+                                  placeholder="Optional focus topic (e.g., 2027 goals)"
+                                  className="lg:col-span-3 w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-white placeholder-slate-500"
+                                />
+                                <div className="lg:col-span-3 flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={isGeneratingNewComments || isRegeneratingStarters || !activeRegenPostId}
+                                    onClick={() => runArticleCommentGeneration('append')}
+                                    className="flex-1 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap flex items-center justify-center gap-1.5"
+                                    title="Add fresh new community persona comments without removing existing comments"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                    <span>{isGeneratingNewComments ? 'Generating...' : 'Generate New'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isRegeneratingStarters || isGeneratingNewComments || !activeRegenPostId}
+                                    onClick={() => runArticleCommentGeneration('regenerate')}
+                                    className="px-3 py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/40 font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                    title="Replace existing persona starters with fresh ones while keeping real visitor comments and replies"
+                                  >
+                                    {isRegeneratingStarters ? 'Updating...' : 'Regenerate'}
+                                  </button>
+                                </div>
+                              </div>
+                            </>
+                          );
+                        })()}
                       </div>
                     </div>
 
