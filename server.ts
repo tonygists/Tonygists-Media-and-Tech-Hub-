@@ -6408,6 +6408,100 @@ app.put('/api/newsletter/campaigns/:id', async (req, res) => {
   }
 });
 
+// Delete an independent, preserved broadcast, or scheduled newsletter campaign
+app.delete('/api/newsletter/campaigns/:id', async (req, res) => {
+  try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized. Administrator authorization required.' });
+    }
+    setNoCacheHeaders(res);
+    const id = decodeURIComponent(req.params.id || '').trim();
+    if (!id) {
+      return res.status(400).json({ success: false, error: 'Campaign ID is required.' });
+    }
+
+    if (id.startsWith('sched:')) {
+      const schedId = id.slice(6).trim();
+      if (!schedId) {
+        return res.status(400).json({ success: false, error: 'Scheduled newsletter ID is required.' });
+      }
+      const existing = readLocalCollection('scheduledNewsletters').find((s: any) => s && s.id === schedId);
+      if (!existing) {
+        return res.status(404).json({ success: false, error: 'Scheduled campaign not found.' });
+      }
+      await deleteScheduledNewsletterDurable(schedId);
+      return res.json({
+        success: true,
+        deletedId: id,
+        sourceType: 'legacy_scheduled',
+        message: 'Scheduled campaign deleted permanently.',
+      });
+    }
+
+    const indep = getIndependentCampaignByIdExpress(id);
+    if (indep) {
+      const remainingCampaigns = readLocalCollection('newsletterCampaigns').filter(
+        (d: any) => !(d && d.id === id && isIndependentCampaignDoc(d))
+      );
+      writeLocalCollection('newsletterCampaigns', remainingCampaigns);
+      deleteCloudflareD1Doc('newsletterCampaigns', id).catch(() => {});
+
+      const allRecipients = readLocalCollection('newsletterCampaignRecipients');
+      const removedRecIds = allRecipients
+        .filter((r: any) => r && r.campaignId === id && r.id)
+        .map((r: any) => String(r.id));
+      const keptRecipients = allRecipients.filter((r: any) => !r || r.campaignId !== id);
+      writeLocalCollection('newsletterCampaignRecipients', keptRecipients);
+      removedRecIds.forEach((rid) => {
+        deleteCloudflareD1Doc('newsletterCampaignRecipients', rid).catch(() => {});
+      });
+
+      return res.json({
+        success: true,
+        deletedId: id,
+        sourceType: 'independent',
+        message: `Campaign "${indep.title || id}" deleted permanently.`,
+      });
+    }
+
+    const bcast = getBroadcastById(id);
+    if (bcast) {
+      const remainingBroadcasts = readBroadcastsFromFile().filter((b) => b && b.id !== id);
+      writeBroadcastsToFile(remainingBroadcasts);
+      deleteCloudflareD1Doc('newsletterBroadcasts', id).catch(() => {});
+
+      const linkedSchedIds = readLocalCollection('scheduledNewsletters')
+        .filter((s: any) => s && s.id && String(s.linkedBroadcastId || '') === id)
+        .map((s: any) => String(s.id));
+      for (const sid of linkedSchedIds) {
+        await deleteScheduledNewsletterDurable(sid);
+      }
+
+      return res.json({
+        success: true,
+        deletedId: id,
+        sourceType: 'legacy_broadcast',
+        message: `Broadcast "${bcast.subject || id}" deleted permanently.`,
+      });
+    }
+
+    const fallbackSched = readLocalCollection('scheduledNewsletters').find((s: any) => s && s.id === id);
+    if (fallbackSched) {
+      await deleteScheduledNewsletterDurable(id);
+      return res.json({
+        success: true,
+        deletedId: id,
+        sourceType: 'legacy_scheduled',
+        message: 'Scheduled campaign deleted permanently.',
+      });
+    }
+
+    return res.status(404).json({ success: false, error: 'Newsletter campaign not found.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to delete campaign.' });
+  }
+});
+
 // Start sending a Draft or Queued independent campaign
 app.post('/api/newsletter/campaigns/:id/start', async (req, res) => {
   try {

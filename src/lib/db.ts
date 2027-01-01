@@ -9854,6 +9854,21 @@ export async function retryIndependentCampaignFailed(campaignId: string): Promis
   };
 }
 
+export async function deleteIndependentCampaign(campaignId: string): Promise<{ deletedId: string; sourceType?: string; message: string }> {
+  const res = await fetchAdminApi(`/api/newsletter/campaigns/${encodeURIComponent(campaignId)}`, {
+    method: 'DELETE',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || `Failed to delete campaign (HTTP ${res.status})`);
+  }
+  return {
+    deletedId: String(data.deletedId || campaignId),
+    sourceType: data.sourceType,
+    message: data.message || 'Campaign deleted permanently.',
+  };
+}
+
 export async function fetchIndependentCampaignRecipients(
   campaignId: string,
   query?: { page?: number; limit?: number; status?: string; search?: string }

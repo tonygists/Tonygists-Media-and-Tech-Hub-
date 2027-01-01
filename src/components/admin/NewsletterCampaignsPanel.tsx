@@ -21,6 +21,7 @@ import {
   Loader2,
   GraduationCap,
   Mail,
+  Trash2,
 } from 'lucide-react';
 import { CenteredViewportModal } from '../common/CenteredViewportModal';
 import {
@@ -31,6 +32,7 @@ import {
   pauseIndependentCampaign,
   resumeIndependentCampaign,
   retryIndependentCampaignFailed,
+  deleteIndependentCampaign,
   fetchIndependentCampaignRecipients,
   fetchIndependentCampaignReports,
 } from '../../lib/db';
@@ -140,6 +142,11 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
   const [reportsCampaign, setReportsCampaign] = useState<IndependentNewsletterCampaign | null>(null);
   const [reportsData, setReportsData] = useState<{ metrics: any; failures: any[]; history: any[]; csv: string } | null>(null);
   const [isLoadingReports, setIsLoadingReports] = useState(false);
+
+  // Delete & bulk selection state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [deleteTargets, setDeleteTargets] = useState<IndependentNewsletterCampaign[]>([]);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const loadCampaigns = useCallback(async (silent = false) => {
     if (!silent) setIsLoading(true);
@@ -292,6 +299,69 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
     }
   };
 
+  const toggleSelectCampaign = (campaignId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(campaignId)) next.delete(campaignId);
+      else next.add(campaignId);
+      return next;
+    });
+  };
+
+  const requestDeleteCampaigns = (targets: IndependentNewsletterCampaign[]) => {
+    if (targets.length === 0) return;
+    setErrorMsg(null);
+    setDeleteTargets(targets);
+  };
+
+  const confirmDeleteCampaigns = async () => {
+    if (deleteTargets.length === 0 || isDeleting) return;
+    setIsDeleting(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const results = await Promise.allSettled(
+        deleteTargets.map((target) => deleteIndependentCampaign(target.id))
+      );
+      const deletedIdSet = new Set<string>();
+      const errors: string[] = [];
+      results.forEach((res, idx) => {
+        const target = deleteTargets[idx];
+        if (res.status === 'fulfilled') {
+          deletedIdSet.add(target.id);
+        } else {
+          errors.push(`${target.title || target.id}: ${res.reason?.message || 'Delete failed'}`);
+        }
+      });
+
+      if (deletedIdSet.size > 0) {
+        setCampaigns((prev) => prev.filter((c) => !deletedIdSet.has(c.id)));
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          deletedIdSet.forEach((id) => next.delete(id));
+          return next;
+        });
+        if (viewingCampaign && deletedIdSet.has(viewingCampaign.id)) setViewingCampaign(null);
+        if (recipientsCampaign && deletedIdSet.has(recipientsCampaign.id)) setRecipientsCampaign(null);
+        if (reportsCampaign && deletedIdSet.has(reportsCampaign.id)) setReportsCampaign(null);
+        setSuccessMsg(
+          deletedIdSet.size === 1
+            ? 'Campaign deleted permanently.'
+            : `${deletedIdSet.size} campaigns deleted permanently.`
+        );
+        onCampaignsChanged?.();
+        await loadCampaigns(true);
+      }
+
+      if (errors.length > 0) {
+        setErrorMsg(`Could not delete ${errors.length} item(s): ${errors.join('; ')}`);
+      }
+      setDeleteTargets([]);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   const loadRecipientsPage = useCallback(async (campaignId: string, page: number, status: string, search: string) => {
     setIsLoadingRecipients(true);
     try {
@@ -363,6 +433,26 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
       return `${c.id} ${c.title} ${c.subject} ${c.sendToMode}`.toLowerCase().includes(q);
     });
   }, [campaigns, statusFilter, searchQuery]);
+
+  const allFilteredSelected =
+    filteredCampaigns.length > 0 && filteredCampaigns.every((c) => selectedIds.has(c.id));
+
+  const selectedCampaignObjects = useMemo(
+    () => campaigns.filter((c) => selectedIds.has(c.id)),
+    [campaigns, selectedIds]
+  );
+
+  const toggleSelectAllFiltered = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        filteredCampaigns.forEach((c) => next.delete(c.id));
+      } else {
+        filteredCampaigns.forEach((c) => next.add(c.id));
+      }
+      return next;
+    });
+  };
 
   const quotaPct = useMemo(() => {
     if (!dailyLimit || !dailyLimit.dailyLimit || dailyLimit.dailyLimit <= 0) return 0;
@@ -543,6 +633,45 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
         </div>
       </div>
 
+      {/* Bulk Select / Delete Bar */}
+      {!isLoading && filteredCampaigns.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-slate-900/50 border border-slate-800/80 rounded-xl">
+          <label className="inline-flex items-center gap-2 text-xs text-slate-300 font-semibold cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={allFilteredSelected}
+              onChange={toggleSelectAllFiltered}
+              className="w-3.5 h-3.5 rounded border-slate-600 bg-slate-950 accent-rose-600 cursor-pointer"
+            />
+            <span>
+              {allFilteredSelected
+                ? `All ${filteredCampaigns.length} shown selected`
+                : `Select all shown (${filteredCampaigns.length})`}
+            </span>
+          </label>
+          {selectedCampaignObjects.length > 0 && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set())}
+                className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[11px] font-semibold cursor-pointer"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => requestDeleteCampaigns(selectedCampaignObjects)}
+                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Selected ({selectedCampaignObjects.length})</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Campaign Cards Grid */}
       {isLoading ? (
         <div className="flex items-center justify-center py-12 text-slate-400 text-xs gap-2">
@@ -584,24 +713,33 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
                 <div className="space-y-3">
                   {/* Top row: Title & status */}
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2 mb-1">
-                        <span className={`px-2 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${meta.badgeClass}`}>
-                          {meta.label}
-                        </span>
-                        <span className="px-2 py-0.5 rounded-md bg-slate-800/80 border border-slate-700 text-[10px] text-slate-300 font-semibold">
-                          {isLegacyBroadcast ? 'Preserved Broadcast' : isLegacyScheduled ? 'Scheduled' : 'Independent'}
-                        </span>
-                        <span className="text-[10px] text-slate-500 font-mono truncate max-w-[160px]" title={c.id}>
-                          {c.id}
-                        </span>
-                      </div>
-                      <h5 className="text-white text-sm font-bold truncate" title={c.title}>
-                        {c.title}
-                      </h5>
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(c.id)}
+                        onChange={() => toggleSelectCampaign(c.id)}
+                        aria-label={`Select ${c.title}`}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-600 bg-slate-950 accent-rose-600 cursor-pointer shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                          <span className={`px-2 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${meta.badgeClass}`}>
+                            {meta.label}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-800/80 border border-slate-700 text-[10px] text-slate-300 font-semibold">
+                            {isLegacyBroadcast ? 'Preserved Broadcast' : isLegacyScheduled ? 'Scheduled' : 'Independent'}
+                          </span>
+                          <span className="text-[10px] text-slate-500 font-mono truncate max-w-[160px]" title={c.id}>
+                            {c.id}
+                          </span>
+                        </div>
+                        <h5 className="text-white text-sm font-bold truncate" title={c.title}>
+                          {c.title}
+                        </h5>
                       <p className="text-slate-400 text-xs truncate mt-0.5" title={c.subject}>
                         Subject: {c.subject}
                       </p>
+                      </div>
                     </div>
                     <div className="text-right shrink-0">
                       <div className="text-lg font-mono font-bold text-white leading-none">
@@ -762,6 +900,17 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
                   >
                     <FileBarChart2 className="w-3.5 h-3.5" />
                     <span>View Delivery Reports</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={busy || isDeleting}
+                    onClick={() => requestDeleteCampaigns([c])}
+                    className="ml-auto px-2.5 py-1.5 bg-rose-950/70 hover:bg-rose-600 border border-rose-500/40 text-rose-300 hover:text-white rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+                    title="Delete this campaign permanently"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
                   </button>
                 </div>
               </div>
@@ -1006,6 +1155,23 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
                 {viewingCampaign.body || '(No message content recorded)'}
               </div>
             </div>
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => requestDeleteCampaigns([viewingCampaign])}
+                className="px-3.5 py-2 bg-rose-950/80 hover:bg-rose-600 border border-rose-500/40 text-rose-200 hover:text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Campaign</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewingCampaign(null)}
+                className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
         )}
       </CenteredViewportModal>
@@ -1194,6 +1360,69 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
             )}
           </div>
         )}
+      </CenteredViewportModal>
+
+      {/* DELETE CONFIRMATION MODAL */}
+      <CenteredViewportModal
+        isOpen={deleteTargets.length > 0}
+        onClose={() => !isDeleting && setDeleteTargets([])}
+        title={deleteTargets.length === 1 ? 'Delete Campaign Permanently?' : `Delete ${deleteTargets.length} Campaigns Permanently?`}
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4 text-xs text-slate-200">
+          <div className="p-3 bg-rose-950/50 border border-rose-500/40 rounded-xl flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-bold text-rose-200">
+                This action cannot be undone.
+              </p>
+              <p className="text-rose-100/80">
+                {deleteTargets.length === 1
+                  ? 'This campaign record and its recipient/report history will be permanently removed from the database.'
+                  : `These ${deleteTargets.length} campaign records and their recipient/report history will be permanently removed from the database.`}
+              </p>
+              {deleteTargets.some((t) => t.status === 'sending' || t.status === 'queued') && (
+                <p className="text-amber-300 font-semibold pt-1">
+                  Active sending will stop immediately for any queued or in-progress campaign selected.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="max-h-40 overflow-y-auto space-y-1.5 bg-slate-900/70 border border-slate-800 rounded-xl p-2.5">
+            {deleteTargets.map((t) => (
+              <div key={t.id} className="flex items-center justify-between gap-2 text-[11px] py-1 px-1.5 rounded bg-slate-950/70 border border-slate-800/70">
+                <div className="min-w-0">
+                  <div className="font-bold text-white truncate">{t.title || t.subject}</div>
+                  <div className="text-[10px] font-mono text-slate-500 truncate">{t.id}</div>
+                </div>
+                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] uppercase font-bold text-slate-300 shrink-0">
+                  {t.status}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+            <button
+              type="button"
+              disabled={isDeleting}
+              onClick={() => setDeleteTargets([])}
+              className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isDeleting}
+              onClick={confirmDeleteCampaigns}
+              className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {isDeleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+              <span>{isDeleting ? 'Deleting...' : 'Delete Permanently'}</span>
+            </button>
+          </div>
+        </div>
       </CenteredViewportModal>
     </div>
   );

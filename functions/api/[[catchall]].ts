@@ -2574,7 +2574,8 @@ async function runPagesIndependentCampaignTask(
       }
       if (i > 0) {
         const latest = await getIndependentCampaignByIdPages(env.DB, campaignId);
-        if (latest && (latest.status === 'paused' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
+        if (!latest) return;
+        if (latest.status === 'paused' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId)) {
           pausedByUser = latest.status === 'paused';
           break;
         }
@@ -2787,6 +2788,9 @@ async function runPagesIndependentCampaignTask(
       if (pausedByDailyLimit || pausedByUser) break;
     }
 
+    const latestCampaignAfterLoop = await getIndependentCampaignByIdPages(env.DB, campaignId);
+    if (!latestCampaignAfterLoop) return;
+
     const endIso = new Date().toISOString();
     syncCampaignMetricsPages(campaign, recipients);
     campaign.updatedAt = endIso;
@@ -2912,7 +2916,8 @@ async function runPagesBroadcastTask(
 
     const checkPausedOrSuperseded = async (): Promise<boolean> => {
       const latest = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
-      if (latest && (latest.status === 'Paused' || latest.status === 'Completed' || latest.status === 'Completed with Errors' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
+      if (!latest) return true;
+      if (latest.status === 'Paused' || latest.status === 'Completed' || latest.status === 'Completed with Errors' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId)) {
         if (latest.status === 'Paused') {
           job.status = 'Paused';
           job.chunkState = 'paused';
@@ -3251,7 +3256,8 @@ async function runPagesBroadcastTask(
     }
 
     const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
-    if (latestAfterLoop && latestAfterLoop.status === 'Paused') {
+    if (!latestAfterLoop) return;
+    if (latestAfterLoop.status === 'Paused') {
       job.status = 'Paused';
       job.chunkState = 'paused';
       recomputeBroadcastCountersPages(job);
@@ -7928,6 +7934,93 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
         await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...indep, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
         return new Response(JSON.stringify({ success: true, campaign: indep, message: 'Draft updated.' }), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        });
+      }
+
+      if (!subAction && method === 'DELETE') {
+        if (!campaignId) {
+          return new Response(JSON.stringify({ success: false, error: 'Campaign ID is required.' }), {
+            status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        if (campaignId.startsWith('sched:')) {
+          const schedId = campaignId.slice(6).trim();
+          if (!schedId) {
+            return new Response(JSON.stringify({ success: false, error: 'Scheduled newsletter ID is required.' }), {
+              status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          const existingSched = await getD1Doc(env.DB, 'scheduledNewsletters', schedId);
+          if (!existingSched) {
+            return new Response(JSON.stringify({ success: false, error: 'Scheduled campaign not found.' }), {
+              status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+          await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('scheduledNewsletters', schedId).run();
+          return new Response(JSON.stringify({
+            success: true,
+            deletedId: campaignId,
+            sourceType: 'legacy_scheduled',
+            message: 'Scheduled campaign deleted permanently.',
+          }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders } });
+        }
+
+        const indep = await getIndependentCampaignByIdPages(env.DB, campaignId);
+        if (indep) {
+          await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('newsletterCampaigns', campaignId).run();
+          try {
+            const recs = await getCampaignRecipientsPages(env.DB, campaignId);
+            const recIds = recs.map((r) => String(r?.id || '')).filter(Boolean);
+            for (let i = 0; i < recIds.length; i += 100) {
+              const slice = recIds.slice(i, i + 100);
+              const stmts = slice.map((rid) =>
+                env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('newsletterCampaignRecipients', rid)
+              );
+              if (stmts.length > 0) await env.DB.batch(stmts);
+            }
+          } catch {}
+          return new Response(JSON.stringify({
+            success: true,
+            deletedId: campaignId,
+            sourceType: 'independent',
+            message: `Campaign "${indep.title || campaignId}" deleted permanently.`,
+          }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders } });
+        }
+
+        const bcast = await getD1Doc(env.DB, 'newsletterBroadcasts', campaignId);
+        if (bcast) {
+          await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('newsletterBroadcasts', campaignId).run();
+          try {
+            const scheduledDocs = await getAllD1CollectionDocs(env.DB, 'scheduledNewsletters');
+            const linkedIds = scheduledDocs
+              .filter((s: any) => s && s.id && String(s.linkedBroadcastId || '') === campaignId)
+              .map((s: any) => String(s.id));
+            for (const sid of linkedIds) {
+              await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('scheduledNewsletters', sid).run();
+            }
+          } catch {}
+          return new Response(JSON.stringify({
+            success: true,
+            deletedId: campaignId,
+            sourceType: 'legacy_broadcast',
+            message: `Broadcast "${bcast.subject || campaignId}" deleted permanently.`,
+          }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders } });
+        }
+
+        const fallbackSched = await getD1Doc(env.DB, 'scheduledNewsletters', campaignId);
+        if (fallbackSched) {
+          await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('scheduledNewsletters', campaignId).run();
+          return new Response(JSON.stringify({
+            success: true,
+            deletedId: campaignId,
+            sourceType: 'legacy_scheduled',
+            message: 'Scheduled campaign deleted permanently.',
+          }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders } });
+        }
+
+        return new Response(JSON.stringify({ success: false, error: 'Campaign not found.' }), {
+          status: 404, headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       }
 
