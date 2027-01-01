@@ -97,6 +97,10 @@ export interface IndependentNewsletterCampaign {
   history: IndependentCampaignHistoryEntry[];
   chunkLeaseId?: string | null;
   chunkHeartbeatAt?: string | null;
+  chunkState?: string | null;
+  chunkNumber?: number;
+  nextChunkToken?: string | null;
+  nextChunkTokenExpiresAt?: number | string | null;
 }
 
 export interface DailySendingQuotaState {

@@ -1412,7 +1412,7 @@ const AdminDashboard: React.FC<{
       if (!isBroadcasting) {
         return; // Don't run repeating interval if nothing is actively broadcasting
       }
-      const pollInterval = 2000;
+      const pollInterval = 1500;
       const timer = setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         fetchActiveBroadcast();

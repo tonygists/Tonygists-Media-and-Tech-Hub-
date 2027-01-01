@@ -1008,3 +1008,64 @@ export function buildNewsletterReportCsv(
 
   return rows.join('\r\n');
 }
+
+export const RESEND_MAX_BATCH_SIZE = 100;
+export const RESEND_BATCH_PACING_MS = 520;
+export const RESEND_INDIVIDUAL_CONCURRENCY = 2;
+export const RESEND_INDIVIDUAL_PACING_MS = 550;
+
+export function generateContinuationLeaseToken(): string {
+  const ts = Date.now().toString(36);
+  try {
+    const bytes = new Uint8Array(18);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(bytes);
+      let hex = '';
+      for (let i = 0; i < bytes.length; i++) {
+        hex += bytes[i].toString(16).padStart(2, '0');
+      }
+      return `cont_${ts}_${hex}`;
+    }
+  } catch {}
+  return `cont_${ts}_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+}
+
+export function resolveEmailImageAssetStrategy(
+  deliveryMethod: string = 'embed',
+  emailImages: Array<{ url?: string; publicUrl?: string; base64Content?: string }> = [],
+  extraAttachmentsCount: number = 0
+): {
+  canUseBatchApi: boolean;
+  useCidForEmail: boolean;
+  allImagesHavePublicUrls: boolean;
+} {
+  const method = String(deliveryMethod || 'embed').toLowerCase();
+  const list = Array.isArray(emailImages) ? emailImages.filter(Boolean) : [];
+  const allImagesHavePublicUrls = list.every((img) => {
+    const url = String(img?.url || img?.publicUrl || '').trim();
+    return /^https?:\/\//i.test(url);
+  });
+
+  if (extraAttachmentsCount > 0 || method === 'attach' || method === 'both') {
+    return {
+      canUseBatchApi: false,
+      useCidForEmail: method === 'both',
+      allImagesHavePublicUrls,
+    };
+  }
+
+  if (list.length === 0 || allImagesHavePublicUrls) {
+    return {
+      canUseBatchApi: true,
+      useCidForEmail: false,
+      allImagesHavePublicUrls: true,
+    };
+  }
+
+  return {
+    canUseBatchApi: false,
+    useCidForEmail: true,
+    allImagesHavePublicUrls: false,
+  };
+}
+

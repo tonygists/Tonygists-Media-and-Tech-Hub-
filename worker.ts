@@ -34,6 +34,12 @@ import {
   isPermanentResendError,
   buildBroadcastApiPayload,
   buildNewsletterReportCsv,
+  RESEND_MAX_BATCH_SIZE,
+  RESEND_BATCH_PACING_MS,
+  RESEND_INDIVIDUAL_CONCURRENCY,
+  RESEND_INDIVIDUAL_PACING_MS,
+  generateContinuationLeaseToken,
+  resolveEmailImageAssetStrategy,
   type RecipientEligibilityResult
 } from './src/lib/newsletterHelpers';
 import { filterEducationSubscribers } from './src/lib/newsletterEducation';
@@ -68,6 +74,7 @@ import {
   deriveContinuationSecret,
   logAdminAuthFailureSafe,
   signContinuationTokenWeb,
+  timingSafeEqualStrings,
   AdminAuthorizationResult
 } from './src/lib/firebaseTokenVerifier';
 import {
@@ -187,12 +194,106 @@ const PUBLIC_CACHEABLE_COLLECTIONS = new Set([
 ]);
 
 const WORKER_PUBLIC_ORIGIN = 'https://tonygists-media-tech-hub.tonygiststv.workers.dev';
-const WORKER_CHUNK_MAX_EMAILS = 500;
-const WORKER_CHUNK_MAX_MS = 22000;
-const WORKER_STALE_LEASE_MS = 45000;
-const WORKER_RESEND_BATCH_SIZE = 50;
-const WORKER_PARALLEL_CONCURRENCY = 5;
+const WORKER_CHUNK_MAX_EMAILS = 1000;
+const WORKER_CHUNK_MAX_MS = 19000;
+const WORKER_STALE_LEASE_MS = 22000;
+const WORKER_INITIAL_STALE_MS = 8000;
+const WORKER_RESEND_BATCH_SIZE = RESEND_MAX_BATCH_SIZE;
+const WORKER_PARALLEL_CONCURRENCY = RESEND_INDIVIDUAL_CONCURRENCY;
 let d1TablesEnsured = false;
+
+function getStaleLeaseThresholdWorker(record: any): number {
+  if (!record || typeof record !== 'object') return WORKER_STALE_LEASE_MS;
+  const processed = Number(
+    record.processedCount ??
+    record.acceptedCount ??
+    record.successfulCount ??
+    record.sentCount ??
+    0
+  );
+  const chunkNum = Number(record.chunkNumber || 0);
+  if (processed <= 0 || (chunkNum <= 1 && processed < 10)) {
+    return WORKER_INITIAL_STALE_MS;
+  }
+  return WORKER_STALE_LEASE_MS;
+}
+
+async function getD1DocStatusAndLeaseWorker(
+  db: any,
+  collection: string,
+  id: string
+): Promise<{ exists: boolean; status?: string; chunkLeaseId?: string } | null> {
+  if (!db || !db.prepare) return null;
+  try {
+    const row = await db.prepare(
+      `SELECT json_extract(data, '$.status') AS status, json_extract(data, '$.chunkLeaseId') AS chunkLeaseId FROM documents WHERE collection = ? AND id = ?`
+    ).bind(collection, id).first();
+    if (!row) return { exists: false };
+    return {
+      exists: true,
+      status: row.status != null ? String(row.status) : undefined,
+      chunkLeaseId: row.chunkLeaseId != null ? String(row.chunkLeaseId) : undefined,
+    };
+  } catch {
+    const fallback = await getD1Doc(db, collection, id);
+    if (!fallback) return { exists: false };
+    return {
+      exists: true,
+      status: fallback.status != null ? String(fallback.status) : undefined,
+      chunkLeaseId: fallback.chunkLeaseId != null ? String(fallback.chunkLeaseId) : undefined,
+    };
+  }
+}
+
+async function verifySingleUseContinuationLeaseWorker(
+  request: Request,
+  db: any,
+  path: string,
+  method: string
+): Promise<boolean> {
+  if (method !== 'POST' || !db || !db.prepare) return false;
+  const providedToken = (request.headers.get('X-Continuation-Lease') || '').trim();
+  if (providedToken.length < 16) return false;
+
+  let collection = '';
+  let docId = '';
+  let activeStatuses: Set<string>;
+
+  const bcastMatch = path.match(/^\/api\/newsletter\/broadcast\/([^/]+)\/continue$/);
+  const batchMatch = path.match(/^\/api\/newsletter\/batches\/([^/]+)\/continue$/);
+  const cmpMatch = path.match(/^\/api\/newsletter\/campaigns\/([^/]+)\/continue$/);
+
+  if (bcastMatch) {
+    collection = 'newsletterBroadcasts';
+    docId = decodeURIComponent(bcastMatch[1] || '');
+    activeStatuses = new Set(['Sending', 'sending', 'Queued', 'Preparing']);
+  } else if (batchMatch && !path.startsWith('/api/newsletter/batches/campaigns/')) {
+    collection = 'newsletterBatches';
+    docId = decodeURIComponent(batchMatch[1] || '');
+    activeStatuses = new Set(['sending', 'retrying']);
+  } else if (cmpMatch) {
+    collection = 'newsletterCampaigns';
+    docId = decodeURIComponent(cmpMatch[1] || '');
+    activeStatuses = new Set(['sending', 'queued']);
+  } else {
+    return false;
+  }
+
+  if (!docId) return false;
+  const doc = await getD1Doc(db, collection, docId);
+  if (!doc || !activeStatuses.has(String(doc.status || ''))) return false;
+
+  const expectedToken = typeof doc.nextChunkToken === 'string' ? doc.nextChunkToken.trim() : '';
+  const expiresAt = Number(doc.nextChunkTokenExpiresAt || 0);
+  if (expectedToken.length < 16 || expiresAt <= Date.now()) return false;
+  if (!timingSafeEqualStrings(expectedToken, providedToken)) return false;
+
+  // Enforce strict single-use by clearing the continuation token immediately upon acceptance
+  delete doc.nextChunkToken;
+  delete doc.nextChunkTokenExpiresAt;
+  await saveD1Doc(db, collection, docId, doc);
+  return true;
+}
 
 // Helper: Ensure D1 tables exist (cached once per warm isolate)
 async function ensureD1Tables(db: any) {
@@ -562,7 +663,7 @@ async function batchSaveD1Docs(db: any, collection: string, items: Array<{ id: s
   `;
   try {
     if (typeof db.batch === 'function') {
-      const sliceSize = 40;
+      const sliceSize = 100;
       for (let i = 0; i < items.length; i += sliceSize) {
         const slice = items.slice(i, i + sliceSize);
         const stmts = slice.map((item) =>
@@ -695,7 +796,7 @@ async function isEligibleNewsletterRecipientWorker(
 
   const canonicalId = cleanEmail.replace(/[^a-z0-9]+/g, '_');
   let subRecord: any = preloaded?.subsByEmail?.get(cleanEmail) || null;
-  if (db && db.prepare && (!subRecord || preloaded?.liveCheck)) {
+  if (db && db.prepare && ((!subRecord && !preloaded?.subsByEmail) || preloaded?.liveCheck)) {
     const docSub = await getD1Doc(db, 'subscribers', canonicalId);
     if (docSub) {
       if (!subRecord) {
@@ -1750,7 +1851,8 @@ async function hydrateEmailImagesWorker(
   const errors: string[] = [];
   if (!Array.isArray(rawImages) || rawImages.length === 0) return { hydrated, errors };
 
-  const requiresBinaryContent = deliveryMethod === 'attach' || deliveryMethod === 'both' || deliveryMethod === 'embed';
+  const methodLower = String(deliveryMethod || 'embed').toLowerCase();
+  const needsBinaryByMethod = methodLower === 'attach' || methodLower === 'both';
 
   for (let i = 0; i < rawImages.length; i++) {
     const img = rawImages[i];
@@ -1761,9 +1863,13 @@ async function hydrateEmailImagesWorker(
     let mimeType = String(img.mimeType || inferMimeTypeFromKeyWorker(filename, 'image/jpeg'));
     const rawUrl = String(img.url || img.publicUrl || '').trim();
     const r2Key = String(img.r2Key || extractR2KeyFromUrlWorker(rawUrl) || '').trim();
+    const resolvedPublicUrl = rawUrl.startsWith('http')
+      ? rawUrl
+      : (r2Key ? `${WORKER_PUBLIC_ORIGIN}/${r2Key}` : rawUrl);
+    const needsBinaryForThisImage = needsBinaryByMethod || !/^https?:\/\//i.test(resolvedPublicUrl);
     let base64Content = '';
 
-    // 1. Direct base64 if supplied
+    // 1. Direct base64 if supplied (or when binary bytes are required)
     if (img.base64Content || img.content) {
       const rawB64 = String(img.base64Content || img.content);
       base64Content = rawB64.includes('base64,') ? rawB64.split('base64,').pop()! : rawB64;
@@ -1775,8 +1881,8 @@ async function hydrateEmailImagesWorker(
       }
     }
 
-    // 2. Read binary directly from R2 (0 external subrequest cost!)
-    if (!base64Content && r2Key && env.R2_BUCKET && env.R2_BUCKET.get) {
+    // 2. Read binary directly from R2 ONLY when binary attachments are required (or no public URL exists)
+    if (needsBinaryForThisImage && !base64Content && r2Key && env.R2_BUCKET && env.R2_BUCKET.get) {
       try {
         let obj = await env.R2_BUCKET.get(r2Key);
         if (!obj && r2Key.startsWith('uploads/')) {
@@ -1792,10 +1898,10 @@ async function hydrateEmailImagesWorker(
       }
     }
 
-    // 3. Fallback HTTP fetch for external https:// image URLs (reject HTML SPA fallbacks)
-    if (!base64Content && rawUrl.startsWith('http')) {
+    // 3. Fallback HTTP fetch only when binary attachment/base64 is actually required
+    if (needsBinaryForThisImage && !base64Content && rawUrl.startsWith('http')) {
       try {
-        const res = await fetch(rawUrl);
+        const res = await fetch(rawUrl, { signal: AbortSignal.timeout(6000) });
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (res.ok && ct.startsWith('image/')) {
           const buf = await res.arrayBuffer();
@@ -1807,11 +1913,11 @@ async function hydrateEmailImagesWorker(
       }
     }
 
-    if (requiresBinaryContent && !base64Content && !rawUrl.startsWith('http')) {
+    if (needsBinaryForThisImage && !base64Content && !/^https?:\/\//i.test(resolvedPublicUrl)) {
       errors.push(`Image "${filename}" could not be loaded from storage for email attachment/embed.`);
       continue;
     }
-    if ((deliveryMethod === 'attach' || deliveryMethod === 'both') && !base64Content) {
+    if (needsBinaryByMethod && !base64Content) {
       errors.push(`Image "${filename}" binary bytes unavailable for Resend file attachment.`);
       continue;
     }
@@ -1821,7 +1927,7 @@ async function hydrateEmailImagesWorker(
       cid,
       filename,
       mimeType,
-      url: rawUrl.startsWith('http') ? rawUrl : (r2Key ? `${WORKER_PUBLIC_ORIGIN}/${r2Key}` : rawUrl),
+      url: resolvedPublicUrl,
       base64Content
     });
   }
@@ -2276,11 +2382,16 @@ async function sendEmailViaResendWorker(
   return { success: false, attemptsMade, error: 'Failed after maximum retry attempts.' };
 }
 
-async function triggerContinuationWorker(env: Env, origin: string, path: string): Promise<void> {
+async function triggerContinuationWorker(
+  env: Env,
+  origin: string,
+  path: string,
+  leaseToken?: string
+): Promise<void> {
   const configuredKey = (env.APPSTORE_SYNC_API_KEY || '').trim();
   const contSecret = deriveContinuationSecret(env);
-  if (!contSecret && !configuredKey) {
-    // Leave chunkState='awaiting_next_chunk' so active 2s dashboard poll & cron resume cleanly without 401 loops
+  const singleUseLease = (leaseToken || '').trim();
+  if (!contSecret && !configuredKey && !singleUseLease) {
     return;
   }
   const contToken = contSecret ? await signContinuationTokenWeb(contSecret, path) : '';
@@ -2295,13 +2406,15 @@ async function triggerContinuationWorker(env: Env, origin: string, path: string)
   };
   if (configuredKey) headers['X-AppStore-API-Key'] = configuredKey;
   if (contToken) headers['X-Internal-Continuation'] = contToken;
+  if (singleUseLease) headers['X-Continuation-Lease'] = singleUseLease;
 
   for (const targetUrl of candidateUrls) {
     try {
       const res = await fetch(targetUrl, {
         method: 'POST',
         headers,
-        body: '{}'
+        body: '{}',
+        signal: AbortSignal.timeout(12000),
       });
       if (res.ok) return;
       console.warn(`[Continuation] ${targetUrl} returned HTTP ${res.status}`);
@@ -2445,6 +2558,8 @@ async function runWorkerIndependentCampaignTask(
     campaign.lastError = null;
     campaign.chunkLeaseId = leaseId;
     campaign.chunkHeartbeatAt = startIso;
+    delete (campaign as any).nextChunkToken;
+    delete (campaign as any).nextChunkTokenExpiresAt;
     if (!campaign.startedAt) campaign.startedAt = startIso;
     campaign.updatedAt = startIso;
     campaign.lastActivityAt = startIso;
@@ -2475,7 +2590,7 @@ async function runWorkerIndependentCampaignTask(
     const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
     const plainTextBody = stripHtmlToPlainText(campaign.body) || campaign.subject;
     const normalizedBanner = normalizePublicAssetUrlWorker(campaign.bannerUrl || '', options?.origin);
-    const WAVE_SIZE = queue.length > 1 ? 25 : 1;
+    const WAVE_SIZE = queue.length > 1 ? WORKER_RESEND_BATCH_SIZE : 1;
 
     const buildHtml = (email: string) =>
       generateNewsletterHtmlWorker({
@@ -2496,34 +2611,52 @@ async function runWorkerIndependentCampaignTask(
     let pausedByDailyLimit = false;
     let pauseReasonText = '';
     let processedInChunk = 0;
+    let chunkSentDelta = 0;
+    let providerQuotaHitInChunk = false;
+    let lastCheckpointMs = chunkStartMs;
+    const initialQuota = await readDailyQuotaStateWorker(env);
+    const flushCampaignDailyUsage = async () => {
+      if (chunkSentDelta > 0 || providerQuotaHitInChunk) {
+        const add = chunkSentDelta;
+        const hit = providerQuotaHitInChunk;
+        chunkSentDelta = 0;
+        providerQuotaHitInChunk = false;
+        await recordDailySendUsageWorker(env, campaignId, add, {
+          providerQuotaHit: hit,
+          lastError: hit ? pauseReasonText : undefined,
+        });
+      }
+    };
 
     for (let i = 0; i < queue.length; i += WAVE_SIZE) {
       if (processedInChunk >= WORKER_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= WORKER_CHUNK_MAX_MS) {
         break;
       }
       if (i > 0) {
-        const latest = await getIndependentCampaignByIdWorker(env.DB, campaignId);
-        if (!latest) return;
-        if (latest.status === 'paused' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId)) {
-          pausedByUser = latest.status === 'paused';
+        const latestMeta = await getD1DocStatusAndLeaseWorker(env.DB, 'newsletterCampaigns', campaignId);
+        if (!latestMeta || !latestMeta.exists) {
+          await flushCampaignDailyUsage();
+          return;
+        }
+        if (latestMeta.status === 'paused' || (latestMeta.chunkLeaseId && latestMeta.chunkLeaseId !== leaseId)) {
+          pausedByUser = latestMeta.status === 'paused';
           break;
         }
       }
 
-      const quota = await readDailyQuotaStateWorker(env);
-      const qCheck = canDispatchUnderDailyQuota(quota);
-      if (!qCheck.allowed) {
+      const effectiveQuotaSent = initialQuota.sentCount + chunkSentDelta;
+      if (initialQuota.limitReached || (initialQuota.dailyLimit > 0 && effectiveQuotaSent >= initialQuota.dailyLimit)) {
         pausedByDailyLimit = true;
-        pauseReasonText = qCheck.reason || 'Shared daily email sending limit reached.';
+        pauseReasonText = initialQuota.lastError || 'Shared daily email sending limit reached.';
         break;
       }
 
       const rawWave = queue.slice(i, i + WAVE_SIZE);
-      const maxAllowed = quota.dailyLimit > 0 ? Math.max(0, quota.dailyLimit - quota.sentCount) : rawWave.length;
+      const maxAllowed = initialQuota.dailyLimit > 0 ? Math.max(0, initialQuota.dailyLimit - effectiveQuotaSent) : rawWave.length;
       const waveSlice = maxAllowed > 0 ? rawWave.slice(0, maxAllowed) : [];
       if (waveSlice.length === 0) {
         pausedByDailyLimit = true;
-        pauseReasonText = `Shared daily email sending limit reached (${quota.sentCount}/${quota.dailyLimit}).`;
+        pauseReasonText = `Shared daily email sending limit reached (${effectiveQuotaSent}/${initialQuota.dailyLimit}).`;
         break;
       }
 
@@ -2536,8 +2669,8 @@ async function runWorkerIndependentCampaignTask(
         const elig = await isEligibleNewsletterRecipientWorker(env.DB, rec.email, {
           suppressionMap,
           subsByEmail,
-          liveCheck: skipBulkScan,
-          skipFullScan: skipBulkScan,
+          liveCheck: false,
+          skipFullScan: true,
         });
         if (!elig.eligible) {
           rec.status = 'suppressed';
@@ -2577,6 +2710,7 @@ async function runWorkerIndependentCampaignTask(
               alreadySentKeys.add(buildCampaignRecipientKey(campaignId, rec.email));
               touchedDocs.push({ id: rec.id, data: rec });
               processedInChunk++;
+              chunkSentDelta++;
               logDocs.push({
                 id: `log_${campaignId}_${rec.id}`,
                 data: {
@@ -2591,11 +2725,10 @@ async function runWorkerIndependentCampaignTask(
                 },
               });
             }
-            await recordDailySendUsageWorker(env, campaignId, eligibleWave.length);
           } else if (!batchRes.ok && isDailyQuotaError(batchRes.statusCode, batchRes.error, batchRes.code)) {
             pausedByDailyLimit = true;
+            providerQuotaHitInChunk = true;
             pauseReasonText = batchRes.error || 'Daily email sending limit reached.';
-            await recordDailySendUsageWorker(env, campaignId, 0, { providerQuotaHit: true, lastError: pauseReasonText });
             for (const rec of eligibleWave) {
               rec.status = 'pending';
               rec.lastError = pauseReasonText;
@@ -2620,14 +2753,14 @@ async function runWorkerIndependentCampaignTask(
                 rec.sentAt = tIso;
                 delete rec.lastError;
                 alreadySentKeys.add(buildCampaignRecipientKey(campaignId, rec.email));
-                await recordDailySendUsageWorker(env, campaignId, 1);
+                chunkSentDelta++;
                 processedInChunk++;
               } else if (isDailyQuotaError(sendRes.statusCode, sendRes.error, sendRes.code)) {
                 rec.status = 'pending';
                 rec.lastError = sendRes.error || 'Daily email sending limit reached.';
                 pausedByDailyLimit = true;
+                providerQuotaHitInChunk = true;
                 pauseReasonText = rec.lastError;
-                await recordDailySendUsageWorker(env, campaignId, 0, { providerQuotaHit: true, lastError: pauseReasonText });
                 touchedDocs.push({ id: rec.id, data: rec });
                 break;
               } else {
@@ -2656,7 +2789,7 @@ async function runWorkerIndependentCampaignTask(
               rec.sentAt = tIso;
               delete rec.lastError;
               alreadySentKeys.add(buildCampaignRecipientKey(campaignId, rec.email));
-              await recordDailySendUsageWorker(env, campaignId, 1);
+              chunkSentDelta++;
               processedInChunk++;
               logDocs.push({
                 id: `log_${campaignId}_${rec.id}`,
@@ -2675,8 +2808,8 @@ async function runWorkerIndependentCampaignTask(
               rec.status = 'pending';
               rec.lastError = sendRes.error || 'Daily email sending limit reached.';
               pausedByDailyLimit = true;
+              providerQuotaHitInChunk = true;
               pauseReasonText = rec.lastError;
-              await recordDailySendUsageWorker(env, campaignId, 0, { providerQuotaHit: true, lastError: pauseReasonText });
               touchedDocs.push({ id: rec.id, data: rec });
               break;
             } else {
@@ -2709,13 +2842,25 @@ async function runWorkerIndependentCampaignTask(
         await batchSaveD1Docs(env.DB, 'newsletterLogs', logDocs);
       }
       syncCampaignMetricsWorker(campaign, recipients);
-      campaign.chunkHeartbeatAt = new Date().toISOString();
+      const waveDoneMs = Date.now();
+      campaign.chunkHeartbeatAt = new Date(waveDoneMs).toISOString();
       campaign.updatedAt = campaign.chunkHeartbeatAt;
       campaign.lastActivityAt = campaign.chunkHeartbeatAt;
-      await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+
+      const waveNum = Math.floor(i / WAVE_SIZE) + 1;
+      const shouldCheckpoint = waveNum % 2 === 0 || (waveDoneMs - lastCheckpointMs) >= 4000 || pausedByDailyLimit || pausedByUser;
+      if (shouldCheckpoint) {
+        await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+        lastCheckpointMs = waveDoneMs;
+      }
 
       if (pausedByDailyLimit || pausedByUser) break;
+      if (i + WAVE_SIZE < queue.length && processedInChunk < WORKER_CHUNK_MAX_EMAILS && (Date.now() - chunkStartMs) < (WORKER_CHUNK_MAX_MS - RESEND_BATCH_PACING_MS)) {
+        await new Promise(r => setTimeout(r, RESEND_BATCH_PACING_MS));
+      }
     }
+
+    await flushCampaignDailyUsage();
 
     const latestCampaignAfterLoop = await getIndependentCampaignByIdWorker(env.DB, campaignId);
     if (!latestCampaignAfterLoop) return;
@@ -2736,12 +2881,16 @@ async function runWorkerIndependentCampaignTask(
       campaign.lastError = pauseReasonText || 'Shared daily email sending limit reached.';
       appendCampaignHistoryWorker(campaign, 'paused_daily_limit', 'paused', campaign.lastError);
     } else if (campaign.pendingCount > 0) {
+      const nextChunkToken = generateContinuationLeaseToken();
       campaign.status = 'sending';
+      (campaign as any).nextChunkToken = nextChunkToken;
+      (campaign as any).nextChunkTokenExpiresAt = Date.now() + 120000;
       await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...campaign, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
       const cont = triggerContinuationWorker(
         env,
         options?.origin || WORKER_PUBLIC_ORIGIN,
-        `/api/newsletter/campaigns/${encodeURIComponent(campaignId)}/continue`
+        `/api/newsletter/campaigns/${encodeURIComponent(campaignId)}/continue`,
+        nextChunkToken
       );
       if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(cont);
       return;
@@ -2778,12 +2927,15 @@ async function runWorkerIndependentCampaignTask(
 async function runWorkerBroadcastTask(
   env: Env,
   broadcastId: string,
-  options?: { retryOnlyFailed?: boolean; expectedLeaseId?: string; origin?: string },
+  options?: { retryOnlyFailed?: boolean; expectedLeaseId?: string; origin?: string; preloadedJob?: any },
   ctx?: any
 ) {
   let job: any = null;
+  let chunkSentDelta = 0;
   try {
-    job = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+    job = options?.preloadedJob && options.preloadedJob.id === broadcastId
+      ? options.preloadedJob
+      : await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
     if (!job || !Array.isArray(job.recipients)) return;
     if (job.status === 'Paused' || job.status === 'Completed' || job.status === 'Completed with Errors') return;
     if (options?.expectedLeaseId && job.chunkLeaseId && job.chunkLeaseId !== options.expectedLeaseId) return;
@@ -2804,6 +2956,11 @@ async function runWorkerBroadcastTask(
     }
     const deliveryMethod = String(job.imageDeliveryMethod || 'embed');
     const imgPosition = String(job.imagePosition || 'top');
+    const assetStrategy = resolveEmailImageAssetStrategy(
+      deliveryMethod,
+      Array.isArray(job.emailImages) ? job.emailImages : [],
+      Array.isArray(job.attachments) ? job.attachments.length : 0
+    );
 
     let hydratedImages: HydratedEmailImage[] = [];
     const emailAttachments: ResendAttachmentPayload[] = [];
@@ -2827,6 +2984,8 @@ async function runWorkerBroadcastTask(
     job.chunkHeartbeatAt = startIso;
     job.chunkNumber = Number(job.chunkNumber || 0) + 1;
     job.lastUpdatedAt = startIso;
+    delete job.nextChunkToken;
+    delete job.nextChunkTokenExpiresAt;
     delete job.errorMessage;
     await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
@@ -2835,7 +2994,7 @@ async function runWorkerBroadcastTask(
     const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
     const apiKey = (env.RESEND_API_KEY || '').trim();
     const plainTextBody = stripHtmlToPlainText(job.body) || job.subject;
-    const canUseBatchApi = emailAttachments.length === 0;
+    const canUseBatchApi = emailAttachments.length === 0 && assetStrategy.canUseBatchApi;
     const batchWaveSize = canUseBatchApi ? WORKER_RESEND_BATCH_SIZE : WORKER_PARALLEL_CONCURRENCY;
     let adaptiveConcurrency = WORKER_PARALLEL_CONCURRENCY;
     let chunkProcessedCount = 0;
@@ -2843,8 +3002,16 @@ async function runWorkerBroadcastTask(
     job.deliveryMode = canUseBatchApi ? 'resend_batch' : 'parallel_individual';
     job.batchSizeUsed = batchWaveSize;
 
+    const flushBroadcastDailyUsage = async (opts?: { providerQuotaHit?: boolean; lastError?: string }) => {
+      if (chunkSentDelta > 0 || opts?.providerQuotaHit) {
+        const d = chunkSentDelta;
+        chunkSentDelta = 0;
+        await recordDailySendUsageWorker(env, broadcastId, d, opts);
+      }
+    };
+
     const checkPausedOrSuperseded = async (): Promise<boolean> => {
-      const latest = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+      const latest = await getD1DocStatusAndLeaseWorker(env.DB, 'newsletterBroadcasts', broadcastId);
       if (!latest) return true;
       if (latest.status === 'Paused' || latest.status === 'Completed' || latest.status === 'Completed with Errors' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId)) {
         if (latest.status === 'Paused') {
@@ -2871,7 +3038,7 @@ async function runWorkerBroadcastTask(
         embeddedImages: hydratedImages,
         imagePosition: imgPosition,
         imageDeliveryMethod: deliveryMethod,
-        useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+        useCidForEmail: assetStrategy.useCidForEmail
       });
 
     const isGlobalAuthFailure = (statusCode?: number, code?: string) =>
@@ -2900,7 +3067,6 @@ async function runWorkerBroadcastTask(
           })
         );
         const nowIso = new Date().toISOString();
-        let sentDelta = 0;
         let sawDailyQuota = false;
         let dailyQuotaErr = '';
         for (const { item, sendResult } of results) {
@@ -2916,14 +3082,13 @@ async function runWorkerBroadcastTask(
             rec.resendMessageId = sendResult.messageId;
             rec.sentAt = nowIso;
             delete rec.lastError;
-            sentDelta++;
+            chunkSentDelta++;
           } else if (isDailyQuotaError(sendResult.statusCode, sendResult.error, sendResult.code)) {
             sawDailyQuota = true;
             dailyQuotaErr = sendResult.error || 'Daily email sending limit reached.';
             rec.status = 'Queued';
             rec.lastError = dailyQuotaErr;
           } else if (sendResult.statusCode === 429 && Number(rec.attempts || 0) < 4) {
-            // Re-queue transient rate-limit failures for automatic retry in next wave
             rec.status = 'Queued';
             rec.lastError = sendResult.error || 'Temporary rate limit — queued for auto-retry.';
           } else {
@@ -2953,33 +3118,35 @@ async function runWorkerBroadcastTask(
             authError = sendResult.error || 'Resend API key or sender domain rejected.';
           }
         }
-        if (sentDelta > 0) {
-          await recordDailySendUsageWorker(env, broadcastId, sentDelta);
-        }
         if (sawDailyQuota) {
-          await recordDailySendUsageWorker(env, broadcastId, 0, { providerQuotaHit: true, lastError: dailyQuotaErr });
+          await flushBroadcastDailyUsage({ providerQuotaHit: true, lastError: dailyQuotaErr });
           authAbort = true;
           authError = `__DAILY_QUOTA__:${dailyQuotaErr}`;
         }
         if (rateLimited && !sawDailyQuota) {
           adaptiveConcurrency = Math.max(1, Math.floor(adaptiveConcurrency / 2));
           await new Promise(r => setTimeout(r, 900));
+        } else if (w + adaptiveConcurrency < wave.length) {
+          await new Promise(r => setTimeout(r, RESEND_INDIVIDUAL_PACING_MS));
         }
       }
       return { authAbort, authError, rateLimited };
     };
 
     let cursor = 0;
+    let wavesSinceCheckpoint = 0;
+    let lastCheckpointMs = Date.now();
     while (cursor < recs.length) {
       if (chunkProcessedCount >= WORKER_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= WORKER_CHUNK_MAX_MS) {
         break;
       }
 
       if (chunkProcessedCount > 0 && await checkPausedOrSuperseded()) {
+        await flushBroadcastDailyUsage();
         return;
       }
 
-      // Collect next wave of eligible recipients
+      // Collect next wave of eligible recipients without per-recipient D1 scans
       const wave: Array<{ rec: any; index: number; email: string }> = [];
       let skippedInScan = 0;
       const maxWaveNow = Math.min(batchWaveSize, WORKER_CHUNK_MAX_EMAILS - chunkProcessedCount);
@@ -3004,8 +3171,8 @@ async function runWorkerBroadcastTask(
         const liveElig = await isEligibleNewsletterRecipientWorker(env.DB, recipientEmail, {
           suppressionMap,
           subsByEmail,
-          liveCheck: skipBulkSubScan,
-          skipFullScan: skipBulkSubScan,
+          liveCheck: false,
+          skipFullScan: true,
         });
         if (!liveElig.eligible) {
           const nowIso = new Date().toISOString();
@@ -3035,6 +3202,7 @@ async function runWorkerBroadcastTask(
           job.chunkHeartbeatAt = new Date().toISOString();
           job.lastUpdatedAt = job.chunkHeartbeatAt;
           await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+          lastCheckpointMs = Date.now();
         }
         continue;
       }
@@ -3080,6 +3248,7 @@ async function runWorkerBroadcastTask(
             delete rec.lastError;
             rec.updatedAt = nowIso;
             chunkProcessedCount++;
+            chunkSentDelta++;
             const logId = `log_${broadcastId}_${email.replace(/[^a-zA-Z0-9]/g, '_')}`;
             logDocs.push({
               id: logId,
@@ -3098,11 +3267,10 @@ async function runWorkerBroadcastTask(
               }
             });
           }
-          await recordDailySendUsageWorker(env, broadcastId, wave.length);
         } else if (!batchRes.ok && isDailyQuotaError(batchRes.statusCode, batchRes.error, batchRes.code)) {
           authAbort = true;
           authError = `__DAILY_QUOTA__:${batchRes.error || 'Daily email sending limit reached.'}`;
-          await recordDailySendUsageWorker(env, broadcastId, 0, { providerQuotaHit: true, lastError: batchRes.error });
+          await flushBroadcastDailyUsage({ providerQuotaHit: true, lastError: batchRes.error });
           for (const w of wave) {
             w.rec.status = 'Queued';
             w.rec.lastError = batchRes.error || 'Daily email sending limit reached.';
@@ -3117,12 +3285,10 @@ async function runWorkerBroadcastTask(
             w.rec.updatedAt = new Date().toISOString();
           }
         } else if (batchRes.shouldFallbackIndividual) {
-          // One bad address or field rejected by batch endpoint -> fall back to parallel individual sends
           const fb = await dispatchIndividualParallel(wave, logDocs);
           authAbort = fb.authAbort;
           authError = fb.authError || '';
         } else if (batchRes.retryable) {
-          // Transient provider error / rate limit exhausted -> leave wave Queued for automatic next-chunk retry
           const nowIso = new Date().toISOString();
           const shouldPauseRetry = wave.every((w) => Number(w.rec.attempts || 0) >= 4);
           for (const w of wave) {
@@ -3136,7 +3302,6 @@ async function runWorkerBroadcastTask(
             job.lastUpdatedAt = nowIso;
             job.chunkHeartbeatAt = nowIso;
             await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
-            // Break out so next continuation picks up with fresh backoff window
             break;
           }
         } else {
@@ -3165,6 +3330,7 @@ async function runWorkerBroadcastTask(
       job.lastBatchAt = nowIso;
 
       if (authAbort) {
+        await flushBroadcastDailyUsage();
         const isDailyPause = authError.startsWith('__DAILY_QUOTA__:');
         if (isDailyPause) {
           for (const r of recs) {
@@ -3188,10 +3354,21 @@ async function runWorkerBroadcastTask(
         return;
       }
 
-      await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+      wavesSinceCheckpoint++;
+      if (wavesSinceCheckpoint >= 2 || (Date.now() - lastCheckpointMs) >= 4000) {
+        await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
+        wavesSinceCheckpoint = 0;
+        lastCheckpointMs = Date.now();
+      }
+
+      if (canUseBatchApi && cursor < recs.length && chunkProcessedCount < WORKER_CHUNK_MAX_EMAILS && (Date.now() - chunkStartMs) < WORKER_CHUNK_MAX_MS) {
+        await new Promise((r) => setTimeout(r, RESEND_BATCH_PACING_MS));
+      }
     }
 
-    const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBroadcasts', broadcastId);
+    await flushBroadcastDailyUsage();
+
+    const latestAfterLoop = await getD1DocStatusAndLeaseWorker(env.DB, 'newsletterBroadcasts', broadcastId);
     if (!latestAfterLoop) return;
     if (latestAfterLoop.status === 'Paused') {
       job.status = 'Paused';
@@ -3205,16 +3382,20 @@ async function runWorkerBroadcastTask(
     const counts = recomputeBroadcastCountersWorker(job);
     if (counts.pendingCount > 0) {
       const awaitIso = new Date().toISOString();
+      const continuationToken = generateContinuationLeaseToken();
       job.status = 'Sending';
       job.chunkState = 'awaiting_next_chunk';
       job.chunkHeartbeatAt = awaitIso;
       job.lastUpdatedAt = awaitIso;
+      job.nextChunkToken = continuationToken;
+      job.nextChunkTokenExpiresAt = Date.now() + 90_000;
       await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
       const contPromise = triggerContinuationWorker(
         env,
         options?.origin || WORKER_PUBLIC_ORIGIN,
-        `/api/newsletter/broadcast/${encodeURIComponent(broadcastId)}/continue`
+        `/api/newsletter/broadcast/${encodeURIComponent(broadcastId)}/continue`,
+        continuationToken
       );
       if (ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(contPromise);
@@ -3728,6 +3909,11 @@ async function runWorkerBatchTask(
     const category = batchRecord.category || 'allUpdates';
     const deliveryMethod = String(batchRecord.imageDeliveryMethod || 'embed');
     const imgPosition = String(batchRecord.imagePosition || 'top');
+    const assetStrategy = resolveEmailImageAssetStrategy(
+      deliveryMethod,
+      Array.isArray(batchRecord.emailImages) ? batchRecord.emailImages : [],
+      0
+    );
 
     // Hydrate inline/attachment images once for this chunk
     let hydratedImages: HydratedEmailImage[] = [];
@@ -3765,6 +3951,8 @@ async function runWorkerBatchTask(
     batchRecord.chunkNumber = Number(batchRecord.chunkNumber || 0) + 1;
     batchRecord.startedAt = batchRecord.startedAt || startIso;
     batchRecord.updatedAt = startIso;
+    delete batchRecord.nextChunkToken;
+    delete batchRecord.nextChunkTokenExpiresAt;
     delete batchRecord.errorMessage;
     await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
 
@@ -3773,7 +3961,7 @@ async function runWorkerBatchTask(
     const replyTo = (env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
     const apiKey = (env.RESEND_API_KEY || '').trim();
     const plainTextBody = stripHtmlToPlainText(batchRecord.body) || batchRecord.subject;
-    const canUseBatchApi = emailAttachments.length === 0;
+    const canUseBatchApi = emailAttachments.length === 0 && assetStrategy.canUseBatchApi;
     const batchWaveSize = canUseBatchApi ? WORKER_RESEND_BATCH_SIZE : WORKER_PARALLEL_CONCURRENCY;
     let adaptiveConcurrency = WORKER_PARALLEL_CONCURRENCY;
     let chunkProcessedCount = 0;
@@ -3790,7 +3978,7 @@ async function runWorkerBatchTask(
         embeddedImages: hydratedImages,
         imagePosition: imgPosition,
         imageDeliveryMethod: deliveryMethod,
-        useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
+        useCidForEmail: assetStrategy.useCidForEmail
       });
 
     const isGlobalAuthFailureBatch = (statusCode?: number, code?: string, successSoFar?: number) =>
@@ -3878,19 +4066,23 @@ async function runWorkerBatchTask(
         if (saw429) {
           adaptiveConcurrency = Math.max(1, Math.floor(adaptiveConcurrency / 2));
           await new Promise(r => setTimeout(r, 900));
+        } else if (w + adaptiveConcurrency < wave.length) {
+          await new Promise(r => setTimeout(r, RESEND_INDIVIDUAL_PACING_MS));
         }
       }
       return { authAbort, authError };
     };
 
     let cursor = 0;
+    let wavesSinceCheckpoint = 0;
+    let lastCheckpointMs = Date.now();
     while (cursor < recs.length) {
       if (chunkProcessedCount >= WORKER_CHUNK_MAX_EMAILS || (Date.now() - chunkStartMs) >= WORKER_CHUNK_MAX_MS) {
         break;
       }
 
       if (chunkProcessedCount > 0) {
-        const latest = await getD1Doc(env.DB, 'newsletterBatches', jobId);
+        const latest = await getD1DocStatusAndLeaseWorker(env.DB, 'newsletterBatches', jobId);
         if (latest && (latest.status === 'paused' || latest.status === 'cancelled' || (latest.chunkLeaseId && latest.chunkLeaseId !== leaseId))) {
           if (latest.status === 'paused' || latest.status === 'cancelled') {
             batchRecord.status = latest.status;
@@ -3922,6 +4114,7 @@ async function runWorkerBatchTask(
           suppressionMap,
           subsByEmail,
           liveCheck: false,
+          skipFullScan: true,
         });
         if (!liveElig.eligible) {
           rec.status = 'skipped';
@@ -3952,6 +4145,7 @@ async function runWorkerBatchTask(
           batchRecord.chunkHeartbeatAt = new Date().toISOString();
           batchRecord.updatedAt = batchRecord.chunkHeartbeatAt;
           await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+          lastCheckpointMs = Date.now();
         }
         continue;
       }
@@ -4071,7 +4265,16 @@ async function runWorkerBatchTask(
         return;
       }
 
-      await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+      wavesSinceCheckpoint++;
+      if (wavesSinceCheckpoint >= 2 || (Date.now() - lastCheckpointMs) >= 4000) {
+        await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
+        wavesSinceCheckpoint = 0;
+        lastCheckpointMs = Date.now();
+      }
+
+      if (canUseBatchApi && cursor < recs.length && chunkProcessedCount < WORKER_CHUNK_MAX_EMAILS && (Date.now() - chunkStartMs) < WORKER_CHUNK_MAX_MS) {
+        await new Promise((r) => setTimeout(r, RESEND_BATCH_PACING_MS));
+      }
     }
 
     // Monotonically advance campaign cursor strictly along contiguous processed serials (never skip unprocessed gaps)
@@ -4092,7 +4295,7 @@ async function runWorkerBatchTask(
     }
 
     // Re-check latest pause or cancel state from D1 before deciding next chunk state
-    const latestAfterLoop = await getD1Doc(env.DB, 'newsletterBatches', jobId);
+    const latestAfterLoop = await getD1DocStatusAndLeaseWorker(env.DB, 'newsletterBatches', jobId);
     if (latestAfterLoop && (latestAfterLoop.status === 'paused' || latestAfterLoop.status === 'cancelled')) {
       batchRecord.status = latestAfterLoop.status;
       batchRecord.chunkState = latestAfterLoop.status;
@@ -4109,16 +4312,20 @@ async function runWorkerBatchTask(
     const counts = recomputeBatchCountersWorker(batchRecord);
     if (counts.pendingCount > 0) {
       const awaitIso = new Date().toISOString();
+      const continuationToken = generateContinuationLeaseToken();
       batchRecord.status = options?.onlyFailed ? 'retrying' : 'sending';
       batchRecord.chunkState = 'awaiting_next_chunk';
       batchRecord.chunkHeartbeatAt = awaitIso;
       batchRecord.updatedAt = awaitIso;
+      batchRecord.nextChunkToken = continuationToken;
+      batchRecord.nextChunkTokenExpiresAt = Date.now() + 90_000;
       await saveD1Doc(env.DB, 'newsletterBatches', jobId, batchRecord);
 
       const contPromise = triggerContinuationWorker(
         env,
         options?.origin || WORKER_PUBLIC_ORIGIN,
-        `/api/newsletter/batches/${encodeURIComponent(jobId)}/continue`
+        `/api/newsletter/batches/${encodeURIComponent(jobId)}/continue`,
+        continuationToken
       );
       if (ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(contPromise);
@@ -4865,17 +5072,20 @@ export default {
       : null;
 
     if (workerAdminAuth && !workerAdminAuth.isAdmin) {
-      logAdminAuthFailureSafe('cloudflare-worker', method, path, workerAdminAuth);
-      const isHtmlDelete = method === 'DELETE' && (path.startsWith('/api/html-snippets') || dataCollectionSegment === 'html_snippets');
-      return new Response(JSON.stringify({
-        success: false,
-        error: isHtmlDelete ? 'You are not authorized to delete this HTML code.' : 'Unauthorized administrator access required.',
-        code: workerAdminAuth.code || 'AUTH_UNAUTHORIZED',
-        reason: workerAdminAuth.reason || 'Unauthorized',
-      }), {
-        status: 401,
-        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
-      });
+      const validLease = await verifySingleUseContinuationLeaseWorker(request, env.DB, path, method);
+      if (!validLease) {
+        logAdminAuthFailureSafe('cloudflare-worker', method, path, workerAdminAuth);
+        const isHtmlDelete = method === 'DELETE' && (path.startsWith('/api/html-snippets') || dataCollectionSegment === 'html_snippets');
+        return new Response(JSON.stringify({
+          success: false,
+          error: isHtmlDelete ? 'You are not authorized to delete this HTML code.' : 'Unauthorized administrator access required.',
+          code: workerAdminAuth.code || 'AUTH_UNAUTHORIZED',
+          reason: workerAdminAuth.reason || 'Unauthorized',
+        }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
+        });
+      }
     }
 
     if (isProtectedCopyrightRoute && workerAdminAuth && !workerAdminAuth.isSuperAdmin) {
@@ -7755,11 +7965,50 @@ export default {
           getAllD1CollectionDocs(env.DB, 'scheduledNewsletters'),
           readDailyQuotaStateWorker(env),
         ]);
+        for (const indep of independent) {
+          if (!indep || !indep.id) continue;
+          if ((indep.status === 'sending' || indep.status === 'queued') && (indep.pendingCount || 0) > 0) {
+            const heartbeatAgeMs = Date.now() - new Date(indep.chunkHeartbeatAt || indep.lastActivityAt || indep.updatedAt || 0).getTime();
+            const staleThreshold = getStaleLeaseThresholdWorker(indep);
+            if (indep.chunkState === 'awaiting_next_chunk' || !indep.chunkState || heartbeatAgeMs > staleThreshold) {
+              const newLeaseId = `cmp_poll_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+              const nowIso = new Date().toISOString();
+              indep.status = 'sending';
+              indep.chunkState = 'running';
+              indep.chunkLeaseId = newLeaseId;
+              indep.chunkHeartbeatAt = nowIso;
+              indep.updatedAt = nowIso;
+              indep.lastActivityAt = nowIso;
+              await saveD1Doc(env.DB, 'newsletterCampaigns', indep.id, { ...indep, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+              const task = runWorkerIndependentCampaignTask(env, indep.id, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+              if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(task);
+              else task.catch(() => {});
+            }
+          }
+        }
         const linkedIds = new Set<string>();
         const projectedBroadcasts: IndependentNewsletterCampaign[] = [];
         for (const b of broadcasts) {
           if (!b || !b.id) continue;
           linkedIds.add(String(b.id));
+          if ((b.status === 'Sending' || b.status === 'Queued' || b.status === 'sending') && (b.pendingCount || 0) > 0) {
+            const heartbeatAgeMs = Date.now() - new Date(b.chunkHeartbeatAt || b.chunkStartedAt || b.lastUpdatedAt || 0).getTime();
+            const staleThreshold = getStaleLeaseThresholdWorker(b);
+            if (b.chunkState === 'awaiting_next_chunk' || !b.chunkState || heartbeatAgeMs > staleThreshold) {
+              const newLeaseId = `bcast_cmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+              const nowIso = new Date().toISOString();
+              b.status = 'Sending';
+              b.chunkState = 'running';
+              b.chunkLeaseId = newLeaseId;
+              b.chunkStartedAt = nowIso;
+              b.chunkHeartbeatAt = nowIso;
+              b.lastUpdatedAt = nowIso;
+              await saveD1Doc(env.DB, 'newsletterBroadcasts', b.id, b);
+              const task = runWorkerBroadcastTask(env, b.id, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: b }, ctx);
+              if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(task);
+              else task.catch(() => {});
+            }
+          }
           const proj = projectLegacyBroadcastAsCampaign(b);
           if (proj) projectedBroadcasts.push(proj);
         }
@@ -8014,6 +8263,24 @@ export default {
           if (indep) {
             const recs = await getCampaignRecipientsWorker(env.DB, campaignId);
             syncCampaignMetricsWorker(indep, recs);
+            if ((indep.status === 'sending' || indep.status === 'queued') && (indep.pendingCount || 0) > 0) {
+              const heartbeatAgeMs = Date.now() - new Date(indep.chunkHeartbeatAt || indep.lastActivityAt || indep.updatedAt || 0).getTime();
+              const staleThreshold = getStaleLeaseThresholdWorker(indep);
+              if (indep.chunkState === 'awaiting_next_chunk' || !indep.chunkState || heartbeatAgeMs > staleThreshold) {
+                const newLeaseId = `cmp_get_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+                const nowIso = new Date().toISOString();
+                indep.status = 'sending';
+                indep.chunkState = 'running';
+                indep.chunkLeaseId = newLeaseId;
+                indep.chunkHeartbeatAt = nowIso;
+                indep.updatedAt = nowIso;
+                indep.lastActivityAt = nowIso;
+                await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...indep, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
+                const task = runWorkerIndependentCampaignTask(env, campaignId, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+                if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(task);
+                else task.catch(() => {});
+              }
+            }
             return new Response(JSON.stringify({ success: true, campaign: indep, dailyLimit: await readDailyQuotaStateWorker(env) }), {
               headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
             });
@@ -8171,10 +8438,13 @@ export default {
             const leaseId = `cmp_${subAction}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
             const nowIso = new Date().toISOString();
             indep.status = 'sending';
+            indep.chunkState = 'running';
             indep.chunkLeaseId = leaseId;
             indep.chunkHeartbeatAt = nowIso;
             indep.updatedAt = nowIso;
             indep.lastActivityAt = nowIso;
+            delete indep.nextChunkToken;
+            delete indep.nextChunkTokenExpiresAt;
             await saveD1Doc(env.DB, 'newsletterCampaigns', campaignId, { ...indep, campaignKind: INDEPENDENT_CAMPAIGN_KIND });
             const task = runWorkerIndependentCampaignTask(env, campaignId, { expectedLeaseId: leaseId, origin: url.origin }, ctx);
             if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(task);
@@ -8187,8 +8457,13 @@ export default {
             });
           }
           const bcast = await getD1Doc(env.DB, 'newsletterBroadcasts', campaignId);
-          if (bcast && subAction === 'resume') {
-            const newLeaseId = `bcast_res_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          if (bcast && (subAction === 'resume' || subAction === 'continue')) {
+            if (subAction === 'continue' && (bcast.status === 'Paused' || bcast.status === 'Completed' || bcast.status === 'Completed with Errors')) {
+              return new Response(JSON.stringify({ success: true, skipped: true, status: bcast.status }), {
+                headers: { 'Content-Type': 'application/json', ...corsHeaders }
+              });
+            }
+            const newLeaseId = `bcast_${subAction}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
             const nowIso = new Date().toISOString();
             bcast.status = 'Sending';
             bcast.chunkState = 'running';
@@ -8196,9 +8471,11 @@ export default {
             bcast.chunkStartedAt = nowIso;
             bcast.chunkHeartbeatAt = nowIso;
             bcast.lastUpdatedAt = nowIso;
+            delete bcast.nextChunkToken;
+            delete bcast.nextChunkTokenExpiresAt;
             delete bcast.errorMessage;
             await saveD1Doc(env.DB, 'newsletterBroadcasts', campaignId, bcast);
-            const task = runWorkerBroadcastTask(env, campaignId, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+            const task = runWorkerBroadcastTask(env, campaignId, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: bcast }, ctx);
             if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(task);
             return new Response(JSON.stringify({ success: true, campaign: projectLegacyBroadcastAsCampaign(bcast), dailyLimit: await readDailyQuotaStateWorker(env) }), {
               headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -8456,7 +8733,8 @@ export default {
           recomputeBroadcastCountersWorker(active);
           if ((active.status === 'Sending' || active.status === 'Queued' || active.status === 'sending') && (active.pendingCount || 0) > 0) {
             const heartbeatAgeMs = Date.now() - new Date(active.chunkHeartbeatAt || active.chunkStartedAt || active.lastUpdatedAt || 0).getTime();
-            if (active.chunkState === 'awaiting_next_chunk' || !active.chunkState || heartbeatAgeMs > WORKER_STALE_LEASE_MS) {
+            const staleThreshold = getStaleLeaseThresholdWorker(active);
+            if (active.chunkState === 'awaiting_next_chunk' || !active.chunkState || heartbeatAgeMs > staleThreshold) {
               const newLeaseId = `bcast_poll_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
               const nowIso = new Date().toISOString();
               active.status = 'Sending';
@@ -8465,9 +8743,11 @@ export default {
               active.chunkStartedAt = nowIso;
               active.chunkHeartbeatAt = nowIso;
               active.lastUpdatedAt = nowIso;
+              delete active.nextChunkToken;
+              delete active.nextChunkTokenExpiresAt;
               await saveD1Doc(env.DB, 'newsletterBroadcasts', active.id, active);
 
-              const task = runWorkerBroadcastTask(env, active.id, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+              const task = runWorkerBroadcastTask(env, active.id, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: active }, ctx);
               if (ctx && typeof ctx.waitUntil === 'function') {
                 ctx.waitUntil(task);
               } else {
@@ -8893,9 +9173,11 @@ export default {
         job.chunkStartedAt = nowIso;
         job.chunkHeartbeatAt = nowIso;
         job.lastUpdatedAt = nowIso;
+        delete job.nextChunkToken;
+        delete job.nextChunkTokenExpiresAt;
         await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
-        const task = runWorkerBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+        const task = runWorkerBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: job }, ctx);
         if (ctx && typeof ctx.waitUntil === 'function') {
           ctx.waitUntil(task);
         } else {
@@ -8937,10 +9219,12 @@ export default {
         job.chunkStartedAt = nowIso;
         job.chunkHeartbeatAt = nowIso;
         job.lastUpdatedAt = nowIso;
+        delete job.nextChunkToken;
+        delete job.nextChunkTokenExpiresAt;
         delete job.errorMessage;
         await saveD1Doc(env.DB, 'newsletterBroadcasts', broadcastId, job);
 
-        const task = runWorkerBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+        const task = runWorkerBroadcastTask(env, broadcastId, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: job }, ctx);
         if (ctx && typeof ctx.waitUntil === 'function') {
           ctx.waitUntil(task);
         } else {
@@ -9123,7 +9407,8 @@ export default {
         recomputeBroadcastCountersWorker(job);
         if ((job.status === 'Sending' || job.status === 'Queued' || job.status === 'sending') && (job.pendingCount || 0) > 0) {
           const heartbeatAgeMs = Date.now() - new Date(job.chunkHeartbeatAt || job.chunkStartedAt || job.lastUpdatedAt || 0).getTime();
-          if (job.chunkState === 'awaiting_next_chunk' || !job.chunkState || heartbeatAgeMs > WORKER_STALE_LEASE_MS) {
+          const staleThreshold = getStaleLeaseThresholdWorker(job);
+          if (job.chunkState === 'awaiting_next_chunk' || !job.chunkState || heartbeatAgeMs > staleThreshold) {
             const newLeaseId = `bcast_get_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
             const nowIso = new Date().toISOString();
             job.status = 'Sending';
@@ -9132,8 +9417,10 @@ export default {
             job.chunkStartedAt = nowIso;
             job.chunkHeartbeatAt = nowIso;
             job.lastUpdatedAt = nowIso;
+            delete job.nextChunkToken;
+            delete job.nextChunkTokenExpiresAt;
             await saveD1Doc(env.DB, 'newsletterBroadcasts', job.id, job);
-            const task = runWorkerBroadcastTask(env, job.id, { expectedLeaseId: newLeaseId, origin: url.origin }, ctx);
+            const task = runWorkerBroadcastTask(env, job.id, { expectedLeaseId: newLeaseId, origin: url.origin, preloadedJob: job }, ctx);
             if (ctx && typeof ctx.waitUntil === 'function') {
               ctx.waitUntil(task);
             } else {
@@ -9469,7 +9756,8 @@ export default {
           const isSendingState = batch.status === 'sending' || batch.status === 'retrying';
           if (isSendingState && remaining > 0) {
             const heartbeatAgeMs = Date.now() - new Date(batch.chunkHeartbeatAt || batch.chunkStartedAt || batch.updatedAt || 0).getTime();
-            if (batch.chunkState === 'awaiting_next_chunk' || !batch.chunkState || heartbeatAgeMs > WORKER_STALE_LEASE_MS) {
+            const staleThreshold = getStaleLeaseThresholdWorker({ chunkNumber: batch.chunkNumber, processedCount: sentCount + failedCount + skippedCount });
+            if (batch.chunkState === 'awaiting_next_chunk' || !batch.chunkState || heartbeatAgeMs > staleThreshold) {
               const newLeaseId = `batch_poll_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
               const nowIso = new Date().toISOString();
               batch.chunkState = 'running';
@@ -9477,6 +9765,8 @@ export default {
               batch.chunkStartedAt = nowIso;
               batch.chunkHeartbeatAt = nowIso;
               batch.updatedAt = nowIso;
+              delete batch.nextChunkToken;
+              delete batch.nextChunkTokenExpiresAt;
               await saveD1Doc(env.DB, 'newsletterBatches', jobId, batch);
 
               const task = runWorkerBatchTask(
@@ -9910,6 +10200,8 @@ export default {
         batch.chunkStartedAt = nowIso;
         batch.chunkHeartbeatAt = nowIso;
         batch.updatedAt = nowIso;
+        delete batch.nextChunkToken;
+        delete batch.nextChunkTokenExpiresAt;
         await saveD1Doc(env.DB, 'newsletterBatches', batchId, batch);
 
         const task = runWorkerBatchTask(
@@ -9954,6 +10246,8 @@ export default {
           batch.chunkStartedAt = nowIso;
           batch.chunkHeartbeatAt = nowIso;
           batch.updatedAt = nowIso;
+          delete batch.nextChunkToken;
+          delete batch.nextChunkTokenExpiresAt;
           delete batch.errorMessage;
           await saveD1Doc(env.DB, 'newsletterBatches', batchId, batch);
 
@@ -11750,14 +12044,25 @@ export default {
       try {
         if (!env.DB || !env.DB.prepare) return;
         await ensureD1Tables(env.DB);
+        const indepCampaigns = await getIndependentCampaignsWorker(env.DB);
+        for (const c of indepCampaigns) {
+          if (!c || !c.id) continue;
+          const isStalled = (c.status === 'sending' || c.status === 'queued') && (c.pendingCount || 0) > 0;
+          const heartbeatAgeMs = Date.now() - new Date(c.chunkHeartbeatAt || c.lastActivityAt || c.updatedAt || 0).getTime();
+          const staleThreshold = getStaleLeaseThresholdWorker(c);
+          if (isStalled && (c.chunkState === 'awaiting_next_chunk' || !c.chunkState || heartbeatAgeMs > staleThreshold)) {
+            await runWorkerIndependentCampaignTask(env, c.id, { origin: WORKER_PUBLIC_ORIGIN }, ctx);
+          }
+        }
         const broadcasts = await getAllD1CollectionDocs(env.DB, 'newsletterBroadcasts');
         for (const b of broadcasts) {
           if (!b || !b.id) continue;
           const counts = recomputeBroadcastCountersWorker(b);
           const isStalled = (b.status === 'Sending' || b.status === 'Queued' || b.status === 'sending') && counts.pendingCount > 0;
           const heartbeatAgeMs = Date.now() - new Date(b.chunkHeartbeatAt || b.chunkStartedAt || b.lastUpdatedAt || 0).getTime();
-          if (isStalled && (b.chunkState === 'awaiting_next_chunk' || !b.chunkState || heartbeatAgeMs > WORKER_STALE_LEASE_MS)) {
-            await runWorkerBroadcastTask(env, b.id, { origin: WORKER_PUBLIC_ORIGIN }, ctx);
+          const staleThreshold = getStaleLeaseThresholdWorker(b);
+          if (isStalled && (b.chunkState === 'awaiting_next_chunk' || !b.chunkState || heartbeatAgeMs > staleThreshold)) {
+            await runWorkerBroadcastTask(env, b.id, { origin: WORKER_PUBLIC_ORIGIN, preloadedJob: b }, ctx);
           }
         }
         const batches = await getAllD1CollectionDocs(env.DB, 'newsletterBatches');
@@ -11766,7 +12071,8 @@ export default {
           const bCounts = recomputeBatchCountersWorker(batch);
           const isStalled = (batch.status === 'sending' || batch.status === 'retrying') && bCounts.pendingCount > 0;
           const heartbeatAgeMs = Date.now() - new Date(batch.chunkHeartbeatAt || batch.chunkStartedAt || batch.updatedAt || 0).getTime();
-          if (isStalled && (batch.chunkState === 'awaiting_next_chunk' || !batch.chunkState || heartbeatAgeMs > WORKER_STALE_LEASE_MS)) {
+          const staleThreshold = getStaleLeaseThresholdWorker({ chunkNumber: batch.chunkNumber, processedCount: bCounts.successfulCount + bCounts.failedCount + bCounts.skippedCount });
+          if (isStalled && (batch.chunkState === 'awaiting_next_chunk' || !batch.chunkState || heartbeatAgeMs > staleThreshold)) {
             await runWorkerBatchTask(env, batch.id, { onlyFailed: batch.status === 'retrying', origin: WORKER_PUBLIC_ORIGIN }, ctx);
           }
         }

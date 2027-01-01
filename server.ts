@@ -35,6 +35,11 @@ import {
   isPermanentResendError,
   buildBroadcastApiPayload,
   buildNewsletterReportCsv,
+  RESEND_MAX_BATCH_SIZE,
+  RESEND_BATCH_PACING_MS,
+  RESEND_INDIVIDUAL_CONCURRENCY,
+  RESEND_INDIVIDUAL_PACING_MS,
+  resolveEmailImageAssetStrategy,
   type RecipientEligibilityResult
 } from './src/lib/newsletterHelpers';
 import { filterEducationSubscribers } from './src/lib/newsletterEducation';
@@ -4388,8 +4393,15 @@ async function runDurableBroadcastRunner(
         mimeType: img.mimeType
       }));
 
+      const extraAttachmentsCount = Array.isArray(job.attachments) ? job.attachments.length : 0;
+      const assetStrategy = resolveEmailImageAssetStrategy(
+        imageDeliveryMethod,
+        processedImages.map(img => ({ url: img.publicUrl || '', base64Content: img.base64Content })),
+        extraAttachmentsCount
+      );
+
       const emailAttachments: Array<{ filename: string; content: string; type?: string; content_id?: string; disposition?: string }> = [];
-      if (imageDeliveryMethod === 'embed' || imageDeliveryMethod === 'both') {
+      if (assetStrategy.useCidForEmail || imageDeliveryMethod === 'both') {
         processedImages.forEach(img => {
           if (img.base64Content) {
             emailAttachments.push({
@@ -4415,7 +4427,7 @@ async function runDurableBroadcastRunner(
         });
       }
 
-      if (Array.isArray(job.attachments) && job.attachments.length > 0) {
+      if (extraAttachmentsCount > 0) {
         const extraAtts = await resolveGeneralAttachments(job.attachments, { headers: { host: 'tonygists.name.ng' } } as any);
         for (const att of extraAtts) {
           emailAttachments.push(att);
@@ -4426,9 +4438,9 @@ async function runDurableBroadcastRunner(
       const replyTo = (process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
       const apiKey = (getResendApiKey() || '').trim();
       const plainTextBody = stripHtmlToPlainText(job.body) || job.subject;
-      const canUseBatchApi = emailAttachments.length === 0;
-      const BATCH_WAVE_SIZE = canUseBatchApi ? 50 : 5;
-      let adaptiveConcurrency = 5;
+      const canUseBatchApi = assetStrategy.canUseBatchApi && emailAttachments.length === 0 && Boolean(apiKey);
+      const BATCH_WAVE_SIZE = canUseBatchApi ? RESEND_MAX_BATCH_SIZE : RESEND_INDIVIDUAL_CONCURRENCY;
+      let adaptiveConcurrency = RESEND_INDIVIDUAL_CONCURRENCY;
 
       job.deliveryMode = canUseBatchApi ? 'resend_batch' : 'parallel_individual';
       job.batchSizeUsed = BATCH_WAVE_SIZE;
@@ -4445,7 +4457,8 @@ async function runDurableBroadcastRunner(
           unsubscribeUrl,
           embeddedImages: embeddedImagesForHtml,
           imagePosition,
-          useCidForEmail: true
+          imageDeliveryMethod,
+          useCidForEmail: assetStrategy.useCidForEmail
         });
       };
 
@@ -4559,10 +4572,19 @@ async function runDurableBroadcastRunner(
             job.rateLimitHits = Number(job.rateLimitHits || 0) + 1;
             adaptiveConcurrency = Math.max(1, Math.floor(adaptiveConcurrency / 2));
             await new Promise(r => setTimeout(r, 900));
+          } else if (w + adaptiveConcurrency < wave.length && !authAbort) {
+            await new Promise(r => setTimeout(r, RESEND_INDIVIDUAL_PACING_MS));
           }
         }
         return { authAbort, authError };
       };
+
+      const preloadedUnsubMap = readUnsubscribedEmails();
+      const preloadedSubsByEmail = new Map<string, any>();
+      for (const s of readSubscribersFromBackupFile()) {
+        const em = normalizeNewsletterEmail(s?.email);
+        if (em && !preloadedSubsByEmail.has(em)) preloadedSubsByEmail.set(em, s);
+      }
 
       console.log(`[Broadcast Worker START] Broadcast: ${broadcastId} | Subject: "${job.subject}" | Total: ${totalRecipientsCount} | Mode: ${job.deliveryMode}`);
 
@@ -4625,7 +4647,10 @@ async function runDurableBroadcastRunner(
             }
           }
 
-          const liveElig = await isEligibleNewsletterRecipient(email);
+          const liveElig = await isEligibleNewsletterRecipient(email, {
+            unsubMap: preloadedUnsubMap,
+            subscriberRecord: preloadedSubsByEmail.get(email),
+          });
           if (!liveElig.eligible) {
             rec.status = 'Suppressed';
             rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
@@ -4768,6 +4793,9 @@ async function runDurableBroadcastRunner(
         await saveBroadcastDurable(job);
         if (shouldRequeueWave) {
           continue;
+        }
+        if (canUseBatchApi && wave.length > 1 && cursor < totalRecipientsCount) {
+          await new Promise(r => setTimeout(r, RESEND_BATCH_PACING_MS));
         }
       }
 
@@ -5792,7 +5820,13 @@ async function runIndependentCampaignRunner(
       const replyTo = (process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
       const apiKey = (getResendApiKey() || '').trim();
       const plainTextBody = stripHtmlToPlainText(campaign.body) || campaign.subject;
-      const WAVE_SIZE = targetQueue.length > 1 ? 25 : 1;
+      const WAVE_SIZE = targetQueue.length > 1 ? RESEND_MAX_BATCH_SIZE : 1;
+      const preloadedUnsubMap = readUnsubscribedEmails();
+      const preloadedSubsByEmail = new Map<string, any>();
+      for (const s of readSubscribersFromBackupFile()) {
+        const em = normalizeNewsletterEmail(s?.email);
+        if (em && !preloadedSubsByEmail.has(em)) preloadedSubsByEmail.set(em, s);
+      }
 
       const buildHtml = (email: string, recId?: string) => {
         const unsubscribeUrl = `${appBaseUrl}/unsubscribe?email=${encodeURIComponent(email)}&token=${encodeURIComponent(recId || email)}`;
@@ -5867,7 +5901,11 @@ async function runIndependentCampaignRunner(
           if (alreadySentKeys.has(dedupKey) || hasRecipientAlreadyBeenSent(rec)) {
             continue;
           }
-          const elig = await isEligibleNewsletterRecipient(rec.email);
+          const normRecEmail = normalizeNewsletterEmail(rec.email);
+          const elig = await isEligibleNewsletterRecipient(normRecEmail, {
+            unsubMap: preloadedUnsubMap,
+            subscriberRecord: preloadedSubsByEmail.get(normRecEmail),
+          });
           if (!elig.eligible) {
             rec.status = 'suppressed';
             rec.lastError = BLOCKED_UNSUBSCRIBED_WARNING;
@@ -5959,6 +5997,9 @@ async function runIndependentCampaignRunner(
                 writeLog(rec, 'failed', undefined, rec.lastError);
               }
               touchedRecipients.push(rec);
+              if (!pausedForDailyLimit && !manualPaused) {
+                await new Promise(r => setTimeout(r, RESEND_INDIVIDUAL_PACING_MS));
+              }
             }
             if (pausedForDailyLimit || manualPaused) break;
           }
@@ -6000,6 +6041,9 @@ async function runIndependentCampaignRunner(
               writeLog(rec, 'failed', undefined, rec.lastError);
             }
             touchedRecipients.push(rec);
+            if (!pausedForDailyLimit && !manualPaused && eligibleWave.length > 1) {
+              await new Promise(r => setTimeout(r, RESEND_INDIVIDUAL_PACING_MS));
+            }
           }
           if (pausedForDailyLimit || manualPaused) break;
         }
@@ -6011,6 +6055,10 @@ async function runIndependentCampaignRunner(
         campaign.updatedAt = new Date().toISOString();
         campaign.lastActivityAt = campaign.updatedAt;
         saveIndependentCampaignExpress(campaign);
+
+        if (i + WAVE_SIZE < targetQueue.length && !manualPaused && !pausedForDailyLimit) {
+          await new Promise(r => setTimeout(r, RESEND_BATCH_PACING_MS));
+        }
       }
 
       if (touchedRecipients.length > 0) {
@@ -10580,8 +10628,14 @@ async function runDurableBatchRunner(
     const imgPosition = (batch.imagePosition || 'top') as 'top' | 'middle' | 'bottom';
 
     const processedImages = await processEmailImages(batch.emailImages || [], { headers: { host: 'tonygists.name.ng' } } as any);
+    const extraAttachmentsCount = Array.isArray(batch.attachments) ? batch.attachments.length : 0;
+    const assetStrategy = resolveEmailImageAssetStrategy(
+      deliveryMethod,
+      processedImages.map(img => ({ url: img.publicUrl || '', base64Content: img.base64Content })),
+      extraAttachmentsCount
+    );
     const emailAttachments: Array<{ filename: string; content: string; type?: string; content_id?: string; disposition?: string }> = [];
-    if (deliveryMethod === 'embed' || deliveryMethod === 'both') {
+    if (assetStrategy.useCidForEmail || deliveryMethod === 'both') {
       processedImages.forEach(img => {
         if (img.base64Content) {
           emailAttachments.push({
@@ -10606,13 +10660,22 @@ async function runDurableBatchRunner(
         }
       });
     }
-    if (Array.isArray(batch.attachments) && batch.attachments.length > 0) {
+    if (extraAttachmentsCount > 0) {
       const extraAtts = await resolveGeneralAttachments(batch.attachments, { headers: { host: 'tonygists.name.ng' } } as any);
       for (const att of extraAtts) emailAttachments.push(att);
     }
 
+    const fromAddress = resolveSenderAddress();
+    const replyTo = (process.env.REPLY_TO || 'tonygiststv@tonygistsmail.name.ng').trim();
+    const apiKey = (getResendApiKey() || '').trim();
+    const plainTextBody = stripHtmlToPlainText(body) || subject;
+    const canUseBatchApi = assetStrategy.canUseBatchApi && emailAttachments.length === 0 && Boolean(apiKey);
+    const BATCH_WAVE_SIZE = canUseBatchApi ? RESEND_MAX_BATCH_SIZE : RESEND_INDIVIDUAL_CONCURRENCY;
+
     batch.status = options?.onlyFailed ? 'retrying' : 'sending';
     batch.startedAt = batch.startedAt || new Date().toISOString();
+    batch.deliveryMode = canUseBatchApi ? 'resend_batch' : 'parallel_individual';
+    batch.batchSizeUsed = BATCH_WAVE_SIZE;
     writeBatchesToBackupFile(batches);
     saveCloudflareD1Doc('newsletterBatches', batchId, batch).catch(() => {});
 
@@ -10645,13 +10708,96 @@ async function runDurableBatchRunner(
       }
     });
 
-    console.log(`[Batch Runner START] Batch: ${batchId} | Campaign: ${campaignId} | Total: ${totalRecipients.length} | Already sent: ${batch.successfulCount || 0}`);
+    const preloadedUnsubMap = readUnsubscribedEmails();
+    const preloadedSubsByEmail = new Map<string, any>();
+    for (const s of readSubscribersFromBackupFile()) {
+      const em = normalizeNewsletterEmail(s?.email);
+      if (em && !preloadedSubsByEmail.has(em)) preloadedSubsByEmail.set(em, s);
+    }
 
-    for (let i = 0; i < totalRecipients.length; i++) {
-      const rec = totalRecipients[i];
-      const email = (rec.email || '').trim().toLowerCase();
-      const serialNum = rec.serialNumber || (batch.startPosition + i);
+    const embeddedImagesForHtml = processedImages.map(img => ({
+      url: img.publicUrl || '',
+      filename: img.filename,
+      cid: img.cid,
+      base64Content: img.base64Content,
+      mimeType: img.mimeType
+    }));
 
+    const buildBatchRecipientHtml = (email: string, rec: any) => {
+      const unsubscribeUrl = `${appBaseUrl}/unsubscribe?email=${encodeURIComponent(email)}&token=${rec.unsubscribeToken || email}`;
+      return generateNewsletterHtml({
+        subject,
+        heading,
+        body,
+        bannerUrl,
+        buttonLabel,
+        buttonUrl,
+        unsubscribeUrl,
+        embeddedImages: embeddedImagesForHtml,
+        imagePosition: imgPosition,
+        imageDeliveryMethod: deliveryMethod,
+        useCidForEmail: assetStrategy.useCidForEmail
+      });
+    };
+
+    const writeBatchLogEntry = (rec: any, email: string, serialNum: number, messageId: string | null) => {
+      const logEntry = {
+        id: `log_batch_${batchId}_${serialNum}`,
+        batchId,
+        batchCampaignId: batch.batchCampaignId || null,
+        campaignId,
+        serialNumber: serialNum,
+        recipientEmail: email,
+        subscriberId: rec.id || email,
+        subject,
+        heading,
+        status: 'sent',
+        resendMessageId: messageId,
+        attempts: rec.attempts,
+        provider: 'resend',
+        sentAt: new Date().toISOString(),
+        contentType: 'newsletter'
+      };
+      saveCloudflareD1Doc('newsletterLogs', logEntry.id, logEntry).catch(() => {});
+    };
+
+    const syncAndSaveBatchWave = () => {
+      const batchStats = recomputeBatchCounters(batch);
+      const failedList = totalRecipients
+        .filter((r: any) => r.status === 'failed' || r.status === 'bounced' || r.status === 'complained')
+        .map((r: any) => ({ email: r.email, serialNumber: r.serialNumber, error: r.error || r.status }));
+
+      batch.successfulCount = batchStats.successfulCount;
+      batch.deliveredCount = batchStats.deliveredCount;
+      batch.failedCount = batchStats.failedCount;
+      batch.skippedCount = batchStats.skippedCount;
+      batch.eligibleCount = batchStats.eligibleCount;
+      batch.unsubscribedExcludedCount = batchStats.unsubscribedExcludedCount;
+      batch.pendingCount = batchStats.pendingCount;
+      batch.failedRecipients = failedList;
+
+      progress.sentCount = batchStats.successfulCount;
+      progress.deliveredCount = batchStats.deliveredCount;
+      progress.failedCount = batchStats.failedCount;
+      progress.pendingCount = batchStats.pendingCount;
+      progress.remaining = batchStats.pendingCount;
+      activeServerBatchJobs.set(batchId, { ...progress });
+
+      writeBatchesToBackupFile(batches);
+      saveCloudflareD1Doc('newsletterBatches', batchId, batch).catch(() => {});
+
+      if (batchStats.highestContiguousSerial > 0) {
+        setAuthoritativeCampaignCursor(campaignId, category, batchStats.highestContiguousSerial);
+      }
+    };
+
+    console.log(`[Batch Runner START] Batch: ${batchId} | Campaign: ${campaignId} | Total: ${totalRecipients.length} | Already sent: ${batch.successfulCount || 0} | Mode: ${batch.deliveryMode}`);
+
+    let pausedForDailyLimit = false;
+    let dailyQuotaReason = '';
+    let cursor = 0;
+
+    while (cursor < totalRecipients.length) {
       // 0. Check if Cancel requested
       if (activeBatchCancelControllers.get(batchId) === true) {
         totalRecipients.forEach((r: any) => {
@@ -10677,7 +10823,7 @@ async function runDurableBatchRunner(
 
       // 1. Check if Pause requested
       if (activeBatchAbortControllers.get(batchId) === true) {
-        console.log(`[Batch Runner PAUSED] Batch ${batchId} paused before #${serialNum} (${email})`);
+        console.log(`[Batch Runner PAUSED] Batch ${batchId} paused before cursor #${cursor + 1}`);
         batch.status = 'paused';
         progress.status = 'paused';
         progress.remaining = totalRecipients.filter((r: any) => r.status === 'pending' || r.status === 'retrying').length;
@@ -10692,156 +10838,196 @@ async function runDurableBatchRunner(
         return;
       }
 
-      // 2. Filter logic: check if this recipient needs processing
-      if (options?.onlyFailed) {
-        if (rec.status !== 'failed' && rec.status !== 'retrying' && rec.status !== 'bounced') {
+      // 2. Check shared daily quota before assembling wave
+      const quotaBeforeWave = readDailyQuotaStateExpress();
+      const quotaCheck = canDispatchUnderDailyQuota(quotaBeforeWave);
+      if (!quotaCheck.allowed) {
+        pausedForDailyLimit = true;
+        dailyQuotaReason = quotaCheck.reason || 'Shared daily sending limit reached.';
+        break;
+      }
+      const maxAllowedNow = quotaBeforeWave.dailyLimit > 0
+        ? Math.max(0, quotaBeforeWave.dailyLimit - quotaBeforeWave.sentCount)
+        : BATCH_WAVE_SIZE;
+      const effectiveWaveCap = Math.max(1, Math.min(BATCH_WAVE_SIZE, maxAllowedNow));
+
+      const wave: Array<{ rec: any; email: string; serialNum: number; index: number }> = [];
+      let skippedAny = false;
+
+      while (cursor < totalRecipients.length && wave.length < effectiveWaveCap) {
+        const i = cursor++;
+        const rec = totalRecipients[i];
+        const email = normalizeNewsletterEmail(rec.email);
+        const serialNum = rec.serialNumber || (batch.startPosition + i);
+
+        if (options?.onlyFailed) {
+          if (rec.status !== 'failed' && rec.status !== 'retrying' && rec.status !== 'bounced') {
+            continue;
+          }
+        } else {
+          if (rec.status === 'sent' || rec.status === 'delivered' || rec.status === 'skipped' || rec.status === 'cancelled') {
+            continue;
+          }
+          if (sentEmailSet.has(email) || (rec.messageId && rec.messageId !== 'Not available')) {
+            rec.status = 'sent';
+            rec.sentAt = rec.sentAt || new Date().toISOString();
+            skippedAny = true;
+            continue;
+          }
+        }
+
+        const liveBatchElig = await isEligibleNewsletterRecipient(email, {
+          unsubMap: preloadedUnsubMap,
+          subscriberRecord: preloadedSubsByEmail.get(email),
+        });
+        if (!liveBatchElig.eligible) {
+          rec.status = 'skipped';
+          rec.error = 'Excluded: Unsubscribed from newsletter';
+          rec.updatedAt = new Date().toISOString();
+          skippedAny = true;
           continue;
         }
-      } else {
-        if (rec.status === 'sent' || rec.status === 'delivered' || rec.status === 'skipped' || rec.status === 'cancelled') {
-          continue;
-        }
-        // Idempotency: skip if already sent according to logs or existing messageId
-        if (sentEmailSet.has(email) || (rec.messageId && rec.messageId !== 'Not available')) {
-          rec.status = 'sent';
-          rec.sentAt = rec.sentAt || new Date().toISOString();
-          continue;
-        }
+
+        wave.push({ rec, email, serialNum, index: i });
       }
 
-      // 3. Live Global Unsubscribe & Suppression guard immediately before Resend API dispatch
-      const liveBatchElig = await isEligibleNewsletterRecipient(email);
-      if (!liveBatchElig.eligible) {
-        rec.status = 'skipped';
-        rec.error = 'Excluded: Unsubscribed from newsletter';
-        rec.updatedAt = new Date().toISOString();
-        const batchStats = recomputeBatchCounters(batch);
-        batch.successfulCount = batchStats.successfulCount;
-        batch.deliveredCount = batchStats.deliveredCount;
-        batch.failedCount = batchStats.failedCount;
-        batch.skippedCount = batchStats.skippedCount;
-        batch.eligibleCount = batchStats.eligibleCount;
-        batch.unsubscribedExcludedCount = batchStats.unsubscribedExcludedCount;
-        batch.pendingCount = batchStats.pendingCount;
-        progress.sentCount = batchStats.successfulCount;
-        progress.deliveredCount = batchStats.deliveredCount;
-        progress.failedCount = batchStats.failedCount;
-        progress.pendingCount = batchStats.pendingCount;
-        progress.remaining = batchStats.pendingCount;
-        activeServerBatchJobs.set(batchId, { ...progress });
-        writeBatchesToBackupFile(batches);
-        saveCloudflareD1Doc('newsletterBatches', batchId, batch).catch(() => {});
-        if (batchStats.highestContiguousSerial > 0) {
-          setAuthoritativeCampaignCursor(campaignId, category, batchStats.highestContiguousSerial);
+      if (wave.length === 0) {
+        if (skippedAny) {
+          syncAndSaveBatchWave();
         }
         continue;
       }
 
-      progress.currentEmail = email;
-      progress.currentSerial = serialNum;
+      progress.currentEmail = wave[0].email;
+      progress.currentSerial = wave[wave.length - 1].serialNum;
       activeServerBatchJobs.set(batchId, { ...progress });
 
-      const unsubscribeUrl = `${appBaseUrl}/unsubscribe?email=${encodeURIComponent(email)}&token=${rec.unsubscribeToken || email}`;
-      const htmlContent = generateNewsletterHtml({
-        subject,
-        heading,
-        body,
-        bannerUrl,
-        buttonLabel,
-        buttonUrl,
-        unsubscribeUrl,
-        embeddedImages: processedImages.map(img => ({
-          url: img.publicUrl || '',
-          filename: img.filename,
-          cid: img.cid,
-          base64Content: img.base64Content,
-          mimeType: img.mimeType
-        })),
-        imagePosition: imgPosition,
-        imageDeliveryMethod: deliveryMethod,
-        useCidForEmail: deliveryMethod === 'embed' || deliveryMethod === 'both'
-      });
+      let usedBatchSend = false;
+      let shouldFallbackToIndividual = !canUseBatchApi || wave.length === 1;
 
-      try {
-        const sendRes = await sendEmailViaProvider({
-          to: email,
+      if (canUseBatchApi && wave.length > 1) {
+        const batchItems = wave.map((w) => ({
+          from: fromAddress,
+          to: [w.email],
           subject,
-          html: htmlContent,
-          text: stripHtmlToPlainText(body) || subject,
-          attachments: emailAttachments,
-          maxRetries: batch.maxRetries !== undefined ? Number(batch.maxRetries) : undefined
+          html: buildBatchRecipientHtml(w.email, w.rec),
+          text: plainTextBody,
+          reply_to: replyTo,
+        }));
+        const batchRes = await sendResendBatchRequest(apiKey, batchItems, {
+          idempotencyKey: `batch-${batchId}-w${wave[0].serialNum}-${wave[wave.length - 1].serialNum}`,
+          maxAttempts: 4,
+          timeoutMs: 15000,
         });
 
-        rec.attempts = Number(sendRes.attemptsMade || ((rec.attempts || 0) + 1));
-
-        if (sendRes.success) {
-          rec.status = 'sent';
-          rec.sentAt = new Date().toISOString();
-          rec.messageId = sendRes.messageId || undefined;
-          delete rec.error;
-
-          sentEmailSet.add(email);
-
-          // Individual audit log in newsletterLogs
-          const logEntry = {
-            id: `log_batch_${batchId}_${serialNum}`,
-            batchId,
-            batchCampaignId: batch.batchCampaignId || null,
-            campaignId,
-            serialNumber: serialNum,
-            recipientEmail: email,
-            subscriberId: rec.id || email,
-            subject,
-            heading,
-            status: 'sent',
-            resendMessageId: sendRes.messageId || null,
-            attempts: rec.attempts,
-            provider: 'resend',
-            sentAt: new Date().toISOString(),
-            contentType: 'newsletter'
-          };
-          saveCloudflareD1Doc('newsletterLogs', logEntry.id, logEntry).catch(() => {});
+        if (batchRes.ok && batchRes.ids.length === wave.length) {
+          usedBatchSend = true;
+          const nowIso = new Date().toISOString();
+          for (let j = 0; j < wave.length; j++) {
+            const { rec, email, serialNum } = wave[j];
+            rec.attempts = (rec.attempts || 0) + 1;
+            rec.status = 'sent';
+            rec.sentAt = nowIso;
+            rec.messageId = batchRes.ids[j];
+            delete rec.error;
+            sentEmailSet.add(email);
+            writeBatchLogEntry(rec, email, serialNum, rec.messageId);
+          }
+          recordDailySendUsageExpress(campaignId, wave.length);
+        } else if (!batchRes.ok && isDailyQuotaError(batchRes.statusCode, batchRes.error, batchRes.code)) {
+          pausedForDailyLimit = true;
+          dailyQuotaReason = batchRes.error || 'Daily email sending limit reached.';
+          recordDailySendUsageExpress(campaignId, 0, { providerQuotaHit: true, lastError: dailyQuotaReason });
+          for (const w of wave) {
+            w.rec.status = 'pending';
+            w.rec.error = dailyQuotaReason;
+          }
+        } else if (batchRes.shouldFallbackIndividual) {
+          shouldFallbackToIndividual = true;
         } else {
-          const errMsg = sendRes.error || 'Failed to dispatch via Resend';
-          rec.status = 'failed';
-          rec.error = errMsg;
+          for (const w of wave) {
+            w.rec.attempts = (w.rec.attempts || 0) + 1;
+            w.rec.status = 'failed';
+            w.rec.error = batchRes.error || 'Failed to dispatch batch via Resend';
+          }
         }
-      } catch (err: any) {
-        rec.attempts = (rec.attempts || 0) + 1;
-        rec.status = 'failed';
-        rec.error = err?.message || 'Network exception dispatching email';
       }
 
-      // Recompute batch counts after every single recipient
-      const batchStats = recomputeBatchCounters(batch);
-      const failedList = totalRecipients
-        .filter((r: any) => r.status === 'failed' || r.status === 'bounced' || r.status === 'complained')
-        .map((r: any) => ({ email: r.email, serialNumber: r.serialNumber, error: r.error || r.status }));
+      if (shouldFallbackToIndividual && !pausedForDailyLimit) {
+        for (let idx = 0; idx < wave.length; idx += RESEND_INDIVIDUAL_CONCURRENCY) {
+          if (activeBatchCancelControllers.get(batchId) === true || activeBatchAbortControllers.get(batchId) === true) {
+            break;
+          }
+          const subWave = wave.slice(idx, idx + RESEND_INDIVIDUAL_CONCURRENCY);
+          const subResults = await Promise.all(
+            subWave.map(async (item) => {
+              try {
+                const sendRes = await sendEmailViaProvider({
+                  to: item.email,
+                  subject,
+                  html: buildBatchRecipientHtml(item.email, item.rec),
+                  text: plainTextBody,
+                  attachments: emailAttachments,
+                  maxRetries: batch.maxRetries !== undefined ? Number(batch.maxRetries) : undefined
+                });
+                return { item, sendRes };
+              } catch (err: any) {
+                return {
+                  item,
+                  sendRes: {
+                    success: false,
+                    statusCode: 0,
+                    error: err?.message || 'Network exception dispatching email'
+                  } as any
+                };
+              }
+            })
+          );
 
-      batch.successfulCount = batchStats.successfulCount;
-      batch.deliveredCount = batchStats.deliveredCount;
-      batch.failedCount = batchStats.failedCount;
-      batch.pendingCount = batchStats.pendingCount;
-      batch.failedRecipients = failedList;
-
-      progress.sentCount = batchStats.successfulCount;
-      progress.deliveredCount = batchStats.deliveredCount;
-      progress.failedCount = batchStats.failedCount;
-      progress.pendingCount = batchStats.pendingCount;
-      progress.remaining = batchStats.pendingCount;
-      activeServerBatchJobs.set(batchId, { ...progress });
-
-      // DURABLE PERSISTENCE: Save immediately after EVERY recipient!
-      writeBatchesToBackupFile(batches);
-      saveCloudflareD1Doc('newsletterBatches', batchId, batch).catch(() => {});
-
-      // Advance campaign cursor strictly on contiguous verified serials
-      if (batchStats.highestContiguousSerial > 0) {
-        setAuthoritativeCampaignCursor(campaignId, category, batchStats.highestContiguousSerial);
+          let sentDelta = 0;
+          for (const { item, sendRes } of subResults) {
+            const { rec, email, serialNum } = item;
+            rec.attempts = Number(sendRes.attemptsMade || ((rec.attempts || 0) + 1));
+            if (sendRes.success) {
+              rec.status = 'sent';
+              rec.sentAt = new Date().toISOString();
+              rec.messageId = sendRes.messageId || undefined;
+              delete rec.error;
+              sentEmailSet.add(email);
+              sentDelta++;
+              writeBatchLogEntry(rec, email, serialNum, sendRes.messageId || null);
+            } else if (isDailyQuotaError(sendRes.statusCode, sendRes.error, sendRes.code)) {
+              pausedForDailyLimit = true;
+              dailyQuotaReason = sendRes.error || 'Daily email sending limit reached.';
+              rec.status = 'pending';
+              rec.error = dailyQuotaReason;
+            } else {
+              rec.status = 'failed';
+              rec.error = sendRes.error || 'Failed to dispatch via Resend';
+            }
+          }
+          if (sentDelta > 0) {
+            recordDailySendUsageExpress(campaignId, sentDelta);
+          }
+          if (pausedForDailyLimit) {
+            recordDailySendUsageExpress(campaignId, 0, { providerQuotaHit: true, lastError: dailyQuotaReason });
+            break;
+          }
+          if (idx + RESEND_INDIVIDUAL_CONCURRENCY < wave.length) {
+            await new Promise(r => setTimeout(r, RESEND_INDIVIDUAL_PACING_MS));
+          }
+        }
       }
 
-      // Resend Rate Limit Pacing (650ms between dispatches = ~1.5 req/s, comfortably under 2 req/s limit)
-      await new Promise(r => setTimeout(r, 650));
+      syncAndSaveBatchWave();
+
+      if (pausedForDailyLimit) {
+        break;
+      }
+
+      if (cursor < totalRecipients.length) {
+        await new Promise(r => setTimeout(r, usedBatchSend ? RESEND_BATCH_PACING_MS : RESEND_INDIVIDUAL_PACING_MS));
+      }
     }
 
     // Finalize Batch Record after loop
@@ -10849,6 +11035,10 @@ async function runDurableBatchRunner(
     let finalStatus: string;
     if (remainingPending > 0) {
       finalStatus = 'paused';
+      if (pausedForDailyLimit) {
+        (batch as any).pausedReason = 'daily_limit';
+        batch.errorMessage = dailyQuotaReason;
+      }
     } else if (batch.failedCount === 0) {
       finalStatus = 'completed';
     } else if (batch.successfulCount > 0) {

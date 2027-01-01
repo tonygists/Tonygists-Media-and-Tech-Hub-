@@ -172,7 +172,7 @@ export const NewsletterCampaignsPanel: React.FC<NewsletterCampaignsPanelProps> =
   useEffect(() => {
     const hasSending = campaigns.some((c) => c.status === 'sending');
     if (!hasSending) return;
-    const timer = window.setInterval(() => loadCampaigns(true), 4500);
+    const timer = window.setInterval(() => loadCampaigns(true), 2000);
     return () => window.clearInterval(timer);
   }, [campaigns, loadCampaigns]);
 
