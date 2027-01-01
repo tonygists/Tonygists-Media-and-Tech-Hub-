@@ -16,6 +16,21 @@ export interface AuthReturnState {
 const STORAGE_KEY_RETURN_URL = 'tonygists_auth_return_url';
 const STORAGE_KEY_RETURN_STATE = 'tonygists_auth_return_state';
 const DRAFT_PREFIX = 'tonygists_comment_draft_';
+const RETURN_STATE_MAX_AGE_MS = 15 * 60 * 1000;
+
+/**
+ * Checks whether a pathname belongs to a protected admin route (/admin, /admin/*, /dashboard, /dashboard/*).
+ */
+export function isProtectedAdminPath(pathname?: string | null): boolean {
+  if (!pathname || typeof pathname !== 'string') return false;
+  const clean = pathname.split('?')[0].split('#')[0].toLowerCase();
+  return (
+    clean === '/admin' ||
+    clean.startsWith('/admin/') ||
+    clean === '/dashboard' ||
+    clean.startsWith('/dashboard/')
+  );
+}
 
 /**
  * Validates that a path/URL is a safe internal TonyGists route.
@@ -82,7 +97,10 @@ export function saveAuthReturnState(state?: {
     const defaultUrl = currentPathname + currentSearch + currentHash;
 
     const targetUrl = sanitizeInternalRoute(state?.url || existingState?.url || defaultUrl) || '/';
-    const targetTab = state?.tab || existingState?.tab || (targetUrl.startsWith('/dashboard') ? 'dashboard' : 'home');
+    const targetTab =
+      state?.tab ||
+      existingState?.tab ||
+      (isProtectedAdminPath(targetUrl) ? 'dashboard' : 'home');
 
     const returnState: AuthReturnState = {
       tab: targetTab,
@@ -138,11 +156,21 @@ export function getAndClearAuthReturnState(): AuthReturnState | null {
       }
     }
 
+    if (parsedState?.timestamp && Date.now() - parsedState.timestamp > RETURN_STATE_MAX_AGE_MS) {
+      return null;
+    }
+
     const safeUrl = sanitizeInternalRoute(parsedState?.url || rawUrl);
     if (!safeUrl && !parsedState) return null;
 
     return {
-      tab: parsedState?.tab || (safeUrl?.startsWith('/dashboard') ? 'dashboard' : safeUrl?.startsWith('/blog') ? 'blog' : undefined),
+      tab:
+        parsedState?.tab ||
+        (safeUrl && isProtectedAdminPath(safeUrl)
+          ? 'dashboard'
+          : safeUrl?.startsWith('/blog')
+            ? 'blog'
+            : undefined),
       postId: parsedState?.postId || null,
       itemId: parsedState?.itemId || null,
       url: safeUrl || undefined,

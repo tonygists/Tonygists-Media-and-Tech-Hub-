@@ -254,7 +254,9 @@ function normalTextToHtml(text: string): string {
 interface DashboardViewProps {
   user: FirebaseUser | null;
   isAdmin: boolean;
+  authChecking?: boolean;
   onLogin: () => void;
+  onAuthSuccess?: (user: FirebaseUser, isAdmin: boolean) => void;
   onLogout: () => void;
   isDarkMode: boolean;
   setTab?: (tab: string, itemId?: string | null, postId?: string | null) => void;
@@ -291,7 +293,9 @@ const toInputDateString = (timestamp: any): string => {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   user,
   isAdmin,
+  authChecking = false,
   onLogin,
+  onAuthSuccess,
   onLogout,
   isDarkMode,
   setTab,
@@ -299,6 +303,29 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onSettingsSaved,
   siteSettings
 }) => {
+  // Wait for Firebase Authentication session restoration before deciding whether to render the login portal
+  if (authChecking) {
+    return (
+      <div className="min-h-[65vh] flex items-center justify-center p-4">
+        <div className={`w-full max-w-md rounded-3xl p-8 text-center border shadow-2xl ${
+          isDarkMode
+            ? 'bg-[#121826] border-slate-800 text-slate-100 shadow-slate-950/70'
+            : 'bg-white border-slate-200 text-slate-900 shadow-slate-200/60'
+        }`}>
+          <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-rose-600 via-purple-600 to-blue-600 flex items-center justify-center mx-auto mb-5 shadow-lg shadow-rose-600/20">
+            <div className="w-6 h-6 rounded-full border-2 border-white/40 border-t-white animate-spin" />
+          </div>
+          <h2 className="text-lg font-bold font-display tracking-tight mb-1.5">
+            Verifying Administrator Session...
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Restoring your secure Google authentication status.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   // If no user is authenticated, render the dedicated Admin Login Portal
   if (!user) {
     return (
@@ -306,7 +333,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         user={null}
         isAdmin={false}
         isDarkMode={isDarkMode}
-        onLoginSuccess={() => {
+        onLoginSuccess={(loggedInUser, adminStatus) => {
+          if (onAuthSuccess) onAuthSuccess(loggedInUser, adminStatus);
           if (onSettingsSaved) onSettingsSaved();
         }}
         onNavigateHome={() => setTab?.('home')}
@@ -321,7 +349,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         user={user}
         isAdmin={false}
         isDarkMode={isDarkMode}
-        onLoginSuccess={() => {
+        onLoginSuccess={(loggedInUser, adminStatus) => {
+          if (onAuthSuccess) onAuthSuccess(loggedInUser, adminStatus);
           if (onSettingsSaved) onSettingsSaved();
         }}
         onNavigateHome={() => setTab?.('home')}

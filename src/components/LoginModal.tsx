@@ -6,7 +6,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { User as FirebaseUser } from 'firebase/auth';
 import { loginWithGoogle, isUserAdmin, isInsideIframe } from '../lib/firebase';
 import { syncUserProfile } from '../lib/db';
-import { saveAuthReturnState } from '../lib/authRedirect';
+import { saveAuthReturnState, isProtectedAdminPath } from '../lib/authRedirect';
 
 interface LoginModalProps {
   isOpen: boolean;
@@ -31,10 +31,12 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     setErrorText('');
     setSuccessMsg('');
     setLoading(true);
-    // Preserve current route, dashboard intent, and parameters
+    // Preserve current route, dashboard intent, and exact admin sub-path (e.g. /admin/blog_posts)
+    const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+    const targetAdminUrl = isProtectedAdminPath(window.location.pathname) ? currentUrl : '/admin';
     saveAuthReturnState({
       tab: isAdminMode ? 'dashboard' : undefined,
-      url: isAdminMode ? '/dashboard' : (window.location.pathname + window.location.search + window.location.hash)
+      url: isAdminMode ? targetAdminUrl : currentUrl
     });
     try {
       const u = await loginWithGoogle();

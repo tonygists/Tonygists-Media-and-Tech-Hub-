@@ -1,12 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import { auth, loginWithGoogle, logoutUser, isUserAdmin, checkRedirectLoginResult } from './lib/firebase';
+import { auth, loginWithGoogle, logoutUser, isUserAdmin, isUserAuthorizedAdminWithClaims, waitForAuthInit, checkRedirectLoginResult } from './lib/firebase';
 import { Header, Footer } from './components/HeaderFooter';
 import { HomeView } from './components/views/HomeView';
 import { ViewLoadingSkeleton } from './components/common/ViewLoadingSkeleton';
 import { seedDatabaseIfEmpty, fetchSiteSettings, subscribeToSiteSettings, updateSiteSettings, syncUserProfile, fetchSitePages, subscribeToSitePages } from './lib/db';
 import { SiteSettings, SitePage } from './types';
-import { saveAuthReturnState, getAndClearAuthReturnState } from './lib/authRedirect';
+import { saveAuthReturnState, getAndClearAuthReturnState, isProtectedAdminPath } from './lib/authRedirect';
 import { FALLBACK_POSTS, FALLBACK_SERVICES, FALLBACK_PRODUCTS } from './data/mockData';
 import IMPORTED_POSTS from './data/importedPosts.json';
 import { PRIORITY_EDITORIAL_CATEGORIES } from './lib/blogAutomation';
@@ -130,6 +130,7 @@ export default function App() {
   const [isAdmin, setIsAdmin] = useState<boolean>(false);
   const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(false);
+  const authSeqRef = useRef<number>(0);
 
   // Site Pages Publishing Management State & Helpers
   const [sitePages, setSitePages] = useState<SitePage[]>(() => {
@@ -218,6 +219,7 @@ export default function App() {
     if (currentTab === 'home' || currentTab === 'dashboard') return wrapped;
     const published = isPagePublished(currentTab);
     if (published) return wrapped;
+    if (authChecking) return <ViewLoadingSkeleton />;
 
     if (isAdmin) {
       return (
@@ -575,32 +577,86 @@ export default function App() {
     }
   }, [tab, selectedPostId, selectedItemId, siteSettings]);
 
-  // Launch initial Firestores seeding checks and session locks
+  // Launch initial settings, redirect auth check, and durable auth session restoration
   useEffect(() => {
+    let active = true;
+    let initialRedirectConsumed = false;
+    const redirectPromise = checkRedirectLoginResult().catch((err) => {
+      console.warn("Redirect login notice:", err);
+      return null;
+    });
+
+    async function resolveAdminStatus(targetUser: FirebaseUser): Promise<boolean> {
+      try {
+        const result = await isUserAuthorizedAdminWithClaims(targetUser);
+        return result.isAdmin;
+      } catch {
+        return isUserAdmin(targetUser);
+      }
+    }
+
+    async function applyAuthenticatedUser(targetUser: FirebaseUser, seq: number, isRedirectFlow: boolean) {
+      const isAdm = await resolveAdminStatus(targetUser);
+      if (!active || seq !== authSeqRef.current) return;
+
+      setUser(targetUser);
+      setIsAdmin(isAdm);
+      try {
+        if (isAdm && targetUser.email) {
+          sessionStorage.setItem('tg_admin_email', targetUser.email.toLowerCase().trim());
+        } else {
+          sessionStorage.removeItem('tg_admin_email');
+        }
+      } catch {}
+
+      if (isRedirectFlow) {
+        const returnState = getAndClearAuthReturnState();
+        const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+        if (returnState) {
+          if (returnState.tab) {
+            setTab(returnState.tab);
+          } else if (isAdm) {
+            setTab('dashboard');
+          }
+          if (returnState.postId !== undefined) setSelectedPostId(returnState.postId);
+          if (returnState.itemId !== undefined) setSelectedItemId(returnState.itemId);
+          if (returnState.url && window.history && window.history.replaceState) {
+            window.history.replaceState(null, '', returnState.url);
+          }
+        } else if (isAdm) {
+          setTab('dashboard');
+          if (!isProtectedAdminPath(window.location.pathname)) {
+            window.history.replaceState(null, '', '/admin');
+          } else if (currentUrl && window.history && window.history.replaceState) {
+            window.history.replaceState(null, '', currentUrl);
+          }
+        }
+      }
+
+      setAuthChecking(false);
+
+      // Sync profile asynchronously so UI restoration is never blocked by network writes
+      syncUserProfile(targetUser).catch((err) => {
+        console.warn("User profile sync notice:", err);
+      });
+    }
+
     async function performInitialization() {
       try {
         loadSiteSettings();
-        const redirectUser = await checkRedirectLoginResult();
-        if (redirectUser) {
-          const isAdm = isUserAdmin(redirectUser);
-          setUser(redirectUser);
-          setIsAdmin(isAdm);
-          const returnState = getAndClearAuthReturnState();
-          if (returnState) {
-            if (returnState.tab) {
-              setTab(returnState.tab);
-            } else if (isAdm) {
-              setTab('dashboard');
-            }
-            if (returnState.postId !== undefined) setSelectedPostId(returnState.postId);
-            if (returnState.itemId !== undefined) setSelectedItemId(returnState.itemId);
-            if (returnState.url && window.history && window.history.replaceState) {
-              window.history.replaceState(null, '', returnState.url);
-            }
-          } else if (isAdm) {
-            setTab('dashboard');
-            window.history.replaceState(null, '', '/dashboard');
-          }
+
+        // Ensure redirect result and persisted auth storage are both ready before releasing loading state
+        const [redirectUser] = await Promise.all([
+          redirectPromise,
+          waitForAuthInit(),
+        ]);
+
+        if (!active) return;
+
+        if (redirectUser && !initialRedirectConsumed) {
+          initialRedirectConsumed = true;
+          const seq = ++authSeqRef.current;
+          await applyAuthenticatedUser(redirectUser, seq, true);
         }
 
         // Run auto seeding in background after page is interactive
@@ -615,59 +671,78 @@ export default function App() {
     }
     performInitialization();
 
-    // Listen to Google OAuth state locks
+    // Listen to Firebase Auth state changes across refreshes, tabs, sign-in, and sign-out
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      const seq = ++authSeqRef.current;
       if (currentUser) {
-        setUser(currentUser);
-        const isAdm = isUserAdmin(currentUser);
-        setIsAdmin(isAdm);
-        if (isAdm && currentUser.email) {
-          try {
-            sessionStorage.setItem('tg_admin_email', currentUser.email.toLowerCase().trim());
-          } catch {}
-        }
-        try {
-          await syncUserProfile(currentUser);
-        } catch (err) {
-          console.warn("User profile sync notice:", err);
-        }
-      } else {
-        setUser(null);
-        setIsAdmin(false);
-        try {
-          sessionStorage.removeItem('tg_admin_email');
-        } catch {}
+        initialRedirectConsumed = true;
+        await applyAuthenticatedUser(currentUser, seq, false);
+        return;
       }
+
+      // Before showing the login screen on initial load, wait once for any pending redirect sign-in
+      if (!initialRedirectConsumed) {
+        initialRedirectConsumed = true;
+        const redirectUser = await redirectPromise;
+        if (!active || seq !== authSeqRef.current) return;
+
+        if (redirectUser) {
+          await applyAuthenticatedUser(redirectUser, seq, true);
+          return;
+        }
+      }
+
+      setUser(null);
+      setIsAdmin(false);
+      try {
+        sessionStorage.removeItem('tg_admin_email');
+      } catch {}
       setAuthChecking(false);
     });
 
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   const [isAdminLoginModalMode, setIsAdminLoginModalMode] = useState(false);
 
   const handleLogin = (forAdmin: boolean = false) => {
     setIsAdminLoginModalMode(Boolean(forAdmin));
+    const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+    const preservedAdminUrl = isProtectedAdminPath(window.location.pathname) ? currentUrl : '/admin';
     // Persist current route, post slug, and item context before triggering authentication
     saveAuthReturnState({
       tab: forAdmin ? 'dashboard' : tab,
       postId: selectedPostId,
       itemId: selectedItemId,
-      url: forAdmin ? '/dashboard' : (window.location.pathname + window.location.search + window.location.hash)
+      url: forAdmin ? preservedAdminUrl : currentUrl
     });
     setIsLoginModalOpen(true);
   };
 
   const handleLoginSuccess = (loggedInUser: FirebaseUser, emailIsAdmin: boolean) => {
+    authSeqRef.current += 1;
     setUser(loggedInUser);
     setIsAdmin(emailIsAdmin);
+    setAuthChecking(false);
+    try {
+      if (emailIsAdmin && loggedInUser.email) {
+        sessionStorage.setItem('tg_admin_email', loggedInUser.email.toLowerCase().trim());
+      } else {
+        sessionStorage.removeItem('tg_admin_email');
+      }
+    } catch {}
 
     // Retrieve and restore exact return URL and state if preserved
     const returnState = getAndClearAuthReturnState();
+    const currentlyOnAdminPath = isProtectedAdminPath(window.location.pathname);
+
     if (returnState) {
       if (returnState.tab) {
         setTab(returnState.tab);
-      } else if (emailIsAdmin && isAdminLoginModalMode) {
+      } else if (emailIsAdmin && (isAdminLoginModalMode || currentlyOnAdminPath)) {
         setTab('dashboard');
       }
       if (returnState.postId !== undefined) {
@@ -679,23 +754,29 @@ export default function App() {
       if (returnState.url && window.history && window.history.replaceState) {
         window.history.replaceState(null, '', returnState.url);
       }
-    } else if (emailIsAdmin && isAdminLoginModalMode) {
+    } else if (emailIsAdmin && (isAdminLoginModalMode || currentlyOnAdminPath)) {
       setTab('dashboard');
-      window.history.pushState(null, '', '/dashboard');
+      if (!currentlyOnAdminPath) {
+        window.history.pushState(null, '', '/admin');
+      }
     }
   };
 
   const handleLogout = async () => {
+    authSeqRef.current += 1;
+    getAndClearAuthReturnState();
     try {
       await logoutUser();
-      setUser(null);
-      setIsAdmin(false);
-      setTab('home');
     } catch (err) {
       console.error(err);
+    } finally {
+      try {
+        sessionStorage.removeItem('tg_admin_email');
+      } catch {}
       setUser(null);
       setIsAdmin(false);
-      setTab('home');
+      setAuthChecking(false);
+      handleNavigate('home');
     }
   };
 
@@ -896,7 +977,9 @@ export default function App() {
                 <DashboardView 
                   user={user}
                   isAdmin={isAdmin}
+                  authChecking={authChecking}
                   onLogin={handleLogin}
+                  onAuthSuccess={handleLoginSuccess}
                   onLogout={handleLogout}
                   isDarkMode={isDarkMode}
                   setTab={handleNavigate}

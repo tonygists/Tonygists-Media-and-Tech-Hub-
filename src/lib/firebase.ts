@@ -1,6 +1,7 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, getApps, getApp } from 'firebase/app';
 import { 
-  getAuth, 
+  getAuth,
+  initializeAuth,
   GoogleAuthProvider, 
   signInWithPopup, 
   signInWithRedirect,
@@ -11,7 +12,12 @@ import {
   updateProfile,
   signOut,
   setPersistence,
+  onAuthStateChanged,
+  indexedDBLocalPersistence,
   browserLocalPersistence,
+  browserSessionPersistence,
+  browserPopupRedirectResolver,
+  Auth,
   User
 } from 'firebase/auth';
 import {
@@ -46,12 +52,27 @@ function getEffectiveFirebaseConfig() {
   return base;
 }
 
-// Initialize Firebase App with dynamic custom authDomain
+// Initialize Firebase App once (safe across module re-evaluation / HMR)
 const effectiveConfig = getEffectiveFirebaseConfig();
-const app = initializeApp(effectiveConfig);
+const app = getApps().length > 0 ? getApp() : initializeApp(effectiveConfig);
 
-// Initialize Firebase Auth
-export const auth = getAuth(app);
+// Initialize Firebase Auth once with durable IndexedDB + localStorage persistence
+function initPersistentAuth(): Auth {
+  if (typeof window !== 'undefined') {
+    try {
+      return initializeAuth(app, {
+        persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+        popupRedirectResolver: browserPopupRedirectResolver,
+      });
+    } catch {
+      // Already initialized on this app instance (e.g. HMR or secondary import)
+      return getAuth(app);
+    }
+  }
+  return getAuth(app);
+}
+
+export const auth = initPersistentAuth();
 
 // Initialize Firestore bound to the provisioned named databaseId
 export const db = getFirestore(app, (effectiveConfig as any).firestoreDatabaseId || '(default)');
@@ -110,11 +131,63 @@ export async function testFirestoreConnection(): Promise<boolean> {
   }
 }
 
-// Enable persistent authentication across browser tabs and sessions
-if (typeof window !== 'undefined') {
-  setPersistence(auth, browserLocalPersistence).catch((err) => {
-    console.warn("[Firebase Auth Persistence Warning]:", err);
+// Cached persistence promise so sign-in flows always wait for durable storage setup
+let persistencePromise: Promise<void> | null = null;
+
+/**
+ * Ensures Firebase Auth persistence is configured (IndexedDB preferred,
+ * falling back to localStorage, then sessionStorage only if persistent storage is blocked).
+ */
+export function ensureAuthPersistence(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if (!persistencePromise) {
+    persistencePromise = (async () => {
+      try {
+        await setPersistence(auth, indexedDBLocalPersistence);
+        return;
+      } catch (idbErr) {
+        console.warn("[Firebase Auth] IndexedDB persistence unavailable, falling back to localStorage:", idbErr);
+      }
+      try {
+        await setPersistence(auth, browserLocalPersistence);
+        return;
+      } catch (localErr) {
+        console.warn("[Firebase Auth] localStorage persistence unavailable, falling back to sessionStorage:", localErr);
+      }
+      try {
+        await setPersistence(auth, browserSessionPersistence);
+      } catch (sessionErr) {
+        console.warn("[Firebase Auth Persistence Warning]:", sessionErr);
+      }
+    })();
+  }
+  return persistencePromise;
+}
+
+/**
+ * Waits for Firebase Auth to finish restoring any persisted session from storage.
+ */
+export async function waitForAuthInit(): Promise<User | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    if (typeof (auth as any).authStateReady === 'function') {
+      await (auth as any).authStateReady();
+      return auth.currentUser;
+    }
+  } catch (err) {
+    console.warn("[Firebase Auth] authStateReady notice:", err);
+  }
+  return new Promise((resolve) => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      unsubscribe();
+      resolve(currentUser);
+    });
   });
+}
+
+// Kick off persistence verification eagerly on client load
+if (typeof window !== 'undefined') {
+  ensureAuthPersistence().catch(() => {});
 }
 
 // Google Sign-In Provider
@@ -215,6 +288,7 @@ export function isMobileBrowser(): boolean {
  * Inside embedded iframes, strictly prevents iframe redirects that cause Google 403 errors.
  */
 export async function loginWithGoogle(preferRedirectOnMobile: boolean = true): Promise<User | null> {
+  await ensureAuthPersistence();
   const inIframe = isInsideIframe();
   const onMobile = isMobileBrowser();
 
@@ -274,6 +348,7 @@ export async function loginWithGoogleRedirect(): Promise<void> {
     throw err;
   }
   try {
+    await ensureAuthPersistence();
     await signInWithRedirect(auth, googleProvider);
   } catch (error) {
     console.error("Google Auth Redirect Exception:", error);
@@ -294,6 +369,7 @@ export async function checkRedirectLoginResult(): Promise<User | null> {
   if (!redirectResultPromise) {
     redirectResultPromise = (async () => {
       try {
+        await ensureAuthPersistence();
         const result = await getRedirectResult(auth);
         if (result && result.user) {
           return result.user;
@@ -313,6 +389,7 @@ export async function checkRedirectLoginResult(): Promise<User | null> {
  */
 export async function loginWithEmail(email: string, pass: string): Promise<User> {
   try {
+    await ensureAuthPersistence();
     const res = await signInWithEmailAndPassword(auth, email.trim(), pass);
     return res.user;
   } catch (error) {
@@ -326,6 +403,7 @@ export async function loginWithEmail(email: string, pass: string): Promise<User>
  */
 export async function registerWithEmail(email: string, pass: string, displayName?: string): Promise<User> {
   try {
+    await ensureAuthPersistence();
     const res = await createUserWithEmailAndPassword(auth, email.trim(), pass);
     if (displayName && res.user) {
       try {
@@ -346,6 +424,11 @@ export async function registerWithEmail(email: string, pass: string, displayName
  */
 export async function logoutUser(): Promise<void> {
   try {
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        sessionStorage.removeItem('tg_admin_email');
+      }
+    } catch {}
     await signOut(auth);
   } catch (error) {
     console.error("Auth Sign Out Error:", error);

@@ -17,7 +17,7 @@ import {
   checkRedirectLoginResult 
 } from '../../lib/firebase';
 import { syncUserProfile } from '../../lib/db';
-import { saveAuthReturnState } from '../../lib/authRedirect';
+import { saveAuthReturnState, isProtectedAdminPath } from '../../lib/authRedirect';
 
 interface AdminLoginPortalProps {
   user: FirebaseUser | null;
@@ -83,10 +83,14 @@ export const AdminLoginPortal: React.FC<AdminLoginPortalProps> = ({
     setSuccessText(null);
     setLoading(true);
 
-    // Save return destination so redirect restores accurately
+    // Save exact current admin destination (e.g. /admin/blog_posts) so redirect restores accurately
+    const currentAdminUrl =
+      typeof window !== 'undefined' && isProtectedAdminPath(window.location.pathname)
+        ? window.location.pathname + window.location.search + window.location.hash
+        : '/admin';
     saveAuthReturnState({
       tab: 'dashboard',
-      url: '/admin'
+      url: currentAdminUrl
     });
 
     try {
@@ -267,7 +271,7 @@ export const AdminLoginPortal: React.FC<AdminLoginPortalProps> = ({
             <button
               onClick={() => {
                 if (onEnterDashboard) onEnterDashboard();
-                else if (typeof window !== 'undefined') window.location.href = '/dashboard';
+                else if (typeof window !== 'undefined' && !isProtectedAdminPath(window.location.pathname)) window.location.href = '/admin';
               }}
               className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-blue-600 via-indigo-600 to-rose-600 hover:from-blue-700 hover:to-rose-700 text-white font-bold text-sm shadow-lg shadow-blue-500/25 transition-all duration-200 flex items-center justify-center space-x-2 cursor-pointer hover:scale-[1.01]"
             >
@@ -406,7 +410,7 @@ export const AdminLoginPortal: React.FC<AdminLoginPortalProps> = ({
             </p>
             <div className="pt-1">
               <a
-                href="https://tonygists.name.ng/dashboard"
+                href={`https://www.tonygists.name.ng${typeof window !== 'undefined' && isProtectedAdminPath(window.location.pathname) ? window.location.pathname + window.location.search : '/admin'}`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-full inline-flex items-center justify-center space-x-1.5 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs transition-colors shadow-sm cursor-pointer"
