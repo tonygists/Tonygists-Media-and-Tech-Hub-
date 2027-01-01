@@ -17,7 +17,7 @@ import {
   timingSafeEqualStrings,
   AdminAuthorizationResult
 } from '../../src/lib/firebaseTokenVerifier';
-import { handleWorkerBlogAutomationRoutes } from '../../src/lib/workerBlogAutomation';
+import { handleWorkerBlogAutomationRoutes, invalidateWorkerPostsCache } from '../../src/lib/workerBlogAutomation';
 import { handleWorkerCountdownRoutes } from '../../src/lib/workerCountdownRoutes';
 import {
   ensureWebsitePopupsD1Table,
@@ -11315,6 +11315,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           VALUES (?, ?, ?, ?) 
           ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
         `).bind(collectionName, targetId, JSON.stringify(body), new Date().toISOString()).run();
+        if (collectionName === 'posts') invalidateWorkerPostsCache();
         return new Response(JSON.stringify({ success: true, id: targetId }), {
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
         });
@@ -11360,6 +11361,7 @@ export const onRequest = async (context: { request: Request; env: Env; waitUntil
           }
         } else {
           await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind(collectionName, docId).run();
+          if (collectionName === 'posts') invalidateWorkerPostsCache();
         }
         return new Response(JSON.stringify({ success: true }), {
           headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }

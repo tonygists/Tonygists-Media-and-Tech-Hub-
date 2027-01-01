@@ -138,6 +138,7 @@ async function isAuthorizedWorkerAdmin(request: Request, env: Env): Promise<bool
 }
 import {
   handleWorkerBlogAutomationRoutes,
+  invalidateWorkerPostsCache,
   runScheduledMaintenance,
   ensureAutomationTables
 } from './src/lib/workerBlogAutomation';
@@ -11775,6 +11776,7 @@ export default {
             VALUES (?, ?, ?, ?) 
             ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
           `).bind(collectionName, targetId, JSON.stringify(docBody), new Date().toISOString()).run();
+          if (collectionName === 'posts') invalidateWorkerPostsCache();
           return new Response(JSON.stringify({ success: true, id: targetId }), {
             headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }
           });
@@ -11846,6 +11848,7 @@ export default {
             });
           } else {
             await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind(collectionName, docId).run();
+            if (collectionName === 'posts') invalidateWorkerPostsCache();
           }
           return new Response(JSON.stringify({ success: true }), {
             headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders }

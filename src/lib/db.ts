@@ -875,18 +875,60 @@ export function addDeletedPostIds(ids: string[]): void {
   } catch (e) {}
 }
 
-export async function syncDeletedIdsFromServer(): Promise<void> {
+export function removeDeletedPostIds(ids: string[]): void {
   try {
-    const res = await fetch('/api/blog/deleted-ids');
-    if (res.ok) {
-      const data = await res.json();
-      if (data && Array.isArray(data.deletedIds)) {
-        addDeletedPostIds(data.deletedIds);
-      }
+    const cleanIds = ids.map(id => String(id || '').trim()).filter(Boolean);
+    if (cleanIds.length === 0) return;
+    const set = getDeletedPostIds();
+    let changed = false;
+    cleanIds.forEach(id => {
+      if (set.delete(id)) changed = true;
+    });
+    if (changed) {
+      localStorage.setItem('tonygists_deleted_post_ids', JSON.stringify(Array.from(set)));
     }
-  } catch (e) {
-    console.warn("[syncDeletedIdsFromServer] Notice:", e);
+  } catch (e) {}
+}
+
+const DELETED_IDS_SYNC_TTL_MS = 60 * 1000;
+let lastDeletedIdsSyncAt = 0;
+let deletedIdsSyncInflight: Promise<void> | null = null;
+
+export async function syncDeletedIdsFromServer(): Promise<void> {
+  const now = Date.now();
+  if (lastDeletedIdsSyncAt > 0 && now - lastDeletedIdsSyncAt < DELETED_IDS_SYNC_TTL_MS) {
+    return;
   }
+  if (deletedIdsSyncInflight) {
+    return deletedIdsSyncInflight;
+  }
+  deletedIdsSyncInflight = (async () => {
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
+      try {
+        const res = await fetch('/api/blog/deleted-ids', {
+          signal: controller ? controller.signal : undefined,
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = await res.json();
+          if (data && Array.isArray(data.deletedIds)) {
+            addDeletedPostIds(data.deletedIds);
+          }
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      lastDeletedIdsSyncAt = Date.now();
+    } catch (e) {
+      lastDeletedIdsSyncAt = Date.now();
+      console.warn("[syncDeletedIdsFromServer] Notice:", e);
+    } finally {
+      deletedIdsSyncInflight = null;
+    }
+  })();
+  return deletedIdsSyncInflight;
 }
 
 function normalizeEditorialPostCategory(rawCategory?: string, slug?: string, title?: string): string {
@@ -1028,8 +1070,8 @@ export async function fetchBlogPosts(
     Boolean(p.slug && deletedIds.has(p.slug)) ||
     Boolean(p.bloggerId && deletedIds.has(p.bloggerId));
 
-  const registerPost = (raw: BlogPost, preferIncoming: boolean = false) => {
-    if (isDeleted(raw)) return;
+  const registerPost = (raw: BlogPost, preferIncoming: boolean = false, trustLiveServer: boolean = false) => {
+    if (!raw || (!trustLiveServer && isDeleted(raw))) return;
     const p = normalizeBlogPostForCatalog(raw);
     const idKey = String(p.id || '').trim();
     if (!idKey) return;
@@ -1115,7 +1157,7 @@ export async function fetchBlogPosts(
       const data = await res.json();
       if (data && Array.isArray(data.posts)) {
         data.posts.forEach((p: BlogPost) => {
-          registerPost(p, true);
+          registerPost(p, true, true);
         });
       }
     }
@@ -1417,6 +1459,9 @@ export async function bulkUpdateBlogPostStatus(
   if (!postIds || postIds.length === 0) return { success: true, count: 0 };
   const published = status === 'published';
   const nowIso = new Date().toISOString();
+  if (status !== 'deleted') {
+    removeDeletedPostIds(postIds);
+  }
 
   let clientSuccessCount = 0;
   for (const id of postIds) {
@@ -1658,6 +1703,9 @@ export async function updateBlogPostPublishStatus(
   }
 
   const nowIso = new Date().toISOString();
+  if (status !== 'deleted') {
+    removeDeletedPostIds([postId]);
+  }
 
   // 1. Update in Firestore via Client SDK
   try {
@@ -1739,8 +1787,8 @@ export async function fetchAdminBloggerPostsDetailed(forceRefresh: boolean = fal
       Boolean(p.slug && deletedIds.has(p.slug)) ||
       Boolean(p.bloggerId && deletedIds.has(p.bloggerId));
 
-    const register = (raw: BlogPost, preferIncoming: boolean) => {
-      if (isDeleted(raw)) return;
+    const register = (raw: BlogPost, preferIncoming: boolean, trustLiveServer: boolean = false) => {
+      if (!raw || (!trustLiveServer && isDeleted(raw))) return;
       const p = normalizeBlogPostForCatalog(raw);
       const idKey = String(p.id || '').trim();
       if (!idKey) return;
@@ -1794,8 +1842,8 @@ export async function fetchAdminBloggerPostsDetailed(forceRefresh: boolean = fal
     }
 
     if (d1Outcome.status === 'fulfilled' && Array.isArray(d1Outcome.value)) {
-      // D1 wins ties over older Firestore/static copies
-      d1Outcome.value.forEach((p) => register(p, true));
+      // D1 wins ties over older Firestore/static copies and is never hidden by stale local tombstones
+      d1Outcome.value.forEach((p) => register(p, true, true));
     } else if (d1Outcome.status === 'rejected') {
       const msg = d1Outcome.reason?.message || 'Server post API unavailable';
       console.warn("[fetchAdminBloggerPosts] API fetch notice:", msg);
@@ -1949,6 +1997,9 @@ export async function saveBlogPost(post: Partial<BlogPost> & { id?: string }): P
     });
   }
 
+  if (effectiveStatus !== 'deleted') {
+    removeDeletedPostIds([targetId, cleanSlug, String(post.id || ''), String(post.slug || ''), String(post.bloggerId || '')]);
+  }
   emitBlogPostsUpdated({ action: 'save-post', postId: targetId, slug: cleanSlug, status: effectiveStatus });
   return targetId;
 }

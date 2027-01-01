@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Star, Save, ShieldCheck, User, CreditCard, Download, Settings, FileText, Layers,
   Plus, Edit2, Trash2, Check, Copy, RefreshCw, Upload, FileLock, Mail, Send,
@@ -2458,8 +2458,9 @@ const AdminDashboard: React.FC<{
   const [isMigratingXml, setIsMigratingXml] = useState(false);
   const [xmlMigrationSuccess, setXmlMigrationSuccess] = useState('');
 
-  // Local spinners
-  const [isLoading, setIsLoading] = useState(true);
+  // Non-blocking background sync flag (never blocks rendering of the workspace)
+  const [isLoading, setIsLoading] = useState(false);
+  const reloadInflightRef = useRef<boolean>(false);
 
   // Core single blog syndication handler
   const syndicateBlogPost = async (post: BlogPost): Promise<any> => {
@@ -2525,8 +2526,10 @@ const AdminDashboard: React.FC<{
     throw new Error("Invalid reply packet structure from API proxy.");
   };
 
-  // Trigger loading details independently and concurrently
+  // Trigger loading details independently and concurrently in the background
   async function reloadAllAdminData() {
+    if (reloadInflightRef.current) return;
+    reloadInflightRef.current = true;
     setIsLoading(true);
     setAdminFetchError(null);
 
@@ -2629,6 +2632,7 @@ const AdminDashboard: React.FC<{
       console.warn("Administration folders refresh warning:", err);
       setAdminFetchError("Database response delay encountered. Interface restored with safe fallback data.");
     } finally {
+      reloadInflightRef.current = false;
       setIsLoading(false);
     }
   }
@@ -4813,19 +4817,7 @@ const AdminDashboard: React.FC<{
 
       {/* 2. MAIN ADMINISTRATION WORKSPACE */}
       <div className="lg:col-span-3 bg-slate-950 border border-slate-850 rounded-3xl p-6 min-h-[500px] text-slate-100">
-        {isLoading ? (
-          <div className="py-20 text-center font-mono text-slate-500 animate-pulse text-xs space-y-4">
-            <RefreshCw className="w-8 h-8 animate-spin mx-auto text-rose-500" />
-            <div>Reflecting active document pools from Google Cloud Services...</div>
-            <button
-              onClick={() => reloadAllAdminData()}
-              className="px-4 py-2 bg-slate-900 border border-slate-800 text-slate-300 hover:bg-rose-600 hover:text-white rounded-xl transition-all cursor-pointer font-bold"
-            >
-              Force Refresh Dashboard
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-8 animate-fadeIn text-xs">
+        <div className="space-y-8 animate-fadeIn text-xs">
             {adminFetchError && (
               <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-2xl flex items-center justify-between text-xs text-amber-300 font-mono">
                 <div className="flex items-center space-x-2">
@@ -12345,8 +12337,7 @@ const AdminDashboard: React.FC<{
                 onRefreshData={reloadAllAdminData}
               />
             )}
-          </div>
-        )}
+        </div>
       </div>
 
       {/* ==========================================
