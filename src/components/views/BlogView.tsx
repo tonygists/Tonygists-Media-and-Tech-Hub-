@@ -19,6 +19,7 @@ import IMPORTED_POSTS from '../../data/importedPosts.json';
 import { CustomHtmlRenderer } from '../CustomHtmlInjections';
 import { AdSenseSlot } from '../AdSenseSlot';
 import { getUniquePostImage } from '../../lib/blogDeduplication';
+import { isPostPubliclyVisible } from '../../lib/blogPublishing';
 import { PRIORITY_EDITORIAL_CATEGORIES } from '../../lib/blogAutomation';
 import { GlobalSidebar } from '../sidebar/GlobalSidebar';
 import { SafeHtmlEmbedRenderer } from '../common/SafeHtmlEmbedRenderer';
@@ -235,13 +236,14 @@ export const BlogView: React.FC<BlogViewProps> = ({
 
   // Editorial feed posts: exclude App Privacy Policies & compliance docs from main blog listings
   const editorialPosts = useMemo(() => {
+    const nowMs = Date.now();
     return posts.filter(
       (p) =>
         !p.isComplianceDocument &&
         p.category !== 'App Privacy Policies' &&
         !isPostDeleted(p.id) &&
         !isPostDeleted(p.slug) &&
-        (p.status || 'published') === 'published'
+        isPostPubliclyVisible(p, nowMs)
     );
   }, [posts]);
 

@@ -7,6 +7,14 @@ import { GoogleGenAI } from '@google/genai';
 import { generateHighQualityFallbackArticle } from './fallbackGenerator';
 import { deriveMeaningfulTitleFromContent, isPlaceholderTitle } from './src/lib/postTitleGenerator';
 import { deduplicateBlogPosts, analyzeDuplicatePosts, getSmartCategoryFeaturedImage, isRestrictedTopic } from './src/lib/blogDeduplication';
+import {
+  enrichPostWithCanonicalUrls,
+  isGenuineBloggerPost,
+  isPostPubliclyVisible,
+  isScheduledPostDue,
+  parseWatDateTimeToIso,
+  TONYGISTS_PUBLIC_ORIGIN,
+} from './src/lib/blogPublishing';
 import { EXPANDED_BLOG_POSTS } from './src/data/blogArticles';
 import {
   resolvePageSeoMetadata,
@@ -14838,7 +14846,7 @@ async function checkAndAutoSyndicateRecentBloggerPosts(bloggerPosts: any[]) {
   }
 }
 
-// B. Route to fetch and parse live feed posts & static pages from tonyodijie.blogspot.com and local Firestore
+// B. Route to fetch and parse live feed posts & static pages from D1, Firestore, and local caches
 app.get('/api/blogger/posts', async (req, res) => {
   try {
     // Set explicit anti-caching headers to force fresh revalidation
@@ -14852,31 +14860,32 @@ app.get('/api/blogger/posts', async (req, res) => {
     const isFallback = bloggerResult.isFallback;
     const errorMsg = bloggerResult.error;
     const firestorePosts = await getFirestorePostsREST();
+    const d1Posts = await d1Database.queryDocuments('posts').catch(() => []);
 
     const deletedIds = getDeletedPostIdsServer();
     const mergedMap = new Map<string, any>();
-    if (Array.isArray(bloggerPosts)) {
-      bloggerPosts.forEach(p => {
-        if (p && p.id && !deletedIds.has(p.id) && !deletedIds.has(p.slug) && !deletedIds.has(p.bloggerId)) {
-          mergedMap.set(p.id, p);
-        }
-      });
-    }
-    if (Array.isArray(firestorePosts)) {
-      firestorePosts.forEach(p => {
-        if (p && p.id && !deletedIds.has(p.id) && !deletedIds.has(p.slug) && !deletedIds.has(p.bloggerId)) {
-          const prev = mergedMap.get(p.id);
-          const effectiveViews = Math.max(prev?.viewCount || prev?.views || 0, p.viewCount || p.views || 0);
-          mergedMap.set(p.id, {
-            ...(prev || {}),
-            ...p,
-            views: effectiveViews,
-            viewCount: effectiveViews,
-            socialSync: p.socialSync || prev?.socialSync
-          });
-        }
-      });
-    }
+    const upsertMerged = (p: any, preferIncoming: boolean = false) => {
+      if (!p || !p.id || deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug)) || (p.bloggerId && deletedIds.has(p.bloggerId))) {
+        return;
+      }
+      const prev = mergedMap.get(p.id);
+      if (!prev) {
+        mergedMap.set(p.id, enrichPostWithCanonicalUrls(p, TONYGISTS_PUBLIC_ORIGIN));
+        return;
+      }
+      const prevTs = Math.max(getMs(prev.updatedAt), getMs(prev.publishedAt));
+      const nextTs = Math.max(getMs(p.updatedAt), getMs(p.publishedAt));
+      const useNext = preferIncoming ? nextTs >= prevTs : nextTs > prevTs;
+      const effectiveViews = Math.max(prev?.viewCount || prev?.views || 0, p.viewCount || p.views || 0);
+      const merged = useNext
+        ? { ...prev, ...p, views: effectiveViews, viewCount: effectiveViews, socialSync: p.socialSync || prev?.socialSync }
+        : { ...p, ...prev, views: effectiveViews, viewCount: effectiveViews, socialSync: prev?.socialSync || p.socialSync };
+      mergedMap.set(p.id, enrichPostWithCanonicalUrls(merged, TONYGISTS_PUBLIC_ORIGIN));
+    };
+
+    if (Array.isArray(bloggerPosts)) bloggerPosts.forEach(p => upsertMerged(p, false));
+    if (Array.isArray(firestorePosts)) firestorePosts.forEach(p => upsertMerged(p, false));
+    if (Array.isArray(d1Posts)) d1Posts.forEach(p => upsertMerged(p, true));
 
     // Ensure every post in mergedMap has a realistic, persistent view count in [4000, 1000000000] and comment count
     mergedMap.forEach((val, key) => {
@@ -14898,11 +14907,10 @@ app.get('/api/blogger/posts', async (req, res) => {
       }
     });
 
-    const posts = Array.from(mergedMap.values());
-    posts.sort((a, b) => {
-      return getMs(b.publishedAt) - getMs(a.publishedAt);
-    });
-    
+    let posts = Array.from(mergedMap.values());
+    posts = await promoteDueScheduledPostsExpress(posts);
+    posts.sort((a, b) => getMs(b.publishedAt) - getMs(a.publishedAt));
+
     // Asynchronously scan, syndicate, and register any untracked recent posts in background
     setTimeout(() => {
       checkAndAutoSyndicateRecentBloggerPosts(posts).catch(err => {
@@ -14911,20 +14919,22 @@ app.get('/api/blogger/posts', async (req, res) => {
     }, 50);
 
     const includeUnpublished = req.query.includeUnpublished === 'true' || req.query.all === 'true';
-    let filteredPosts = posts;
-    if (!includeUnpublished) {
-      filteredPosts = posts.filter(p => p.published !== false && p.status !== 'unpublished' && p.status !== 'draft' && p.status !== 'deleted');
-    }
+    const nowMs = Date.now();
+    const filteredPosts = includeUnpublished
+      ? posts
+      : posts.filter(p => isPostPubliclyVisible(p, nowMs));
 
     return res.json({ posts: filteredPosts, isFallback, error: errorMsg, totalAll: posts.length });
   } catch (error: any) {
     console.warn('[Blogger Sync Notice]', error?.message || error);
     if (cachedBloggerPosts) {
       const includeUnpublished = req.query.includeUnpublished === 'true' || req.query.all === 'true';
-      let filteredPosts = cachedBloggerPosts;
-      if (!includeUnpublished) {
-        filteredPosts = cachedBloggerPosts.filter(p => p.published !== false && p.status !== 'unpublished' && p.status !== 'draft' && p.status !== 'deleted');
-      }
+      const nowMs = Date.now();
+      const filteredPosts = includeUnpublished
+        ? cachedBloggerPosts.map(p => enrichPostWithCanonicalUrls(p, TONYGISTS_PUBLIC_ORIGIN))
+        : cachedBloggerPosts
+            .filter(p => isPostPubliclyVisible(p, nowMs))
+            .map(p => enrichPostWithCanonicalUrls(p, TONYGISTS_PUBLIC_ORIGIN));
       return res.json({ posts: filteredPosts, isFallback: true, error: 'Unable to refresh blog. Showing previously loaded posts.', totalAll: cachedBloggerPosts.length });
     }
     return res.status(500).json({ error: 'Sync failed with: ' + error?.message, isFallback: true });
@@ -14937,20 +14947,30 @@ app.post(['/api/blogger/publish-status', '/api/admin/blog/bulk-status'], async (
     if (!await isAuthorizedAdmin(req)) {
       return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
     }
-    const { postId, postIds, published, status } = req.body || {};
-    
+    const { postId, postIds, published, status, scheduledAt } = req.body || {};
+
     // Determine new status & published flag
     let newStatus: string;
     let isPub: boolean;
     if (status) {
-      newStatus = status;
-      isPub = status === 'published';
+      newStatus = String(status).toLowerCase();
+      isPub = newStatus === 'published';
     } else if (published !== undefined) {
       isPub = published === true;
       newStatus = isPub ? 'published' : 'unpublished';
     } else {
       isPub = true;
       newStatus = 'published';
+    }
+
+    let normalizedScheduledAt: string | undefined;
+    if (newStatus === 'scheduled' && scheduledAt) {
+      normalizedScheduledAt = parseWatDateTimeToIso(scheduledAt) || undefined;
+      if (normalizedScheduledAt && new Date(normalizedScheduledAt).getTime() <= Date.now()) {
+        newStatus = 'published';
+        isPub = true;
+        normalizedScheduledAt = undefined;
+      }
     }
 
     const targetIds: string[] = Array.isArray(postIds) ? postIds : (postId ? [postId] : []);
@@ -14960,27 +14980,42 @@ app.post(['/api/blogger/publish-status', '/api/admin/blog/bulk-status'], async (
 
     const nowIso = new Date().toISOString();
     let updatedCount = 0;
+    if (!cachedBloggerPosts) cachedBloggerPosts = loadDiskBloggerCache() || [];
 
     for (const id of targetIds) {
-      // 1. Update in-memory cache
-      if (cachedBloggerPosts) {
-        const idx = cachedBloggerPosts.findIndex((p: any) => p.id === id || p.slug === id);
-        if (idx >= 0) {
-          cachedBloggerPosts[idx] = {
-            ...cachedBloggerPosts[idx],
-            published: isPub,
-            status: newStatus,
-            updatedAt: nowIso
-          };
-        }
-      }
+      const existingD1 = await d1Database.getDocument('posts', id).catch(() => null);
+      const cacheIdx = cachedBloggerPosts.findIndex((p: any) => p.id === id || p.slug === id);
+      const baseDoc = (cacheIdx >= 0 ? cachedBloggerPosts[cacheIdx] : null) || existingD1 || { id };
 
-      // 2. Persist to Firestore REST
-      await saveFirestorePostREST(id, {
+      const updatedDoc = enrichPostWithCanonicalUrls({
+        ...baseDoc,
+        id: baseDoc.id || id,
         published: isPub,
         status: newStatus,
+        ...(newStatus === 'published' ? { scheduledAt: null } : {}),
+        ...(newStatus === 'scheduled' && normalizedScheduledAt ? { scheduledAt: normalizedScheduledAt, publishedAt: normalizedScheduledAt } : {}),
+        updatedAt: nowIso
+      }, TONYGISTS_PUBLIC_ORIGIN);
+
+      // 1. Update in-memory cache
+      if (cacheIdx >= 0) {
+        cachedBloggerPosts[cacheIdx] = updatedDoc;
+      } else if (baseDoc && baseDoc.title) {
+        cachedBloggerPosts.unshift(updatedDoc);
+      }
+
+      // 2. Persist to Firestore REST & Cloudflare D1
+      await saveFirestorePostREST(updatedDoc.id, {
+        published: isPub,
+        status: newStatus,
+        ...(newStatus === 'published' ? { scheduledAt: null } : {}),
+        ...(newStatus === 'scheduled' && normalizedScheduledAt ? { scheduledAt: normalizedScheduledAt, publishedAt: normalizedScheduledAt } : {}),
+        publicUrl: updatedDoc.publicUrl,
+        publicPath: updatedDoc.publicPath,
+        canonicalUrl: updatedDoc.canonicalUrl,
         updatedAt: nowIso
       });
+      await d1Database.saveDocument('posts', updatedDoc.id, updatedDoc).catch(() => {});
       updatedCount++;
     }
 
@@ -14996,6 +15031,11 @@ app.post(['/api/blogger/publish-status', '/api/admin/blog/bulk-status'], async (
           if (idx >= 0) {
             imported[idx].published = isPub;
             imported[idx].status = newStatus;
+            if (newStatus === 'published') imported[idx].scheduledAt = null;
+            if (newStatus === 'scheduled' && normalizedScheduledAt) {
+              imported[idx].scheduledAt = normalizedScheduledAt;
+              imported[idx].publishedAt = normalizedScheduledAt;
+            }
             imported[idx].updatedAt = nowIso;
           }
         });
@@ -15005,6 +15045,7 @@ app.post(['/api/blogger/publish-status', '/api/admin/blog/bulk-status'], async (
       console.warn("[Publish Status] Disk persistence error:", diskErr);
     }
 
+    lastBloggerFetchTime = 0;
     return res.json({ success: true, count: updatedCount, published: isPub, status: newStatus });
   } catch (err: any) {
     console.error("[Publish Status Error]:", err);
@@ -15564,7 +15605,16 @@ app.post('/api/blog/save-post', async (req, res) => {
       slugCounter++;
     }
 
-    const isPendingDraftOrScheduled = postData.status === 'draft' || postData.status === 'scheduled' || postData.published === false;
+    const rawStatus = String(postData.status || (postData.published === false ? 'draft' : 'published')).toLowerCase();
+    const rawSched = postData.scheduledAt || (rawStatus === 'scheduled' ? postData.publishedAt : undefined);
+    const normalizedScheduledIso = rawSched ? (parseWatDateTimeToIso(rawSched) || undefined) : undefined;
+    const effectiveStatus =
+      rawStatus === 'scheduled' && normalizedScheduledIso && new Date(normalizedScheduledIso).getTime() <= Date.now()
+        ? 'published'
+        : rawStatus;
+    const isEffectivePublished = effectiveStatus === 'published';
+
+    const isPendingDraftOrScheduled = !isEffectivePublished;
     const rawViews = postData.viewCount !== undefined ? postData.viewCount : postData.views;
     const viewCount = isPendingDraftOrScheduled
       ? (rawViews !== undefined && rawViews !== null && Number(rawViews) >= 0 ? Math.min(Number(rawViews), 1000000000) : 0)
@@ -15572,8 +15622,25 @@ app.post('/api/blog/save-post', async (req, res) => {
         ? Math.min(Number(rawViews), 1000000000)
         : generateInitialPostViewsServer(postId, postData.title || '');
 
-    const fullPostData = { ...postData, id: postId, slug, viewCount, views: viewCount };
-    
+    const nowIso = new Date().toISOString();
+    const fullPostData = enrichPostWithCanonicalUrls({
+      ...postData,
+      id: postId,
+      slug,
+      status: effectiveStatus,
+      published: isEffectivePublished,
+      scheduledAt: effectiveStatus === 'scheduled' ? normalizedScheduledIso : null,
+      publishedAt:
+        effectiveStatus === 'scheduled' && normalizedScheduledIso
+          ? normalizedScheduledIso
+          : (postData.publishedAt ? (parseWatDateTimeToIso(postData.publishedAt) || postData.publishedAt) : nowIso),
+      updatedAt: nowIso,
+      source: postData.source || (isGenuineBloggerPost(postData) ? 'blogger' : 'native'),
+      publishingDestination: postData.publishingDestination || (isGenuineBloggerPost(postData) ? 'blogger' : 'tonygists'),
+      viewCount,
+      views: viewCount
+    }, TONYGISTS_PUBLIC_ORIGIN);
+
     // Save to Firestore via REST and Cloudflare D1 mirror
     const writeSuccess = await saveFirestorePostREST(postId, fullPostData);
     await d1Database.saveDocument('posts', postId, fullPostData).catch(() => {});
@@ -16367,21 +16434,32 @@ app.post('/api/admin/blog/generate-single', async (req, res) => {
 // Publish an approved draft post
 app.post('/api/admin/blog/posts/:id/publish', async (req, res) => {
   try {
+    if (!await isAuthorizedAdmin(req)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized administrator access required.' });
+    }
     const postId = decodeURIComponent(req.params.id);
     const body = req.body || {};
     const nowIso = new Date().toISOString();
     if (!cachedBloggerPosts) cachedBloggerPosts = loadDiskBloggerCache() || [];
     const idx = cachedBloggerPosts.findIndex((p: any) => p.id === postId || p.slug === postId);
     const existing = idx >= 0 ? cachedBloggerPosts[idx] : (await d1Database.getDocument('posts', postId)) || { id: postId };
-    const updated = {
+    const existingPubMs = getMs(existing.publishedAt);
+    const resolvedPublishedAt =
+      existingPubMs > 0 && existingPubMs <= Date.now()
+        ? existing.publishedAt
+        : nowIso;
+    const updated = enrichPostWithCanonicalUrls({
       ...existing,
       ...body,
       id: existing.id || postId,
       status: 'published',
       published: true,
-      publishedAt: existing.publishedAt || nowIso,
+      scheduledAt: null,
+      source: body.source || existing.source || (isGenuineBloggerPost(existing) ? 'blogger' : 'native'),
+      publishingDestination: body.publishingDestination || existing.publishingDestination || (isGenuineBloggerPost(existing) ? 'blogger' : 'tonygists'),
+      publishedAt: resolvedPublishedAt,
       updatedAt: nowIso
-    };
+    }, TONYGISTS_PUBLIC_ORIGIN);
     if (idx >= 0) {
       cachedBloggerPosts[idx] = updated;
     } else {
@@ -17938,10 +18016,57 @@ function escapeHtml(str: string): string {
     .replace(/'/g, '&#039;');
 }
 
-// Unified server-side catalog merging Firestore, Blogger feeds, disk caches, and fallback generators
-async function getAllCatalogPostsServer(): Promise<any[]> {
+// Auto-promote any scheduled blog posts whose scheduled UTC time has arrived
+async function promoteDueScheduledPostsExpress(posts: any[]): Promise<any[]> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  let promotedAny = false;
+  const out = [];
+
+  for (const raw of posts) {
+    if (raw && isScheduledPostDue(raw, nowMs)) {
+      const promoted = enrichPostWithCanonicalUrls({
+        ...raw,
+        status: 'published',
+        published: true,
+        publishedAt: raw.scheduledAt || raw.publishedAt || nowIso,
+        scheduledAt: null,
+        updatedAt: nowIso
+      }, TONYGISTS_PUBLIC_ORIGIN);
+      promotedAny = true;
+      await d1Database.saveDocument('posts', promoted.id, promoted).catch(() => {});
+      await saveFirestorePostREST(promoted.id, {
+        status: 'published',
+        published: true,
+        publishedAt: promoted.publishedAt,
+        scheduledAt: null,
+        publicUrl: promoted.publicUrl,
+        publicPath: promoted.publicPath,
+        canonicalUrl: promoted.canonicalUrl,
+        updatedAt: nowIso
+      }).catch(() => {});
+      if (cachedBloggerPosts) {
+        const idx = cachedBloggerPosts.findIndex((c: any) => c.id === promoted.id);
+        if (idx >= 0) cachedBloggerPosts[idx] = promoted;
+      }
+      out.push(promoted);
+    } else {
+      out.push(raw);
+    }
+  }
+
+  if (promotedAny && cachedBloggerPosts) {
+    try { fs.writeFileSync(BLOGGER_CACHE_FILE, JSON.stringify(cachedBloggerPosts, null, 2), 'utf-8'); } catch {}
+    lastBloggerFetchTime = 0;
+  }
+  return out;
+}
+
+// Unified server-side catalog merging Cloudflare D1, Firestore, Blogger feeds, disk caches, and fallback generators
+async function getAllCatalogPostsServer(includeDrafts: boolean = false): Promise<any[]> {
   const mergedMap = new Map<string, any>();
   const deletedIds = getDeletedPostIdsServer();
+  const nowMs = Date.now();
 
   const isValidArticle = (p: any): boolean => {
     if (!p) return false;
@@ -17955,17 +18080,14 @@ async function getAllCatalogPostsServer(): Promise<any[]> {
     return true;
   };
 
-  const enrichIfEmpty = (p: any): any => {
+  const enrichPost = (p: any): any => {
     if (!p) return p;
     let title = (p.title || '').trim();
-    let content = (p.content || '').trim();
+    const content = (p.content || '').trim();
 
-    // 1. If title is a placeholder, random ID, or number, derive a generic meaningful title directly from content or slug/topic
     if (isPlaceholderTitle(title)) {
       title = deriveMeaningfulTitleFromContent(content, title, p.slug || p.id);
     }
-
-    // 2. Ensure title is guaranteed non-placeholder
     if (isPlaceholderTitle(title)) {
       title = 'Innovative Technology Solutions for Modern Operations';
     }
@@ -17974,106 +18096,88 @@ async function getAllCatalogPostsServer(): Promise<any[]> {
       ? generateSeoSlug(title)
       : p.slug;
 
-    return {
+    return enrichPostWithCanonicalUrls({
       ...p,
       title,
       content,
       slug: finalSlug,
-      published: true,
-      status: 'published'
-    };
+    }, TONYGISTS_PUBLIC_ORIGIN);
   };
 
-  const isPublicDoc = (rawP: any): boolean => {
-    if (!rawP) return false;
-    const st = String(rawP.status || '').toLowerCase().trim();
-    if (st === 'deleted' || st === 'draft' || st === 'unpublished' || st === 'scheduled' || st === 'archived') return false;
-    if (rawP.published === false) return false;
-    return true;
+  const registerRecord = (rawP: any, preferIncoming: boolean = false) => {
+    if (!rawP || !rawP.id) return;
+    if (deletedIds.has(rawP.id) || (rawP.slug && deletedIds.has(rawP.slug)) || (rawP.bloggerId && deletedIds.has(rawP.bloggerId))) return;
+    const enriched = enrichPost(rawP);
+    if (!includeDrafts && !isValidArticle(enriched)) return;
+
+    const existing = mergedMap.get(String(enriched.id));
+    if (!existing) {
+      mergedMap.set(String(enriched.id), enriched);
+      return;
+    }
+    const existingTs = Math.max(getMs(existing.updatedAt), getMs(existing.publishedAt));
+    const nextTs = Math.max(getMs(enriched.updatedAt), getMs(enriched.publishedAt));
+    const shouldReplace = preferIncoming ? nextTs >= existingTs : nextTs > existingTs;
+    if (shouldReplace) {
+      mergedMap.set(String(enriched.id), { ...existing, ...enriched });
+    }
   };
 
-  // 1. Get Firestore posts via REST
+  // 1. Get authoritative Cloudflare D1 posts first
+  try {
+    const d1Posts = await d1Database.queryDocuments('posts').catch(() => []);
+    if (Array.isArray(d1Posts)) {
+      d1Posts.forEach(rawP => registerRecord(rawP, true));
+    }
+  } catch (e) {}
+
+  // 2. Get Firestore posts via REST
   try {
     const firestorePosts = await getFirestorePostsREST();
     if (Array.isArray(firestorePosts)) {
-      firestorePosts.forEach(rawP => {
-        if (rawP && rawP.id && !deletedIds.has(rawP.id) && !deletedIds.has(rawP.slug) && !deletedIds.has(rawP.bloggerId)) {
-          if (isPublicDoc(rawP)) {
-            const enriched = enrichIfEmpty(rawP);
-            if (isValidArticle(enriched)) {
-              mergedMap.set(String(enriched.id), enriched);
-            }
-          }
-        }
-      });
+      firestorePosts.forEach(rawP => registerRecord(rawP, false));
     }
   } catch (e) {}
 
-  // 2. Get Blogger / imported feed posts
+  // 3. Get Blogger / imported feed posts
   try {
     const bloggerRes = await getBloggerPostsInternal();
     if (bloggerRes && Array.isArray(bloggerRes.posts)) {
-      bloggerRes.posts.forEach(rawP => {
-        if (rawP && rawP.id && !deletedIds.has(rawP.id) && !deletedIds.has(rawP.slug) && !deletedIds.has(rawP.bloggerId)) {
-          if (isPublicDoc(rawP)) {
-            const enriched = enrichIfEmpty(rawP);
-            if (isValidArticle(enriched)) {
-              const existingInMap = mergedMap.get(String(enriched.id));
-              if (!existingInMap || !isValidArticle(existingInMap)) {
-                mergedMap.set(String(enriched.id), enriched);
-              }
-            }
-          }
-        }
-      });
+      bloggerRes.posts.forEach(rawP => registerRecord(rawP, false));
     }
   } catch (e) {}
 
-  // 3. Read importedPosts.json and blogger_cache.json
+  // 4. Read importedPosts.json
   try {
     if (fs.existsSync(IMPORTED_POSTS_FILE)) {
       const data = JSON.parse(fs.readFileSync(IMPORTED_POSTS_FILE, 'utf-8'));
       if (Array.isArray(data)) {
-        data.forEach(rawP => {
-          if (rawP && rawP.id && !deletedIds.has(rawP.id) && !deletedIds.has(rawP.slug)) {
-            if (isPublicDoc(rawP)) {
-              const enriched = enrichIfEmpty(rawP);
-              if (isValidArticle(enriched)) {
-                const existingInMap = mergedMap.get(String(enriched.id));
-                if (!existingInMap || !isValidArticle(existingInMap)) {
-                  mergedMap.set(String(enriched.id), enriched);
-                }
-              }
-            }
-          }
-        });
+        data.forEach(rawP => registerRecord(rawP, false));
       }
     }
   } catch (e) {}
 
-  // 4. Include curated flagship editorial articles from EXPANDED_BLOG_POSTS
+  // 5. Include curated flagship editorial articles from EXPANDED_BLOG_POSTS
   try {
     if (Array.isArray(EXPANDED_BLOG_POSTS)) {
       EXPANDED_BLOG_POSTS.forEach((rawP: any) => {
-        if (rawP && rawP.id && !deletedIds.has(rawP.id) && !deletedIds.has(rawP.slug)) {
-          const enriched = enrichIfEmpty({ ...rawP, published: true, status: 'published' });
-          if (isValidArticle(enriched)) {
-            const existingInMap = mergedMap.get(String(enriched.id));
-            if (!existingInMap || !isValidArticle(existingInMap)) {
-              mergedMap.set(String(enriched.id), enriched);
-            }
-          }
+        if (rawP && rawP.id && !mergedMap.has(String(rawP.id))) {
+          registerRecord({ ...rawP, published: true, status: 'published' }, false);
         }
       });
     }
   } catch (e) {}
 
-  const rawList = Array.from(mergedMap.values()).filter((p: any) => isValidArticle(p));
-  rawList.sort((a: any, b: any) => new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime());
-  
+  let rawList = await promoteDueScheduledPostsExpress(Array.from(mergedMap.values()));
+
+  if (!includeDrafts) {
+    rawList = rawList.filter((p: any) => isValidArticle(p) && isPostPubliclyVisible(p, nowMs));
+  }
+
+  rawList.sort((a: any, b: any) => getMs(b.publishedAt) - getMs(a.publishedAt));
+
   // Enforce robust deduplication by ID, Slug, Normalized Title, and Content Fingerprint
-  const uniqueList = deduplicateBlogPosts(rawList);
-  return uniqueList;
+  return deduplicateBlogPosts(rawList);
 }
 
 // Short-TTL server cache for non-article SEO metadata collections (settings, authors, services, products)
@@ -18914,7 +19018,11 @@ app.get('/api/blog/deleted-ids', (req, res) => {
 
 app.get('/api/blog/posts', async (req, res) => {
   try {
-    const posts = await getAllCatalogPostsServer();
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    const wantsDrafts = req.query.includeDrafts === 'true' && (await isAuthorizedAdmin(req).catch(() => false));
+    const posts = await getAllCatalogPostsServer(wantsDrafts);
     res.json({ success: true, posts });
   } catch (error: any) {
     res.status(500).json({ success: false, error: error.message });
@@ -18923,6 +19031,7 @@ app.get('/api/blog/posts', async (req, res) => {
 
 app.get('/api/blog/posts/:slug', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const { slug } = req.params;
     const decoded = decodeURIComponent(slug).trim();
     const deletedIds = getDeletedPostIdsServer();
@@ -18930,7 +19039,8 @@ app.get('/api/blog/posts/:slug', async (req, res) => {
       return res.status(404).json({ success: false, error: "Post not found" });
     }
 
-    const posts = await getAllCatalogPostsServer();
+    const wantsDrafts = req.query.includeDrafts === 'true' && (await isAuthorizedAdmin(req).catch(() => false));
+    const posts = await getAllCatalogPostsServer(wantsDrafts);
     const lowerDecoded = decoded.toLowerCase();
     const match =
       posts.find(p => p && typeof p.slug === 'string' && p.slug === decoded) ||
@@ -18938,12 +19048,15 @@ app.get('/api/blog/posts/:slug', async (req, res) => {
       posts.find(p => p && p.id && String(p.id) === decoded) ||
       posts.find(p => p && p.id && String(p.id).toLowerCase() === lowerDecoded) ||
       posts.find(p => p && p.bloggerId && String(p.bloggerId) === decoded);
-    
+
     if (match) {
       if (deletedIds.has(match.id) || (match.slug && deletedIds.has(match.slug)) || (match.bloggerId && deletedIds.has(match.bloggerId))) {
         return res.status(404).json({ success: false, error: "Post not found" });
       }
-      res.json({ success: true, post: match });
+      if (!wantsDrafts && !isPostPubliclyVisible(match, Date.now())) {
+        return res.status(404).json({ success: false, error: "Post not found" });
+      }
+      res.json({ success: true, post: enrichPostWithCanonicalUrls(match, TONYGISTS_PUBLIC_ORIGIN) });
     } else {
       res.status(404).json({ success: false, error: "Post not found", requestedSlug: decoded });
     }
@@ -19220,6 +19333,17 @@ async function startServer() {
   });
 
   startNewsletterScheduler();
+
+  // Promote due scheduled blog posts automatically every 60 seconds
+  setInterval(() => {
+    d1Database.queryDocuments('posts')
+      .then((d1Posts) => {
+        if (Array.isArray(d1Posts) && d1Posts.length > 0) {
+          return promoteDueScheduledPostsExpress(d1Posts);
+        }
+      })
+      .catch(() => {});
+  }, 60 * 1000);
 }
 
 startServer();

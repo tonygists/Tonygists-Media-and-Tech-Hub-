@@ -213,15 +213,10 @@ export function analyzeDuplicatePosts(posts: BlogPost[]): DeduplicationAnalysis 
 
 export function isRestrictedTopic(post: BlogPost): boolean {
   if (!post) return false;
-  // Never suppress admin-created AI drafts, scheduled posts, or custom generated articles
-  if (post.aiGenerated || post.status === 'draft' || post.status === 'scheduled') {
-    return false;
-  }
   const title = (post.title || '').trim();
   const slug = (post.slug || '').trim().toLowerCase();
-  const category = (post.category || '').toLowerCase().trim();
 
-  // Block raw utility/stub records imported from Blogger dumps
+  // Always block raw utility/stub records with no real article identity
   if (
     slug === 'robots.txt' ||
     slug === 'robotstxt' ||
@@ -236,10 +231,20 @@ export function isRestrictedTopic(post: BlogPost): boolean {
     return true;
   }
 
+  // Never suppress admin-created native, AI-generated, draft, scheduled, or published TonyGists articles
+  const isLegacyBloggerDump =
+    post.isBloggerImport === true ||
+    (post as any).isBloggerPost === true ||
+    (post as any).source === 'blogger' ||
+    (post as any).source === 'blogspot' ||
+    (typeof post.originalUrl === 'string' && post.originalUrl.includes('blogspot.com') && post.originalUrl.replace(/^https?:\/\/[^/]+\/?/, '').length > 0);
+  if (!isLegacyBloggerDump || post.aiGenerated || post.status === 'draft' || post.status === 'scheduled') {
+    return false;
+  }
+
+  const category = (post.category || '').toLowerCase().trim();
   const restrictedCats = [
-    'mfm news', 'christianity', 'biography', 'entertainment',
-    'church / religious', 'general news', 'mfm', 'sermon', 'religion',
-    'celebrity news', 'sports', 'politics', 'breaking news', 'consulting'
+    'mfm news', 'christianity', 'church / religious', 'mfm', 'sermon', 'religion'
   ];
   if (restrictedCats.includes(category)) return true;
 
@@ -252,7 +257,6 @@ export function isRestrictedTopic(post: BlogPost): boolean {
     /\bpmch\b/,
     /manna water/,
     /\bchristianity\b/,
-    /\bchristian\b/,
     /\bdevotional\b/,
     /\bprayer point/,
     /police raid/,

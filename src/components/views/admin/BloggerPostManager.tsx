@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Globe,
   RefreshCw,
@@ -41,9 +41,16 @@ import {
   deleteAllBlogspotPosts,
   draftAllBlogspotPosts,
   publishAllBlogspotPosts,
-  fetchAdminApi
+  fetchAdminApi,
+  emitBlogPostsUpdated
 } from '../../../lib/db';
 import { deduplicateBlogPosts } from '../../../lib/blogDeduplication';
+import {
+  resolvePostUrls,
+  formatWatDateTime,
+  getPostTimestampMs,
+  TONYGISTS_PUBLIC_ORIGIN
+} from '../../../lib/blogPublishing';
 import { deriveMeaningfulTitleFromContent, isPlaceholderTitle } from '../../../lib/postTitleGenerator';
 import { AiBlogGeneratorModal } from './AiBlogGeneratorModal';
 
@@ -72,7 +79,7 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
   // 2. Selection & Filter States
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'draft' | 'unpublished' | 'deleted'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'scheduled' | 'draft' | 'unpublished' | 'deleted'>('all');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'blogger' | 'native'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'date' | 'title' | 'status' | 'views'>('date');
@@ -82,11 +89,12 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(15);
 
-  // 4. Modal / Toast States
+  // 4. Modal / Toast / Copy States
   const [isAiModalOpen, setIsAiModalOpen] = useState<boolean>(false);
   const [aiInitialTab, setAiInitialTab] = useState<'generator' | 'drafts' | 'categories'>('generator');
   const [previewPost, setPreviewPost] = useState<BlogPost | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedUrlId, setCopiedUrlId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState<{
     isOpen: boolean;
@@ -96,6 +104,14 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
     permanent: boolean;
     count: number;
   }>({ isOpen: false, mode: 'bulk', permanent: false, count: 0 });
+
+  // 5. Synced Top Horizontal Scrollbar Refs
+  const topScrollRef = useRef<HTMLDivElement | null>(null);
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const isSyncingScrollRef = useRef<'top' | 'table' | null>(null);
+  const [tableScrollWidth, setTableScrollWidth] = useState<number>(1120);
+  const [showTopScrollbar, setShowTopScrollbar] = useState<boolean>(true);
 
   // Show Toast
   const showToast = (text: string, type: 'success' | 'error' | 'info' = 'info') => {
@@ -122,6 +138,57 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
   useEffect(() => {
     loadPosts();
   }, []);
+
+  // Keep top horizontal scrollbar width synchronized with the actual table width
+  useEffect(() => {
+    const updateWidths = () => {
+      const tableEl = tableRef.current;
+      const scrollerEl = tableScrollRef.current;
+      if (!tableEl || !scrollerEl) return;
+      const fullWidth = Math.max(tableEl.scrollWidth, tableEl.offsetWidth);
+      setTableScrollWidth(fullWidth);
+      setShowTopScrollbar(fullWidth > scrollerEl.clientWidth + 2);
+    };
+
+    updateWidths();
+    const rafId = window.requestAnimationFrame(updateWidths);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateWidths);
+      if (tableRef.current) ro.observe(tableRef.current);
+      if (tableScrollRef.current) ro.observe(tableScrollRef.current);
+    }
+    window.addEventListener('resize', updateWidths);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', updateWidths);
+    };
+  }, [posts.length, currentPage, pageSize, statusFilter, sourceFilter, categoryFilter, searchQuery, loading]);
+
+  const handleTopScroll = () => {
+    if (isSyncingScrollRef.current === 'table') return;
+    const topEl = topScrollRef.current;
+    const tableEl = tableScrollRef.current;
+    if (!topEl || !tableEl) return;
+    isSyncingScrollRef.current = 'top';
+    tableEl.scrollLeft = topEl.scrollLeft;
+    window.requestAnimationFrame(() => {
+      isSyncingScrollRef.current = null;
+    });
+  };
+
+  const handleTableScroll = () => {
+    if (isSyncingScrollRef.current === 'top') return;
+    const topEl = topScrollRef.current;
+    const tableEl = tableScrollRef.current;
+    if (!topEl || !tableEl) return;
+    isSyncingScrollRef.current = 'table';
+    topEl.scrollLeft = tableEl.scrollLeft;
+    window.requestAnimationFrame(() => {
+      isSyncingScrollRef.current = null;
+    });
+  };
 
   // Sync feed from Blogger
   const handleSyncFromBlogger = async () => {
@@ -183,6 +250,7 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
           `Marked "${post.title.substring(0, 25)}..." as ${targetStatus.toUpperCase()}.`,
           'success'
         );
+        emitBlogPostsUpdated({ action: 'single-status', postId: post.id, status: targetStatus });
         if (onRefreshPosts) onRefreshPosts();
       } else {
         throw new Error('Failed to update status');
@@ -377,9 +445,16 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
 
   // Copy helper
   const handleCopy = (text: string, id: string) => {
-    navigator.clipboard.writeText(text);
+    navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
+  };
+
+  const handleCopyUrl = (url: string, id: string) => {
+    navigator.clipboard?.writeText(url).catch(() => {});
+    setCopiedUrlId(id);
+    showToast('Article URL copied to clipboard!', 'success');
+    setTimeout(() => setCopiedUrlId(null), 2000);
   };
 
   // Extract categories for filter
@@ -399,15 +474,19 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
       return true;
     });
 
+    const isScheduledPost = (p: BlogPost) => String(p.status || '').toLowerCase() === 'scheduled';
+    const isPublishedPost = (p: BlogPost) => !isScheduledPost(p) && p.status !== 'draft' && p.status !== 'deleted' && p.status !== 'unpublished' && (p.published === true || p.status === 'published');
+
     const total = scoped.length;
-    const published = scoped.filter(p => p.published === true || p.status === 'published').length;
+    const published = scoped.filter(isPublishedPost).length;
+    const scheduled = scoped.filter(isScheduledPost).length;
     const draft = scoped.filter(p => p.status === 'draft').length;
-    const unpublished = scoped.filter(p => p.status === 'unpublished' || (p.published === false && p.status !== 'draft' && p.status !== 'deleted')).length;
+    const unpublished = scoped.filter(p => p.status === 'unpublished' || (!isPublishedPost(p) && !isScheduledPost(p) && p.status !== 'draft' && p.status !== 'deleted')).length;
     const deleted = scoped.filter(p => p.status === 'deleted').length;
     const blogspotCount = posts.filter(isBlogspotPost).length;
     const nativeCount = posts.filter(p => !isBlogspotPost(p)).length;
 
-    return { total, published, draft, unpublished, deleted, blogspotCount, nativeCount };
+    return { total, published, scheduled, draft, unpublished, deleted, blogspotCount, nativeCount };
   }, [posts, sourceFilter]);
 
   // Filtered and Sorted list
@@ -417,13 +496,16 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
       if (sourceFilter === 'blogger' && !isBlogspotPost(p)) return false;
       if (sourceFilter === 'native' && isBlogspotPost(p)) return false;
 
-      const isPub = p.published === true || p.status === 'published';
-      const isDraft = p.status === 'draft';
-      const isDeleted = p.status === 'deleted';
-      const isUnpublished = p.status === 'unpublished' || (!isPub && !isDraft && !isDeleted);
+      const st = String(p.status || '').toLowerCase();
+      const isScheduled = st === 'scheduled';
+      const isDraft = st === 'draft';
+      const isDeleted = st === 'deleted';
+      const isPub = !isScheduled && !isDraft && !isDeleted && st !== 'unpublished' && (p.published === true || st === 'published');
+      const isUnpublished = st === 'unpublished' || (!isPub && !isScheduled && !isDraft && !isDeleted);
 
       // 1. Status filter
       if (statusFilter === 'published' && !isPub) return false;
+      if (statusFilter === 'scheduled' && !isScheduled) return false;
       if (statusFilter === 'draft' && !isDraft) return false;
       if (statusFilter === 'unpublished' && !isUnpublished) return false;
       if (statusFilter === 'deleted' && !isDeleted) return false;
@@ -434,16 +516,21 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
       // 3. Search query
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
+        const urls = resolvePostUrls(p, TONYGISTS_PUBLIC_ORIGIN);
         const title = (p.title || '').toLowerCase();
-        const bloggerId = (p.bloggerId || p.id || '').toLowerCase();
+        const postIdStr = (p.bloggerId || p.id || '').toLowerCase();
+        const slugStr = (p.slug || '').toLowerCase();
         const summary = (p.summary || '').toLowerCase();
-        const originalUrl = (p.originalUrl || '').toLowerCase();
+        const publicUrlStr = urls.publicUrl.toLowerCase();
+        const bloggerUrlStr = (urls.bloggerUrl || '').toLowerCase();
 
         return (
           title.includes(q) ||
-          bloggerId.includes(q) ||
+          postIdStr.includes(q) ||
+          slugStr.includes(q) ||
           summary.includes(q) ||
-          originalUrl.includes(q)
+          publicUrlStr.includes(q) ||
+          bloggerUrlStr.includes(q)
         );
       }
 
@@ -451,15 +538,21 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
     }).sort((a, b) => {
       let comparison = 0;
       if (sortBy === 'date') {
-        const timeA = new Date(a.publishedAt || 0).getTime();
-        const timeB = new Date(b.publishedAt || 0).getTime();
+        const timeA = getPostTimestampMs(a.scheduledAt || a.publishedAt);
+        const timeB = getPostTimestampMs(b.scheduledAt || b.publishedAt);
         comparison = timeB - timeA;
       } else if (sortBy === 'title') {
         comparison = (a.title || '').localeCompare(b.title || '');
       } else if (sortBy === 'status') {
-        const pubA = a.published === true ? 1 : 0;
-        const pubB = b.published === true ? 1 : 0;
-        comparison = pubB - pubA;
+        const rank = (p: BlogPost) => {
+          const st = String(p.status || '').toLowerCase();
+          if (st === 'published' || (p.published === true && st !== 'scheduled')) return 4;
+          if (st === 'scheduled') return 3;
+          if (st === 'draft') return 2;
+          if (st === 'unpublished') return 1;
+          return 0;
+        };
+        comparison = rank(b) - rank(a);
       } else if (sortBy === 'views') {
         comparison = (b.views || 0) - (a.views || 0);
       }
@@ -552,8 +645,16 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
 
   // Helper for badge display
   const getStatusBadge = (p: BlogPost) => {
-    const st = p.status || (p.published ? 'published' : 'unpublished');
-    if (st === 'published' || p.published) {
+    const st = String(p.status || (p.published ? 'published' : 'unpublished')).toLowerCase();
+    if (st === 'scheduled') {
+      return (
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 whitespace-nowrap">
+          <Clock className="w-3 h-3 shrink-0" />
+          Scheduled
+        </span>
+      );
+    }
+    if (st === 'published' || (p.published === true && st !== 'draft' && st !== 'deleted' && st !== 'unpublished')) {
       return (
         <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
@@ -936,7 +1037,7 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Search by post title, Blogger ID, summary, or URL..."
+              placeholder="Search by post title, Post ID, slug, summary, or URL..."
               value={searchQuery}
               onChange={e => {
                 setSearchQuery(e.target.value);
@@ -1026,6 +1127,19 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
                 }`}
               >
                 Published ({metrics.published})
+              </button>
+              <button
+                onClick={() => {
+                  setStatusFilter('scheduled');
+                  setCurrentPage(1);
+                }}
+                className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                  statusFilter === 'scheduled'
+                    ? 'bg-sky-600 text-white shadow-xs font-bold'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-sky-600'
+                }`}
+              >
+                Scheduled ({metrics.scheduled})
               </button>
               <button
                 onClick={() => {
@@ -1217,8 +1331,8 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
         )}
       </div>
 
-      {/* Posts Table View */}
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+      {/* Posts Table View — bounded independent scrolling with synced top scrollbar & sticky header */}
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden min-w-0 max-w-full">
         {loading ? (
           <div className="py-20 flex flex-col items-center justify-center gap-3 text-slate-500">
             <RefreshCw className="w-8 h-8 animate-spin text-orange-500" />
@@ -1233,9 +1347,9 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
             <p className="text-sm text-slate-500 dark:text-slate-400 max-w-sm mt-1">
               {searchQuery || statusFilter !== 'all'
                 ? 'No posts match your current search or status filter.'
-                : 'Click "Sync Blogger Feed" above to fetch your posts.'}
+                : 'No blog posts available yet.'}
             </p>
-            {searchQuery && (
+            {(searchQuery || statusFilter !== 'all') && (
               <button
                 onClick={() => {
                   setSearchQuery('');
@@ -1248,233 +1362,297 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
             )}
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-sm">
-              <thead>
-                <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                  {/* Select Header with state */}
-                  <th className="py-3.5 px-4 w-12 text-center">
-                    <button
-                      type="button"
-                      onClick={handleToggleSelectPage}
-                      className="text-slate-400 hover:text-orange-600 dark:hover:text-orange-400 transition cursor-pointer"
-                      title={isAllCurrentPageSelected ? "Deselect Page" : "Select Entire Page"}
-                    >
-                      {isAllCurrentPageSelected ? (
-                        <CheckSquare className="w-4 h-4 text-orange-600" />
-                      ) : isSomeCurrentPageSelected ? (
-                        <MinusSquare className="w-4 h-4 text-orange-500" />
-                      ) : (
-                        <Square className="w-4 h-4" />
-                      )}
-                    </button>
-                  </th>
-                  <th className="py-3.5 px-4">Post & Featured Image</th>
-                  <th className="py-3.5 px-4">Date</th>
-                  <th className="py-3.5 px-4">Blogger Post ID</th>
-                  <th className="py-3.5 px-4">Blogger URL</th>
-                  <th className="py-3.5 px-4 text-center">Current Status</th>
-                  <th className="py-3.5 px-4">Last Synced</th>
-                  <th className="py-3.5 px-4 text-right">Quick Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
-                {paginatedPosts.map(post => {
-                  const isPub = post.published === true || post.status === 'published';
-                  const isSelected = selectedIds.has(post.id);
-                  const isProcessing = actionInProgress === post.id || actionInProgress === 'bulk' || actionInProgress === 'all';
-                  const bloggerId = post.bloggerId || post.id.replace('blogger_', '').replace('imported_', '');
-                  const bloggerUrl = post.originalUrl || `https://tonyodijie.blogspot.com/`;
+          <div className="min-w-0 max-w-full">
+            {/* Synced Top Horizontal Scrollbar (accessible without scrolling to bottom of page) */}
+            {showTopScrollbar && (
+              <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-800/70 px-3 pt-1.5 pb-1">
+                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                  <span>Scroll Table Horizontally</span>
+                  <span className="font-mono text-[10px] text-slate-400">↔ Drag scrollbar or swipe</span>
+                </div>
+                <div
+                  ref={topScrollRef}
+                  onScroll={handleTopScroll}
+                  aria-label="Top horizontal table scrollbar"
+                  className="overflow-x-auto overflow-y-hidden scroll-smooth h-3.5"
+                >
+                  <div style={{ width: `${tableScrollWidth}px`, height: '1px' }} />
+                </div>
+              </div>
+            )}
 
-                  return (
-                    <tr
-                      key={post.id}
-                      className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors ${
-                        isSelected ? 'bg-orange-50/50 dark:bg-orange-950/20' : ''
-                      }`}
-                    >
-                      {/* Checkbox (Mark Some) */}
-                      <td className="py-3.5 px-4 text-center">
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => handleToggleSelectOne(post.id)}
-                          className="rounded text-orange-600 focus:ring-orange-500 cursor-pointer"
-                        />
-                      </td>
+            {/* Independent Scrollable Table Container with Sticky Header */}
+            <div
+              ref={tableScrollRef}
+              onScroll={handleTableScroll}
+              className="overflow-x-auto overflow-y-auto max-h-[68vh] scroll-smooth relative"
+            >
+              <table
+                ref={tableRef}
+                className="w-full min-w-[1080px] text-left border-collapse text-sm"
+              >
+                <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-800/95 backdrop-blur-sm shadow-xs">
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                    {/* Select Header with state */}
+                    <th className="py-3.5 px-3 w-12 min-w-[48px] text-center">
+                      <button
+                        type="button"
+                        onClick={handleToggleSelectPage}
+                        className="text-slate-400 hover:text-orange-600 dark:hover:text-orange-400 transition cursor-pointer"
+                        title={isAllCurrentPageSelected ? "Deselect Page" : "Select Entire Page"}
+                      >
+                        {isAllCurrentPageSelected ? (
+                          <CheckSquare className="w-4 h-4 text-orange-600" />
+                        ) : isSomeCurrentPageSelected ? (
+                          <MinusSquare className="w-4 h-4 text-orange-500" />
+                        ) : (
+                          <Square className="w-4 h-4" />
+                        )}
+                      </button>
+                    </th>
+                    <th className="py-3.5 px-4 min-w-[270px]">Post & Featured Image</th>
+                    <th className="py-3.5 px-4 min-w-[140px]">Date</th>
+                    <th className="py-3.5 px-4 min-w-[155px]">Post ID</th>
+                    <th className="py-3.5 px-4 min-w-[225px]">Blog URL</th>
+                    <th className="py-3.5 px-4 min-w-[125px] text-center">Current Status</th>
+                    <th className="py-3.5 px-4 min-w-[155px]">Last Updated</th>
+                    <th className="py-3.5 px-4 min-w-[195px] text-right">Quick Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                  {paginatedPosts.map(post => {
+                    const st = String(post.status || '').toLowerCase();
+                    const isScheduled = st === 'scheduled';
+                    const isPub = !isScheduled && st !== 'draft' && st !== 'deleted' && st !== 'unpublished' && (post.published === true || st === 'published');
+                    const isSelected = selectedIds.has(post.id);
+                    const isProcessing = actionInProgress === post.id || actionInProgress === 'bulk' || actionInProgress === 'all';
+                    const displayPostId = post.bloggerId || post.id.replace('blogger_', '').replace('imported_', '');
+                    const urls = resolvePostUrls(post, TONYGISTS_PUBLIC_ORIGIN);
+                    const displayDate = isScheduled
+                      ? formatWatDateTime(post.scheduledAt || post.publishedAt)
+                      : formatDate(post.publishedAt);
 
-                      {/* Featured Image & Title */}
-                      <td className="py-3.5 px-4 max-w-xs">
-                        <div className="flex items-center gap-3">
-                          <div className="w-14 h-11 shrink-0 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 relative">
-                            {post.imageUrl ? (
-                              <img
-                                src={post.imageUrl}
-                                alt={post.title}
-                                className="w-full h-full object-cover"
-                                onError={e => {
-                                  (e.target as HTMLElement).style.display = 'none';
-                                }}
-                              />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-slate-400">
-                                <FileText className="w-5 h-5" />
-                              </div>
-                            )}
-                          </div>
-                          <div className="min-w-0">
-                            <button
-                              onClick={() => setPreviewPost(post)}
-                              className="text-left font-semibold text-slate-900 dark:text-white hover:text-orange-600 dark:hover:text-orange-400 line-clamp-1 transition cursor-pointer"
-                              title={post.title}
-                            >
-                              {post.title}
-                            </button>
-                            <div className="flex items-center gap-2 mt-0.5 text-xs text-slate-500 flex-wrap">
-                              {isBlogspotPost(post) ? (
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 rounded text-[10px] font-bold">
-                                  <span>🌐 Blogspot</span>
-                                </span>
+                    return (
+                      <tr
+                        key={post.id}
+                        className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors ${
+                          isSelected ? 'bg-orange-50/50 dark:bg-orange-950/20' : ''
+                        }`}
+                      >
+                        {/* Checkbox (Mark Some) */}
+                        <td className="py-3.5 px-3 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => handleToggleSelectOne(post.id)}
+                            className="rounded text-orange-600 focus:ring-orange-500 cursor-pointer"
+                          />
+                        </td>
+
+                        {/* Featured Image & Title */}
+                        <td className="py-3.5 px-4 max-w-[300px]">
+                          <div className="flex items-center gap-3">
+                            <div className="w-14 h-11 shrink-0 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 relative">
+                              {post.imageUrl ? (
+                                <img
+                                  src={post.imageUrl}
+                                  alt={post.title}
+                                  className="w-full h-full object-cover"
+                                  onError={e => {
+                                    (e.target as HTMLElement).style.display = 'none';
+                                  }}
+                                />
                               ) : (
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-purple-500/10 border border-purple-500/20 text-purple-600 dark:text-purple-400 rounded text-[10px] font-bold">
-                                  <span>✍️ Native</span>
-                                </span>
-                              )}
-                              <span className="inline-block px-1.5 py-0.5 bg-slate-100 dark:bg-slate-800 rounded font-medium">
-                                {post.category || 'General'}
-                              </span>
-                              {post.views !== undefined && (
-                                <span className="flex items-center gap-1">
-                                  <Eye className="w-3 h-3" />
-                                  {post.views} views
-                                </span>
+                                <div className="w-full h-full flex items-center justify-center text-slate-400">
+                                  <FileText className="w-5 h-5" />
+                                </div>
                               )}
                             </div>
+                            <div className="min-w-0">
+                              <button
+                                onClick={() => setPreviewPost(post)}
+                                className="text-left font-semibold text-slate-900 dark:text-white hover:text-orange-600 dark:hover:text-orange-400 line-clamp-1 transition cursor-pointer"
+                                title={post.title}
+                              >
+                                {post.title}
+                              </button>
+                              <div className="flex items-center gap-2 mt-0.5 text-xs text-slate-500 flex-wrap">
+                                {urls.isBloggerHosted ? (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 rounded text-[10px] font-bold">
+                                    <span>🌐 Blogspot</span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-purple-500/10 border border-purple-500/20 text-purple-600 dark:text-purple-400 rounded text-[10px] font-bold">
+                                    <span>✍️ Native</span>
+                                  </span>
+                                )}
+                                <span className="inline-block px-1.5 py-0.5 bg-slate-100 dark:bg-slate-800 rounded font-medium">
+                                  {post.category || 'General'}
+                                </span>
+                                {post.views !== undefined && (
+                                  <span className="flex items-center gap-1">
+                                    <Eye className="w-3 h-3" />
+                                    {post.views} views
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </div>
-                        </div>
-                      </td>
+                        </td>
 
-                      {/* Publication Date */}
-                      <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                          <span>{formatDate(post.publishedAt)}</span>
-                        </div>
-                      </td>
-
-                      {/* Blogger Post ID */}
-                      <td className="py-3.5 px-4 text-xs font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800/80 px-2 py-1 rounded-md max-w-fit">
-                          <span>{bloggerId.substring(0, 18)}</span>
-                          <button
-                            onClick={() => handleCopy(bloggerId, post.id)}
-                            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                            title="Copy Blogger ID"
-                          >
-                            {copiedId === post.id ? (
-                              <Check className="w-3 h-3 text-emerald-500" />
+                        {/* Publication / Scheduled Date */}
+                        <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            {isScheduled ? (
+                              <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                             ) : (
-                              <Copy className="w-3 h-3" />
+                              <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                             )}
-                          </button>
-                        </div>
-                      </td>
+                            <span>{displayDate}</span>
+                          </div>
+                        </td>
 
-                      {/* Blogger URL */}
-                      <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400 max-w-[160px] truncate">
-                        <a
-                          href={bloggerUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
-                          title={bloggerUrl}
-                        >
-                          <span className="truncate">{bloggerUrl.replace('https://', '')}</span>
-                          <ExternalLink className="w-3 h-3 shrink-0" />
-                        </a>
-                      </td>
-
-                      {/* Status Badge */}
-                      <td className="py-3.5 px-4 text-center whitespace-nowrap">
-                        {getStatusBadge(post)}
-                      </td>
-
-                      {/* Last Synchronized */}
-                      <td className="py-3.5 px-4 text-xs text-slate-500 whitespace-nowrap">
-                        {formatDateTime(post.lastSyncedAt || post.updatedAt)}
-                      </td>
-
-                      {/* Action Buttons: Mark Draft, Mark Publish, Mark Delete, Preview */}
-                      <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-1">
-                          {/* Publish button if not published */}
-                          {!isPub && (
+                        {/* Post ID */}
+                        <td className="py-3.5 px-4 text-xs font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800/80 px-2 py-1 rounded-md max-w-fit">
+                            <span>{displayPostId.substring(0, 18)}</span>
                             <button
-                              onClick={() => handleSetSingleStatus(post, 'published')}
-                              disabled={isProcessing}
-                              className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition disabled:opacity-50 cursor-pointer"
-                              title="Publish on Tonygists"
+                              type="button"
+                              onClick={() => handleCopy(displayPostId, post.id)}
+                              className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                              title="Copy Post ID"
                             >
-                              Publish
+                              {copiedId === post.id ? (
+                                <Check className="w-3 h-3 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
                             </button>
-                          )}
+                          </div>
+                        </td>
 
-                          {/* Draft button if not draft */}
-                          {post.status !== 'draft' && (
+                        {/* Actual Unique Blog URL (+ Copy Link) */}
+                        <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-400 max-w-[240px]">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <a
+                              href={urls.publicUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline min-w-0"
+                              title={urls.publicUrl}
+                            >
+                              <span className="truncate">{urls.publicPath}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
                             <button
-                              onClick={() => handleSetSingleStatus(post, 'draft')}
-                              disabled={isProcessing}
-                              className="px-2 py-1 bg-amber-600/20 hover:bg-amber-600/30 text-amber-400 border border-amber-500/30 rounded-lg text-xs font-bold transition disabled:opacity-50 cursor-pointer"
-                              title="Set to Draft"
+                              type="button"
+                              onClick={() => handleCopyUrl(urls.publicUrl, post.id)}
+                              className="p-1 text-slate-400 hover:text-emerald-500 hover:bg-slate-100 dark:hover:bg-slate-800 rounded transition shrink-0 cursor-pointer"
+                              title={`Copy full URL: ${urls.publicUrl}`}
                             >
-                              Draft
+                              {copiedUrlId === post.id ? (
+                                <Check className="w-3 h-3 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
                             </button>
+                          </div>
+                          {urls.isBloggerHosted && urls.bloggerUrl && (
+                            <a
+                              href={urls.bloggerUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 mt-0.5 text-[10px] text-amber-600 dark:text-amber-400 hover:underline max-w-full"
+                              title={urls.bloggerUrl}
+                            >
+                              <span className="truncate">Blogger source</span>
+                              <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                            </a>
                           )}
+                        </td>
 
-                          {/* Unpublish button if published */}
-                          {isPub && (
+                        {/* Status Badge */}
+                        <td className="py-3.5 px-4 text-center whitespace-nowrap">
+                          {getStatusBadge(post)}
+                        </td>
+
+                        {/* Last Updated */}
+                        <td className="py-3.5 px-4 text-xs text-slate-500 whitespace-nowrap">
+                          {formatDateTime(post.lastSyncedAt || post.updatedAt)}
+                        </td>
+
+                        {/* Action Buttons: Mark Draft, Mark Publish, Mark Delete, Preview */}
+                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                          <div className="flex items-center justify-end gap-1">
+                            {/* Publish button if not published */}
+                            {!isPub && (
+                              <button
+                                onClick={() => handleSetSingleStatus(post, 'published')}
+                                disabled={isProcessing}
+                                className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-xs transition disabled:opacity-50 cursor-pointer"
+                                title="Publish on Tonygists"
+                              >
+                                Publish
+                              </button>
+                            )}
+
+                            {/* Draft button if not draft */}
+                            {post.status !== 'draft' && (
+                              <button
+                                onClick={() => handleSetSingleStatus(post, 'draft')}
+                                disabled={isProcessing}
+                                className="px-2 py-1 bg-amber-600/20 hover:bg-amber-600/30 text-amber-400 border border-amber-500/30 rounded-lg text-xs font-bold transition disabled:opacity-50 cursor-pointer"
+                                title="Set to Draft"
+                              >
+                                Draft
+                              </button>
+                            )}
+
+                            {/* Unpublish button if published */}
+                            {isPub && (
+                              <button
+                                onClick={() => handleSetSingleStatus(post, 'unpublished')}
+                                disabled={isProcessing}
+                                className="px-2 py-1 bg-slate-700 hover:bg-slate-800 text-slate-200 rounded-lg text-xs font-bold transition disabled:opacity-50 cursor-pointer"
+                                title="Unpublish (Hide from feed)"
+                              >
+                                Unpublish
+                              </button>
+                            )}
+
+                            {/* Delete Post Button */}
                             <button
-                              onClick={() => handleSetSingleStatus(post, 'unpublished')}
+                              onClick={() => setShowDeleteConfirm({
+                                isOpen: true,
+                                mode: 'single',
+                                targetId: post.id,
+                                targetPost: post,
+                                permanent: true,
+                                count: 1
+                              })}
                               disabled={isProcessing}
-                              className="px-2 py-1 bg-slate-700 hover:bg-slate-800 text-slate-200 rounded-lg text-xs font-bold transition disabled:opacity-50 cursor-pointer"
-                              title="Unpublish (Hide from feed)"
+                              className="p-1 text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 rounded-lg transition disabled:opacity-50 cursor-pointer"
+                              title="Delete Post"
                             >
-                              Unpublish
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
-                          )}
 
-                          {/* Delete Post Button */}
-                          <button
-                            onClick={() => setShowDeleteConfirm({
-                              isOpen: true,
-                              mode: 'single',
-                              targetId: post.id,
-                              targetPost: post,
-                              permanent: true,
-                              count: 1
-                            })}
-                            disabled={isProcessing}
-                            className="p-1 text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 rounded-lg transition disabled:opacity-50 cursor-pointer"
-                            title="Delete Post"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-
-                          {/* Preview Details */}
-                          <button
-                            onClick={() => setPreviewPost(post)}
-                            className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition cursor-pointer"
-                            title="Preview Post Details"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                            {/* Preview Details */}
+                            <button
+                              onClick={() => setPreviewPost(post)}
+                              className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition cursor-pointer"
+                              title="Preview Post Details"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
@@ -1613,7 +1791,7 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
                 </strong>
               </div>
               <div>
-                <span className="text-slate-500">Blogger ID:</span>{' '}
+                <span className="text-slate-500">Post ID:</span>{' '}
                 <span className="font-mono text-slate-700 dark:text-slate-300">
                   {previewPost.bloggerId || previewPost.id}
                 </span>
@@ -1631,20 +1809,50 @@ export const BloggerPostManager: React.FC<BloggerPostManagerProps> = ({
               </div>
             )}
 
-            {previewPost.originalUrl && (
-              <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-100 dark:border-slate-800">
-                <span className="text-slate-500">Original Blogger Source</span>
-                <a
-                  href={previewPost.originalUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-orange-600 dark:text-orange-400 hover:underline flex items-center gap-1 font-semibold"
-                >
-                  <span>Open Blogger Post</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-              </div>
-            )}
+            {(() => {
+              const previewUrls = resolvePostUrls(previewPost, TONYGISTS_PUBLIC_ORIGIN);
+              return (
+                <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-slate-500 font-semibold">Public Article URL</span>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyUrl(previewUrls.publicUrl, previewPost.id)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                      >
+                        {copiedUrlId === previewPost.id ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedUrlId === previewPost.id ? 'Copied' : 'Copy Link'}</span>
+                      </button>
+                      <a
+                        href={previewUrls.publicUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 font-semibold truncate max-w-[260px]"
+                        title={previewUrls.publicUrl}
+                      >
+                        <span className="truncate">{previewUrls.publicPath}</span>
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      </a>
+                    </div>
+                  </div>
+                  {previewUrls.isBloggerHosted && previewUrls.bloggerUrl && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-500">Original Blogger Source</span>
+                      <a
+                        href={previewUrls.bloggerUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-orange-600 dark:text-orange-400 hover:underline flex items-center gap-1 font-semibold"
+                      >
+                        <span>Open Blogger Post</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

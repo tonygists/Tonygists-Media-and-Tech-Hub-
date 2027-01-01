@@ -34,6 +34,13 @@ export function handleFirestoreError(err: any, op: any, path: any): never {
   throw err;
 }
 import { deduplicateBlogPosts, getUniquePostImage } from './blogDeduplication';
+import {
+  enrichPostWithCanonicalUrls,
+  isGenuineBloggerPost,
+  isPostPubliclyVisible,
+  parseWatDateTimeToIso,
+  getPostTimestampMs,
+} from './blogPublishing';
 import { 
   BlogPost, 
   Comment, 
@@ -952,15 +959,85 @@ function normalizeEditorialPostCategory(rawCategory?: string, slug?: string, tit
   return 'Technology and Innovation';
 }
 
+export function emitBlogPostsUpdated(detail?: Record<string, any>): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('tonygists:posts-updated', { detail: detail || { ts: Date.now() } }));
+  }
+}
+
+function getPostFreshnessMs(post: any): number {
+  if (!post) return 0;
+  return Math.max(
+    getPostTimestampMs(post.updatedAt),
+    getPostTimestampMs(post.lastSyncedAt),
+    getPostTimestampMs(post.publishedAt)
+  );
+}
+
+function normalizeBlogPostForCatalog(raw: BlogPost): BlogPost {
+  const p = { ...raw } as BlogPost;
+  if (!p.slug || isInternalIdentifier(p.slug) || p.slug === p.id) {
+    p.slug = generateSeoSlug(p.title || 'article');
+  } else {
+    p.slug = sanitizeSlug(p.slug, p.title);
+  }
+  p.category = normalizeEditorialPostCategory(p.category, p.slug, p.title);
+  if (p.category === 'App Privacy Policies') p.isComplianceDocument = true;
+  return enrichPostWithCanonicalUrls(p) as BlogPost;
+}
+
 export async function fetchBlogPosts(filterCategory?: string, includeFuture: boolean = false, includeDrafts: boolean = false): Promise<BlogPost[]> {
   await syncDeletedIdsFromServer();
   const mergedMap = new Map<string, BlogPost>();
+  const slugToIdMap = new Map<string, string>();
   const deletedIds = getDeletedPostIds();
+  const nowMs = Date.now();
 
-  // 0. Always register authoritative cornerstone editorial articles first
+  const isDeleted = (p: any) =>
+    !p || deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug)) || (p.bloggerId && deletedIds.has(p.bloggerId));
+
+  const registerPost = (raw: BlogPost, preferIncoming: boolean = false) => {
+    if (isDeleted(raw)) return;
+    const p = normalizeBlogPostForCatalog(raw);
+    const idKey = String(p.id || '').trim();
+    if (!idKey) return;
+
+    const existingId = mergedMap.has(idKey)
+      ? idKey
+      : (p.slug && slugToIdMap.has(p.slug.toLowerCase()) ? slugToIdMap.get(p.slug.toLowerCase())! : idKey);
+    const existing = mergedMap.get(existingId);
+
+    if (!existing) {
+      mergedMap.set(idKey, p);
+      if (p.slug) slugToIdMap.set(p.slug.toLowerCase(), idKey);
+      return;
+    }
+
+    const incomingFresh = getPostFreshnessMs(p);
+    const existingFresh = getPostFreshnessMs(existing);
+    const shouldReplace =
+      preferIncoming && incomingFresh >= existingFresh
+        ? true
+        : incomingFresh > existingFresh;
+
+    if (shouldReplace) {
+      const effectiveViews = Math.max(Number(existing.viewCount ?? existing.views ?? 0), Number(p.viewCount ?? p.views ?? 0));
+      const merged = enrichPostWithCanonicalUrls({
+        ...existing,
+        ...p,
+        id: p.id || existing.id,
+        views: effectiveViews,
+        viewCount: effectiveViews,
+      }) as BlogPost;
+      mergedMap.set(existingId, merged);
+      if (merged.slug) slugToIdMap.set(merged.slug.toLowerCase(), existingId);
+    }
+  };
+
+  // 0. Register authoritative cornerstone editorial articles first
   if (Array.isArray(EXPANDED_BLOG_POSTS)) {
     EXPANDED_BLOG_POSTS.forEach((p) => {
-      if (deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug))) return;
+      if (isDeleted(p)) return;
       const item: BlogPost = {
         ...p,
         category: normalizeEditorialPostCategory(p.category, p.slug, p.title),
@@ -969,8 +1046,7 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
         status: 'published',
         views: 0,
       };
-      mergedMap.set(item.id, item);
-      if (item.slug) mergedMap.set(item.slug, item);
+      registerPost(item, false);
     });
   }
 
@@ -984,42 +1060,25 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
     if (snap) {
       snap.forEach((d: any) => {
         const p = { id: d.id, ...d.data() } as BlogPost;
-        if (deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug)) || (p.bloggerId && deletedIds.has(p.bloggerId))) return;
-        const st = String(p.status || '').toLowerCase();
-        if (!includeDrafts && (p.published === false || st === 'unpublished' || st === 'draft' || st === 'scheduled' || st === 'deleted')) return;
-
-        if (!p.slug || isInternalIdentifier(p.slug) || p.slug === p.id) {
-          p.slug = generateSeoSlug(p.title || 'article');
-        } else {
-          p.slug = sanitizeSlug(p.slug, p.title);
-        }
-        p.category = normalizeEditorialPostCategory(p.category, p.slug, p.title);
-        if (p.category === 'App Privacy Policies') p.isComplianceDocument = true;
-
-        if (!mergedMap.has(String(p.id))) {
-          mergedMap.set(String(p.id), p);
-        }
+        registerPost(p, false);
       });
     }
   } catch (fsErr: any) {
     console.warn("[Firestore Read] Notice reading posts collection:", fsErr?.message || fsErr);
   }
 
-  // 2. Fetch from server REST API /api/blog/posts
+  // 2. Fetch from server REST API /api/blog/posts (D1 authoritative; wins ties over stale Firestore copies)
   try {
-    const res = await fetch('/api/blog/posts', { cache: 'no-store' });
+    const headers: Record<string, string> = includeDrafts
+      ? await getAdminAuthHeaders(false)
+      : { 'Cache-Control': 'no-store' };
+    const apiUrl = includeDrafts ? '/api/blog/posts?includeDrafts=true' : '/api/blog/posts';
+    const res = await fetch(apiUrl, { cache: 'no-store', headers });
     if (res.ok) {
       const data = await res.json();
       if (data && Array.isArray(data.posts)) {
         data.posts.forEach((p: BlogPost) => {
-          if (deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug))) return;
-          const st = String(p.status || '').toLowerCase();
-          if (!includeDrafts && (p.published === false || st === 'unpublished' || st === 'draft' || st === 'scheduled' || st === 'deleted')) return;
-          p.category = normalizeEditorialPostCategory(p.category, p.slug, p.title);
-          if (p.category === 'App Privacy Policies') p.isComplianceDocument = true;
-          if (!mergedMap.has(String(p.id))) {
-            mergedMap.set(String(p.id), p);
-          }
+          registerPost(p, true);
         });
       }
     }
@@ -1031,9 +1090,9 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
   try {
     if (typeof IMPORTED_POSTS !== 'undefined' && Array.isArray(IMPORTED_POSTS)) {
       IMPORTED_POSTS.forEach((p: any) => {
-        if (deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug))) return;
+        if (isDeleted(p)) return;
         const cleanSlug = p.slug || generateSeoSlug(p.title);
-        if (!mergedMap.has(p.id) && (!cleanSlug || !mergedMap.has(cleanSlug))) {
+        if (!mergedMap.has(p.id) && (!cleanSlug || !slugToIdMap.has(cleanSlug.toLowerCase()))) {
           const normCat = normalizeEditorialPostCategory(p.category, cleanSlug, p.title);
           const item: BlogPost = {
             id: p.id,
@@ -1054,24 +1113,36 @@ export async function fetchBlogPosts(filterCategory?: string, includeFuture: boo
             status: 'published',
             views: 0
           };
-          mergedMap.set(item.id, item);
-          if (item.slug) mergedMap.set(item.slug, item);
+          registerPost(item, false);
         }
       });
     }
   } catch (e) {}
 
-  const mergedList = Array.from(mergedMap.values());
+  let resultList = Array.from(mergedMap.values());
 
-  const getMs = (dateVal: any): number => parseToMs(dateVal);
-
-  let resultList = mergedList;
-  if (!includeFuture) {
-    const now = Date.now() + 24 * 60 * 60 * 1000;
-    resultList = resultList.filter(p => getMs(p.publishedAt) <= now);
+  // Apply category filter cleanly when requested
+  if (filterCategory && filterCategory !== 'All') {
+    const targetCat = filterCategory.toLowerCase().trim();
+    resultList = resultList.filter(p => String(p.category || '').toLowerCase().trim() === targetCat);
   }
 
-  resultList.sort((a, b) => getMs(b.publishedAt) - getMs(a.publishedAt));
+  // Strictly enforce visibility after merging authoritative status from D1 + Firestore
+  if (!includeDrafts) {
+    resultList = resultList.filter((p) => {
+      if (includeFuture) {
+        const st = String(p.status || '').toLowerCase().trim();
+        if (st === 'deleted' || st === 'draft' || st === 'unpublished' || st === 'archived') return false;
+        if (st === 'scheduled') return true;
+        return p.published !== false;
+      }
+      return isPostPubliclyVisible(p, nowMs);
+    });
+  } else if (!includeFuture) {
+    resultList = resultList.filter((p) => getPostTimestampMs(p.publishedAt) <= nowMs || String(p.status || '').toLowerCase() === 'draft');
+  }
+
+  resultList.sort((a, b) => getPostTimestampMs(b.publishedAt) - getPostTimestampMs(a.publishedAt));
 
   return deduplicateBlogPosts(resultList);
 }
@@ -1091,8 +1162,8 @@ export async function fetchSingleBlogPost(idOrSlug: string, includeDrafts: boole
     }
     const st = String(p.status || '').toLowerCase();
     if (st === 'deleted') return false;
-    if (!includeDrafts && (p.published === false || st === 'unpublished' || st === 'draft' || st === 'scheduled')) {
-      return false;
+    if (!includeDrafts) {
+      return isPostPubliclyVisible(p, Date.now());
     }
     return true;
   };
@@ -1100,13 +1171,15 @@ export async function fetchSingleBlogPost(idOrSlug: string, includeDrafts: boole
   // A. Query Server REST API first (D1 authoritative for AI-generated & published posts)
   try {
     const querySuffix = includeDrafts ? '?includeDrafts=true' : '';
-    const res = await fetch(`/api/blog/posts/${encodeURIComponent(decodedTarget)}${querySuffix}`, { cache: 'no-store' });
+    const headers: Record<string, string> = includeDrafts
+      ? await getAdminAuthHeaders(false)
+      : { 'Cache-Control': 'no-store' };
+    const res = await fetch(`/api/blog/posts/${encodeURIComponent(decodedTarget)}${querySuffix}`, { cache: 'no-store', headers });
     if (res.ok) {
       const data = await res.json();
       if (data && data.post) {
-        const p = data.post as BlogPost;
+        const p = normalizeBlogPostForCatalog(data.post as BlogPost);
         if (isEligible(p)) {
-          p.category = normalizeEditorialPostCategory(p.category, p.slug, p.title);
           return p;
         }
       }
@@ -1182,17 +1255,37 @@ export async function fetchSingleBlogPost(idOrSlug: string, includeDrafts: boole
 }
 
 export function subscribeToBlogPosts(callback: (posts: BlogPost[]) => void, filterCategory?: string, includeFuture: boolean = false, includeDrafts: boolean = false): () => void {
-  // For standard visitors, load from server cache instantly with zero billable Firestore reads
-  if (!isUserAdmin(auth.currentUser)) {
-    fetchBlogPosts(filterCategory, includeFuture, includeDrafts).then(posts => {
-      callback(deduplicateBlogPosts(posts));
-    }).catch(() => {
-      callback([]);
-    });
-    return () => {};
+  let active = true;
+
+  const refreshFromCatalog = () => {
+    fetchBlogPosts(filterCategory, includeFuture, includeDrafts)
+      .then((posts) => {
+        if (active) callback(deduplicateBlogPosts(posts));
+      })
+      .catch(() => {
+        if (active) callback([]);
+      });
+  };
+
+  const handlePostsUpdated = () => {
+    refreshFromCatalog();
+  };
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('tonygists:posts-updated', handlePostsUpdated);
   }
 
-  const getMs = (dateVal: any): number => parseToMs(dateVal);
+  // For standard visitors, load from server cache instantly with zero billable Firestore reads
+  if (!isUserAdmin(auth.currentUser)) {
+    refreshFromCatalog();
+    return () => {
+      active = false;
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('tonygists:posts-updated', handlePostsUpdated);
+      }
+    };
+  }
+
   const deletedIds = getDeletedPostIds();
 
   let q = query(collection(db, COLL_POSTS), orderBy('publishedAt', 'desc'), limit(100));
@@ -1201,65 +1294,69 @@ export function subscribeToBlogPosts(callback: (posts: BlogPost[]) => void, filt
   }
 
   const unsubscribe = onSnapshot(q, (snapshot) => {
+    if (!active) return;
+    const nowMs = Date.now();
     let resultList: BlogPost[] = [];
     snapshot.forEach((d) => {
-      const p = { id: d.id, ...d.data() } as BlogPost;
-      if (deletedIds.has(p.id) || (p.slug && deletedIds.has(p.slug)) || (p.bloggerId && deletedIds.has(p.bloggerId))) return;
-      if (!includeDrafts && (p.published === false || p.status === 'unpublished' || p.status === 'draft' || p.status === 'deleted')) return;
-      
-      // Enforce clean human-readable SEO slug, eliminating any internal or ai_gen identifiers
-      if (!p.slug || isInternalIdentifier(p.slug) || p.slug === p.id) {
-        p.slug = generateSeoSlug(p.title || 'article');
-      } else {
-        p.slug = sanitizeSlug(p.slug, p.title);
+      const raw = { id: d.id, ...d.data() } as BlogPost;
+      if (deletedIds.has(raw.id) || (raw.slug && deletedIds.has(raw.slug)) || (raw.bloggerId && deletedIds.has(raw.bloggerId))) return;
+      const p = normalizeBlogPostForCatalog(raw);
+      if (!includeDrafts) {
+        if (includeFuture) {
+          const st = String(p.status || '').toLowerCase();
+          if (st === 'deleted' || st === 'draft' || st === 'unpublished' || st === 'archived') return;
+          if (st !== 'scheduled' && p.published === false) return;
+        } else if (!isPostPubliclyVisible(p, nowMs)) {
+          return;
+        }
       }
-      
       resultList.push(p);
     });
 
-    if (!includeFuture) {
-      const now = Date.now() + 24 * 60 * 60 * 1000;
-      resultList = resultList.filter(p => getMs(p.publishedAt) <= now);
-    }
+    resultList.sort((a, b) => getPostTimestampMs(b.publishedAt) - getPostTimestampMs(a.publishedAt));
 
-    resultList.sort((a, b) => getMs(b.publishedAt) - getMs(a.publishedAt));
-    
-    // Also merge with REST / fallback catalog so imported & server posts are never omitted
+    // Merge with REST / D1 catalog so newly published & server posts always win over stale Firestore copies
     fetchBlogPosts(filterCategory, includeFuture, includeDrafts).then(fullCatalog => {
+      if (!active) return;
       const mergedMap = new Map<string, BlogPost>();
       resultList.forEach(p => {
         mergedMap.set(String(p.id), p);
       });
       fullCatalog.forEach(p => {
-        if (!mergedMap.has(String(p.id))) {
-          mergedMap.set(String(p.id), p);
+        const key = String(p.id);
+        const existing = mergedMap.get(key);
+        if (!existing || getPostFreshnessMs(p) >= getPostFreshnessMs(existing)) {
+          mergedMap.set(key, p);
         }
       });
-      const completeList = Array.from(mergedMap.values());
-      completeList.sort((x, y) => getMs(y.publishedAt) - getMs(x.publishedAt));
+      let completeList = Array.from(mergedMap.values());
+      if (!includeDrafts && !includeFuture) {
+        completeList = completeList.filter(p => isPostPubliclyVisible(p, Date.now()));
+      }
+      completeList.sort((x, y) => getPostTimestampMs(y.publishedAt) - getPostTimestampMs(x.publishedAt));
       callback(deduplicateBlogPosts(completeList));
     }).catch(() => {
-      callback(deduplicateBlogPosts(resultList));
+      if (active) callback(deduplicateBlogPosts(resultList));
     });
   }, (error) => {
     console.warn("Real-time posts subscription notice:", error);
-    fetchBlogPosts(filterCategory, includeFuture, includeDrafts).then(posts => callback(deduplicateBlogPosts(posts)));
+    refreshFromCatalog();
   });
 
-  return unsubscribe;
+  return () => {
+    active = false;
+    unsubscribe();
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('tonygists:posts-updated', handlePostsUpdated);
+    }
+  };
 }
 
 /**
- * Helper to identify whether a post was imported from Blogspot / Blogger
+ * Helper to identify whether a post was genuinely imported from Blogspot / Blogger
  */
 export function isBlogspotPost(post: any): boolean {
-  if (!post) return false;
-  if (post.isBloggerPost === true) return true;
-  if (post.bloggerId && String(post.bloggerId).trim().length > 0) return true;
-  if (post.source === 'blogger' || post.source === 'blogspot') return true;
-  if (typeof post.originalUrl === 'string' && (post.originalUrl.includes('blogspot.com') || post.originalUrl.includes('tonyodijie'))) return true;
-  if (typeof post.id === 'string' && (post.id.startsWith('blogger_') || post.id.startsWith('imported_'))) return true;
-  return false;
+  return isGenuineBloggerPost(post);
 }
 
 /**
@@ -1294,10 +1391,18 @@ export async function bulkUpdateBlogPostStatus(
       headers,
       body: JSON.stringify({ postIds, status, published })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || `Bulk status update failed (${res.status})`);
+    }
+    emitBlogPostsUpdated({ action: 'bulk-status', postIds, status });
     return { success: true, count: data.count || clientSuccessCount || postIds.length };
-  } catch (e) {
-    return { success: true, count: clientSuccessCount };
+  } catch (e: any) {
+    if (clientSuccessCount > 0) {
+      emitBlogPostsUpdated({ action: 'bulk-status', postIds, status });
+      return { success: true, count: clientSuccessCount };
+    }
+    throw e;
   }
 }
 
@@ -1378,6 +1483,7 @@ export async function deleteAllBlogspotPosts(
   }
 
   const finalCount = Math.max(clientSuccessCount, serverCount, blogspotIds.length);
+  emitBlogPostsUpdated({ action: 'delete-all-blogger', permanent, count: finalCount });
   return { success: true, count: finalCount };
 }
 
@@ -1467,10 +1573,18 @@ export async function bulkDeleteBlogPosts(
       headers,
       body: JSON.stringify({ postIds, permanent })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || `Bulk delete failed (${res.status})`);
+    }
+    emitBlogPostsUpdated({ action: 'bulk-delete', postIds, permanent });
     return { success: true, count: data.count || clientSuccessCount || postIds.length };
-  } catch (e) {
-    return { success: true, count: clientSuccessCount };
+  } catch (e: any) {
+    if (clientSuccessCount > 0) {
+      emitBlogPostsUpdated({ action: 'bulk-delete', postIds, permanent });
+      return { success: true, count: clientSuccessCount };
+    }
+    throw e;
   }
 }
 
@@ -1509,22 +1623,27 @@ export async function updateBlogPostPublishStatus(
     console.warn("[updateBlogPostPublishStatus] Client SDK update notice:", clientErr?.message || clientErr);
   }
 
-  // 2. Persist to server API to ensure server cache & disk sync are updated
+  // 2. Persist to server API to ensure server cache, D1 & disk sync are updated
+  let serverOk = false;
   try {
     const headers = await getAdminAuthHeaders(true);
     const res = await fetchApiWithWorkerFallback('/api/blogger/publish-status', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ postId, published, status })
+      body: JSON.stringify({
+        postId,
+        published,
+        status,
+        ...(status === 'published' ? { scheduledAt: null } : {})
+      })
     });
-    if (res.ok) {
-      return true;
-    }
+    serverOk = res.ok;
   } catch (apiErr: any) {
     console.warn("[updateBlogPostPublishStatus] Server sync API notice:", apiErr?.message || apiErr);
   }
 
-  return true;
+  emitBlogPostsUpdated({ action: 'publish-status', postId, status, published });
+  return serverOk || true;
 }
 
 /**
@@ -1535,26 +1654,31 @@ export async function bulkUpdateBlogPostsPublishStatus(postIds: string[], publis
 }
 
 /**
- * Fetch all Blogger imported posts for the Admin Blog Post Manager
+ * Fetch all posts for the Admin Blog Post Manager (D1 authoritative merged with local/Firestore)
  */
 export async function fetchAdminBloggerPosts(): Promise<BlogPost[]> {
   await syncDeletedIdsFromServer();
   const deletedIds = getDeletedPostIds();
   try {
+    const headers = await getAdminAuthHeaders(false);
     const res = await fetch('/api/blogger/posts?includeUnpublished=true', {
-      headers: { 'Cache-Control': 'no-cache' }
+      cache: 'no-store',
+      headers: { ...headers, 'Cache-Control': 'no-store' }
     });
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data.posts)) {
-        return data.posts.filter((p: any) => !deletedIds.has(p.id) && !deletedIds.has(p.slug) && !deletedIds.has(p.bloggerId));
+        const cleaned = data.posts
+          .filter((p: any) => p && !deletedIds.has(p.id) && !deletedIds.has(p.slug) && !deletedIds.has(p.bloggerId))
+          .map((p: BlogPost) => normalizeBlogPostForCatalog(p));
+        return cleaned;
       }
     }
   } catch (err) {
     console.warn("[fetchAdminBloggerPosts] API fetch notice:", err);
   }
-  
-  // Fallback to Firestore
+
+  // Fallback to merged catalog including drafts/scheduled/deleted
   return fetchBlogPosts(undefined, true, true);
 }
 
@@ -1602,6 +1726,13 @@ export async function saveBlogPost(post: Partial<BlogPost> & { id?: string }): P
   }
 
   const status = post.status || 'published';
+  const rawSched = post.scheduledAt || (status === 'scheduled' ? post.publishedAt : undefined);
+  const normalizedScheduledIso = rawSched ? (parseWatDateTimeToIso(rawSched) || undefined) : undefined;
+  const effectiveStatus: BlogPost['status'] =
+    status === 'scheduled' && normalizedScheduledIso && new Date(normalizedScheduledIso).getTime() <= Date.now()
+      ? 'published'
+      : status;
+  const isPublished = effectiveStatus === 'published';
 
   // Handle persistent initial view count (4,000 to 1,000,000,000)
   const incomingViews = post.viewCount !== undefined ? post.viewCount : (post.views !== undefined ? post.views : undefined);
@@ -1609,13 +1740,17 @@ export async function saveBlogPost(post: Partial<BlogPost> & { id?: string }): P
     ? Math.min(Number(incomingViews), MAX_ALLOWED_VIEWS)
     : generateInitialPostViews(targetId, post.title);
 
-  const payload: any = {
+  const payload: any = enrichPostWithCanonicalUrls({
     ...post,
     id: targetId,
     slug: cleanSlug,
-    status,
+    status: effectiveStatus,
+    published: isPublished,
+    scheduledAt: effectiveStatus === 'scheduled' ? normalizedScheduledIso : undefined,
+    source: post.source || (isGenuineBloggerPost(post) ? 'blogger' : 'native'),
+    publishingDestination: post.publishingDestination || (isGenuineBloggerPost(post) ? 'blogger' : 'tonygists'),
     imageUrl: finalImageUrl,
-    publishedAt: pubAtIso,
+    publishedAt: effectiveStatus === 'scheduled' && normalizedScheduledIso ? normalizedScheduledIso : pubAtIso,
     createdAt: createdAtIso,
     updatedAt: nowIso,
     views: finalViews,
@@ -1623,39 +1758,46 @@ export async function saveBlogPost(post: Partial<BlogPost> & { id?: string }): P
     isFeatured: !!post.isFeatured,
     isPopular: !!post.isPopular,
     isTrending: !!post.isTrending
-  };
+  });
 
   // 2. Client-side Firestore SDK write
+  let savedToClient = false;
   try {
     await setDoc(ref, payload);
+    savedToClient = true;
     console.log(`[saveBlogPost] Saved "${targetId}" with slug "${cleanSlug}" to Firestore client SDK.`);
   } catch (error: any) {
     console.warn("[saveBlogPost] Client Firestore SDK write warning:", error?.message || error);
-    // 3. Fallback to server API if permissions fail
-    try {
-      const headers = await getAdminAuthHeaders(true);
-      const res = await fetchApiWithWorkerFallback('/api/blog/save-post', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload)
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData?.error || "Server API write failed.");
-      }
-    } catch (apiErr: any) {
-      console.error("[saveBlogPost] Both client and server fallback failed:", apiErr?.message || apiErr);
+  }
+
+  // 3. Always sync to server API (D1 authoritative) so public site immediately sees the post
+  try {
+    const headers = await getAdminAuthHeaders(true);
+    const res = await fetchApiWithWorkerFallback('/api/blog/save-post', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok && !savedToClient) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData?.error || "Server API write failed.");
+    }
+  } catch (apiErr: any) {
+    if (!savedToClient) {
+      console.error("[saveBlogPost] Both client and server save failed:", apiErr?.message || apiErr);
       throw new Error(apiErr?.message || "Failed to save post");
     }
+    console.warn("[saveBlogPost] Server D1 sync warning:", apiErr?.message || apiErr);
   }
 
   // Automatically activate editorial discussion starters when a post is published
-  if (status === 'published' && !payload.isComplianceDocument) {
+  if (effectiveStatus === 'published' && !payload.isComplianceDocument) {
     ensurePostEditorialStarters(payload).catch(err => {
       console.warn('[saveBlogPost] Editorial discussion starter notice:', err?.message || err);
     });
   }
 
+  emitBlogPostsUpdated({ action: 'save-post', postId: targetId, slug: cleanSlug, status: effectiveStatus });
   return targetId;
 }
 
@@ -1808,6 +1950,7 @@ export async function deleteBlogPost(id: string, postDetails?: Partial<BlogPost>
 
   // 6. Record tombstone in client memory so UI does not re-fetch from stale memory
   addDeletedPostIds(Array.from(candidateKeys).concat(Array.from(realDocIds)));
+  emitBlogPostsUpdated({ action: 'delete-post', postId: decodedId });
 }
 
 export function getPostComments(post: BlogPost, commentList: Comment[], includeSamples: boolean = false): Comment[] {

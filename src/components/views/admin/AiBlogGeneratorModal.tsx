@@ -47,7 +47,8 @@ import {
   MASTER_BLOG_CATEGORIES,
 } from '../../../lib/blogAutomation';
 import { generateSeoSlug } from '../../../lib/postTitleGenerator';
-import { fetchAdminApi, fetchApiWithWorkerFallback } from '../../../lib/db';
+import { fetchAdminApi, fetchApiWithWorkerFallback, emitBlogPostsUpdated } from '../../../lib/db';
+import { formatWatDateTime, parseWatDateTimeToIso } from '../../../lib/blogPublishing';
 
 const CURATED_EDITORIAL_IMAGES: Array<{ label: string; url: string }> = [
   { label: 'Lifestyle & Feature', url: '/images/editorial/nigerian-business.jpg' },
@@ -524,17 +525,16 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
 
   const handleScheduleDraft = async (post: BlogPost) => {
     if (!scheduleDateTime) {
-      setStatusNotice({ type: 'error', message: 'Please pick a future date and time to schedule this post.' });
+      setStatusNotice({ type: 'error', message: 'Please pick a future date and time (WAT / UTC+1) to schedule this post.' });
       return;
     }
-    const scheduledDate = new Date(scheduleDateTime);
-    if (Number.isNaN(scheduledDate.getTime()) || scheduledDate.getTime() <= Date.now()) {
-      setStatusNotice({ type: 'error', message: 'Scheduled publish time must be in the future.' });
+    const iso = parseWatDateTimeToIso(scheduleDateTime);
+    if (!iso || new Date(iso).getTime() <= Date.now()) {
+      setStatusNotice({ type: 'error', message: 'Scheduled publish time (WAT / UTC+1) must be in the future.' });
       return;
     }
     setIsPublishingId(post.id);
     try {
-      const iso = scheduledDate.toISOString();
       const res = await fetchAdminApi('/api/blog/save-post', {
         method: 'POST',
         body: JSON.stringify({
@@ -543,6 +543,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
           imageUrl: post.imageUrl || post.featuredImage,
           status: 'scheduled',
           published: false,
+          scheduledAt: iso,
           publishedAt: iso,
           updatedAt: new Date().toISOString(),
         }),
@@ -556,8 +557,9 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
       setScheduleDateTime('');
       setStatusNotice({
         type: 'success',
-        message: `Scheduled "${post.title}" for publication on ${scheduledDate.toLocaleString()}.`,
+        message: `Scheduled "${post.title}" for publication on ${formatWatDateTime(iso)}.`,
       });
+      emitBlogPostsUpdated({ action: 'schedule', postId: post.id, scheduledAt: iso });
       await onPostsChanged();
     } catch (err: any) {
       setStatusNotice({ type: 'error', message: err?.message || 'Failed to schedule post' });
@@ -666,6 +668,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
         setEditingDraft(null);
       }
       setStatusNotice({ type: 'success', message: `Published "${post.title}" to the live website!` });
+      emitBlogPostsUpdated({ action: 'publish', postId: post.id });
       await onPostsChanged();
     } catch (err: any) {
       setStatusNotice({ type: 'error', message: err?.message || 'Failed to publish draft' });
@@ -696,6 +699,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
       }
       setEditingDraft(null);
       setStatusNotice({ type: 'success', message: `Saved draft changes for "${post.title}".` });
+      emitBlogPostsUpdated({ action: 'save-draft', postId: post.id });
       await onPostsChanged();
     } catch (err: any) {
       setStatusNotice({ type: 'error', message: err?.message || 'Failed to save draft' });
@@ -723,6 +727,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
       }
       setSelectedDraftIds(new Set());
       setStatusNotice({ type: 'success', message: `Approved & published ${published} draft article(s).` });
+      emitBlogPostsUpdated({ action: 'bulk-publish', count: published });
       await onPostsChanged();
     } catch (err: any) {
       setStatusNotice({ type: 'error', message: err?.message || 'Bulk publish error' });
@@ -756,6 +761,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
         setEditingDraft(null);
       }
       setDeleteConfirmPost(null);
+      emitBlogPostsUpdated({ action: 'delete', postId: post.id });
       await onPostsChanged();
       setStatusNotice({
         type: 'success',
@@ -779,6 +785,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
       if (!res.ok || data?.success === false) {
         throw new Error(formatStudioErrorMessage(res, data, 'Failed to unpublish post'));
       }
+      emitBlogPostsUpdated({ action: 'unpublish', postId: post.id });
       await onPostsChanged();
       setStatusNotice({ type: 'success', message: `Unpublished "${post.title}". It is now saved as a draft.` });
     } catch (err: any) {
@@ -799,6 +806,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
       if (!res.ok || data?.success === false) {
         throw new Error(formatStudioErrorMessage(res, data, 'Failed to cancel scheduled post'));
       }
+      emitBlogPostsUpdated({ action: 'cancel-schedule', postId: post.id });
       await onPostsChanged();
       setStatusNotice({ type: 'success', message: `Cancelled schedule for "${post.title}". Moved back to drafts.` });
     } catch (err: any) {
@@ -819,6 +827,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
       if (!res.ok || data?.success === false) {
         throw new Error(formatStudioErrorMessage(res, data, 'Failed to restore post'));
       }
+      emitBlogPostsUpdated({ action: 'restore', postId: post.id });
       await onPostsChanged();
       setStatusNotice({ type: 'success', message: `Restored "${post.title}" from trash.` });
     } catch (err: any) {
@@ -2035,7 +2044,7 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                   {showSchedulePicker && (
                     <div className="p-3 rounded-xl bg-sky-950/30 border border-sky-500/30 flex flex-wrap items-center gap-3">
                       <Calendar className="w-4 h-4 text-sky-400 shrink-0" />
-                      <label className="font-bold text-sky-200">Publish Date &amp; Time:</label>
+                      <label className="font-bold text-sky-200">Publish Date &amp; Time (WAT / UTC+1):</label>
                       <input
                         type="datetime-local"
                         value={scheduleDateTime}
@@ -2203,8 +2212,8 @@ export const AiBlogGeneratorModal: React.FC<AiBlogGeneratorModalProps> = ({
                                   ) : isScheduled ? (
                                     <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 font-mono text-[10px] font-bold uppercase">
                                       SCHEDULED
-                                      {post.publishedAt && !Number.isNaN(new Date(post.publishedAt).getTime())
-                                        ? ` · ${new Date(post.publishedAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
+                                      {(post.scheduledAt || post.publishedAt)
+                                        ? ` · ${formatWatDateTime(post.scheduledAt || post.publishedAt)}`
                                         : ''}
                                     </span>
                                   ) : isPublished ? (

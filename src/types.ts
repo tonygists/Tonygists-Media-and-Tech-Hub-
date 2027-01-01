@@ -33,10 +33,18 @@ export interface BlogPost {
   lastCommentedAt?: any; // Timestamp of latest comment
   slug: string; // SEO friendly URL string
   bloggerId?: string; // Original blogger entry ID if imported
+  bloggerUrl?: string; // Verified specific Blogger article URL (never bare homepage)
   originalUrl?: string; // Original URL link to Blogger article
   originalSourceUrl?: string;
+  publicPath?: string; // Canonical TonyGists relative path (/blog/<slug>)
+  publicUrl?: string; // Canonical TonyGists full URL (https://www.tonygists.name.ng/blog/<slug>)
+  canonicalUrl?: string; // SEO canonical URL
+  publishingDestination?: 'tonygists' | 'blogger'; // Where this post is published
+  source?: string; // 'native' | 'blogger' | etc.
+  scheduledAt?: string; // ISO UTC timestamp when a scheduled post should go live
   published?: boolean; // Whether post is publicly visible on Tonygists
   isBloggerImport?: boolean; // Whether post was imported from Blogger
+  isBloggerPost?: boolean; // Whether post is genuinely Blogger-hosted/imported
   lastSyncedAt?: string; // Last timestamp when post was synced from Blogger
   seoTitle?: string;
   seoDescription?: string;

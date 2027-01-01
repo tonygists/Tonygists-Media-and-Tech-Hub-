@@ -45,6 +45,15 @@ import {
   suggestFeaturedImageForTopic,
 } from './blogDeduplicationCore';
 import { generateSeoSlug } from './postTitleGenerator';
+import {
+  enrichPostWithCanonicalUrls,
+  getPostTimestampMs,
+  isGenuineBloggerPost,
+  isPostPubliclyVisible,
+  isScheduledPostDue,
+  parseWatDateTimeToIso,
+  TONYGISTS_PUBLIC_ORIGIN,
+} from './blogPublishing';
 import { BlogCategory, Comment, CommentModerationSettings, EditorialPersona, GenerationJob, GenerationJobSettings } from '../types';
 import {
   AdminAuthorizationResult,
@@ -307,14 +316,43 @@ async function saveD1Post(db: any, post: any): Promise<void> {
   `).bind('posts', post.id, JSON.stringify(post), nowIso).run();
 }
 
-export function isPubliclyPublishedPost(post: any): boolean {
-  if (!post || typeof post !== 'object') return false;
-  const st = String(post.status || '').toLowerCase().trim();
-  if (st === 'deleted' || st === 'draft' || st === 'unpublished' || st === 'scheduled' || st === 'archived') {
-    return false;
+export function isPubliclyPublishedPost(post: any, nowMs: number = Date.now()): boolean {
+  return isPostPubliclyVisible(post, nowMs);
+}
+
+async function promoteDueScheduledPostsInPlace(
+  db: any,
+  posts: any[],
+  origin?: string
+): Promise<number> {
+  if (!db || !db.prepare || !Array.isArray(posts) || posts.length === 0) return 0;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  let promoted = 0;
+  for (let i = 0; i < posts.length; i++) {
+    const p = posts[i];
+    if (!isScheduledPostDue(p, nowMs)) continue;
+    const dueIso = p.scheduledAt || p.publishedAt || nowIso;
+    const updated = enrichPostWithCanonicalUrls(
+      {
+        ...p,
+        status: 'published',
+        published: true,
+        publishedAt: dueIso,
+        scheduledPublishedAt: nowIso,
+        updatedAt: nowIso,
+      },
+      origin || TONYGISTS_PUBLIC_ORIGIN
+    );
+    try {
+      await saveD1Post(db, updated);
+      posts[i] = updated;
+      promoted++;
+    } catch (e) {
+      console.warn('[Scheduled Post Auto-Publish Warning]:', e);
+    }
   }
-  if (post.published === false) return false;
-  return true;
+  return promoted;
 }
 
 export function findPostByExactSlugOrId(posts: any[], rawSlugOrId: string): any | null {
@@ -578,7 +616,7 @@ async function generateOneDraftInWorker(
   const fallbackImg = article.featuredImage || imageHint.imageUrl || getSmartCategoryFeaturedImage(article.category, article.title);
   const r2Cover = await persistBlogCoverToR2(env, article.category, article.title, slug, fallbackImg);
 
-  const fullPost = {
+  const fullPost = enrichPostWithCanonicalUrls({
     id,
     title: article.title,
     slug,
@@ -597,11 +635,14 @@ async function generateOneDraftInWorker(
       : imageHint.keywords,
     customTopic: settings.strictCustomTopic ? topic : undefined,
     ...(r2Cover.r2ObjectKey ? { r2ObjectKey: r2Cover.r2ObjectKey } : {}),
-    publishedAt: settings.scheduledAt || nowIso,
+    publishedAt: isScheduled ? (parseWatDateTimeToIso(String(settings.scheduledAt)) || settings.scheduledAt) : nowIso,
+    ...(isScheduled ? { scheduledAt: parseWatDateTimeToIso(String(settings.scheduledAt)) || settings.scheduledAt } : {}),
     createdAt: nowIso,
     updatedAt: nowIso,
     status: targetStatus,
     published: targetStatus === 'published',
+    source: 'native',
+    publishingDestination: 'tonygists',
     views: 0,
     viewCount: 0,
     genuineViews: 0,
@@ -618,7 +659,7 @@ async function generateOneDraftInWorker(
     aiGenerated: true,
     aiProvider: aiOutput?.provider || 'structured-editorial-fallback',
     aiSettingsUsed: settings,
-  };
+  }, TONYGISTS_PUBLIC_ORIGIN);
 
   await saveD1Post(env.DB, fullPost);
   existingPosts.unshift(fullPost);
@@ -760,19 +801,10 @@ export async function runScheduledMaintenance(env: WorkerAutomationEnv): Promise
   if (!env.DB) return;
   await ensureAutomationTables(env.DB);
   await seedDefaultCategoriesIfEmpty(env.DB);
-  // Publish any scheduled posts whose publishedAt has passed
+  // Publish any scheduled posts whose publishedAt/scheduledAt has passed
   try {
     const posts = await getAllD1Posts(env.DB);
-    const nowMs = Date.now();
-    for (const p of posts) {
-      if (p.status === 'scheduled' && p.publishedAt) {
-        const pubMs = new Date(p.publishedAt).getTime();
-        if (!isNaN(pubMs) && pubMs <= nowMs) {
-          const updated = { ...p, status: 'published', published: true, updatedAt: new Date().toISOString() };
-          await saveD1Post(env.DB, updated);
-        }
-      }
-    }
+    await promoteDueScheduledPostsInPlace(env.DB, posts, TONYGISTS_PUBLIC_ORIGIN);
   } catch (e) {
     console.warn('[Cron Maintenance Notice]:', e);
   }
@@ -830,6 +862,7 @@ export async function handleWorkerBlogAutomationRoutes(
     path.startsWith('/api/admin/') ||
     path === '/api/blog/save-post' ||
     path === '/api/blog/delete-post' ||
+    path === '/api/blogger/publish-status' ||
     ((path === '/api/blog/categories' || path.startsWith('/api/blog/categories/')) &&
       method !== 'GET' &&
       method !== 'HEAD');
@@ -862,7 +895,12 @@ export async function handleWorkerBlogAutomationRoutes(
     const includeDrafts = url.searchParams.get('includeDrafts') === 'true';
     const isAdminReq = includeDrafts ? (await resolveBlogAutomationAdmin(request, env, url, providedAuth)).isAdmin : false;
     const allPosts = await getAllD1Posts(env.DB);
-    const posts = allPosts.filter((p) => p && p.status !== 'deleted' && (isAdminReq || isPubliclyPublishedPost(p)));
+    await promoteDueScheduledPostsInPlace(env.DB, allPosts, TONYGISTS_PUBLIC_ORIGIN);
+    const nowMs = Date.now();
+    const posts = allPosts
+      .filter((p) => p && p.status !== 'deleted' && (isAdminReq || isPubliclyPublishedPost(p, nowMs)))
+      .map((p) => enrichPostWithCanonicalUrls(p, TONYGISTS_PUBLIC_ORIGIN))
+      .sort((a, b) => getPostTimestampMs(b.publishedAt) - getPostTimestampMs(a.publishedAt));
     return jsonResp({ success: true, posts }, corsHeaders);
   }
 
@@ -874,12 +912,121 @@ export async function handleWorkerBlogAutomationRoutes(
     const includeDrafts = url.searchParams.get('includeDrafts') === 'true';
     const isAdminReq = includeDrafts ? (await resolveBlogAutomationAdmin(request, env, url, providedAuth)).isAdmin : false;
     const allPosts = (await getAllD1Posts(env.DB)).filter((p) => p && p.status !== 'deleted');
-    const eligible = isAdminReq ? allPosts : allPosts.filter(isPubliclyPublishedPost);
+    await promoteDueScheduledPostsInPlace(env.DB, allPosts, TONYGISTS_PUBLIC_ORIGIN);
+    const nowMs = Date.now();
+    const eligible = isAdminReq ? allPosts : allPosts.filter((p) => isPubliclyPublishedPost(p, nowMs));
     const matched = findPostByExactSlugOrId(eligible, slugOrId);
     if (!matched) {
       return jsonResp({ success: false, error: 'Post not found', requestedSlug: slugOrId }, corsHeaders, 404);
     }
-    return jsonResp({ success: true, post: matched }, corsHeaders);
+    return jsonResp({ success: true, post: enrichPostWithCanonicalUrls(matched, TONYGISTS_PUBLIC_ORIGIN) }, corsHeaders);
+  }
+
+  if (path === '/api/blogger/posts' && method === 'GET') {
+    const includeUnpublished = url.searchParams.get('includeUnpublished') === 'true' || url.searchParams.get('all') === 'true';
+    const isAdminReq = includeUnpublished ? (await resolveBlogAutomationAdmin(request, env, url, providedAuth)).isAdmin : false;
+    const allPosts = await getAllD1Posts(env.DB);
+    await promoteDueScheduledPostsInPlace(env.DB, allPosts, TONYGISTS_PUBLIC_ORIGIN);
+    const nowMs = Date.now();
+    const filtered = allPosts
+      .filter((p) => p && (isAdminReq || (p.status !== 'deleted' && isPubliclyPublishedPost(p, nowMs))))
+      .map((p) => enrichPostWithCanonicalUrls(p, TONYGISTS_PUBLIC_ORIGIN))
+      .sort((a, b) => getPostTimestampMs(b.publishedAt) - getPostTimestampMs(a.publishedAt));
+    return jsonResp({ success: true, posts: filtered, totalAll: allPosts.length }, corsHeaders);
+  }
+
+  if ((path === '/api/blogger/publish-status' || path === '/api/admin/blog/bulk-status') && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const targetIds: string[] = Array.isArray(body.postIds) ? body.postIds.map((x: any) => String(x || '').trim()).filter(Boolean) : (body.postId ? [String(body.postId).trim()] : []);
+    if (targetIds.length === 0) {
+      return jsonResp({ success: false, error: 'No target post IDs provided' }, corsHeaders, 400);
+    }
+    const nextStatus = body.status
+      ? String(body.status).toLowerCase().trim()
+      : (body.published === false ? 'unpublished' : 'published');
+    const isPub = nextStatus === 'published';
+    const nowIso = new Date().toISOString();
+    const allPosts = await getAllD1Posts(env.DB);
+    const idSet = new Set(targetIds);
+    let updatedCount = 0;
+
+    for (const p of allPosts) {
+      if (!p || (!idSet.has(String(p.id)) && (!p.slug || !idSet.has(String(p.slug))))) continue;
+      const updated = enrichPostWithCanonicalUrls(
+        {
+          ...p,
+          status: nextStatus,
+          published: isPub,
+          ...(isPub ? { scheduledAt: '', publishedAt: p.status === 'scheduled' ? nowIso : (p.publishedAt || nowIso) } : {}),
+          updatedAt: nowIso,
+        },
+        TONYGISTS_PUBLIC_ORIGIN
+      );
+      await saveD1Post(env.DB, updated);
+      updatedCount++;
+    }
+    return jsonResp({ success: true, count: updatedCount, published: isPub, status: nextStatus }, corsHeaders);
+  }
+
+  if (path === '/api/admin/blog/bulk-delete' && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const targetIds: string[] = Array.isArray(body.postIds) ? body.postIds.map((x: any) => String(x || '').trim()).filter(Boolean) : [];
+    const permanent = body.permanent === true;
+    if (targetIds.length === 0) {
+      return jsonResp({ success: false, error: 'No target post IDs provided' }, corsHeaders, 400);
+    }
+    const allPosts = await getAllD1Posts(env.DB);
+    const idSet = new Set(targetIds);
+    const nowIso = new Date().toISOString();
+    let count = 0;
+    for (const p of allPosts) {
+      if (!p || (!idSet.has(String(p.id)) && (!p.slug || !idSet.has(String(p.slug))))) continue;
+      if (permanent) {
+        await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('posts', p.id).run();
+      } else {
+        await saveD1Post(env.DB, {
+          ...p,
+          previousStatus: p.status && p.status !== 'deleted' ? p.status : (p.published ? 'published' : 'draft'),
+          status: 'deleted',
+          published: false,
+          deletedAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+      count++;
+    }
+    return jsonResp({ success: true, count, permanent }, corsHeaders);
+  }
+
+  if (path === '/api/admin/blog/delete-all-blogger' && method === 'POST') {
+    await ensureAutomationTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const permanent = body.permanent === true;
+    const explicitIds = new Set<string>(Array.isArray(body.postIds) ? body.postIds.map((x: any) => String(x)) : []);
+    const allPosts = await getAllD1Posts(env.DB);
+    const nowIso = new Date().toISOString();
+    let count = 0;
+    for (const p of allPosts) {
+      if (!p) continue;
+      const shouldDelete = explicitIds.size > 0 ? explicitIds.has(String(p.id)) : isGenuineBloggerPost(p);
+      if (!shouldDelete) continue;
+      if (permanent) {
+        await env.DB.prepare('DELETE FROM documents WHERE collection = ? AND id = ?').bind('posts', p.id).run();
+      } else {
+        await saveD1Post(env.DB, {
+          ...p,
+          previousStatus: p.status && p.status !== 'deleted' ? p.status : (p.published ? 'published' : 'draft'),
+          status: 'deleted',
+          published: false,
+          deletedAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+      count++;
+    }
+    return jsonResp({ success: true, count, permanent }, corsHeaders);
   }
 
   // ===========================================================================
@@ -1218,7 +1365,10 @@ export async function handleWorkerBlogAutomationRoutes(
     const requestedSlug = String(body.slug || existing.slug || '').trim();
     const uniqueSlug = ensureUniqueWorkerSlug(requestedSlug, nextTitle, allPosts, targetId);
     const nowIso = new Date().toISOString();
-    const updated = {
+    const publishedAtValue = existing.status === 'scheduled'
+      ? (body.publishedAt || nowIso)
+      : (existing.publishedAt || nowIso);
+    const updated = enrichPostWithCanonicalUrls({
       ...existing,
       ...body,
       id: targetId,
@@ -1226,11 +1376,12 @@ export async function handleWorkerBlogAutomationRoutes(
       slug: uniqueSlug,
       status: 'published',
       published: true,
-      publishedAt: existing.publishedAt || nowIso,
+      scheduledAt: '',
+      publishedAt: publishedAtValue,
       updatedAt: nowIso,
-    };
+    }, TONYGISTS_PUBLIC_ORIGIN);
     await saveD1Post(env.DB, updated);
-    return jsonResp({ success: true, post: updated }, corsHeaders);
+    return jsonResp({ success: true, post: updated, publicUrl: updated.publicUrl }, corsHeaders);
   }
 
   if (path.match(/^\/api\/admin\/blog\/posts\/[^/]+\/unpublish$/) && method === 'POST') {
@@ -1357,23 +1508,34 @@ export async function handleWorkerBlogAutomationRoutes(
     const cleanTitle = String(body.title || existing.title || 'Untitled Article').trim();
     const rawSlug = String(body.slug || existing.slug || '').trim();
     const cleanSlug = ensureUniqueWorkerSlug(rawSlug, cleanTitle, allPosts, targetId);
-    const status = String(body.status || existing.status || (body.published === false ? 'draft' : 'published'));
-    const published = status === 'published' || (body.published === true && status !== 'draft');
+    const status = String(body.status || existing.status || (body.published === false ? 'draft' : 'published')).toLowerCase().trim();
+    const isScheduled = status === 'scheduled';
+    const rawScheduleInput = body.scheduledAt || (isScheduled ? body.publishedAt : '');
+    const normalizedScheduledIso = isScheduled && rawScheduleInput
+      ? (parseWatDateTimeToIso(String(rawScheduleInput)) || String(rawScheduleInput))
+      : '';
+    const isDueNow = isScheduled && normalizedScheduledIso && new Date(normalizedScheduledIso).getTime() <= Date.now();
+    const finalStatus = isDueNow ? 'published' : status;
+    const published = finalStatus === 'published';
 
-    const saved = {
+    const saved = enrichPostWithCanonicalUrls({
       ...existing,
       ...body,
       id: targetId,
       title: cleanTitle,
       slug: cleanSlug,
-      status,
+      status: finalStatus,
       published,
+      ...(isScheduled ? { scheduledAt: normalizedScheduledIso } : (finalStatus === 'published' ? { scheduledAt: '' } : {})),
+      source: body.source || existing.source || (isGenuineBloggerPost(existing) ? 'blogger' : 'native'),
       createdAt: body.createdAt || existing.createdAt || nowIso,
-      publishedAt: body.publishedAt || existing.publishedAt || nowIso,
+      publishedAt: isScheduled && normalizedScheduledIso
+        ? normalizedScheduledIso
+        : (body.publishedAt || existing.publishedAt || nowIso),
       updatedAt: nowIso,
-    };
+    }, TONYGISTS_PUBLIC_ORIGIN);
     await saveD1Post(env.DB, saved);
-    return jsonResp({ success: true, id: targetId, slug: cleanSlug, post: saved }, corsHeaders);
+    return jsonResp({ success: true, id: targetId, slug: cleanSlug, publicUrl: saved.publicUrl, post: saved }, corsHeaders);
   }
 
   // ===========================================================================
